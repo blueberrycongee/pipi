@@ -1,5 +1,5 @@
 import { cleanup, effect, Scroll, signal, Text, untracked, View } from "nsh";
-import type { JSX } from "nsh";
+import type { ContextMenuEvent, JSX } from "nsh";
 import { AlertDialog, Button as BaseButton, Input, Popover } from "nsh/base";
 import { Menu, type MenuItem } from "nsh/desktop";
 import type { RuntimeMode } from "../agents/types";
@@ -21,14 +21,14 @@ import {
   runsSummary,
   sourceIcon,
   standing,
+  type ScheduleMode,
   type TargetKind,
   type TriggerDraft,
   triggerOwnerPersonaId,
   triggerSnippet,
-  type ScheduleMode,
 } from "../lib/automation";
-import { relativeTime, tildePath } from "../lib/format";
-import { activeLanguage, runtimeModeText, tf, tr } from "../lib/i18n";
+import { tildePath } from "../lib/format";
+import { runtimeModeText, tf, tr } from "../lib/i18n";
 import type { CommandMode, HttpCondition, HttpExtract, SessionEventKind, Trigger, TriggerSourceType } from "../pi/triggers";
 import {
   activeAgentId,
@@ -37,126 +37,50 @@ import {
   daemonSessions,
   daemonSessionTitle,
   ensurePersonalAgent,
-  focusComposer,
   groupIdFromBoardId,
   personalAgentIds,
-  personalAgents,
-  personaCoatOf,
-  send,
-  setDraft,
+  updateAutomationsStageView,
   workspacePath,
 } from "../store/app";
 import { backend } from "../store/backend";
 import {
   automationEvents,
-  automationModal,
   automationOf,
+  automations,
   automationsPaused,
   automationsReady,
-  closeAutomationModal,
   createAutomation,
-  deleteAutomation,
   isTestingAutomation,
-  openAutomationDetail,
-  openAutomationEdit,
+  loadAutomations,
   setAutomationEnabled,
+  setAutomationsPaused,
   setAutomationWebhookPort,
   testAutomation,
   updateAutomation,
   webhookPort,
   webhookPortError,
-  type AutomationModalState,
 } from "../store/triggers";
 import { openDaemonSessionTab } from "../store/tabs";
 import { Button, IconButton } from "../ui/Button";
 import { Segmented, Switch, TextField } from "../ui/Controls";
+import { EmptyMark } from "../ui/EmptyMark";
 import { Icon } from "../ui/Icon";
-import { FloatingLayer, popupHiddenStyle, popupLeavingStyle, popupStyle } from "../ui/motion";
+import { popupHiddenStyle, popupLeavingStyle, popupStyle } from "../ui/motion";
 import { FIELD_SURFACE, FOCUS_RING, POPUP, PRESS, PRESS_SCALE } from "../ui/styles";
+import { tip } from "../ui/Tip";
 import { uiHeight, uiIconSize, uiMinHeight, uiType } from "../ui/typography";
-import { PersonaAvatar } from "./PersonaAvatar";
+import { confirmDeleteAutomation, copyLabel, draftForPersona, OwnerAvatar, OwnerMark, ownerName, personaOf, pollsSource, runNowMode, standingText } from "./persona-meta";
 
 /**
- * The window's one automation layer, mounted at the top of `Shell` so its scrim
- * covers the whole window — sidebar and strip included. It reads a trigger
- * whole (where it listens, what it says, a webhook's address and key), turns
- * it off and on, deletes it, and changes or makes one in place. Every way in
- * opens this: the chat's receipt line, a `pipi://automation/<id>` link in a
- * reply, a Super Agent's drawer.
+ * The Super Agent space's automation tab: the same trigger detail and editor the
+ * window layer has, given room as a master-detail surface. The daemon remains
+ * the only owner of trigger state; this file keeps only which row, draft and
+ * narrow-screen pane the person is looking at.
  */
 
 const RUNTIME_MODES: readonly RuntimeMode[] = ["approval-required", "auto-accept-edits", "full-access"];
 /** What a hidden key reads as. */
 const MASK = "•".repeat(36);
-
-// ── Super Agents, as the automation surfaces name them ─────────────────────────
-
-/** A Super Agent by its persona id: its name, avatar and coat — Pip before its session exists. */
-export function personaOf(personaId: string | undefined) {
-  const id = personaId || "default";
-  const entry = personalAgents().find((persona) => (persona.personaId ?? "default") === id);
-  return {
-    id,
-    name: entry ? daemonSessionTitle(entry, "Pip") : id === "default" ? "Pip" : id,
-    avatar: entry?.avatar,
-    coat: personaCoatOf(entry ?? { personaId: id }),
-    sessionId: entry?.id,
-    presetId: entry?.presetId,
-  };
-}
-
-/** A Super Agent's avatar in a circle of `size`. */
-export function OwnerAvatar(props: { personaId: string | undefined; size: number }) {
-  const persona = () => personaOf(props.personaId);
-  return (
-    <View class="shrink-0 overflow-hidden rounded-full" style={{ width: props.size, height: props.size }}>
-      <PersonaAvatar avatar={() => persona().avatar} coat={() => persona().coat} size={persona().avatar ? props.size : Math.round(props.size * 0.82)} accessibilityLabel={persona().name} />
-    </View>
-  );
-}
-
-const sessionName = (sessionId: string) => {
-  const session = daemonSessions().find((item) => item.id === sessionId);
-  return session ? daemonSessionTitle(session) : undefined;
-};
-const agentName = (agentId: string) => availableAgents().find((agent) => agent.id === agentId)?.name ?? agentId;
-
-/** Who a trigger belongs to, in a few words: a Super Agent's name, an open session's title, or the new session it starts. */
-export function ownerName(trigger: Trigger): string {
-  const target = trigger.target;
-  if (target.type === "persona") return personaOf(target.personaId).name;
-  if (target.type === "session") return sessionName(target.sessionId) ?? tr("A session", "一个会话");
-  return tf("New {agent} session", "新开 {agent} 会话", { agent: agentName(target.agent) });
-}
-
-/** The owner as a mark: the Super Agent's avatar, or an icon for a session. */
-export function OwnerMark(props: { trigger: Trigger; size?: number; quiet?: boolean }) {
-  const size = () => props.size ?? 14;
-  return (
-    <View class="shrink-0 flex-row items-center gap-1">
-      <If when={triggerOwnerPersonaId(props.trigger)} else={<Icon name={props.trigger.target.type === "spawn" ? "agents" : "message"} size={size() - 2} tone="subtle" />}>
-        {(id) => <OwnerAvatar personaId={id()} size={size()} />}
-      </If>
-      <Text class={`max-w-36 truncate ${uiType("xs")} ${props.quiet ? "text-subtle" : "text-muted-foreground"}`}>{ownerName(props.trigger)}</Text>
-    </View>
-  );
-}
-
-/** A Super Agent's conversation, with words waiting in its composer for the person to finish and send. */
-export async function draftForPersona(personaId: string, text: string) {
-  const id = await ensurePersonalAgent(personaId);
-  if (!id) return;
-  openDaemonSessionTab(id);
-  setDraft(text);
-  focusComposer();
-}
-
-// ── What is done to a trigger ─────────────────────────────────────────────────
-
-export function confirmDeleteAutomation(trigger: Trigger): boolean {
-  deleteAutomation(trigger.id);
-  return true;
-}
 
 async function confirmRotate(trigger: Trigger) {
   const { action } = await AlertDialog.show({
@@ -170,45 +94,28 @@ async function confirmRotate(trigger: Trigger) {
   if (action === "rotate") await updateAutomation(trigger.id, { source: { type: "webhook", rotateSecret: true } });
 }
 
-export const pollsSource = (trigger: Trigger) => trigger.source.type === "http" || trigger.source.type === "command";
 const toggleLabel = (trigger: Trigger) => (trigger.enabled ? tr("Pause", "暂停") : tr("Resume", "恢复"));
-const copyLabel = (trigger: Trigger) =>
-  trigger.source.type === "webhook" ? tr("Copy curl", "复制 curl") : trigger.source.type === "topic" ? tr("Copy pipi emit", "复制 pipi emit") : tr("Copy test command", "复制测试命令");
 
-/** Everything done to one trigger from a list, as a row's ⋯ and its right-click both offer it. */
-export function triggerMenu(trigger: Trigger): MenuItem[] {
-  const id = trigger.id;
-  const busy = isTestingAutomation(id);
-  return [
-    { label: tr("View Details", "查看详情"), onSelect: () => openAutomationDetail(id) },
-    { label: tr("Edit…", "编辑…"), onSelect: () => openAutomationEdit(id) },
-    { label: toggleLabel(trigger), onSelect: () => void setAutomationEnabled(id, !trigger.enabled) },
-    { type: "separator" },
-    ...(pollsSource(trigger) ? [{ label: tr("Check now", "立即检查"), disabled: busy, onSelect: () => void testAutomation(id, "baseline") }] : []),
-    { label: tr("Test fire", "测试触发"), disabled: busy, onSelect: () => void testAutomation(id, "fire") },
-    { label: copyLabel(trigger), onSelect: () => void copyText(triggerSnippet(trigger)) },
-    { type: "separator" },
-    { label: tr("Delete…", "删除…"), onSelect: () => void confirmDeleteAutomation(trigger) },
-  ];
-}
-
-/** How a trigger stands, in a word or two, and the tone it is said in. */
-export function standingText(trigger: Trigger, pausedAll: boolean): { text: string; tone: string } {
-  switch (standing(trigger, pausedAll)) {
-    case "watching":
-      return { text: tr("Active", "运行中"), tone: "text-muted-foreground" };
-    case "paused":
-      return trigger.enabled ? { text: tr("Paused (all)", "已暂停（全局）"), tone: "text-warning" } : { text: tr("Paused", "已暂停"), tone: "text-subtle" };
-    case "completed":
-      return { text: tr("Completed", "已完成"), tone: "text-subtle" };
-    case "stopped":
-      return { text: tr("Stopped", "已停止"), tone: "text-destructive" };
+function sourceKindLabel(type: TriggerSourceType): string {
+  switch (type) {
+    case "schedule":
+      return tr("Schedule", "定时");
+    case "webhook":
+      return tr("Webhook", "Webhook");
+    case "fs":
+      return tr("Folder", "文件夹");
+    case "http":
+      return tr("Web", "网页");
+    case "command":
+      return tr("Command", "命令");
+    case "topic":
+      return tr("Event", "事件");
     default:
-      return { text: tr("Error", "出错"), tone: "text-destructive" };
+      return tr("Session", "会话");
   }
 }
 
-// ── Pieces ────────────────────────────────────────────────────────────────────
+const draftDefaults = () => ({ cwd: workspacePath() || backend().home(), agent: activeAgentId() });
 
 /** A small grey heading over a part of the layer. */
 function Label(props: { children: string }) {
@@ -334,43 +241,59 @@ function Instructions(props: { prompt: string }) {
   );
 }
 
-/** What it last did: up to three of its own events, the session each woke a press away. */
+/** What it last did: recent trigger events, each woken session one click away — pure typography, zero indicator dots. */
 function RecentRuns(props: { trigger: Trigger }) {
-  const events = () => automationEvents().filter((event) => event.triggerId === props.trigger.id).slice(0, 3);
+  const events = () => automationEvents().filter((event) => event.triggerId === props.trigger.id).slice(0, 8);
   return (
-    <If when={events().length > 0}>
-      <View>
-        <Label>{tr("Recent runs", "最近运行")}</Label>
-        <Each of={events()} key={(event) => event.id}>
-          {(event) => {
-            const target = () => event().targetSessionId;
-            const reachable = () => Boolean(target() && daemonSessions().some((session) => session.id === target()));
-            return (
-              <BaseButton
-                testID={`automation-run-${event().id}`}
-                disabled={!reachable()}
-                onPress={() => {
-                  const id = target();
-                  if (!id) return;
-                  closeAutomationModal();
-                  openDaemonSessionTab(id, { newTab: true });
-                }}
-                class={`-mx-2 ${uiMinHeight(28)} flex-row items-center gap-1.5 rounded-md corner-squircle px-2 ${FOCUS_RING} ${reachable() ? `${PRESS} hover:bg-accent` : ""}`}
-              >
-                <Text class={`shrink-0 tabular-nums ${uiType("xs")} text-subtle`}>{relativeTime(event().at, Date.now(), activeLanguage())}</Text>
-                <Text class={`${uiType("xs")} text-subtle`}>·</Text>
-                <Text class={`min-w-0 flex-1 truncate ${uiType("xs")} ${event().outcome === "error" ? "text-destructive" : "text-muted-foreground"}`}>
-                  {[outcomeText(event()), event().summary || event().reason].filter(Boolean).join(" · ")}
-                </Text>
-                <If when={reachable()}>
-                  <Icon name="external" size={11} tone="subtle" />
-                </If>
-              </BaseButton>
-            );
-          }}
-        </Each>
-      </View>
-    </If>
+    <View testID="automation-recent-runs" class="gap-1.5">
+      <Label>{tr("Recent events", "最近触发记录")}</Label>
+      <If
+        when={events().length > 0}
+        else={
+          <Text testID="automation-recent-runs-empty" class={`${uiType("sm")} text-subtle`}>
+            {tr("No events recorded yet.", "暂无触发记录。")}
+          </Text>
+        }
+      >
+        <View class="gap-0.5">
+          <Each of={events()} key={(event) => event.id}>
+            {(event) => {
+              const target = () => event().targetSessionId;
+              const reachable = () => Boolean(target() && daemonSessions().some((session) => session.id === target()));
+              return (
+                <BaseButton
+                  testID={`automation-run-${event().id}`}
+                  disabled={!reachable()}
+                  onPress={() => {
+                    const id = target();
+                    if (!id) return;
+                    openDaemonSessionTab(id, { newTab: true });
+                  }}
+                  class={`-mx-2 ${uiMinHeight(30)} flex-row items-center gap-1.5 rounded-md corner-squircle px-2 ${FOCUS_RING} ${reachable() ? `${PRESS} hover:bg-accent` : ""}`}
+                >
+                  <Text class={`shrink-0 tabular-nums ${uiType("xs")} text-subtle`}>{ago(event().at, Date.now())}</Text>
+                  <Text class={`${uiType("xs")} text-subtle`}>·</Text>
+                  <Text
+                    class={`min-w-0 flex-1 truncate ${uiType("xs")} ${
+                      event().outcome === "error"
+                        ? "text-destructive"
+                        : event().noop
+                          ? "text-subtle"
+                          : "text-muted-foreground"
+                    }`}
+                  >
+                    {[outcomeText(event()), event().summary || event().reason].filter(Boolean).join(" · ")}
+                  </Text>
+                  <If when={reachable()}>
+                    <Icon name="external" size={11} tone="subtle" />
+                  </If>
+                </BaseButton>
+              );
+            }}
+          </Each>
+        </View>
+      </If>
+    </View>
   );
 }
 
@@ -426,12 +349,9 @@ function SourceBlock(props: { trigger: Trigger }) {
 
       <If when={pollsSource(t())}>
         <View class="gap-1.5">
-          <View class="flex-row items-center gap-2">
-            <Text class={`min-w-0 flex-1 ${uiType("xs")} text-subtle`}>
-              {t().watch?.checkedAt ? tf("Last checked {when}", "上次检查：{when}", { when: ago(t().watch!.checkedAt!, Date.now()) }) : tr("Not checked yet", "尚未检查")}
-            </Text>
-            <Button testID="automation-check" icon="refresh" size="sm" variant="ghost" label={tr("Check now", "立即检查")} disabled={isTestingAutomation(t().id)} class={isTestingAutomation(t().id) ? "animate-pulse" : ""} onPress={() => void testAutomation(t().id, "baseline")} />
-          </View>
+          <Text class={`${uiType("xs")} text-subtle`}>
+            {t().watch?.checkedAt ? tf("Last checked {when}", "上次检查：{when}", { when: ago(t().watch!.checkedAt!, Date.now()) }) : tr("Not checked yet", "尚未检查")}
+          </Text>
           <If when={baselineSummary(t())}>
             {(baseline) => (
               <View selectable class="self-start rounded-md corner-squircle bg-sunken px-2 py-1">
@@ -455,113 +375,10 @@ function SourceBlock(props: { trigger: Trigger }) {
         )}
       </If>
 
-      <RecentRuns trigger={t()} />
     </View>
   );
 }
 
-/** The layer's default: one trigger read whole, its few actions at the foot. */
-function Detail(props: { trigger: Trigger }) {
-  const t = () => props.trigger;
-  const owner = () => triggerOwnerPersonaId(t());
-  const state = () => standingText(t(), automationsPaused());
-  const goToOwner = () => {
-    const target = t().target;
-    closeAutomationModal();
-    if (target.type === "persona") {
-      void ensurePersonalAgent(target.personaId ?? "default").then((id) => id && openDaemonSessionTab(id));
-    } else if (target.type === "session") openDaemonSessionTab(target.sessionId);
-  };
-  const more = () => {
-    const trigger = t();
-    const id = trigger.id;
-    const personaId = owner();
-    const busy = isTestingAutomation(id);
-    void Menu.popup([
-      ...(personaId
-        ? [
-            {
-              label: tf("Ask {name} to Adjust…", "让 {name} 调整…", { name: personaOf(personaId).name }),
-              onSelect: () => {
-                closeAutomationModal();
-                void draftForPersona(personaId, tf("Help me adjust the automation “{name}”: ", "帮我调整自动化「{name}」：", { name: trigger.name }));
-              },
-            },
-            { type: "separator" as const },
-          ]
-        : []),
-      ...(pollsSource(trigger) ? [{ label: tr("Check now", "立即检查"), disabled: busy, onSelect: () => void testAutomation(id, "baseline") }] : []),
-      { label: tr("Test fire", "测试触发"), disabled: busy, onSelect: () => void testAutomation(id, "fire") },
-      ...(trigger.source.type === "webhook" || trigger.source.type === "topic" ? [{ label: copyLabel(trigger), onSelect: () => void copyText(triggerSnippet(trigger)) }] : []),
-      ...(trigger.source.type === "webhook" && trigger.source.secret ? [{ type: "separator" as const }, { label: tr("Rotate Key…", "轮换密钥…"), onSelect: () => void confirmRotate(trigger) }] : []),
-    ]);
-  };
-  return (
-    <View testID={`automation-detail-${t().id}`} class="min-h-0 shrink">
-      <View class="flex-row items-start gap-2 px-6 pb-3 pt-5">
-        <View class="min-w-0 flex-1">
-          <Text testID="automation-detail-name" class={`line-clamp-2 ${uiType("lg")} font-semibold text-foreground`} role="header">
-            {t().name}
-          </Text>
-          <View class="mt-1 min-w-0 flex-row items-center gap-1.5">
-            <Text testID="automation-detail-standing" class={`shrink-0 ${uiType("xs")} ${state().tone}`}>
-              {state().text}
-            </Text>
-            <Text class={`${uiType("xs")} text-subtle`}>·</Text>
-            <BaseButton
-              testID="automation-detail-owner"
-              accessibilityLabel={tf("Open {name}", "打开 {name}", { name: ownerName(t()) })}
-              disabled={t().target.type === "spawn"}
-              onPress={goToOwner}
-              class={`-mx-1 min-w-0 shrink rounded-md corner-squircle px-1 ${PRESS} ${FOCUS_RING} hover:bg-accent`}
-            >
-              <OwnerMark trigger={t()} />
-            </BaseButton>
-          </View>
-        </View>
-        <IconButton testID="automation-detail-more" icon="more" size="sm" label={tr("More", "更多")} onPress={more} />
-        <IconButton testID="automation-detail-close" icon="x" size="sm" label={tr("Close", "关闭")} tooltip={false} onPress={closeAutomationModal} />
-      </View>
-
-      <Scroll class="min-h-0 shrink" contentClass="gap-5 px-6 pb-4">
-        <View>
-          <Label>{tr("Runs", "触发条件")}</Label>
-          <Text testID="automation-detail-runs" class={`${uiType("base")} text-foreground`}>
-            {runsSummary(t(), backend().home())}
-          </Text>
-          <If when={t().source.type === "schedule" && t().nextAt}>
-            <Text class={`mt-0.5 ${uiType("xs")} text-subtle`}>{tf("Next run: {when}", "下次运行：{when}", { when: new Date(t().nextAt!).toLocaleString() })}</Text>
-          </If>
-        </View>
-        <Instructions prompt={t().prompt} />
-        <SourceBlock trigger={t()} />
-      </Scroll>
-
-      <View class="flex-row items-center gap-2 border-t border-border/60 px-5 pb-4 pt-3">
-        <Button
-          testID="automation-delete"
-          icon="trash"
-          variant="danger"
-          size="lg"
-          label={tr("Delete", "删除")}
-          onPress={() => {
-            if (confirmDeleteAutomation(t())) closeAutomationModal();
-          }}
-        />
-        <View class="flex-1" />
-        <Button
-          testID="automation-toggle"
-          icon={t().enabled ? "pause" : "play"}
-          size="lg"
-          label={toggleLabel(t())}
-          stableLabels={[tr("Pause", "暂停"), tr("Resume", "恢复")]}
-          onPress={() => void setAutomationEnabled(t().id, !t().enabled)}
-        />
-        <Button testID="automation-edit" icon="pencil" size="lg" label={tr("Edit", "编辑")} onPress={() => openAutomationEdit(t().id)} />
-      </View>
-    </View>
-  );
-}
 
 // ── The editor ────────────────────────────────────────────────────────────────
 
@@ -618,7 +435,7 @@ function Select<T extends string>(props: {
                     props.onChange(option().value);
                     open.set(false);
                   }}
-                  class={`${uiMinHeight(32)} flex-row items-center gap-2 rounded-md corner-squircle px-2 py-1 ${PRESS} hover:bg-accent focus:bg-accent active:bg-accent`}
+                  class={`${uiMinHeight(32)} flex-row items-center gap-2 rounded-md corner-squircle px-2 py-1 ${PRESS} hover:bg-accent focus-visible:bg-accent active:bg-accent`}
                 >
                   <Text class={`min-w-0 flex-1 truncate ${uiType("base")} ${selected() ? "font-medium text-foreground" : "text-muted-foreground"}`}>{option().label}</Text>
                   <View class="w-4 shrink-0 items-center">{selected() ? <Icon name="check" size={14} tone="brand-text" /> : null}</View>
@@ -692,8 +509,6 @@ function IntervalField(props: { value: string; placeholder: string; onChange: (v
   );
 }
 
-const draftDefaults = () => ({ cwd: workspacePath() || backend().home(), agent: activeAgentId() });
-
 /** The Super Agents as round chips: the owner a new or changed automation wakes. */
 function OwnerPicker(props: { value: string; onChange: (personaId: string) => void }) {
   return (
@@ -728,7 +543,7 @@ function OwnerPicker(props: { value: string; onChange: (personaId: string) => vo
  * "Advanced options". A Super Agent is the first choice of owner; an open
  * session or a new one waits behind "More targets".
  */
-function Editor(props: { draft: TriggerDraft; saving: boolean; onChange: (draft: TriggerDraft) => void; onSave: () => void; onCancel: () => void; onBack?: () => void }) {
+function Editor(props: { draft: TriggerDraft; saving: boolean; onChange: (draft: TriggerDraft) => void; onSave: () => void; onCancel: () => void }) {
   const advanced = signal(false);
   const moreTargets = signal(untracked(() => props.draft.target !== "persona"));
   const d = () => props.draft;
@@ -788,7 +603,6 @@ function Editor(props: { draft: TriggerDraft; saving: boolean; onChange: (draft:
   };
   const toChat = () => {
     const name = d().name.trim();
-    closeAutomationModal();
     void draftForPersona(
       ownerId(),
       editing() ? tf("Help me adjust the automation “{name}”: ", "帮我调整自动化「{name}」：", { name }) : tr("Set up an automation for me: ", "帮我建一个自动化："),
@@ -796,19 +610,27 @@ function Editor(props: { draft: TriggerDraft; saving: boolean; onChange: (draft:
   };
 
   return (
-    <View testID="automation-form" class="min-h-0 shrink">
-      <View class="flex-row items-center justify-between gap-2 px-6 pb-2 pt-5">
-        <Text class={`${uiType("lg")} font-semibold text-foreground`} role="header">
+    <View testID="automation-form" class="min-h-0 flex-1">
+      <View class="gap-2 pb-2 pt-1">
+        <BaseButton
+          testID="agent-automation-cancel-top"
+          accessibilityLabel={tr("Cancel", "取消")}
+          onPress={props.onCancel}
+          class={`-mx-2 ${uiHeight(24)} flex-row items-center gap-0.5 self-start rounded-md corner-squircle px-2 ${PRESS} ${FOCUS_RING} hover:bg-accent`}
+        >
+          <Icon name="chevronLeft" size={12} tone="muted-foreground" />
+          <Text class={`${uiType("sm")} font-medium text-muted-foreground`}>{tr("Cancel", "取消")}</Text>
+        </BaseButton>
+        <Text class={`${uiType("2xl")} font-semibold text-foreground`} role="header">
           {editing() ? tr("Edit automation", "编辑自动化") : tr("New automation", "新建自动化")}
         </Text>
-        <IconButton icon="x" size="sm" label={tr("Close", "关闭")} tooltip={false} onPress={props.onCancel} />
       </View>
 
-      <Scroll class="min-h-0 shrink" contentClass="gap-6 px-6 pb-4 pt-2">
+      <Scroll class="min-h-0 shrink" contentClass="gap-6 pb-4 pt-2">
         <If when={d().target === "persona"}>
           <View class="flex-row items-center gap-2 rounded-xl corner-squircle bg-muted/50 py-1.5 pl-3 pr-1.5">
             <Text class={`min-w-0 flex-1 ${uiType("xs")} text-muted-foreground`}>
-              {editing() ? tf("Rather not by hand? Ask {name} to change it", "不想手动调？直接让 {name} 帮你改", { name: owner().name }) : tf("Easier: tell {name} in a sentence", "更推荐直接和 {name} 说一句让 TA 建", { name: owner().name })}
+              {editing() ? tf("Rather not by hand? Ask {name} to change it", "不想手动调？直接让 {name} 帮你改", { name: owner().name }) : tf("Easier: tell {name} in a sentence", "也可以直接和 {name} 对话创建", { name: owner().name })}
             </Text>
             <BaseButton testID="automation-to-chat" onPress={toChat} class={`${uiHeight(24)} shrink-0 flex-row items-center gap-1 rounded-md corner-squircle px-2 ${PRESS} ${FOCUS_RING} hover:bg-accent`}>
               <Text class={`${uiType("xs")} font-medium text-foreground`}>{tr("Go to Chat", "去对话")}</Text>
@@ -1090,10 +912,7 @@ function Editor(props: { draft: TriggerDraft; saving: boolean; onChange: (draft:
         </View>
       </Scroll>
 
-      <View class="flex-row items-center justify-end gap-2 px-6 pb-5 pt-3">
-        <If when={props.onBack}>
-          {(back) => <Button testID="automation-back" icon="chevronLeft" label={tr("Back", "返回")} variant="ghost" size="lg" onPress={back()} />}
-        </If>
+      <View class="flex-row items-center justify-end gap-2 border-t-[0.5px] border-hairline pb-1 pt-3">
         <Text class={`min-w-0 flex-1 truncate ${uiType("xs")} text-subtle`}>{problem() ?? ""}</Text>
         <Button label={tr("Cancel", "取消")} variant="ghost" size="lg" onPress={props.onCancel} />
         <Button
@@ -1109,46 +928,359 @@ function Editor(props: { draft: TriggerDraft; saving: boolean; onChange: (draft:
   );
 }
 
-const WIDTH: Record<AutomationModalState["mode"], string> = {
-  detail: "max-w-[460px]",
-  edit: "max-w-[500px]",
-  create: "max-w-[500px]",
-};
 
-/** The layer itself: whichever state the store names, kept whole through its own close. */
-export function AutomationModal() {
-  /** The last state shown, held while the layer fades out so it never empties mid-close. */
-  const shown = signal<AutomationModalState | null>(untracked(automationModal));
+
+// ── Master/detail surface ─────────────────────────────────────────────────────
+
+export interface AgentAutomationsHandle {
+  startCreate: (preset?: TriggerSourceType, personaId?: string) => void;
+  handleBack: () => boolean;
+}
+
+type PaneMode = "detail" | "edit" | "create";
+type OwnerFilter = "all" | "other" | `persona:${string}`;
+
+function DetailSection(props: { title: string; children?: JSX.Element }) {
+  return (
+    <View class="gap-2">
+      <Text class={`${uiType("xs")} font-medium text-subtle`}>{props.title}</Text>
+      {props.children}
+    </View>
+  );
+}
+
+/** A quiet menu row inside the Detail `⋯` popover. */
+function DetailMenuItem(props: { testID?: string; label: string; destructive?: boolean; disabled?: boolean; onPress: () => void }) {
+  return (
+    <BaseButton
+      testID={props.testID}
+      disabled={props.disabled}
+      accessibilityLabel={props.label}
+      onPress={props.onPress}
+      class={`${uiMinHeight(30)} flex-row items-center rounded-md corner-squircle px-2.5 py-1 ${PRESS} ${FOCUS_RING} ${
+        props.destructive ? "hover:bg-destructive/10" : "hover:bg-accent"
+      } disabled:opacity-45`}
+    >
+      <Text class={`min-w-0 flex-1 truncate ${uiType("sm")} ${props.destructive ? "text-destructive" : "text-foreground"}`}>
+        {props.label}
+      </Text>
+    </BaseButton>
+  );
+}
+
+/** The selected trigger read whole: quiet header (title + Switch + `⋯`), what it watches, and recent events. */
+function Detail(props: { trigger: Trigger; narrow: boolean; onBack: () => void; onEdit: () => void }) {
+  const menuOpen = signal(false);
+  const t = () => props.trigger;
+  const state = () => standing(t(), automationsPaused());
+  const stateCopy = () => standingText(t(), automationsPaused());
+  const off = () => state() === "paused" || state() === "completed";
+  const hasSourceDetails = () =>
+    Boolean(t().sourceError || t().disabledReason) ||
+    t().source.type === "webhook" ||
+    t().source.type === "topic" ||
+    pollsSource(t()) ||
+    t().source.type === "fs";
+  const goToOwner = () => {
+    const target = t().target;
+    if (target.type === "persona") {
+      void ensurePersonalAgent(target.personaId ?? "default").then((id) => id && openDaemonSessionTab(id));
+    } else if (target.type === "session") openDaemonSessionTab(target.sessionId);
+  };
+  const closeAnd = (fn: () => void) => {
+    menuOpen.set(false);
+    fn();
+  };
+  return (
+    <View testID={`agent-automation-detail-${t().id}`} class="min-h-0 flex-1">
+      <If when={props.narrow}>
+        <BaseButton
+          testID="agent-automations-back"
+          accessibilityLabel={tr("All automations", "全部自动化")}
+          onPress={props.onBack}
+          class={`-mx-2 mb-2 ${uiHeight(24)} flex-row items-center gap-0.5 self-start rounded-md corner-squircle px-2 ${PRESS} ${FOCUS_RING} hover:bg-accent`}
+        >
+          <Icon name="chevronLeft" size={12} tone="muted-foreground" />
+          <Text class={`${uiType("sm")} font-medium text-muted-foreground`}>{tr("All automations", "全部自动化")}</Text>
+        </BaseButton>
+      </If>
+      <View class="flex-row items-start gap-3">
+        <View class="min-w-0 flex-1 gap-1.5">
+          <Text
+            testID="agent-automation-detail-name"
+            class={`line-clamp-2 ${uiType("2xl")} font-semibold ${off() ? "text-muted-foreground" : "text-foreground"}`}
+            role="header"
+          >
+            {t().name}
+          </Text>
+          <View class="min-w-0 flex-row items-center gap-1.5">
+            <BaseButton
+              testID="agent-automation-detail-owner"
+              accessibilityLabel={tf("Open {name}", "打开 {name}", { name: ownerName(t()) })}
+              disabled={t().target.type === "spawn"}
+              onPress={goToOwner}
+              class={`-mx-1 min-w-0 shrink rounded-full px-1 py-0.5 ${PRESS} ${FOCUS_RING} hover:bg-accent`}
+            >
+              <OwnerMark trigger={t()} size={15} />
+            </BaseButton>
+            <Text class={`${uiType("xs")} text-subtle`}>·</Text>
+            <Text testID="agent-automation-detail-kind" class={`shrink-0 ${uiType("xs")} text-subtle`}>
+              {sourceKindLabel(t().source.type)}
+            </Text>
+            <If when={state() !== "watching"}>
+              <>
+                <Text class={`${uiType("xs")} text-subtle`}>·</Text>
+                <Text testID="agent-automation-detail-standing" class={`shrink-0 ${uiType("xs")} ${stateCopy().tone}`}>
+                  {stateCopy().text}
+                </Text>
+              </>
+            </If>
+          </View>
+        </View>
+        <View class="shrink-0 flex-row items-center gap-2 pt-1">
+          <Switch
+            testID="agent-automation-detail-switch"
+            checked={t().enabled}
+            onChange={(on) => void setAutomationEnabled(t().id, on)}
+            label={tf("Enable {name}", "启用 {name}", { name: t().name })}
+          />
+          <Popover
+            open={menuOpen()}
+            onOpenChange={(event) => menuOpen.set(event.open)}
+            placement="bottom"
+            align="end"
+            offset={6}
+            margin={12}
+            closeOnEscape
+            closeOnPressOutside
+            popupClass={`w-48 p-1 ${POPUP}`}
+            popupStyle={popupStyle("bottom", "end")}
+            popupStartingStyle={popupHiddenStyle("bottom", "end")}
+            popupEndingStyle={popupLeavingStyle("bottom", "end")}
+            trigger={
+              <IconButton
+                testID="agent-automation-more"
+                icon="more"
+                size="sm"
+                label={tr("More", "更多")}
+              />
+            }
+          >
+            <View testID="agent-automation-more-menu" class="gap-0.5">
+              <DetailMenuItem
+                testID="agent-automation-run-now"
+                label={tr("Run now", "立即运行")}
+                disabled={isTestingAutomation(t().id)}
+                onPress={() => closeAnd(() => void testAutomation(t().id, runNowMode(t())))}
+              />
+              <DetailMenuItem testID="agent-automation-edit" label={tr("Edit", "编辑")} onPress={() => closeAnd(props.onEdit)} />
+              <If when={copyLabel(t())}>
+                {(label) => (
+                  <DetailMenuItem
+                    testID="agent-automation-copy"
+                    label={label()}
+                    onPress={() => closeAnd(() => void copyText(triggerSnippet(t())))}
+                  />
+                )}
+              </If>
+              <If when={t().source.type === "webhook"}>
+                <DetailMenuItem
+                  testID="agent-automation-rotate"
+                  label={tr("Rotate Key…", "轮换密钥…")}
+                  onPress={() => closeAnd(() => void confirmRotate(t()))}
+                />
+              </If>
+              <View class="mx-1.5 my-1 h-px bg-border" />
+              <DetailMenuItem
+                testID="agent-automation-delete"
+                label={tr("Delete…", "删除…")}
+                destructive
+                onPress={() => closeAnd(() => void confirmDeleteAutomation(t()))}
+              />
+            </View>
+          </Popover>
+        </View>
+      </View>
+
+      <Scroll class="min-h-0 flex-1 pt-6" contentClass="gap-6 pb-8">
+        <DetailSection title={tr("Runs", "触发条件")}>
+          <View class="gap-1">
+            <Text testID="agent-automation-detail-runs" class={`${uiType("base")} leading-relaxed text-foreground`}>
+              {runsSummary(t(), backend().home())}
+            </Text>
+            <If when={t().source.type === "schedule" && t().nextAt}>
+              <Text class={`${uiType("xs")} text-subtle`}>{tf("Next run: {when}", "下次运行：{when}", { when: new Date(t().nextAt!).toLocaleString() })}</Text>
+            </If>
+          </View>
+        </DetailSection>
+        <If when={t().prompt.trim()}>
+          <Instructions prompt={t().prompt} />
+        </If>
+        <If when={hasSourceDetails()}>
+          <DetailSection title={tr("What to listen to", "监听什么")}>
+            <SourceBlock trigger={t()} />
+          </DetailSection>
+        </If>
+        <RecentRuns trigger={t()} />
+      </Scroll>
+    </View>
+  );
+}
+
+/** Conversation-first quiet start: chat creation is primary, manual creation stays secondary. */
+function EmptyState(props: { filtered?: boolean; onResetFilter?: () => void; onCreate: (preset: TriggerSourceType) => void }) {
+  return (
+    <View testID="agent-automations-empty" class="min-h-0 flex-1 items-center justify-center gap-2 px-8 py-16">
+      <EmptyMark kind="automation" testID="agent-automations-empty-mark" />
+      <Text class={`mt-1 ${uiType("md")} font-medium text-foreground`}>
+        {props.filtered ? tr("No matching automations", "没有匹配的自动化任务") : tr("No automations watching yet", "当前没有值守中的自动化")}
+      </Text>
+      <Text class={`max-w-96 text-center ${uiType("sm")} leading-relaxed text-muted-foreground`}>
+        {props.filtered
+          ? tr("Try showing all Super Agents, or ask one in chat to watch something for you.", "可以切换查看全部助手，或在对话里让它帮你盯着点什么。")
+          : tr(
+              "Say “watch … for me” in any Super Agent chat to set one up automatically.",
+              "在任意助手对话里直接说「帮我盯着……」，即可自动创建值守任务。",
+            )}
+      </Text>
+      <View class="mt-2 flex-row items-center gap-2">
+        <If when={props.filtered && props.onResetFilter}>
+          <Button testID="agent-automations-reset-filter" size="sm" variant="secondary" label={tr("Show all", "查看全部")} onPress={() => props.onResetFilter?.()} />
+        </If>
+        <Button
+          testID="agent-automations-empty-create"
+          size="sm"
+          variant="ghost"
+          icon="plus"
+          label={tr("Create manually", "手动新建")}
+          onPress={() => props.onCreate("schedule")}
+        />
+      </View>
+    </View>
+  );
+}
+
+/**
+ * The global read-first live Automations watchboard covering all Super Agents.
+ * Every row shows the executing agent's 18px avatar, trigger name, concise
+ * schedule/condition summary, live status dot, last fired time, and one-tap Switch.
+ */
+export function AgentAutomationsTab(props: {
+  personaId?: () => string;
+  initialTriggerId?: () => string | undefined;
+  initialFilterPersonaId?: () => string | undefined;
+  initialCreatePreset?: () => TriggerSourceType | undefined;
+  initialCreatePersonaId?: () => string | undefined;
+  initialEditTriggerId?: () => string | undefined;
+  handleRef?: (h: AgentAutomationsHandle | undefined) => void;
+}) {
+  const width = signal(1024);
+  const mode = signal<PaneMode>("detail");
+  const selectedId = signal<string | undefined>(undefined);
+  const ownerFilter = signal<OwnerFilter>(
+    props.initialFilterPersonaId?.() ? `persona:${props.initialFilterPersonaId()!}` : "all",
+  );
+  const filterMenuOpen = signal(false);
+  const narrowPane = signal<"list" | "content">("list");
   const draft = signal<TriggerDraft | undefined>(undefined);
   const saving = signal(false);
 
-  effect(() => {
-    const state = automationModal();
-    if (!state) return;
-    untracked(() => {
-      shown.set(state);
-      if (state.mode === "edit") {
-        const trigger = automationOf(state.triggerId);
-        draft.set(trigger ? draftOf(trigger, draftDefaults()) : undefined);
-      } else if (state.mode === "create") {
-        const next = draftForPreset(state.preset ?? "schedule", draftDefaults());
-        if (state.personaId && state.personaId !== "default") next.personaId = state.personaId;
-        draft.set(next);
-      }
-    });
-  });
+  if (!automationsReady()) void loadAutomations();
 
-  // A trigger deleted while it is shown (here, in a list, or by an agent) takes the layer with it.
-  effect(() => {
-    const state = automationModal();
-    if (!state || (state.mode !== "detail" && state.mode !== "edit")) return;
-    if (automationsReady() && !automationOf(state.triggerId)) untracked(closeAutomationModal);
-  });
-
-  const triggerOf = () => {
-    const state = shown();
-    return state && (state.mode === "detail" || state.mode === "edit") ? automationOf(state.triggerId) : undefined;
+  const ownerKeyOf = (trigger: Trigger): OwnerFilter => {
+    const pid = triggerOwnerPersonaId(trigger);
+    return pid ? `persona:${pid}` : "other";
   };
+
+  const ownerGroups = () => {
+    const counts = new Map<OwnerFilter, number>();
+    for (const trigger of automations()) {
+      const key = ownerKeyOf(trigger);
+      counts.set(key, (counts.get(key) ?? 0) + 1);
+    }
+    return counts;
+  };
+
+  const ownerOptions = () => {
+    const counts = ownerGroups();
+    const out: { value: OwnerFilter; personaId?: string; label: string; count: number }[] = [];
+    for (const [key, count] of counts.entries()) {
+      if (key === "other") {
+        out.push({ value: "other", label: tr("Other sessions", "其他会话"), count });
+      } else if (key.startsWith("persona:")) {
+        const pid = key.slice("persona:".length);
+        out.push({ value: key, personaId: pid, label: personaOf(pid).name, count });
+      }
+    }
+    return out.sort((a, b) => b.count - a.count || a.label.localeCompare(b.label));
+  };
+
+  const rows = () => {
+    const filter = ownerFilter();
+    const paused = automationsPaused();
+    const list = filter === "all" ? automations() : automations().filter((trigger) => ownerKeyOf(trigger) === filter);
+    const rank = (trigger: Trigger) => {
+      const s = standing(trigger, paused);
+      if (s === "watching") return 0;
+      if (s === "error" || s === "stopped") return 1;
+      if (s === "paused") return 2;
+      return 3;
+    };
+    return [...list].sort((a, b) => rank(a) - rank(b) || (b.lastFiredAt ?? b.updatedAt) - (a.lastFiredAt ?? a.updatedAt));
+  };
+
+  const narrow = () => width() < 760;
+  const selectedTrigger = () => automationOf(selectedId());
+
+  const selectDetail = (id: string) => {
+    selectedId.set(id);
+    draft.set(undefined);
+    mode.set("detail");
+    narrowPane.set("content");
+  };
+  const startEdit = (id: string) => {
+    const trigger = automationOf(id);
+    if (!trigger) return;
+    selectedId.set(id);
+    draft.set(draftOf(trigger, draftDefaults()));
+    mode.set("edit");
+    narrowPane.set("content");
+  };
+  const startCreate = (preset: TriggerSourceType = "schedule", ownerOverride?: string) => {
+    const next = draftForPreset(preset, draftDefaults());
+    const filter = ownerFilter();
+    const owner =
+      ownerOverride ??
+      (filter.startsWith("persona:") ? filter.slice("persona:".length) : undefined) ??
+      props.personaId?.();
+    if (owner && owner !== "default") next.personaId = owner;
+    draft.set(next);
+    mode.set("create");
+    narrowPane.set("content");
+  };
+  const finishEditor = () => {
+    const wasEditing = mode() === "edit";
+    draft.set(undefined);
+    mode.set("detail");
+    narrowPane.set(wasEditing || !narrow() ? "content" : "list");
+  };
+
+  const rowMenu = (trigger: Trigger): MenuItem[] => {
+    const id = trigger.id;
+    const busy = isTestingAutomation(id);
+    const copy = copyLabel(trigger);
+    return [
+      { label: tr("View Details", "查看详情"), onSelect: () => selectDetail(id) },
+      { label: tr("Edit…", "编辑…"), onSelect: () => startEdit(id) },
+      { label: toggleLabel(trigger), onSelect: () => void setAutomationEnabled(id, !trigger.enabled) },
+      { type: "separator" },
+      { label: tr("Run now", "立即运行"), disabled: busy, onSelect: () => void testAutomation(id, runNowMode(trigger)) },
+      ...(copy ? [{ label: copy, onSelect: () => void copyText(triggerSnippet(trigger)) }] : []),
+      { type: "separator" },
+      { label: tr("Delete…", "删除…"), onSelect: () => void confirmDeleteAutomation(trigger) },
+    ];
+  };
+
   const save = async () => {
     const form = draft();
     if (!form || saving() || draftProblem(form)) return;
@@ -1156,28 +1288,340 @@ export function AutomationModal() {
     try {
       const input = inputOf(form, backend().home());
       const saved = form.id ? await updateAutomation(form.id, input) : await createAutomation(input);
-      if (saved) openAutomationDetail(saved.id);
+      if (saved) {
+        selectedId.set(saved.id);
+        draft.set(undefined);
+        mode.set("detail");
+        narrowPane.set("content");
+      }
     } finally {
       saving.set(false);
     }
   };
-  const back = () => {
-    const state = shown();
-    if (state?.mode === "edit") openAutomationDetail(state.triggerId);
+
+  const handle: AgentAutomationsHandle = {
+    startCreate,
+    handleBack: () => {
+      if (mode() === "edit" || mode() === "create") {
+        finishEditor();
+        return true;
+      }
+      if (narrow() && narrowPane() === "content" && selectedId()) {
+        narrowPane.set("list");
+        return true;
+      }
+      return false;
+    },
+  };
+  props.handleRef?.(handle);
+  cleanup(() => props.handleRef?.(undefined));
+
+  let lastInitialTrigger: string | undefined;
+  effect(() => {
+    const id = props.initialTriggerId?.();
+    if (!id) {
+      lastInitialTrigger = undefined;
+      return;
+    }
+    if (id !== lastInitialTrigger) {
+      lastInitialTrigger = id;
+      ownerFilter.set("all");
+      selectDetail(id);
+    }
+  });
+  let lastFilterPersona: string | undefined;
+  effect(() => {
+    const pid = props.initialFilterPersonaId?.();
+    if (!pid) {
+      lastFilterPersona = undefined;
+      return;
+    }
+    if (pid !== lastFilterPersona) {
+      lastFilterPersona = pid;
+      ownerFilter.set(`persona:${pid}`);
+    }
+  });
+  let lastCreatePreset: TriggerSourceType | undefined;
+  effect(() => {
+    const preset = props.initialCreatePreset?.();
+    if (!preset) {
+      lastCreatePreset = undefined;
+      return;
+    }
+    if (preset !== lastCreatePreset) {
+      lastCreatePreset = preset;
+      startCreate(preset, props.initialCreatePersonaId?.());
+      updateAutomationsStageView({ createAutomation: undefined });
+    }
+  });
+
+  let lastInitialEditTrigger: string | undefined;
+  effect(() => {
+    const id = props.initialEditTriggerId?.();
+    if (!id) {
+      lastInitialEditTrigger = undefined;
+      return;
+    }
+    if (id !== lastInitialEditTrigger) {
+      lastInitialEditTrigger = id;
+      ownerFilter.set("all");
+      startEdit(id);
+      updateAutomationsStageView({ editTriggerId: undefined });
+    }
+  });
+
+  effect(() => {
+    if (!automationsReady()) return;
+    const visible = rows();
+    const selected = selectedId();
+    if (selected && !automationOf(selected)) {
+      selectedId.set(visible[0]?.id);
+      if (mode() === "edit") {
+        draft.set(undefined);
+        mode.set("detail");
+      }
+      return;
+    }
+    if (mode() === "detail" && visible.length > 0 && (!selected || !visible.some((item) => item.id === selected))) {
+      selectedId.set(visible[0]!.id);
+    }
+  });
+
+  function Row(props: { trigger: Trigger }) {
+    const t = () => props.trigger;
+    const ownerId = () => triggerOwnerPersonaId(t());
+    const state = () => standing(t(), automationsPaused());
+    const off = () => state() === "paused" || state() === "completed";
+    const selected = () => mode() !== "create" && selectedId() === t().id;
+    const lastFiredText = () => {
+      const firedAt = t().lastFiredAt;
+      return firedAt ? ago(firedAt, Date.now()) : undefined;
+    };
+    const line = () => {
+      if (state() === "error" || state() === "stopped") {
+        const detail = t().lastEvent?.reason ?? t().sourceError ?? t().disabledReason;
+        const text = detail ? (detail.length > 40 ? `${detail.slice(0, 40)}…` : detail) : tr("Error · tap for details", "出错 · 点击查看详情");
+        return { text, tone: "text-destructive" };
+      }
+      if (state() === "paused") return { text: t().enabled ? tr("Paused (all)", "已暂停（全局）") : tr("Paused", "已暂停"), tone: "text-subtle" };
+      if (state() === "completed") return { text: tr("Completed", "已完成"), tone: "text-subtle" };
+      return { text: runsSummary(t(), backend().home()), tone: "text-muted-foreground" };
+    };
+    return (
+      <View testID={`agent-automation-row-${t().id}`} class="relative">
+        <BaseButton
+          accessibilityLabel={t().name}
+          selected={selected()}
+          onPress={() => selectDetail(t().id)}
+          onContextMenu={(e: ContextMenuEvent) => void Menu.popup(rowMenu(t()), e.pagePosition)}
+          class={`${uiMinHeight(54)} w-full flex-row items-center gap-2.5 rounded-lg corner-squircle px-2.5 py-2.5 pr-14 ${PRESS} ${FOCUS_RING} ${selected() ? "bg-accent" : "hover:bg-accent/60 active:bg-accent"}`}
+        >
+          <View class="shrink-0" tooltip={tip(ownerName(t()), undefined, "top")}>
+            <If
+              when={ownerId()}
+              else={
+                <View class="size-[18px] items-center justify-center rounded-full bg-muted">
+                  <Icon name={t().target.type === "spawn" ? "agents" : "message"} size={11} tone="subtle" />
+                </View>
+              }
+            >
+              {(pid) => <OwnerAvatar personaId={pid()} size={18} />}
+            </If>
+          </View>
+          <View class="min-w-0 flex-1 gap-0.5">
+            <Text class={`truncate ${uiType("base")} font-medium ${off() ? "text-muted-foreground" : "text-foreground"}`}>
+              {t().name}
+            </Text>
+            <View class="min-w-0 flex-row items-center gap-1">
+              <Text class={`min-w-0 shrink truncate ${uiType("xs")} ${line().tone}`}>{line().text}</Text>
+              <If when={lastFiredText()}>
+                {(when) => (
+                  <>
+                    <Text class={`shrink-0 ${uiType("xs")} text-subtle`}>·</Text>
+                    <Text testID={`agent-automation-fired-${t().id}`} class={`shrink-0 tabular-nums ${uiType("xs")} text-subtle`}>
+                      {when()}
+                    </Text>
+                  </>
+                )}
+              </If>
+            </View>
+          </View>
+        </BaseButton>
+        <View class="absolute inset-y-0 right-2.5 justify-center">
+          <Switch
+            testID={`agent-automation-switch-${t().id}`}
+            checked={t().enabled}
+            onChange={(on) => void setAutomationEnabled(t().id, on)}
+            label={tf("Enable {name}", "启用 {name}", { name: t().name })}
+          />
+        </View>
+      </View>
+    );
+  }
+
+  const activeFilterPersonaId = () => {
+    const f = ownerFilter();
+    return f.startsWith("persona:") ? f.slice("persona:".length) : undefined;
+  };
+  const filterTriggerLabel = () => {
+    const f = ownerFilter();
+    if (f === "all") return tf("All ({count})", "全部 ({count})", { count: automations().length });
+    if (f === "other") return tr("Other sessions", "其他会话");
+    return personaOf(f.slice("persona:".length)).name;
+  };
+
+  const listColumn = (fullWidth: boolean): JSX.Element => (
+    <View testID="agent-automations-list" class={`${fullWidth ? "w-full flex-1" : "w-[316px] shrink-0 border-r-[0.5px]"} border-hairline flex-col`}>
+      <If when={automationsPaused()}>
+        <BaseButton
+          testID="agent-automations-resume"
+          accessibilityLabel={tr("Resume All", "全部恢复")}
+          onPress={() => void setAutomationsPaused(false)}
+          class={`m-2 mb-1 ${uiHeight(28)} flex-row items-center gap-1.5 rounded-lg corner-squircle bg-muted/50 px-2.5 ${PRESS} ${FOCUS_RING} hover:bg-accent/60`}
+        >
+          <Text class={`min-w-0 flex-1 truncate ${uiType("xs")} text-muted-foreground`}>{tr("All automations are paused", "全部自动化已暂停")}</Text>
+          <Text class={`shrink-0 ${uiType("xs")} font-medium text-foreground`}>{tr("Resume All", "全部恢复")}</Text>
+        </BaseButton>
+      </If>
+      <If when={ownerOptions().length > 1 || ownerFilter() !== "all"}>
+        <View testID="agent-automations-scope" class="mx-2 mb-0.5 mt-2 flex-row items-center justify-between gap-2">
+          <Popover
+            open={filterMenuOpen()}
+            onOpenChange={(event) => filterMenuOpen.set(event.open)}
+            placement="bottom"
+            align="start"
+            offset={6}
+            margin={12}
+            closeOnEscape
+            closeOnPressOutside
+            popupClass={`w-56 p-1 ${POPUP}`}
+            popupStyle={popupStyle("bottom", "start")}
+            popupStartingStyle={popupHiddenStyle("bottom", "start")}
+            popupEndingStyle={popupLeavingStyle("bottom", "start")}
+            trigger={
+              <BaseButton
+                testID="agent-automations-owner-filter"
+                accessibilityLabel={filterTriggerLabel()}
+                class={`${uiHeight(26)} max-w-full flex-row items-center gap-1.5 rounded-md corner-squircle px-2 ${PRESS} ${FOCUS_RING} hover:bg-accent`}
+              >
+                <If when={activeFilterPersonaId()}>
+                  {(pid) => <OwnerAvatar personaId={pid()} size={15} />}
+                </If>
+                <Text class={`min-w-0 shrink truncate ${uiType("xs")} font-medium text-muted-foreground`}>{filterTriggerLabel()}</Text>
+                <Icon name="chevronDown" size={11} tone="subtle" />
+              </BaseButton>
+            }
+          >
+            <Scroll class="max-h-72">
+              <BaseButton
+                testID="agent-automations-filter-all"
+                role="radio"
+                selected={ownerFilter() === "all"}
+                onPress={() => {
+                  ownerFilter.set("all");
+                  filterMenuOpen.set(false);
+                }}
+                class={`${uiMinHeight(30)} flex-row items-center gap-2 rounded-md corner-squircle px-2 py-1 ${PRESS} hover:bg-accent`}
+              >
+                <Text class={`min-w-0 flex-1 truncate ${uiType("sm")} ${ownerFilter() === "all" ? "font-medium text-foreground" : "text-muted-foreground"}`}>
+                  {tr("All", "全部")}
+                </Text>
+                <Text class={`shrink-0 ${uiType("xs")} tabular-nums text-subtle`}>{automations().length}</Text>
+                <View class="w-4 shrink-0 items-center">{ownerFilter() === "all" ? <Icon name="check" size={13} tone="brand-text" /> : null}</View>
+              </BaseButton>
+              <Each of={ownerOptions()} key={(option) => option.value}>
+                {(option) => {
+                  const selected = () => ownerFilter() === option().value;
+                  return (
+                    <BaseButton
+                      testID={`agent-automations-filter-${option().value}`}
+                      role="radio"
+                      selected={selected()}
+                      onPress={() => {
+                        ownerFilter.set(option().value);
+                        filterMenuOpen.set(false);
+                      }}
+                      class={`${uiMinHeight(30)} flex-row items-center gap-2 rounded-md corner-squircle px-2 py-1 ${PRESS} hover:bg-accent`}
+                    >
+                      <If
+                        when={option().personaId}
+                        else={<Icon name="message" size={13} tone="subtle" />}
+                      >
+                        {(pid) => <OwnerAvatar personaId={pid()} size={16} />}
+                      </If>
+                      <Text class={`min-w-0 flex-1 truncate ${uiType("sm")} ${selected() ? "font-medium text-foreground" : "text-muted-foreground"}`}>
+                        {option().label}
+                      </Text>
+                      <Text class={`shrink-0 ${uiType("xs")} tabular-nums text-subtle`}>{option().count}</Text>
+                      <View class="w-4 shrink-0 items-center">{selected() ? <Icon name="check" size={13} tone="brand-text" /> : null}</View>
+                    </BaseButton>
+                  );
+                }}
+              </Each>
+            </Scroll>
+          </Popover>
+        </View>
+      </If>
+      <Scroll class="min-h-0 flex-1" contentClass="px-2 py-2 gap-0.5">
+        <Each of={rows()} key={(trigger) => trigger.id}>
+          {(trigger) => <Row trigger={trigger()} />}
+        </Each>
+      </Scroll>
+    </View>
+  );
+
+  const content = (): JSX.Element => {
+    const form = draft();
+    if ((mode() === "edit" || mode() === "create") && form) {
+      return (
+        <View class="min-h-0 flex-1">
+          <View class="mx-auto flex min-h-0 w-full max-w-[640px] flex-1 px-8 py-5">
+            <Editor draft={form} saving={saving()} onChange={(next) => draft.set(next)} onSave={() => void save()} onCancel={finishEditor} />
+          </View>
+        </View>
+      );
+    }
+    if (!automationsReady()) return <View class="min-h-0 flex-1" />;
+    const trigger = selectedTrigger();
+    if (mode() === "detail" && trigger && rows().some((item) => item.id === trigger.id)) {
+      return (
+        <View class="min-h-0 flex-1">
+          <View class="mx-auto min-h-0 w-full max-w-[640px] flex-1 px-8 py-6">
+            <Detail trigger={trigger} narrow={narrow()} onBack={() => narrowPane.set("list")} onEdit={() => startEdit(trigger.id)} />
+          </View>
+        </View>
+      );
+    }
+    return (
+      <EmptyState
+        filtered={ownerFilter() !== "all" && automations().length > 0}
+        onResetFilter={() => ownerFilter.set("all")}
+        onCreate={startCreate}
+      />
+    );
   };
 
   return (
-    <FloatingLayer
-      open={automationModal() !== null}
-      onClose={closeAutomationModal}
-      closeLabel={tr("Close", "关闭")}
-      panelClass={`max-h-[84%] w-full rounded-[22px] ${WIDTH[shown()?.mode ?? "detail"]}`}
-      testID="automation-modal"
+    <View
+      testID="agent-automations-tab"
+      class="flex-1 min-h-0"
+      onLayout={(e) => {
+        const next = e.bounds.size.width;
+        if (next > 0 && Math.abs(next - width()) > 0.5) width.set(next);
+      }}
     >
-      <If when={shown()?.mode === "detail" ? triggerOf() : undefined}>{(trigger) => <Detail trigger={trigger()} />}</If>
-      <If when={shown()?.mode === "edit" || shown()?.mode === "create" ? draft() : undefined}>
-        {(form) => <Editor draft={form()} saving={saving()} onChange={(next) => draft.set(next)} onSave={() => void save()} onCancel={closeAutomationModal} onBack={shown()?.mode === "edit" ? back : undefined} />}
+      <If when={!narrow()}>
+        <If when={rows().length > 0 || mode() !== "detail" || ownerFilter() !== "all"} else={content()}>
+          <View class="flex-row flex-1 min-h-0">
+            {listColumn(false)}
+            <View class="flex-1 min-w-0">{content()}</View>
+          </View>
+        </If>
       </If>
-    </FloatingLayer>
+      <If when={narrow() && narrowPane() === "list" && mode() === "detail" && rows().length > 0}>{listColumn(true)}</If>
+      <If when={narrow() && !(narrowPane() === "list" && mode() === "detail" && rows().length > 0)}>
+        <View class="flex-1 min-h-0">{content()}</View>
+      </If>
+    </View>
   );
 }

@@ -1,4 +1,4 @@
-import { cleanup, Clipboard, computed, effect, platform, safeArea, Scroll, signal, Text, untracked, View, type ContextMenuEvent, type ViewRef, type ViewStyle } from "nsh";
+import { cleanup, Clipboard, computed, effect, platform, safeArea, signal, Text, untracked, View, type ContextMenuEvent, type ViewRef, type ViewStyle } from "nsh";
 import { Button as BaseButton, Popover } from "nsh/base";
 import { Menu, type MenuItem } from "nsh/desktop";
 import { compactPath, tildePath } from "../lib/format";
@@ -17,8 +17,12 @@ import {
 import { fileUriToPath } from "../lib/media";
 import { glassDuringResize } from "../lib/resize";
 import {
+  activePersonaId,
   canArchiveCurrentSession,
   compactNow,
+  currentView,
+  leaveStage,
+  openAgentSpace,
   currentParentSession,
   exportHtml,
   isCurrentSessionArchived,
@@ -79,11 +83,9 @@ import {
 } from "../ui/styles";
 import { tip } from "../ui/Tip";
 import { uiHeight, uiType } from "../ui/typography";
-import { personaDrawerDockedWidth, personaDrawerVisible, registerPersonaDrawerToggle, togglePersonaDrawerHere } from "./PersonaInfoDrawer";
 import {
-  isTabBusyOrUnread,
-  OpenTabsSection,
-  PopoverTabFooter,
+  OpenDocumentsSection,
+  PopoverDocFooter,
   SessionPill,
   type SplitSessionPillMeta,
 } from "./SessionPill";
@@ -181,7 +183,7 @@ function codingSessionActionMenuItems(): MenuItem[] {
     });
   }
   items.push(
-    { label: tr("New Tab", "新建标签页"), shortcut: "mod+t", onSelect: () => void openNewSessionTab({ newTab: true }) },
+    { label: tr("New Session", "新建会话"), shortcut: "mod+n", onSelect: () => void openNewSessionTab({ newTab: false }) },
     { label: tr("New Document", "新建文档"), shortcut: "mod+shift+n", onSelect: () => void newDocTab() },
     { label: tr("Open Markdown File…", "打开 Markdown 文件…"), onSelect: () => void pickDocTab() },
     { type: "separator" },
@@ -200,7 +202,7 @@ function codingSessionActionMenuItems(): MenuItem[] {
   return items;
 }
 
-/** Centered 36pt Liquid Glass pill for a Document pane (file icon, title, unsaved dot, popover with doc actions & open tabs). */
+/** Centered 36pt Liquid Glass pill for a Document pane (file icon, title, unsaved dot, popover with doc actions & open documents). */
 function DocPill(props: { pane: "primary" | "split"; path: () => string | undefined; onWidth?: (width: number) => void }) {
   const isSplit = props.pane === "split";
   const open = signal(false);
@@ -214,12 +216,7 @@ function DocPill(props: { pane: "primary" | "split"; path: () => string | undefi
   });
   const dirty = computed(() => Boolean(doc()?.dirty()));
   const isFocused = computed(() => isSplitOpen() && focusedPane() === props.pane);
-  const tabCount = computed(() => openTabs().length);
-  const otherTabWorking = computed(() => {
-    if (isSplit || tabCount() <= 1) return false;
-    const active = activeTabId();
-    return openTabs().some((t) => tabId(t) !== active && isTabBusyOrUnread(t));
-  });
+  const hasOpenDocs = computed(() => openTabs().some((t) => t.kind === "doc"));
 
   const trigger = () => (
     <View
@@ -249,14 +246,6 @@ function DocPill(props: { pane: "primary" | "split"; path: () => string | undefi
       <If when={dirty()}>
         <View testID="doc-pill-dirty" accessibilityLabel={tr("Unsaved changes", "未保存的更改")} class="size-1.5 shrink-0 rounded-full bg-brand" />
       </If>
-      <If when={!isSplit && tabCount() > 1}>
-        <View testID="session-pill-tab-count" class="pointer-events-none absolute opacity-0 shrink-0 flex-row items-center gap-1 rounded-full bg-muted/75 px-1.5 py-0.5">
-          <Text class={`${uiType("2xs")} font-medium tabular-nums text-muted-foreground`}>{tabCount()}</Text>
-          <If when={otherTabWorking()}>
-            <View testID="session-pill-other-working" class="size-1.5 rounded-full bg-brand" />
-          </If>
-        </View>
-      </If>
       <Icon name="chevronDown" size={11} tone="subtle" class="shrink-0" />
     </View>
   );
@@ -282,7 +271,7 @@ function DocPill(props: { pane: "primary" | "split"; path: () => string | undefi
           {(path) => {
             const targets = () => docChatTargets();
             return (
-              <View class="gap-1 border-b border-border/70 px-2.5 py-2">
+              <View class="gap-1 px-2.5 py-2">
                 <View class="flex-row items-center gap-2">
                   <Icon name="file" size={13} tone="subtle" class="shrink-0" />
                   <View class="min-w-0 flex-1">
@@ -333,10 +322,8 @@ function DocPill(props: { pane: "primary" | "split"; path: () => string | undefi
           }}
         </If>
         <If when={!isSplit}>
-          <Scroll class="max-h-64">
-            <OpenTabsSection onClosePopover={() => open.set(false)} />
-          </Scroll>
-          <PopoverTabFooter onClosePopover={() => open.set(false)} />
+          <OpenDocumentsSection onClosePopover={() => open.set(false)} borderedTop={Boolean(props.path())} />
+          <PopoverDocFooter onClosePopover={() => open.set(false)} bordered={Boolean(props.path()) || hasOpenDocs()} />
         </If>
       </View>
     </Popover>
@@ -396,17 +383,16 @@ export function TopChrome(props: {
   extraHover?: () => boolean;
   /** True when the wallpaper HeaderBand already frames this transcript's top edge on Windows/Linux. */
   headerBandVisible?: () => boolean;
+  /** True while the stage holds outgoing surface A so SessionPill commits atomically with the transcript. */
+  holdSessionMeta?: () => boolean;
 }) {
   if (!platform.desktop) return null;
   const isSplit = props.pane === "split";
   const stripHovered = signal(false);
-  const personaPanelToggleRef = signal<ViewRef | undefined>(undefined);
-  effect(() => {
-    const active = !isSplit && props.mode() === "persona";
-    const node = personaPanelToggleRef();
-    if (!active || !node) return;
-    cleanup(registerPersonaDrawerToggle(node));
-  });
+  const toggleAgentSpace = () => {
+    if (currentView().name === "agent-space") leaveStage();
+    else openAgentSpace(activePersonaId() ?? "default");
+  };
 
   const isLeftmost = computed(() => {
     if (!isSplitOpen()) return !isSplit;
@@ -429,8 +415,7 @@ export function TopChrome(props: {
     }
     return 12;
   });
-  const rightFrameInset = computed(() => (!isSplit && !isSplitOpen() ? personaDrawerDockedWidth() : 0));
-  const rightInset = computed(() => (isRightmost() ? titleBarRightPadding(titleBarArea().right, 12, rightFrameInset()) : 12));
+  const rightInset = computed(() => (isRightmost() ? titleBarRightPadding(titleBarArea().right, 12, 0) : 12));
 
   const stripWidth = signal(0);
   const leftClusterWidth = signal(0);
@@ -598,6 +583,7 @@ export function TopChrome(props: {
             <SessionPill
               pane={props.pane}
               splitMeta={props.splitMeta}
+              holdMeta={props.holdSessionMeta}
               probeStyle={probeTopChromeStyle}
               onWidth={(width) => centerContentWidth.set(width)}
             />
@@ -641,12 +627,11 @@ export function TopChrome(props: {
                 >
                   <TopChromeCircleButton
                     testID="top-chrome-persona-panel"
-                    buttonRef={(node) => personaPanelToggleRef.set(node)}
                     icon="info"
-                    label={tr("Super Agent Panel", "Super Agent 面板")}
+                    label={tr("Super Agent Details", "Super Agent 详情")}
                     shortcut="mod+shift+i"
-                    active={personaDrawerVisible()}
-                    onPress={togglePersonaDrawerHere}
+                    active={currentView().name === "agent-space"}
+                    onPress={toggleAgentSpace}
                   />
                 </If>
               </View>

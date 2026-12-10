@@ -1,6 +1,7 @@
 import { expect, open, test } from "nsh/test";
 import type { App } from "nsh/test";
 import { SIDEBAR_RAIL_WIDTH } from "./lib/layout";
+import { countOpacityValleys, SWITCH_PATIENCE_MS } from "./lib/session-switch";
 import { placePersona } from "./lib/persona-grid";
 import { railSlotLayout, railTargetIndex, reorderRailPersonas } from "./views/rail-drag";
 import {
@@ -150,9 +151,10 @@ test("92pt rail renders ONLY Super Agents with 76x78pt tiles, 44pt avatars, clea
   expect(app.count("id:sidebar-rail >> text:Chat")).toBe(0);
   expect(app.count("id:sidebar-rail >> text:Documents")).toBe(0);
 
-  // Quiet footer carries one centered `+` (the one create surface) and `gear`.
+  // Quiet footer carries centered `+` (the one create surface), `bolt` (Automations) and `gear`.
   expect(app.count("id:sidebar-rail-add")).toBe(1);
   expect(app.count("id:sidebar-rail-add-group")).toBe(0);
+  expect(app.count("id:sidebar-rail-automations")).toBe(1);
   expect(app.count("id:sidebar-rail-settings")).toBe(1);
 });
 
@@ -186,6 +188,9 @@ test("rail tiles stay quiet on hover while their labels and the footer's icon-on
   await app.hover("id:sidebar-rail-add");
   await app.wait(800);
   await app.waitFor("text:New");
+  await app.hover("id:sidebar-rail-automations");
+  await app.wait(800);
+  await app.waitFor("text:Automations");
   await app.hover("id:sidebar-rail-settings");
   await app.wait(800);
   await app.waitFor("text:Settings");
@@ -221,6 +226,12 @@ test("clicking Super Agent tiles switches active conversation, and footer + / ge
   await app.keyboard.press("escape");
   await app.waitUntil(() => app.count("id:create-sheet") === 0);
 
+  // Footer `bolt` opens the global Automations watchboard.
+  await app.press("id:sidebar-rail-automations");
+  await app.waitFor("id:automations-stage");
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => app.count("id:automations-stage") === 0);
+
   // Footer `gear` opens Settings.
   await app.press("id:sidebar-rail-settings");
   await app.waitFor("text:Appearance");
@@ -228,31 +239,144 @@ test("clicking Super Agent tiles switches active conversation, and footer + / ge
 
 test("a selected Super Agent never presents the previous persona's conversation during a cold attach or hot return", async () => {
   const engine = { agentId: "antigravity", agentName: "Antigravity", driver: "acp" };
+  const coldSwitchAt = 3500;
+  const hotReturnAt = 6500;
+  const hotForwardAt = 8500;
+  const traceStart = coldSwitchAt - 200;
+  const traceDuration = hotForwardAt + 500 - traceStart;
   const app = await launchRail("welcome", {}, {
     "harness.distinct": "1",
     "harness.snapshotDelay": "450",
     "harness.startDelay": "800",
+    "harness.trace": `${traceStart}:${traceDuration}`,
+    "harness.traceFilter": "^chat-pane$",
     "harness.daemonSessions": JSON.stringify([
       personaSeed("default", "Pip", 1, { ...engine, file: "/sessions/two.jsonl" }),
       personaSeed("macos", "Wallpaper", 2, { ...engine, file: "/sessions/four.jsonl", status: "working" }),
     ]),
+    "harness.then": `1200:daemon:s_default;${coldSwitchAt}:daemon:s_macos;${hotReturnAt}:daemon:s_default;${hotForwardAt}:daemon:s_macos`,
   });
   const pip = "label:Conversation >> text:Refactor the transcript reducer";
   const wallpaper = "label:Conversation >> text:Release notes for 0.1";
-  await app.press("id:sidebar-rail-pip");
-  await app.waitFor(pip);
-  await app.wait(1000);
-  for (const [tile, own, foreign] of [
-    ["id:sidebar-rail-persona-macos", wallpaper, pip],
-    ["id:sidebar-rail-pip", pip, wallpaper],
-    ["id:sidebar-rail-persona-macos", wallpaper, pip],
-  ]) {
-    await app.press(tile);
-    for (let i = 0; i < 65; i++) {
-      await app.wait(16);
-      expect(app.shows(foreign)).toBe(false);
+  const pipHeader = "id:persona-header-name >> text:Pip";
+  const wallpaperHeader = "id:persona-header-name >> text:Wallpaper";
+  const pipComposer = "text:Message Pip…";
+  const wallpaperComposer = "text:Message Wallpaper…";
+  const pipTile = "id:sidebar-rail-pip";
+  const wallpaperTile = "id:sidebar-rail-persona-macos";
+  await app.waitUntil(() => app.count(pip) > 0 && app.accessibility(pipTile)?.selected === true, { timeout: 10_000 });
+
+  type IdentityFrame = {
+    index: number;
+    pipTranscript: boolean;
+    wallpaperTranscript: boolean;
+    pipHeader: boolean;
+    wallpaperHeader: boolean;
+    pipComposer: boolean;
+    wallpaperComposer: boolean;
+    pipSelected: boolean;
+    wallpaperSelected: boolean;
+  };
+  const frames: IdentityFrame[] = [];
+  const transitions: { to: "pip" | "wallpaper"; frame: number }[] = [];
+  for (let index = 0; index < 620; index++) {
+    await app.wait(16);
+    const frame: IdentityFrame = {
+      index,
+      pipTranscript: app.count(pip) > 0,
+      wallpaperTranscript: app.count(wallpaper) > 0,
+      pipHeader: app.count(pipHeader) > 0,
+      wallpaperHeader: app.count(wallpaperHeader) > 0,
+      pipComposer: app.count(pipComposer) > 0,
+      wallpaperComposer: app.count(wallpaperComposer) > 0,
+      pipSelected: app.accessibility(pipTile)?.selected === true,
+      wallpaperSelected: app.accessibility(wallpaperTile)?.selected === true,
+    };
+    const previous = frames.at(-1);
+    if (previous?.wallpaperSelected === false && frame.wallpaperSelected) transitions.push({ to: "wallpaper", frame: index });
+    if (previous?.pipSelected === false && frame.pipSelected) transitions.push({ to: "pip", frame: index });
+    frames.push(frame);
+    if (transitions.length === 3 && index >= transitions[2].frame + 12) break;
+  }
+  expect(transitions.map((transition) => transition.to)).toEqual(["wallpaper", "pip", "wallpaper"]);
+
+  await app.waitUntil(() => Boolean(app.storage()["harness.traceOut"]), { timeout: 10_000 });
+  const paneSamples = (JSON.parse(app.storage()["harness.traceOut"]!) as { t: number; id: string; v: { opacity: number } }[])
+    .filter((sample) => sample.id === "chat-pane")
+    .map((sample) => ({ t: sample.t, opacity: sample.v.opacity }));
+  expect(paneSamples.length).toBeGreaterThan(100);
+  expect(countOpacityValleys(paneSamples.map((sample) => sample.opacity))).toBe(1);
+
+  const paneOpacityAt = (ms: number) => {
+    const first = paneSamples[0]!;
+    if (ms <= first.t) return first.opacity;
+    for (let index = 1; index < paneSamples.length; index++) {
+      const previous = paneSamples[index - 1]!;
+      const next = paneSamples[index]!;
+      if (ms > next.t) continue;
+      if (next.t === previous.t) return next.opacity;
+      const ratio = (ms - previous.t) / (next.t - previous.t);
+      return previous.opacity + (next.opacity - previous.opacity) * ratio;
     }
-    expect(app.shows(own)).toBe(true);
+    return paneSamples.at(-1)!.opacity;
+  };
+
+  const transitionAt = [coldSwitchAt, hotReturnAt, hotForwardAt];
+  const sampledTransitions = transitions.map((transition, index) => {
+    const switchAt = transitionAt[index]!;
+    return {
+      ...transition,
+      samples: frames.slice(transition.frame, transition.frame + 48).map((frame) => {
+        const offsetMs = (frame.index - transition.frame) * 16;
+        return {
+          ...frame,
+          offsetMs,
+          opacity: paneOpacityAt(switchAt - traceStart + offsetMs),
+        };
+      }),
+    };
+  });
+
+  const mismatches: string[] = [];
+  for (const transition of sampledTransitions) {
+    for (const frame of transition.samples) {
+      const pipVisible = frame.pipTranscript && frame.opacity > 0;
+      const wallpaperVisible = frame.wallpaperTranscript && frame.opacity > 0;
+      const label = `${transition.to} +${frame.offsetMs}ms`;
+      if (pipVisible && wallpaperVisible) mismatches.push(`${label}: overlapping transcripts`);
+      if (pipVisible && (!frame.pipHeader || !frame.pipComposer || frame.wallpaperHeader || frame.wallpaperComposer)) {
+        mismatches.push(`${label}: Pip transcript without Pip chrome`);
+      }
+      if (wallpaperVisible && (!frame.wallpaperHeader || !frame.wallpaperComposer || frame.pipHeader || frame.pipComposer)) {
+        mismatches.push(`${label}: Wallpaper transcript without Wallpaper chrome`);
+      }
+    }
+  }
+  expect(mismatches).toEqual([]);
+
+  const [cold, hotPip, hotWallpaper] = sampledTransitions;
+  expect(cold.samples.filter((frame) => frame.offsetMs < SWITCH_PATIENCE_MS && !frame.pipTranscript)).toEqual([]);
+  expect(
+    cold.samples.filter(
+      (frame) => frame.offsetMs < SWITCH_PATIENCE_MS && (frame.wallpaperTranscript || frame.wallpaperHeader || frame.wallpaperComposer),
+    ),
+  ).toEqual([]);
+
+  const firstColdWallpaper = cold.samples.findIndex((frame) => frame.wallpaperTranscript);
+  expect(firstColdWallpaper).toBeGreaterThan(0);
+  expect(cold.samples.slice(firstColdWallpaper).filter((frame) => frame.pipTranscript)).toEqual([]);
+  expect(cold.samples.slice(firstColdWallpaper).filter((frame) => !frame.wallpaperTranscript)).toEqual([]);
+  expect(cold.samples.slice(firstColdWallpaper).some((frame) => frame.wallpaperTranscript && frame.opacity > 0)).toBe(true);
+
+  for (const [transition, transcript, header, composer] of [
+    [hotPip, "pipTranscript", "pipHeader", "pipComposer"],
+    [hotWallpaper, "wallpaperTranscript", "wallpaperHeader", "wallpaperComposer"],
+  ] as const) {
+    const first = transition.samples[0]!;
+    expect(first[transcript]).toBe(true);
+    expect(first[header]).toBe(true);
+    expect(first[composer]).toBe(true);
+    expect(transition.samples.slice(0, 12).filter((frame) => !frame[transcript] || !frame[header] || !frame[composer])).toEqual([]);
   }
 });
 

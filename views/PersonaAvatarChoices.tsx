@@ -15,6 +15,7 @@ const INSET = 4;
 const TILES = {
   sm: { box: 36, mascot: 25, class: "size-9" },
   md: { box: 40, mascot: 29, class: "size-10" },
+  lg: { box: 44, mascot: 32, class: "size-11" },
 } as const;
 
 /**
@@ -30,6 +31,8 @@ export function PersonaAvatarChoices(props: {
   coatTestID: (id: CoatId) => string;
   imageTestID: string;
   tile?: keyof typeof TILES;
+  /** Omit the card's own border/fill when hosted inside a `Popover` that owns the outer frame. */
+  frameless?: boolean;
 }) {
   const tile = TILES[props.tile ?? "sm"];
   const gridWidth = COLUMNS * tile.box + (COLUMNS - 1) * GAP + INSET * 2;
@@ -37,8 +40,8 @@ export function PersonaAvatarChoices(props: {
 
   return (
     <View
-      class="overflow-hidden rounded-2xl corner-squircle border-[0.5px] border-hairline bg-muted/45 dark:bg-muted/32"
-      style={{ width: gridWidth + 1 }}
+      class={props.frameless ? "overflow-hidden" : "overflow-hidden rounded-2xl corner-squircle border-[0.5px] border-hairline bg-muted/45 dark:bg-muted/32"}
+      style={{ width: props.frameless ? gridWidth : gridWidth + 1 }}
     >
       <View testID={props.testID} class="flex-row flex-wrap gap-1" style={{ width: gridWidth, padding: INSET }}>
         {COAT_IDS.map((id) => {

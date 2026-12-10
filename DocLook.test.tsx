@@ -79,8 +79,8 @@ test("look", async () => {
   await app.waitFor("label:Conversation >> text:Refactor the transcript reducer");
 
   await app.press("id:session-pill");
-  await app.waitFor("id:session-pill-tab-0");
-  await app.press("id:session-pill-tab-0");
+  await app.waitFor("id:session-pill-doc-0");
+  await app.press("id:session-pill-doc-0");
   await app.waitFor("id:doc-editor");
   await app.wait(800);
   await app.screenshot(".nsh/shots/doc-full.png");
@@ -175,8 +175,8 @@ test("a file the editor cannot keep whole is shown read-only", async () => {
   });
   await app.waitFor("text:What are we building?");
   await app.press("id:session-pill");
-  await app.waitFor("id:session-pill-tab-0");
-  await app.press("id:session-pill-tab-0");
+  await app.waitFor("id:session-pill-doc-0");
+  await app.press("id:session-pill-doc-0");
   await app.waitFor("id:doc-editor");
   await app.wait(600);
   await app.screenshot(".nsh/shots/doc-readonly.png");
@@ -186,8 +186,8 @@ test("dark look", async () => {
   const app = await launch("en-US", "dark");
   await app.waitFor("text:What are we building?");
   await app.press("id:session-pill");
-  await app.waitFor("id:session-pill-tab-0");
-  await app.press("id:session-pill-tab-0");
+  await app.waitFor("id:session-pill-doc-0");
+  await app.press("id:session-pill-doc-0");
   await app.waitFor("id:doc-editor");
   await app.wait(800);
   await app.screenshot(".nsh/shots/doc-full-dark.png");

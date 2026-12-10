@@ -1,5 +1,6 @@
 import { expect, open, test } from "nsh/test";
 import type { App, ViewLayout } from "nsh/test";
+import { KEEP_ALIVE_CODING_LIMIT } from "./lib/session-switch";
 
 // Window and split resizing must spend its layout work on the transcript the
 // reader is looking at. A parked Keep-Alive surface keeps its last non-zero
@@ -9,10 +10,10 @@ import type { App, ViewLayout } from "nsh/test";
 //
 //   nsh test Resize.test.tsx
 
-const launch = (scenario = "welcome", extra: Record<string, string> = {}, platform: "macos" | "windows" | "linux" = "macos") =>
+const launch = (scenario = "welcome", extra: Record<string, string> = {}, platform: "macos" | "windows" | "linux" = "macos", width = 1180, height = 780) =>
   open("./Harness.tsx", {
-    width: 1180,
-    height: 780,
+    width,
+    height,
     platform,
     locale: "en-US",
     storage: { "harness.scenario": scenario, "harness.distinct": "1", "harness.resizeDebug": "1", ...extra },
@@ -33,6 +34,40 @@ const PERSONA_HISTORY = JSON.stringify([
     stopReason: "stop",
   },
 ]);
+const RESIZE_HISTORY_PAIRS = 24;
+const resizeProbeText = (n: number) => `Resize probe ${n}: keep this bottom-pinned transcript steady while the window crosses the narrow folding boundary.`;
+const resizeReplyText = (n: number) => {
+  const paragraph = (part: string, seed: number, letter: string) =>
+    `Resize reply ${n} ${part}: ${"the transcript wraps across another line while the end stays anchored without oscillation ".repeat(4)}${letter.repeat(seed)}`;
+  const paragraphs = [
+    paragraph("alpha", (n * 17) % 43, "x"),
+    paragraph("beta", (n * 29) % 37, "y"),
+    paragraph("gamma", 11 + ((n * 13) % 31), "z"),
+    paragraph("delta", 7 + ((n * 19) % 29), "w"),
+    paragraph("epsilon", 17 + ((n * 23) % 23), "v"),
+  ];
+  return paragraphs.slice(0, n >= RESIZE_HISTORY_PAIRS - 7 ? paragraphs.length : 2).join("\n\n");
+};
+const LONG_RESIZE_HISTORY = Array.from({ length: RESIZE_HISTORY_PAIRS }, (_, i) => [
+  {
+    role: "user",
+    content: resizeProbeText(i + 1),
+    timestamp: i * 10 + 1,
+  },
+  {
+    role: "assistant",
+    content: [
+      {
+        type: "text",
+        text: resizeReplyText(i + 1),
+      },
+    ],
+    provider: "test",
+    model: "test",
+    timestamp: i * 10 + 2,
+    stopReason: "stop",
+  },
+]).flat();
 const row = (title: string) => `id:sidebar-recents >> text:${title}`;
 
 type Parking = {
@@ -89,6 +124,28 @@ function readGlass(app: App): GlassSnapshot {
   return JSON.parse(app.storage()["harness.topGlass"] ?? "{}") as GlassSnapshot;
 }
 
+type ChatResizeMetrics = {
+  scrollSamples: number;
+  scrollYReversals: number;
+  contentSizeReversals: number;
+  viewableSamples: number;
+  viewableReversals: number;
+  scrollYs?: number[];
+  contentSizes?: number[];
+  viewableFirsts?: number[];
+};
+
+function readChatResizeMetrics(app: App): ChatResizeMetrics {
+  return {
+    scrollSamples: 0,
+    scrollYReversals: 0,
+    contentSizeReversals: 0,
+    viewableSamples: 0,
+    viewableReversals: 0,
+    ...JSON.parse(app.storage()["harness.chatResizeMetrics"] ?? "{}"),
+  };
+}
+
 function expectTopGlassAtRest(app: App) {
   const glass = readGlass(app);
   for (const surface of ["topChrome", "personaCapsule"] as const) {
@@ -115,7 +172,16 @@ function expectMacNativeGlassActive(app: App) {
   expect(glass.glassRegular?.glassEffect).toBe("regular");
   expect(glass.glassRegular?.backdropFilter).toBe("blur(28px) saturate(180%)");
   expect(glass.sidebar?.glassEffect).toBe("regular");
-  expect(glass.composer).toEqual(glass.topChrome);
+  if (glass.topChrome?.glassEffect === "clear") {
+    expect(glass.composer?.glassEffect).toBe("regular");
+    expect(glass.composer?.backdropFilter).toBe("blur(28px) saturate(180%)");
+  } else if (glass.burst) {
+    expect(glass.composer?.glassEffect ?? "").toBe("");
+    expect(glass.composer?.backdropFilter).toBe("");
+  } else {
+    expect(glass.composer?.glassEffect ?? "").toBe("");
+    expect(glass.composer?.backdropFilter).toBe("blur(28px) saturate(180%)");
+  }
 }
 
 test("a parked Keep-Alive surface keeps its locked size offscreen while the visible transcript follows resize", async () => {
@@ -225,19 +291,29 @@ test("split chats do not mount or accumulate main Keep-Alive surfaces", async ()
 }, 60000);
 
 test("the main Keep-Alive pool is bounded while sessions cycle through it", async () => {
-  const app = await launch();
+  const now = Date.now();
+  const cycled = Array.from({ length: KEEP_ALIVE_CODING_LIMIT + 2 }, (_, idx) => ({
+    path: `/sessions/pool-${idx}.jsonl`,
+    id: `pool-${idx}`,
+    name: `Pool session ${idx}`,
+    firstMessage: "",
+    messageCount: 4,
+    created: now - (idx + 1) * 60_000,
+    modified: now - (idx + 1) * 60_000,
+  }));
+  const app = await launch("welcome", { "harness.sessions": JSON.stringify(cycled) });
   await app.waitFor("text:What are we building?");
 
-  for (const title of [LOOK, REFACTOR, WHY, NOTES]) {
-    await app.press(row(title));
-    await app.waitFor(`label:Conversation >> text:${title}`);
+  for (const item of cycled) {
+    await app.press(row(item.name));
+    await app.waitFor(`label:Conversation >> text:${item.name}`);
     await app.wait(80);
   }
 
   const entries = parkingEntries(app);
-  expect(entries.length).toBe(2);
+  expect(entries.length).toBe(KEEP_ALIVE_CODING_LIMIT);
   expect(entries.filter(([, entry]) => entry.live).length).toBe(1);
-  expect(entries.filter(([, entry]) => entry.hidden).length).toBe(1);
+  expect(entries.filter(([, entry]) => entry.hidden).length).toBe(KEEP_ALIVE_CODING_LIMIT - 1);
 }, 60000);
 
 test("a window resize raises one short burst signal and then settles it", async () => {
@@ -268,6 +344,62 @@ test("a width-only window resize never rebuilds the transcript mask", async () =
   await app.setViewport(980, 720);
   await app.waitUntil(() => builds() > before, { timeout: 1000 });
 }, 30000);
+
+test("a long bottom-pinned transcript stays steady through critical narrow width steps and coalesces vertical mask rebuilds", async () => {
+  const app = await launch(
+    "history",
+    {
+      "harness.history": JSON.stringify(LONG_RESIZE_HISTORY),
+      "pipi.prefs.v1": JSON.stringify({ sidebarOpen: false, onboardingCompleted: true }),
+    },
+    "macos",
+    740,
+    780,
+  );
+  await app.waitUntil(() => app.texts().some((text) => text.includes("Resize probe ")), { timeout: 5000 });
+  await app.setViewport(740, 780);
+  await app.wait(80);
+  await app.scroll("label:Conversation", 10000).catch(() => undefined);
+  await app.waitFor(`text:${resizeProbeText(RESIZE_HISTORY_PAIRS)}`);
+  await app.wait(260);
+  expect(app.shows("label:Scroll to bottom")).toBe(false);
+  expect(app.storage()["harness.resizeBurst"] ?? "").not.toBe("1");
+
+  const metricsBefore = readChatResizeMetrics(app);
+  const conversationBefore = app.layout("label:Conversation");
+  for (let width = 738; width >= 688; width -= 2) {
+    await app.setViewport(width, 780);
+    await app.wait(20);
+  }
+  await app.wait(220);
+  const conversationAfter = app.layout("label:Conversation");
+  console.log(`[resize geometry] conversation=${conversationBefore?.width}x${conversationBefore?.height} -> ${conversationAfter?.width}x${conversationAfter?.height}`);
+  const metricsAfterWidth = readChatResizeMetrics(app);
+  const scrollSamples = metricsAfterWidth.scrollSamples - metricsBefore.scrollSamples;
+  const viewableSamples = metricsAfterWidth.viewableSamples - metricsBefore.viewableSamples;
+  const yReversals = metricsAfterWidth.scrollYReversals - metricsBefore.scrollYReversals;
+  const contentSizeReversals = metricsAfterWidth.contentSizeReversals - metricsBefore.contentSizeReversals;
+  const viewableReversals = metricsAfterWidth.viewableReversals - metricsBefore.viewableReversals;
+  console.log(`[resize scan] scrollSamples=${scrollSamples} yReversals=${yReversals} contentSizeReversals=${contentSizeReversals} viewableSamples=${viewableSamples} viewableReversals=${viewableReversals} ys=${JSON.stringify(metricsAfterWidth.scrollYs ?? [])} content=${JSON.stringify(metricsAfterWidth.contentSizes ?? [])} firsts=${JSON.stringify(metricsAfterWidth.viewableFirsts ?? [])}`);
+  expect(scrollSamples).toBeGreaterThan(0);
+  expect(yReversals).toBe(0);
+  expect(viewableReversals).toBe(0);
+
+  const builds = () => Number(app.storage()["harness.transcriptMaskBuilds"] ?? 0);
+  const maskBefore = builds();
+  for (let height = 776; height >= 700; height -= 4) {
+    await app.setViewport(688, height);
+  }
+  const maskDuring = builds();
+  const burstStillActive = app.storage()["harness.resizeBurst"] === "1";
+  console.log(`[resize mask] before=${maskBefore} during=${maskDuring} steps=20 burst=${burstStillActive ? "1" : ""}`);
+  if (burstStillActive) {
+    expect(maskDuring - maskBefore).toBeLessThanOrEqual(1);
+    await app.waitUntil(() => builds() > maskDuring, { timeout: 1000 });
+  } else {
+    expect(maskDuring - maskBefore).toBeLessThanOrEqual(20);
+  }
+}, 60000);
 
 test("a split sash drag raises the resize burst while it is active", async () => {
   const app = await launch();

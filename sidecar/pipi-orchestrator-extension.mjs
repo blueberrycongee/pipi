@@ -25,8 +25,7 @@ const FILE_CHANGE_TOOLS = new Set(["edit", "write"]);
 let currentRuntimeMode = process.env.PIPI_RUNTIME_MODE || "full-access";
 const endpoint = process.env.PIPI_ORCHESTRATOR_URL || "";
 const bearerToken = process.env.PIPI_ORCHESTRATOR_TOKEN || "";
-
-const ORCHESTRATION_INSTRUCTIONS = buildPiOrchestrationInstructions();
+const envPersona = process.env.PIPI_SESSION_PERSONA === "1";
 
 function toolInputSummary(input) {
   try {
@@ -87,6 +86,12 @@ export default async function pipiSessionExtension(pi) {
     return; // no daemon tools this launch — the permission gate above still applies
   }
 
+  const toolNames = new Set(tools.map((tool) => tool?.name).filter(Boolean));
+  const orchestrationInstructions = buildPiOrchestrationInstructions({
+    persona: envPersona || toolNames.has("automations") || toolNames.has("memory") || toolNames.has("persona_create"),
+    mobileBeta: toolNames.has("devices_list"),
+  });
+
   for (const tool of tools) {
     pi.registerTool({
       name: tool.name,
@@ -107,9 +112,9 @@ export default async function pipiSessionExtension(pi) {
   pi.on("before_agent_start", (event) => {
     const sections = event.systemPromptOptions?.sections;
     if (sections && typeof sections === "object" && event.systemPromptOptions?.forceSystemPrompt === undefined) {
-      sections.pipi_sessions = ORCHESTRATION_INSTRUCTIONS;
+      sections.pipi_sessions = orchestrationInstructions;
       return undefined;
     }
-    return { systemPrompt: `${event.systemPrompt}\n\n${ORCHESTRATION_INSTRUCTIONS}` };
+    return { systemPrompt: `${event.systemPrompt}\n\n${orchestrationInstructions}` };
   });
 }

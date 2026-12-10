@@ -1,4 +1,4 @@
-import { batch, Clipboard, computed, effect, signal, untracked } from "nsh";
+import { batch, Clipboard, computed, effect, platform, signal, untracked } from "nsh";
 import { Window } from "nsh/desktop";
 import * as fs from "fs/promises";
 import { defaultAgentStatuses, runtimeModeRank } from "../agents/catalog";
@@ -25,6 +25,7 @@ import { resolvePersonaCoat, unusedPersonaCoat } from "../lib/persona-coat";
 import { placePersona, type BoardTarget } from "../lib/persona-grid";
 import type { SettingsSection } from "../lib/settings-sections";
 import { answersTo, type ComposerCommand, parseSlashLine } from "../lib/slash";
+import { SWITCH_PATIENCE_MS } from "../lib/session-switch";
 import { markPacersSeeded } from "../lib/stream-pacer";
 import { hardBreakLines, roughUserLines, USER_FOLD_LINES, USER_PREFOLD_LINES } from "../lib/user-lines";
 import { markVeilsSeeded, reseedVeils } from "../lib/veil";
@@ -51,9 +52,11 @@ import {
 import type { CoatId, Mood } from "../mascot/geometry";
 import { type Exit, PiClient, PiError, type Transport } from "../pi/client";
 import type { CredentialKind } from "../pi/credentials";
-import { DaemonClient, DaemonError, type DaemonSession, type PersonaImportInput, type PersonaPresetAdoptInput, type PersonaPresetAdoptResult } from "../pi/daemon";
+import { DaemonClient, DaemonError, daemonSessionHasLiveWork, type DaemonSession, type PersonaImportInput, type PersonaPresetAdoptInput, type PersonaPresetAdoptResult } from "../pi/daemon";
+import type { TriggerSourceType } from "../pi/triggers";
+import type { CreateSheetView } from "../views/create-sheet";
 import { groups, setGroupList, upsertGroup, removeGroup, clearGroupUnread, appendGroupMessage, updateGroupActivity } from "./groups";
-import type { PresetProbeResult } from "../lib/persona-presets";
+import type { PresetId, PresetProbeResult } from "../lib/persona-presets";
 import type {
   Commands,
   AgentMessage,
@@ -226,9 +229,50 @@ export interface Attachment extends ImageContent {
   name: string;
 }
 
+export type AgentSpaceTab = "memory" | "automations" | "persona" | "settings";
+
+/** The long-lived content surface under every workspace stage. */
+export type BaseView = { name: "chat" } | { name: "doc"; docId: string } | { name: "group"; groupId: string };
+
+/** The create flow's top-level step; kept in exact sync with `views/create-sheet.ts`. */
+export type CreateStageView = CreateSheetView;
+
+/** A workspace stage covering — without unmounting — the base view it was entered from. */
+export type OverlayStageView =
+  | {
+      name: "agent-space";
+      personaId: string;
+      subview?: "persona";
+    }
+  | {
+      name: "automations";
+      triggerId?: string;
+      editTriggerId?: string;
+      createAutomation?: { preset?: TriggerSourceType; personaId?: string };
+      filterPersonaId?: string;
+    }
+  | { name: "settings"; section: SettingsSection; agent?: string }
+  | {
+      name: "create";
+      view?: CreateSheetView;
+      presetId?: PresetId;
+      nameDraft?: string;
+      chips?: string[];
+      intent?: "group";
+    }
+  | { name: "compare" };
+
 /** Settings on `section`; `agent` names the agent whose configuration is open inside Agents. A `doc` names the open document's file. */
-export type View = { name: "chat" } | { name: "doc"; docId: string } | { name: "settings"; section: SettingsSection; agent?: string } | { name: "group"; groupId: string };
+export type View = BaseView | OverlayStageView;
 export type { SettingsSection };
+
+export function isBaseView(v: View): v is BaseView {
+  return v.name === "chat" || v.name === "doc" || v.name === "group";
+}
+
+export function isOverlayStageView(v: View): v is OverlayStageView {
+  return !isBaseView(v);
+}
 
 const phase = signal<Phase>({ name: "starting" });
 const workspace = signal("");
@@ -311,23 +355,170 @@ const widgets = signal<Record<string, { lines: string[]; below: boolean }>>({});
 const toasts = signal<Toast[]>([]);
 const credentials = signal<Record<string, CredentialKind>>({});
 const view = signal<View>({ name: "chat" });
-/** The surface Settings was opened over: the back-out (Escape, ⌘,, the corner gear) returns to it — chat or a document. */
-const surfaceBeforeSettings = signal<Exclude<View, { name: "settings" }> | null>(null);
-function setViewChat() {
+/** The one base surface a workspace stage was entered from; overlay-to-overlay jumps never overwrite it. */
+const returnTarget = signal<BaseView | null>(null);
+export function setViewChat() {
   batch(() => {
-    surfaceBeforeSettings.set(null);
+    returnTarget.set(null);
     if (view().name !== "chat") view.set({ name: "chat" });
   });
 }
-/** What stands under the window: the view itself, or — while Settings is over it — the surface it covers. */
-export const underlyingView = computed((): Exclude<View, { name: "settings" }> => {
+/** What stands under the window: the view itself, or — while a stage is over it — the base surface it covers. */
+export const underlyingView = computed<BaseView>(() => {
   const v = view();
-  return v.name === "settings" ? (surfaceBeforeSettings() ?? { name: "chat" }) : v;
+  return isBaseView(v) ? v : (returnTarget() ?? { name: "chat" });
 });
+export const isStageView = computed(() => isOverlayStageView(view()));
 const draft = signal("");
 const attachments = signal<Attachment[]>([]);
 const fileAttachments = signal<FileAttachment[]>([]);
 const docRefs = signal<DocRef[]>([]);
+
+interface SavedComposerDraft {
+  draft: string;
+  attachments: Attachment[];
+  files: FileAttachment[];
+  docs: DocRef[];
+}
+const SAVED_DRAFT_LIMIT = 24;
+const savedComposerDrafts = new Map<string, SavedComposerDraft>();
+let activeComposerDraftKey = "draft";
+let lastComposerDraftSwap: { from: string; to: string } | undefined;
+
+function sessionIdentityKey(info: { personaId?: string; file?: string; daemonId?: string }): string {
+  if (info.personaId) return `persona:${info.personaId}`;
+  if (info.file) return `file:${info.file}`;
+  if (info.daemonId) return `daemon:${info.daemonId}`;
+  return "draft";
+}
+
+function saveComposerDraftUnder(key: string) {
+  const text = untracked(draft);
+  const imgs = untracked(attachments);
+  const files = untracked(fileAttachments);
+  const docs = untracked(docRefs);
+  savedComposerDrafts.delete(key);
+  if (!text && imgs.length === 0 && files.length === 0 && docs.length === 0) return;
+  savedComposerDrafts.set(key, {
+    draft: text,
+    attachments: [...imgs],
+    files: [...files],
+    docs: [...docs],
+  });
+  while (savedComposerDrafts.size > SAVED_DRAFT_LIMIT) {
+    const oldest = savedComposerDrafts.keys().next().value;
+    if (oldest === undefined) break;
+    savedComposerDrafts.delete(oldest);
+  }
+}
+
+function loadComposerDraftFor(key: string, fallbackDaemonKey?: string) {
+  let held = savedComposerDrafts.get(key);
+  if (!held && fallbackDaemonKey && fallbackDaemonKey !== key) {
+    held = savedComposerDrafts.get(fallbackDaemonKey);
+    if (held) {
+      savedComposerDrafts.delete(fallbackDaemonKey);
+      savedComposerDrafts.set(key, held);
+    }
+  }
+  draft.set(held?.draft ?? "");
+  attachments.set(held ? [...held.attachments] : []);
+  fileAttachments.set(held ? [...held.files] : []);
+  docRefs.set(held ? [...held.docs] : []);
+  noteBurstTyping();
+}
+
+function promoteActiveDraftKeyFromLiveSession() {
+  if (activeComposerDraftKey !== "draft") return;
+  const ds = untracked(currentDaemonSession);
+  if (ds?.persona) {
+    activeComposerDraftKey = sessionIdentityKey({ personaId: ds.personaId ?? "default" });
+    return;
+  }
+  if (!hasConversationContent()) return;
+  const file = untracked(state)?.sessionFile ?? ds?.file;
+  const did = untracked(openDaemonId);
+  if (file || did) activeComposerDraftKey = sessionIdentityKey({ file, daemonId: did });
+}
+
+function swapComposerDraftForGoal(goal: Heading) {
+  promoteActiveDraftKeyFromLiveSession();
+  const targetDaemon = goal.daemonId ? daemonSessionOfId(goal.daemonId) : daemonSessionByFile(goal.file);
+  const targetPersonaId = targetDaemon?.persona ? (targetDaemon.personaId ?? "default") : undefined;
+  const targetFile = goal.file ?? targetDaemon?.file;
+  const targetDaemonId = goal.daemonId ?? targetDaemon?.id;
+  const toKey = sessionIdentityKey({ personaId: targetPersonaId, file: targetFile, daemonId: targetDaemonId });
+  if (toKey === activeComposerDraftKey) {
+    lastComposerDraftSwap = undefined;
+    return;
+  }
+  const fromKey = activeComposerDraftKey;
+  saveComposerDraftUnder(fromKey);
+  const fallbackDaemonKey = !targetPersonaId && targetFile && targetDaemonId ? `daemon:${targetDaemonId}` : undefined;
+  loadComposerDraftFor(toKey, fallbackDaemonKey);
+  activeComposerDraftKey = toKey;
+  lastComposerDraftSwap = { from: fromKey, to: toKey };
+}
+
+function revertLastComposerDraftSwap() {
+  const swap = lastComposerDraftSwap;
+  lastComposerDraftSwap = undefined;
+  if (!swap || activeComposerDraftKey !== swap.to) return;
+  saveComposerDraftUnder(swap.to);
+  loadComposerDraftFor(swap.from);
+  activeComposerDraftKey = swap.from;
+}
+
+interface RememberedSessionModel {
+  agentId: string;
+  model?: Model;
+  thinkingLevel?: ThinkingLevel;
+}
+const REMEMBERED_SESSION_MODEL_LIMIT = 64;
+const rememberedSessionModels = new Map<string, RememberedSessionModel>();
+const rememberedModelVersion = signal(0);
+
+function currentLiveModelKey(): string | undefined {
+  const persona = untracked(activePersonaSession);
+  if (persona) return sessionIdentityKey({ personaId: persona.personaId ?? "default" });
+  const target = untracked(heading);
+  if (target) {
+    const ds = target.daemonId ? daemonSessionOfId(target.daemonId) : daemonSessionByFile(target.file);
+    if (ds?.persona) return sessionIdentityKey({ personaId: ds.personaId ?? "default" });
+    const file = target.file ?? ds?.file;
+    const did = target.daemonId ?? ds?.id;
+    return file || did ? sessionIdentityKey({ file, daemonId: did }) : undefined;
+  }
+  const ds = untracked(currentDaemonSession);
+  const file = untracked(state)?.sessionFile ?? ds?.file;
+  const did = untracked(openDaemonId);
+  return file || did ? sessionIdentityKey({ file, daemonId: did }) : undefined;
+}
+
+function rememberSessionModel(
+  agentId: string,
+  patch: { model?: Model; thinkingLevel?: ThinkingLevel },
+  explicitKey?: string,
+) {
+  const key = explicitKey ?? currentLiveModelKey();
+  if (!key || !agentId) return;
+  const validModel = patch.model && patch.model.provider !== "unknown" ? patch.model : undefined;
+  if (!validModel && !patch.thinkingLevel) return;
+  const prev = rememberedSessionModels.get(key);
+  const next: RememberedSessionModel = {
+    agentId,
+    model: validModel ?? (prev?.agentId === agentId ? prev.model : undefined),
+    thinkingLevel: patch.thinkingLevel ?? (prev?.agentId === agentId ? prev.thinkingLevel : undefined),
+  };
+  rememberedSessionModels.delete(key);
+  rememberedSessionModels.set(key, next);
+  while (rememberedSessionModels.size > REMEMBERED_SESSION_MODEL_LIMIT) {
+    const oldest = rememberedSessionModels.keys().next().value;
+    if (oldest === undefined) break;
+    rememberedSessionModels.delete(oldest);
+  }
+  rememberedModelVersion.update((n) => n + 1);
+}
 const composerFocus = signal(0, { equals: false });
 /** Ticks when something outside the model chip (`/model`) asks for its list. */
 const modelPickerAsk = signal(0, { equals: false });
@@ -336,9 +527,6 @@ const scrollToEnd = signal(0, { equals: false });
 const sendAnchor = signal<{ rowId: string; queued?: boolean } | undefined>(undefined, { equals: false });
 const landed = signal(0);
 const paletteOpen = signal(false);
-const compareOpen = signal(false);
-/** The Super Agent whose memory layer is open; `undefined` means the layer is closed. */
-const personaMemoryPersona = signal<string | undefined>(undefined);
 const renaming = signal(false);
 const busy = signal(false);
 /** Where a session change under way is heading: a saved file, or no file for a fresh draft. */
@@ -349,9 +537,8 @@ const heading = signal<Heading | undefined>(undefined);
  * (there is nothing to leave), nor when the destination is already on screen.
  */
 const leaving = signal(false);
-/** A fast disk-snapshot read is in flight inside its brief grace window before dimming. */
+/** A cold switch is inside its patience grace window (`SWITCH_PATIENCE_MS`) before dimming. */
 const snapPending = signal(false);
-const LEAVING_GRACE_MS = 180;
 let leavingGraceTimer: ReturnType<typeof setTimeout> | undefined;
 function clearLeavingGrace() {
   if (leavingGraceTimer !== undefined) {
@@ -754,9 +941,15 @@ export const scrollToEndTick = () => scrollToEnd();
 /** The staged row of a send that began a fresh run: the chat's cue to track its prompt to the reading horizon. */
 export const sendAnchorTick = () => sendAnchor();
 export const isPaletteOpen = () => paletteOpen();
-export const isCompareOpen = () => compareOpen();
-export const isPersonaMemoryOpen = () => personaMemoryPersona() !== undefined;
-export const personaMemoryPersonaId = () => personaMemoryPersona() ?? "default";
+export const isCompareOpen = () => view().name === "compare";
+export const isPersonaMemoryOpen = () => {
+  const v = view();
+  return v.name === "settings" && v.section === "memory";
+};
+export const personaMemoryPersonaId = () => {
+  const v = view();
+  return v.name === "agent-space" ? v.personaId : "default";
+};
 export const isRenaming = () => renaming();
 /** A session change (new, switch, restart) is under way: the chat waits rather than showing a half-loaded session. */
 export const isSwitching = () => busy() || heading() !== undefined;
@@ -963,10 +1156,17 @@ async function headFor<T>(goal: Heading, work: () => Promise<T>): Promise<T> {
   let run!: Promise<T>;
   clearLeavingGrace();
   if (!goal.keepTitle) {
-    // The app is usable already: ready, a welcome shown ahead, or content a
-    // switch in flight already put on screen. Only a cold boot is not warm —
-    // its "starting" stage stands until the first agent answers.
-    const warm = phase().name === "ready" || isDraftAhead() || ahead !== undefined || transcript.rows().length > 0;
+    // The app is usable already: ready, a welcome shown ahead, content still
+    // on screen (including during an in-flight cold switch on rapid A -> B -> C),
+    // or a stashed transcript. Only a true cold boot is not warm.
+    const warm =
+      phase().name === "ready" ||
+      isDraftAhead() ||
+      ahead !== undefined ||
+      transcript.rows().length > 0 ||
+      rows().length > 0 ||
+      snapPending() ||
+      leaving();
     const seenFile = goal.file ?? (goal.daemonId ? daemonSessionOfId(goal.daemonId)?.file : undefined);
     const seenDaemonId = goal.daemonId ?? (goal.file ? daemonSessionByFile(goal.file)?.id : undefined);
     const seenDaemon = seenDaemonId ? daemonSessionOfId(seenDaemonId) : undefined;
@@ -1021,13 +1221,14 @@ async function headFor<T>(goal: Heading, work: () => Promise<T>): Promise<T> {
       markTranscriptSeen();
     }
     // Only dim out the old content when there is actual content to leave behind.
-    // A welcome/empty screen has nothing to fade — and a cold saved-file switch
-    // holds steady during a brief grace window so fast local reads land at opacity 1.
+    // A welcome/empty screen has nothing to fade — and a cold switch holds steady
+    // during `SWITCH_PATIENCE_MS` (250ms) so warm local switches land cleanly at opacity 1.
     const hadContent = rows().length > 0;
     const shouldDim = !shown && hadContent && (leaving() || warm);
     const snapFile = !shown ? (goal.file ?? (goal.daemonId ? daemonSessionOfId(goal.daemonId)?.file : undefined)) : undefined;
-    const deferDim = Boolean(snapFile) && !leaving();
+    const deferDim = shouldDim && !leaving();
     batch(() => {
+      swapComposerDraftForGoal(target);
       heading.set(target);
       snapPending.set(deferDim);
       leaving.set(deferDim ? false : shouldDim);
@@ -1047,21 +1248,21 @@ async function headFor<T>(goal: Heading, work: () => Promise<T>): Promise<T> {
       }
       run = work();
     });
+    const epoch = ++snapshotEpoch;
+    if (deferDim) {
+      leavingGraceTimer = setTimeout(() => {
+        leavingGraceTimer = undefined;
+        if (snapshotEpoch !== epoch || heading() !== target || ahead) return;
+        batch(() => {
+          snapPending.set(false);
+          if (shouldDim) leaving.set(true);
+        });
+      }, SWITCH_PATIENCE_MS);
+    }
     // Nothing cached or fresh to show — the saved file still can be: it reads
     // in milliseconds while the agent attaches and confirms with its own.
     if (snapFile) {
       const snapHeld = (goal.daemonId ? daemonSessionOfId(goal.daemonId) : undefined) ?? daemonSessionByFile(snapFile);
-      const epoch = ++snapshotEpoch;
-      if (deferDim) {
-        leavingGraceTimer = setTimeout(() => {
-          leavingGraceTimer = undefined;
-          if (snapshotEpoch !== epoch || heading() !== target || ahead) return;
-          batch(() => {
-            snapPending.set(false);
-            if (shouldDim) leaving.set(true);
-          });
-        }, LEAVING_GRACE_MS);
-      }
       const prefetched = prefetchedSnapshots.get(snapFile);
       if (prefetched) prefetchedSnapshots.delete(snapFile);
       const snapPromise = prefetched
@@ -1070,24 +1271,10 @@ async function headFor<T>(goal: Heading, work: () => Promise<T>): Promise<T> {
       void snapPromise
         .then((snap) => {
           if (snapshotEpoch !== epoch || heading() !== target || ahead) return;
-          if (!snap?.messages.length) {
-            clearLeavingGrace();
-            batch(() => {
-              snapPending.set(false);
-              if (shouldDim) leaving.set(true);
-            });
-            return;
-          }
+          if (!snap?.messages.length) return;
           landSnapshot(snapFile, goal.daemonId, snap);
         })
-        .catch(() => {
-          if (snapshotEpoch !== epoch || heading() !== target || ahead) return;
-          clearLeavingGrace();
-          batch(() => {
-            snapPending.set(false);
-            if (shouldDim) leaving.set(true);
-          });
-        });
+        .catch(() => undefined);
     }
   } else {
     batch(() => {
@@ -1709,8 +1896,7 @@ export const activePersonaCoat = computed(() => personaCoatOf(activePersonaSessi
 /** The concise role line the active persona was created with, when one was written. */
 export const activePersonaDescription = computed(() => activePersonaSession()?.description);
 
-/** Descendant sessions under the currently open (or landing) session, in tree order. */
-export const currentChildSessions = computed<DaemonSession[]>(() => {
+function currentDescendantSessions(listed: boolean): DaemonSession[] {
   const holdingSurface = isHoldingSurface();
   const target = !holdingSurface ? heading() : undefined;
   // A draft heading carries no daemon reference of its own; while a switch is holding, the
@@ -1718,8 +1904,14 @@ export const currentChildSessions = computed<DaemonSession[]>(() => {
   const id = holdingSurface
     ? visibleSurfaceDaemonId()
     : ((target ? (target.daemonId ?? daemonSessionByFile(target.file)?.id) : undefined) ?? openDaemonId());
-  return descendantSessionsOf(id, true);
-});
+  return descendantSessionsOf(id, listed);
+}
+
+/** Descendant sessions under the currently open (or landing) session, in tree order as the sidebar lists them. */
+export const currentChildSessions = computed<DaemonSession[]>(() => currentDescendantSessions(true));
+
+/** Every descendant under the current session, including archived ones whose work still counts toward it. */
+export const currentChildSessionsForStatus = computed<DaemonSession[]>(() => currentDescendantSessions(false));
 
 /** The active project folder in the sidebar (maps open child worktree sessions back to their parent project). */
 export const activeProjectPath = computed(() => {
@@ -1762,7 +1954,10 @@ export const waitingCount = computed(() => {
   const id = holdingSurface
     ? visibleSurfaceDaemonId()
     : ((target ? (target.daemonId ?? daemonTopologyByFile(target.file)?.id) : undefined) ?? openDaemonId());
-  return descendantTopologyOf(id).filter((session) => daemonRunningOf(session.id)).length;
+  return descendantTopologyOf(id).filter((session) => {
+    const live = daemonVolatileOf(session.id);
+    return live !== undefined && daemonSessionHasLiveWork(live);
+  }).length;
 });
 
 /** Count of all daemon sessions currently running or waiting on confirmation across the machine. */
@@ -1979,6 +2174,88 @@ export const draftThinkingLevel = computed<ThinkingLevel | undefined>(() => {
   if (!isDraftAhead()) return undefined;
   return currentSessionChoice()?.thinkingLevel;
 });
+
+/**
+ * Best-known model for the target session while its attach/get_state RPC is still
+ * in flight: prevents ModelPicker and PersonaWelcomeEngine from flashing "No model"
+ * or displaying the previous engine's stale model across session/engine switches.
+ */
+export const optimisticSessionModel = computed<Model | undefined>(() => {
+  const fromDraft = draftModel();
+  if (fromDraft) return fromDraft;
+  const live = state()?.model;
+  if (live && live.provider !== "unknown") return live;
+  if (phase().name !== "starting" && !isSwitching()) return undefined;
+  rememberedModelVersion();
+  const agentId = currentAgentId();
+  const target = heading();
+  const ds = target
+    ? (target.daemonId ? daemonSessionOfId(target.daemonId) : daemonSessionByFile(target.file))
+    : currentDaemonSession();
+  const personaId = ds?.persona ? (ds.personaId ?? "default") : undefined;
+  const key = sessionIdentityKey({
+    personaId,
+    file: target?.file ?? ds?.file ?? state()?.sessionFile,
+    daemonId: target?.daemonId ?? ds?.id ?? openDaemonId(),
+  });
+  const remembered = rememberedSessionModels.get(key);
+  if (remembered?.agentId === agentId && remembered.model) return remembered.model;
+  const list = cachedModelsForAgent(agentId);
+  if (!list.length) return undefined;
+  const wanted = (personaId ? storedPersonaAgentChoice(personaId, agentId) : storedSessionChoice(agentId))?.model;
+  if (wanted) {
+    const picked = list.find((m) => m.id === wanted.id && m.provider === wanted.provider) ?? list.find((m) => m.id === wanted.id);
+    if (picked) return picked;
+  }
+  return list[0];
+});
+
+/** Best-known thinking level while an attaching session's state RPC is in flight. */
+export const optimisticThinkingLevel = computed<ThinkingLevel | undefined>(() => {
+  const fromDraft = draftThinkingLevel();
+  if (fromDraft) return fromDraft;
+  const live = state()?.thinkingLevel;
+  if (live) return live;
+  if (phase().name !== "starting" && !isSwitching()) return undefined;
+  rememberedModelVersion();
+  const agentId = currentAgentId();
+  const target = heading();
+  const ds = target
+    ? (target.daemonId ? daemonSessionOfId(target.daemonId) : daemonSessionByFile(target.file))
+    : currentDaemonSession();
+  const personaId = ds?.persona ? (ds.personaId ?? "default") : undefined;
+  const key = sessionIdentityKey({
+    personaId,
+    file: target?.file ?? ds?.file ?? state()?.sessionFile,
+    daemonId: target?.daemonId ?? ds?.id ?? openDaemonId(),
+  });
+  const remembered = rememberedSessionModels.get(key);
+  if (remembered?.agentId === agentId && remembered.thinkingLevel) return remembered.thinkingLevel;
+  return (personaId ? storedPersonaAgentChoice(personaId, agentId) : storedSessionChoice(agentId))?.thinkingLevel;
+});
+
+/**
+ * Read-only peek of warm cached rows for a session (currently open or in `visited`)
+ * so a secondary SplitPane can seed Frame 0 without mutating the primary store.
+ */
+export function peekWarmTranscriptRows(file?: string, daemonId?: string): Row[] | undefined {
+  const activeFile = untracked(state)?.sessionFile ?? untracked(currentDaemonSession)?.file;
+  const activeDid = untracked(openDaemonId);
+  if (
+    ((file && file === activeFile) || (daemonId && daemonId === activeDid)) &&
+    transcript.rows().length > 0
+  ) {
+    return [...transcript.rows()];
+  }
+  const seen = (file ? visited.get(file) : undefined) ?? (daemonId ? visitedByDaemon.get(daemonId) : undefined);
+  if (!seen || seen.rows().length === 0) return undefined;
+  const dirty = Boolean(
+    (file && (dirtyVisitedFiles.has(file) || isSessionUnread(file))) ||
+      (daemonId && dirtyVisitedDaemons.has(daemonId)),
+  );
+  if (dirty) return undefined;
+  return [...seen.rows()];
+}
 
 /** The session's title: its name, else the start of its first message. */
 export const currentTitle = computed(() => {
@@ -2654,7 +2931,11 @@ function stashTranscript() {
   if (personaOf.get(previous) === undefined) personaOf.set(previous, previousPersona);
   transcript = new Transcript(() => activeLanguage(), { persona: () => isPersonaSession() });
   shownVersion = -1;
-  visibleSurfaceDaemonId.set(previous.rows().length ? did : undefined);
+  // On rapid multi-click (A -> B cold -> C cold) the previous transcript is already
+  // empty while A's rows are still being held on screen; keep `visibleSurfaceDaemonId`
+  // pointing at A so chrome & stop state never lose A's identity mid-race.
+  const preserveVisible = !previous.rows().length && (leaving() || snapPending()) && rows().length > 0;
+  if (!preserveVisible) visibleSurfaceDaemonId.set(previous.rows().length ? did : undefined);
   if (bashRunning() || !previous.rows().length) return;
   cacheVisitedTranscript(file, did, previous);
 }
@@ -3757,8 +4038,8 @@ async function ensureDaemon(): Promise<DaemonClient | undefined> {
           onSession: (session) => {
             if (current()) upsertDaemonSession(session);
           },
-          onSessions: (sessions) => {
-            if (current()) upsertDaemonSessions(sessions);
+          onSessions: (sessions, options) => {
+            if (current()) upsertDaemonSessions(sessions, options);
           },
           deferCompactHydrate: true,
           onSessionRemoved: (sessionId) => {
@@ -4344,7 +4625,18 @@ export async function prewarmAgentCatalog(agentId: string): Promise<void> {
 function reportSessionFile() {
   const did = openDaemonId();
   if (!did) return;
-  daemonClient?.reportFile(did, state()?.sessionFile);
+  const file = state()?.sessionFile;
+  if (file) {
+    const daemonKey = `daemon:${did}`;
+    const fileKey = `file:${file}`;
+    if (activeComposerDraftKey === daemonKey) activeComposerDraftKey = fileKey;
+    const saved = savedComposerDrafts.get(daemonKey);
+    if (saved && !savedComposerDrafts.has(fileKey)) {
+      savedComposerDrafts.delete(daemonKey);
+      savedComposerDrafts.set(fileKey, saved);
+    }
+  }
+  daemonClient?.reportFile(did, file);
   // File reports can arrive while the attached conversation is sitting behind
   // a document; only an actually visible primary chat is read just by reporting.
   if (view().name === "chat" && openDaemonId() === did) daemonClient?.markRead(did);
@@ -4424,10 +4716,15 @@ function teardownStore() {
   daemonStarting = undefined;
   modelsByAgent.clear();
   levelsByAgent.clear();
+  rememberedSessionModels.clear();
+  savedComposerDrafts.clear();
+  activeComposerDraftKey = "draft";
+  lastComposerDraftSwap = undefined;
   agentsProbed = false;
   agentsProbedSignal.set(false);
   inFlightAgentProbe = undefined;
   lastLaunchWasReopen = false;
+  returnTarget.set(null);
   stopAppUpdateChecks();
   resetEditors();
 }
@@ -4814,6 +5111,7 @@ async function launch(
     withHydration(() => {
       batch(() => {
         state.set(resolved);
+        if (resolved) rememberSessionModel(effectiveAgentId, { model: resolved.model, thinkingLevel: resolved.thinkingLevel });
         phase.set({ name: "ready" });
         if (preserveRows) {
           scrollToEnd.set(0);
@@ -5402,16 +5700,23 @@ export async function chooseWorkspace() {
 // ── Comparing Agents (the user sends one task to several harnesses) ─────────
 
 export function setCompareOpen(open: boolean) {
-  compareOpen.set(open);
+  if (open) openCompareStage();
+  else if (view().name === "compare") leaveStage();
 }
 
-/** Opens the window-level memory layer for one Super Agent. */
-export function openPersonaMemory(personaId = "default") {
-  personaMemoryPersona.set(personaId || "default");
+/** Opens global Settings → Memory (compatibility entry point for per-persona memory links). */
+export function openPersonaMemory(_personaId = "default") {
+  showSettings("memory");
 }
 
 export function closePersonaMemory() {
-  personaMemoryPersona.set(undefined);
+  const v = view();
+  if (v.name === "settings" && v.section === "memory") leaveStage();
+}
+
+/** Compatibility entry point for the old identity panel: opens the single-page Super Agent details view. */
+export function openPersonaPanel(personaId?: string) {
+  openAgentSpace(personaId ?? activePersonaId() ?? "default");
 }
 
 /**
@@ -5553,6 +5858,7 @@ async function refreshState() {
   const next = await request("get_state");
   if (source !== client || mine !== generation) return undefined;
   state.set(next);
+  rememberSessionModel(currentAgentId(), { model: next.model, thinkingLevel: next.thinkingLevel });
   if (Array.isArray(next.modelConfigs) && next.modelConfigs.length > 0) {
     cacheAgentModelConfigs(currentAgentId(), next.modelConfigs);
   }
@@ -6646,12 +6952,12 @@ async function runAppCommand(text: string): Promise<boolean> {
       const [, token = "", task = ""] = /^@?(\S+)\s*([\s\S]*)$/.exec(rest) ?? [];
       const agent = agents().find((a) => a.id.toLowerCase() === token.toLowerCase() || a.name.toLowerCase() === token.toLowerCase());
       draft.set(agent ? task : rest);
-      compareOpen.set(true);
+      openCompareStage();
       break;
     }
     case "parallel":
       draft.set(rest);
-      compareOpen.set(true);
+      openCompareStage();
       break;
     case "settings":
       draft.set(rest);
@@ -7662,9 +7968,9 @@ async function switchInto(cwd: string, sessionPath: string | undefined, agentId 
       setViewChat();
       pendingHandoff.set(undefined);
       renaming.set(false);
-      attachments.set([]);
       started = start(cwd, sessionPath, agentId, undefined, daemonId);
       mine = generation;
+      if (platform.desktop) focusComposer();
     });
     await started;
     if (mine === generation) focusComposer();
@@ -7679,6 +7985,7 @@ async function stayPut() {
   clearLeavingGrace();
   clearPendingAttach();
   if (snapPending()) snapPending.set(false);
+  revertLastComposerDraftSwap();
   if (!early) return;
   early = false;
   // The destination shown ahead goes back where it was kept; the session that stays comes back from there too (`landHistory`).
@@ -7695,9 +8002,9 @@ async function settle() {
   if (running() || bashRunning()) await stop();
 }
 
-async function changeSession(what: string, action: () => Promise<{ cancelled: boolean }>, target?: { file?: string }): Promise<boolean> {
+async function changeSession(what: string, action: () => Promise<{ cancelled: boolean }>, target?: { file?: string }, clearAttachments = false): Promise<boolean> {
   // The inner call is the change itself; a change heading for a file is not one to wait behind.
-  if (target) return headFor({ cwd: workspace(), file: target.file }, () => changeSession(what, action));
+  if (target) return headFor({ cwd: workspace(), file: target.file }, () => changeSession(what, action, undefined, false));
   if (busy()) await waitForChange();
   const mine = generation;
   return asChange(async () => {
@@ -7716,7 +8023,7 @@ async function changeSession(what: string, action: () => Promise<{ cancelled: bo
         setViewChat();
         pendingHandoff.set(undefined);
         renaming.set(false);
-        attachments.set([]);
+        if (clearAttachments) attachments.set([]);
         running.set(false);
         bashRunning.set(false);
         activity.set({ kind: "idle" });
@@ -7815,8 +8122,8 @@ async function openSessionFile(path: string, ownerAgentId?: string) {
       setViewChat();
       pendingHandoff.set(undefined);
       renaming.set(false);
-      attachments.set([]);
       started = start(targetCwd, path, neededAgent, undefined, held?.id);
+      if (platform.desktop) focusComposer();
     });
     await started;
     return true;
@@ -7846,7 +8153,7 @@ export function duplicateSession() {
     toast("info", tr("Wait for the run to finish before duplicating.", "请等待当前运行结束后再复制会话。"));
     return Promise.resolve(false);
   }
-  return changeSession(tr("Could not duplicate the session", "无法复制会话"), () => request("clone"));
+  return changeSession(tr("Could not duplicate the session", "无法复制会话"), () => request("clone"), undefined, true);
 }
 
 export async function forkFrom(index: number) {
@@ -7863,7 +8170,7 @@ export async function forkFrom(index: number) {
     // Pi hands the message back as the model got it: the draft is what the person wrote.
     text = withoutPreamble(withoutImageNotes(result.text ?? ""));
     return result;
-  });
+  }, undefined, true);
   if (ok && text) draft.set(text);
 }
 
@@ -8167,11 +8474,13 @@ export async function chooseModel(model: Model) {
   // chip updates with zero wait and `finishFreshLaunch` applies it as soon as connected.
   if (phase().name === "starting" || isSwitching() || !client) {
     rememberCurrentSessionChoice({ model: { provider: model.provider, id: model.id }, ...(persona ? { modelConfigs: {} } : {}) });
+    rememberSessionModel(currentAgentId(), { model });
     return;
   }
   const chosen = await attempt(tr("Could not switch model", "无法切换模型"), () => request("set_model", { provider: model.provider, modelId: model.id }));
   if (!chosen) return;
   rememberCurrentSessionChoice({ model: { provider: chosen.provider, id: chosen.id }, ...(persona ? { modelConfigs: {} } : {}) });
+  rememberSessionModel(currentAgentId(), { model: chosen });
   if (mine !== generation) return;
   state.update((s) => s && { ...s, model: chosen });
   await Promise.all([refreshLevels(), refreshState().catch(() => undefined), refreshStats()]);
@@ -8180,6 +8489,7 @@ export async function chooseModel(model: Model) {
 export async function chooseThinkingLevel(level: ThinkingLevel) {
   if (phase().name === "starting" || isSwitching() || !client) {
     rememberCurrentSessionChoice({ thinkingLevel: level });
+    rememberSessionModel(currentAgentId(), { thinkingLevel: level });
     return;
   }
   const applied = await attempt(tr("Could not change thinking", "无法更改思考深度"), async () => {
@@ -8190,6 +8500,7 @@ export async function chooseThinkingLevel(level: ThinkingLevel) {
   // The preference is the user's abstract pick; the session state is the engine's truth
   // (an ACP model may clamp max to the highest rung it actually offers).
   rememberCurrentSessionChoice({ thinkingLevel: level });
+  rememberSessionModel(currentAgentId(), { thinkingLevel: level });
   const actual = await refreshState().catch(() => undefined);
   if (!actual) state.update((s) => s && { ...s, thinkingLevel: level });
 }
@@ -8286,7 +8597,7 @@ export function showChat() {
 export function showDoc(docId: string) {
   const cur = view();
   batch(() => {
-    surfaceBeforeSettings.set(null);
+    returnTarget.set(null);
     if (cur.name !== "doc" || cur.docId !== docId) view.set({ name: "doc", docId });
   });
 }
@@ -8294,7 +8605,7 @@ export function showDoc(docId: string) {
 export function openGroupChat(groupId: string) {
   const cur = view();
   batch(() => {
-    surfaceBeforeSettings.set(null);
+    returnTarget.set(null);
     if (cur.name !== "group" || cur.groupId !== groupId) view.set({ name: "group", groupId });
   });
   clearGroupUnread(groupId);
@@ -8341,39 +8652,145 @@ export async function markGroupReadAction(groupId: string): Promise<void> {
   await daemon.markGroupRead(groupId);
 }
 
-export function showSettings(section: SettingsSection = "general") {
+type AgentSpaceView = Extract<OverlayStageView, { name: "agent-space" }>;
+type AutomationsStageView = Extract<OverlayStageView, { name: "automations" }>;
+
+/**
+ * Enters a workspace stage. Only a jump from a base surface records the return
+ * target: moving between stages keeps the original way back intact.
+ */
+export function enterOverlayStage(next: OverlayStageView) {
   const cur = view();
   batch(() => {
-    if (cur.name !== "settings") surfaceBeforeSettings.set(cur);
-    if (cur.name !== "settings" || cur.section !== section || cur.agent !== undefined) {
-      view.set({ name: "settings", section });
-    }
+    if (isBaseView(cur)) returnTarget.set(cur);
+    view.set(next);
   });
+}
+
+/**
+ * Opens one Super Agent's single-page profile stage. Compatibility `tab` hints
+ * route smoothly to the new IA homes: `"memory"` → Settings → Memory,
+ * `"automations"` → global Automations watchboard, `"persona"` → embedded
+ * `PERSONA.md` editor inside the profile.
+ */
+export function openAgentSpace(
+  personaId?: string,
+  tab?: AgentSpaceTab,
+  options: { triggerId?: string; editTriggerId?: string; createAutomation?: { preset?: TriggerSourceType }; automationScope?: "persona" | "all" } = {},
+) {
+  const id = personaId || activePersonaId() || "default";
+  if (tab === "memory") {
+    showSettings("memory");
+    return;
+  }
+  if (tab === "automations") {
+    openAutomationsStage({
+      ...(options.triggerId !== undefined ? { triggerId: options.triggerId } : {}),
+      ...(options.editTriggerId !== undefined ? { editTriggerId: options.editTriggerId } : {}),
+      ...(options.createAutomation ? { createAutomation: { ...options.createAutomation, personaId: id } } : {}),
+      ...(options.automationScope === "persona" ? { filterPersonaId: id } : {}),
+    });
+    return;
+  }
+  const next: AgentSpaceView = {
+    name: "agent-space",
+    personaId: id,
+    ...(tab === "persona" ? { subview: "persona" } : {}),
+  };
+  enterOverlayStage(next);
+}
+
+/** Switches between the single-page profile and its embedded `PERSONA.md` editor without losing the return target. */
+export function setAgentSpaceSubview(subview: "persona" | undefined) {
+  const cur = view();
+  if (cur.name !== "agent-space") return;
+  const next: AgentSpaceView = subview ? { name: "agent-space", personaId: cur.personaId, subview } : { name: "agent-space", personaId: cur.personaId };
+  enterOverlayStage(next);
+}
+
+/** Opens the global live Automations watchboard stage across all Super Agents. */
+export function openAutomationsStage(options: Omit<AutomationsStageView, "name"> = {}) {
+  const next: AutomationsStageView = {
+    name: "automations",
+    ...(options.triggerId !== undefined ? { triggerId: options.triggerId } : {}),
+    ...(options.editTriggerId !== undefined ? { editTriggerId: options.editTriggerId } : {}),
+    ...(options.createAutomation !== undefined ? { createAutomation: options.createAutomation } : {}),
+    ...(options.filterPersonaId !== undefined ? { filterPersonaId: options.filterPersonaId } : {}),
+  };
+  enterOverlayStage(next);
+}
+
+/** Patches the open Automations watchboard route (e.g. clearing one-shot create/edit hints) without touching the return target. */
+export function updateAutomationsStageView(patch: Partial<Omit<AutomationsStageView, "name">>) {
+  const cur = view();
+  if (cur.name !== "automations") return;
+  const next: AutomationsStageView = { ...cur };
+  if (Object.prototype.hasOwnProperty.call(patch, "triggerId")) {
+    if (patch.triggerId === undefined) delete next.triggerId;
+    else next.triggerId = patch.triggerId;
+  }
+  if (Object.prototype.hasOwnProperty.call(patch, "editTriggerId")) {
+    if (patch.editTriggerId === undefined) delete next.editTriggerId;
+    else next.editTriggerId = patch.editTriggerId;
+  }
+  if (Object.prototype.hasOwnProperty.call(patch, "createAutomation")) {
+    if (patch.createAutomation === undefined) delete next.createAutomation;
+    else next.createAutomation = patch.createAutomation;
+  }
+  if (Object.prototype.hasOwnProperty.call(patch, "filterPersonaId")) {
+    if (patch.filterPersonaId === undefined) delete next.filterPersonaId;
+    else next.filterPersonaId = patch.filterPersonaId;
+  }
+  enterOverlayStage(next);
+}
+
+export function openCreateStage(options: { view?: CreateStageView; presetId?: PresetId; nameDraft?: string; chips?: string[]; intent?: "group" } = {}) {
+  enterOverlayStage({
+    name: "create",
+    ...(options.view !== undefined ? { view: options.view } : {}),
+    ...(options.presetId !== undefined ? { presetId: options.presetId } : {}),
+    ...(options.nameDraft !== undefined ? { nameDraft: options.nameDraft } : {}),
+    ...(options.chips !== undefined ? { chips: [...options.chips] } : {}),
+    ...(options.intent !== undefined ? { intent: options.intent } : {}),
+  });
+}
+
+export function openCompareStage() {
+  enterOverlayStage({ name: "compare" });
+}
+
+/** Leaves whichever workspace stage is open for the base surface it covers. */
+export function leaveStage() {
+  const cur = view();
+  if (!isOverlayStageView(cur)) return;
+  const back = untracked(returnTarget) ?? { name: "chat" as const };
+  batch(() => {
+    returnTarget.set(null);
+    view.set(back);
+  });
+}
+
+export function showSettings(section: SettingsSection = "general") {
+  const cur = view();
+  if (cur.name !== "settings" || cur.section !== section || cur.agent !== undefined) {
+    enterOverlayStage({ name: "settings", section });
+  }
   if (section === "usage") void refreshUsageStats();
 }
 
 /** Opens Settings on one agent's configuration (the active agent's by default): every agent is set up under Agents. */
 export function showAgentSettings(agentId: string = currentAgentId()) {
   const cur = view();
-  batch(() => {
-    if (cur.name !== "settings") surfaceBeforeSettings.set(cur);
-    if (cur.name !== "settings" || cur.section !== "agents" || cur.agent !== agentId) {
-      view.set({ name: "settings", section: "agents", agent: agentId });
-    }
-  });
+  if (cur.name !== "settings" || cur.section !== "agents" || cur.agent !== agentId) {
+    enterOverlayStage({ name: "settings", section: "agents", agent: agentId });
+  }
 }
 
 /** Leaves Settings for the surface it covered, defaulting to the chat when it came from nowhere else. */
 export function leaveSettings() {
   // Escape and the layer's own close can both answer one key press: the second finds Settings already gone.
   if (view().name !== "settings") return;
-  const back = untracked(surfaceBeforeSettings);
-  if (back) {
-    batch(() => {
-      surfaceBeforeSettings.set(null);
-      view.set(back);
-    });
-  } else showChat();
+  leaveStage();
 }
 
 export function setPaletteOpen(open: boolean) {

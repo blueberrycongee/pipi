@@ -3,23 +3,21 @@ import type { App } from "nsh/test";
 import wallpaperPicture from "./assets/brand/dmg-background@2x.png";
 import personaAvatarFixture from "./dev/persona-avatar-fixture.png";
 
-/** The identity panel (avatar, coat, name, engine, delete): the capsule opens the drawer, the drawer's gear opens the panel. */
+/** The single-page identity details (watching, avatar, coat, name, PERSONA.md, engine, delete). */
 async function openIdentity(app: App) {
-  if (!app.shows("id:persona-info-drawer")) {
+  if (!app.shows("id:agent-space")) {
     await app.waitFor("id:persona-header-capsule");
     await app.press("id:persona-header-capsule");
-    await app.waitUntil(() => app.shows("id:persona-info-drawer"));
+    await app.waitFor("id:agent-space");
   }
-  await app.press("id:persona-drawer-settings");
+  await app.waitFor("id:agent-settings-tab");
 }
 
 async function verifyPersonaTabTitle(app: App, title: string) {
-  // Persona chats have an identity capsule; a new coding tab exposes the Open Tabs list.
+  // Opening a fresh coding tab and cycling back preserves the persona's live title in its header.
   await app.keyboard.press("mod+t");
   await app.waitFor("id:session-pill");
-  await app.press("id:session-pill");
-  await app.waitFor(`id:session-pill-tab-0 >> text:${title}`);
-  await app.press("id:session-pill-tab-0");
+  await app.keyboard.press("mod+shift+[");
   await app.waitFor(`id:persona-header >> text:${title}`);
 }
 
@@ -55,7 +53,7 @@ async function openPersonaConversation(app: any) {
  * identity panel behind the capsule. Headless checks read the selected row's
  * medium type weight rather than native submenu checkmarks.
  */
-const RUN_PANEL = "persona-run-engine-panel";
+const RUN_PANEL = "agent-settings-run-engine-panel";
 const ENGINE_IDS: Record<string, string> = { Pi: "pi", "Claude Code": "claude", Codex: "codex" };
 const MODEL_IDS: Record<string, string> = {
   Default: "default",
@@ -77,31 +75,38 @@ function pickedWeight(app: any, selector: string): boolean {
 async function openRuns(app: any) {
   if (app.count(`id:${RUN_PANEL}`)) return;
   await openIdentity(app);
+  await app.waitFor("id:agent-settings-engine-trigger");
+  await app.press("id:agent-settings-engine-trigger");
   await app.waitFor(`id:${RUN_PANEL}`);
 }
 
 async function closeRuns(app: any) {
-  if (!app.count(`id:${RUN_PANEL}`)) return;
-  await app.keyboard.press("escape");
-  await app.waitUntil(() => app.count(`id:${RUN_PANEL}`) === 0, { timeout: 1500 }).catch(() => undefined);
+  if (app.count(`id:${RUN_PANEL}`)) {
+    await app.keyboard.press("escape");
+    await app.waitUntil(() => app.count(`id:${RUN_PANEL}`) === 0, { timeout: 1500 }).catch(() => undefined);
+  }
+  if (app.count("id:agent-space")) {
+    await app.keyboard.press("escape");
+    await app.waitUntil(() => app.count("id:agent-space") === 0, { timeout: 1500 }).catch(() => undefined);
+  }
 }
 
 /** The value checked in the shared engine panel: selected rows use the medium weight. */
-function runValue(app: any, key: "engine" | "model" | "thinking"): string | undefined {
+function runValue(app: any, key: "engine" | "model" | "thinking", prefix = "agent-settings-run"): string | undefined {
   if (key === "engine") {
     for (const [label, id] of Object.entries(ENGINE_IDS)) {
-      if (pickedWeight(app, `id:persona-run-engine-${id} >> text:${label}`)) return label;
+      if (app.accessibility(`id:${prefix}-engine-${id}`)?.selected === true) return label;
     }
     return undefined;
   }
   if (key === "model") {
     for (const [label, id] of Object.entries(MODEL_IDS)) {
-      if (pickedWeight(app, `id:persona-run-model-${id} >> text:${label}`)) return label;
+      if (pickedWeight(app, `id:${prefix}-model-${id} >> text:${label}`)) return label;
     }
     return undefined;
   }
   for (const label of THINKING_LABELS) {
-    if (pickedWeight(app, `id:persona-run-thinking-${label.toLowerCase()} >> text:${label}`)) return label;
+    if (pickedWeight(app, `id:${prefix}-thinking-${label.toLowerCase()} >> text:${label}`)) return label;
   }
   return undefined;
 }
@@ -109,14 +114,15 @@ function runValue(app: any, key: "engine" | "model" | "thinking"): string | unde
 async function chooseRun(app: any, key: "engine" | "model" | "thinking", label: string) {
   await openRuns(app);
   if (key === "engine") {
-    await app.press(`id:persona-run-engine-${ENGINE_IDS[label]}`);
-    await app.waitFor("id:persona-run-apply");
-    await app.press("id:persona-run-apply");
+    await app.press(`id:agent-settings-run-engine-${ENGINE_IDS[label]}`);
+    await app.waitFor("id:agent-settings-run-apply");
+    await app.press("id:agent-settings-run-apply");
+    await app.waitUntil(() => app.count(`id:${RUN_PANEL}`) === 0, { timeout: 1500 }).catch(() => undefined);
     await openRuns(app);
   } else if (key === "model") {
-    await app.press(`id:persona-run-model-${MODEL_IDS[label]}`);
+    await app.press(`id:agent-settings-run-model-${MODEL_IDS[label]}`);
   } else {
-    await app.press(`id:persona-run-thinking-${label.toLowerCase()}`);
+    await app.press(`id:agent-settings-run-thinking-${label.toLowerCase()}`);
   }
   await app.waitUntil(() => runValue(app, key) === label);
 }
@@ -196,7 +202,7 @@ test("creating personal agents keeps each in the top persona area and their work
   await app.waitFor("id:create-sheet");
   await app.press("id:create-option-blank");
   await app.waitFor("id:persona-create-form");
-  await app.type("id:persona-name-input", "Nova");
+  await app.type("label:Super Agent name", "Nova");
   await app.type("id:persona-description-input", "A careful researcher");
   await app.press("id:create-submit");
   await app.waitUntil(() => app.count("id:persona-create-form") === 0);
@@ -241,14 +247,16 @@ test("the creation panel picks a coat, preset, image and engine in one pass", as
   await app.press("id:create-submit");
   await app.waitFor("id:persona-configure-main");
 
-  await app.press("id:persona-preset-coding");
+  expect(app.count("id:persona-preset-quick-picks")).toBe(0);
+  expect(app.count("id:persona-preset-coding")).toBe(0);
+  await app.type("id:persona-description-input", "A pragmatic pair programmer who knows my projects.");
   expect(app.value("id:persona-description-input")).toBe("A pragmatic pair programmer who knows my projects.");
   await app.press("id:persona-engine-row");
   await app.waitFor("id:persona-model-list");
   await app.press("id:persona-engine-claude");
   await app.press("id:create-submit");
   await app.waitFor("id:persona-configure-main");
-  await app.type("id:persona-name-input", "Nova");
+  await app.type("label:Super Agent name", "Nova");
   await app.press("id:create-submit");
   await app.waitUntil(() => app.count("id:persona-create-form") === 0);
 
@@ -264,7 +272,7 @@ test("the creation panel picks a coat, preset, image and engine in one pass", as
   await closeRuns(app);
 });
 
-test("the unified persona panel renames and puts a custom avatar on every persona surface", async () => {
+test("Agent Space settings renames a persona and puts a custom avatar on every persona surface", async () => {
   const app = await launch({ "harness.scenario": "stream", "harness.pickedImage": wallpaperPicture.url });
   await app.waitFor("text:What are we building?");
 
@@ -272,55 +280,37 @@ test("the unified persona panel renames and puts a custom avatar on every person
   await app.waitFor("id:create-sheet");
   await app.press("id:create-option-blank");
   await app.waitFor("id:persona-create-form");
-  await app.type("id:persona-name-input", "Nova");
+  await app.type("label:Super Agent name", "Nova");
   await app.press("id:create-submit");
   await app.waitUntil(() => app.count("id:persona-create-form") === 0);
   await openPersonaConversation(app);
   await app.waitUntil(() => app.count("id:persona-header >> text:Nova") > 0);
 
-  // Rename inside the unified panel; sidebar and tab follow the daemon title.
+  // Rename inside Agent Space settings; sidebar and tab follow the daemon title.
   await openIdentity(app);
-  await app.waitFor("id:persona-panel");
-  await app.clear("id:persona-name-input");
-  await app.type("id:persona-name-input", "Nebula");
-  await app.submit("id:persona-name-input");
+  await app.waitFor("label:Super Agent name");
+  await app.clear("label:Super Agent name");
+  await app.type("label:Super Agent name", "Nebula");
+  await app.submit("label:Super Agent name");
   await app.waitUntil(() => app.count("id:sidebar-persona-nova >> text:Nebula") === 1);
   expect(app.count("id:persona-header >> text:Nebula")).toBe(1);
   expect(app.accessibility("id:sidebar-pip")?.label).toBe("Pip");
   await app.keyboard.press("escape");
-  await app.waitUntil(() => app.count("id:persona-panel") === 0);
+  await app.waitUntil(() => app.count("id:agent-space") === 0);
   await verifyPersonaTabTitle(app, "Nebula");
 
-  // Escape closes the panel; an empty draft is never submitted as a name.
-  await openIdentity(app);
-  await app.waitFor("id:persona-name-input");
-  await app.clear("id:persona-name-input");
-  await app.keyboard.press("escape");
-  await app.waitUntil(() => app.count("id:persona-panel") === 0);
-  expect(app.count("id:persona-header >> text:Nebula")).toBe(1);
-  expect(app.count("id:sidebar-persona-nova >> text:Nebula")).toBe(1);
-
-  // Clicking outside is a focus loss: the panel closes and a valid draft commits.
-  await openIdentity(app);
-  await app.waitFor("id:persona-name-input");
-  await app.clear("id:persona-name-input");
-  await app.type("id:persona-name-input", "Nova Prime");
-  // The panel is the window's layer now: the press outside it is the layer's scrim.
-  await app.press("id:persona-settings-modal-scrim", { position: { x: 8, y: 8 } });
-  await app.waitUntil(() => app.count("id:persona-panel") === 0);
-  expect(app.count("id:persona-header >> text:Nova Prime")).toBe(1);
-  expect(app.count("id:sidebar-persona-nova >> text:Nova Prime")).toBe(1);
-
   // Choosing an image uses the native picker answer and exposes image-backed avatars
-  // in the centered header and the pinned sidebar row (the mascot itself has no such label).
+  // in the centered header and the pinned sidebar row.
   expect(app.count("label:Super Agent avatar")).toBe(0);
   await openIdentity(app);
-  await app.waitFor("id:persona-avatar-picker");
-  await app.press("id:persona-avatar-choose-image");
+  await app.waitFor("id:agent-settings-avatar-trigger");
+  await app.press("id:agent-settings-avatar-trigger");
+  await app.waitFor("id:agent-settings-avatar-choose-image");
+  await app.press("id:agent-settings-avatar-choose-image");
   await app.waitUntil(() => app.count("label:Super Agent avatar") >= 2, { timeout: 5000 });
   expect(app.count("id:persona-header-avatar")).toBe(1);
   await app.keyboard.press("escape");
-  await app.waitUntil(() => app.count("id:persona-panel") === 0);
+  await app.waitUntil(() => app.count("id:agent-space") === 0);
 
   // The same image backs the working footer, each delivered message avatar, and
   // the click-open status card — never only the centered header.
@@ -333,21 +323,7 @@ test("the unified persona panel renames and puts a custom avatar on every person
   await app.press("id:pip-message-avatar");
   await app.waitFor("id:pip-status-card");
   expect(app.count("id:pip-status-card >> label:Super Agent avatar")).toBe(1);
-  await app.keyboard.press("escape");
-
-  // Presets and the photograph are one avatar choice: the photograph reads as chosen,
-  // and picking a preset makes it the face on every surface again.
-  await openIdentity(app);
-  await app.waitFor("id:persona-avatar-picker");
-  expect(app.accessibility("id:persona-avatar-choose-image")?.selected).toBe(true);
-  expect(app.accessibility("id:persona-coat-shiba")?.selected).toBe(false);
-  await app.press("id:persona-coat-shiba");
-  expect(app.count("id:persona-avatar-picker")).toBe(1);
-  await app.waitUntil(() => app.count("label:Super Agent avatar") === 0);
-  await app.waitUntil(() => app.accessibility("id:persona-coat-shiba")?.selected === true);
-  expect(app.accessibility("id:persona-avatar-choose-image")?.selected).toBe(false);
-  await app.keyboard.press("escape");
-});
+}, 120000);
 
 test("a daemon-pushed avatar and clearAvatar update an open conversation's message bubbles live", async () => {
   const push = (patch: Record<string, unknown>) => encodeURIComponent(JSON.stringify(patch));
@@ -422,10 +398,8 @@ test("a custom persona avatar is the running cue in the sidebar and the tab stri
 
   await app.press("id:sidebar-recents >> text:Refactor the transcript reducer");
   await app.waitFor("label:Refactor the transcript reducer");
-  await app.press("id:session-pill");
-  await app.waitFor("id:session-pill-tab-0");
-  expect(app.count("id:session-pill-tab-0 >> id:tab-running-persona-nebula")).toBe(1);
-  expect(app.count("id:session-pill-tab-0 >> id:tab-running-persona-nebula >> label:Super Agent avatar")).toBe(1);
+  expect(app.count("id:session-pill >> id:tab-running-persona-nebula")).toBe(1);
+  expect(app.count("id:session-pill >> id:tab-running-persona-nebula >> label:Super Agent avatar")).toBe(1);
 });
 
 
@@ -487,7 +461,7 @@ test("engine choices are remembered independently for each personal agent", asyn
   await app.waitFor("id:create-sheet");
   await app.press("id:create-option-blank");
   await app.waitFor("id:persona-create-form");
-  await app.type("id:persona-name-input", "Nova");
+  await app.type("label:Super Agent name", "Nova");
   await app.press("id:create-submit");
   await app.waitUntil(() => app.count("id:persona-create-form") === 0);
   await openPersonaConversation(app);
@@ -527,7 +501,7 @@ test("model and thinking choices drift independently per personal agent", async 
   await app.waitFor("id:create-sheet");
   await app.press("id:create-option-blank");
   await app.waitFor("id:persona-create-form");
-  await app.type("id:persona-name-input", "Nova");
+  await app.type("label:Super Agent name", "Nova");
   await app.press("id:create-submit");
   await app.waitUntil(() => app.count("id:persona-create-form") === 0);
   await openPersonaConversation(app);
@@ -576,50 +550,22 @@ test("delete is protected on the default persona and removes a confirmed custom 
   const app = await launch({ "harness.agents": JSON.stringify(ENGINES) });
   await app.waitFor("text:What are we building?");
 
-  // The built-in Pip is never deletable, while the lightweight file actions remain.
+  // The built-in Pip is never deletable; its settings remain a quiet single-column stage tab.
   await app.press("id:sidebar-pip");
   await openPersonaConversation(app);
   await openIdentity(app);
-  await app.waitFor("id:persona-panel");
-  expect(app.layout("id:persona-panel")?.width).toBe(620);
-  expect(app.layout("id:persona-engine-panel-host")?.width).toBe(300);
-  const firstCoat = app.layout("id:persona-coat-ghost")!;
-  const seventhCoat = app.layout("id:persona-coat-siamese")!;
-  const eighthCoat = app.layout("id:persona-coat-shiba")!;
-  expect(seventhCoat.y).toBe(firstCoat.y);
-  expect(eighthCoat.y).toBeGreaterThan(firstCoat.y);
-  // The drawer behind the layer holds PERSONA.md, so the layer
-  // carries no footer of file doors — and no Save, no description.
-  expect(app.count("id:persona-panel-footer")).toBe(0);
-  expect(app.count("id:persona-open-persona-md")).toBe(0);
-  expect(app.count("id:persona-new-conversation")).toBe(0);
-  expect(app.count("id:persona-name-save")).toBe(0);
-  expect(app.count("id:persona-description")).toBe(0);
-  expect(app.count("id:persona-delete-button")).toBe(0);
-  // Every engine stands in the left wing at once, wrapped, the running one picked;
-  // the right wing heads its models with that engine's name instead of a tab strip.
-  expect(app.count("id:persona-run-engine-island")).toBe(0);
-  const wing = app.layout("id:persona-avatar-picker")!;
-  for (const id of ENGINES) {
-    expect(app.count(`id:persona-avatar-picker >> id:persona-run-engine-${id}`)).toBe(1);
-    const chip = app.layout(`id:persona-run-engine-${id}`)!;
-    expect(chip.x).toBeGreaterThanOrEqual(wing.x);
-    expect(chip.x + chip.width).toBeLessThanOrEqual(wing.x + wing.width);
-  }
-  expect(app.accessibility("id:persona-run-engine-pi")?.selected).toBe(true);
-  expect(app.count("id:persona-run-engine-title >> text:Pi")).toBe(1);
-  expect(app.count("id:persona-run-model-list")).toBe(1);
-  // Its own close button puts it away.
-  await app.press("id:persona-panel-close");
-  await app.waitUntil(() => app.count("id:persona-panel") === 0);
-  await openIdentity(app);
-  await app.waitFor("id:persona-panel");
-  await app.press("id:persona-settings-modal-scrim", { position: { x: 8, y: 8 } });
-  await app.waitUntil(() => app.count("id:persona-panel") === 0);
-  await openIdentity(app);
-  await app.waitFor("id:persona-panel");
+  await app.waitFor("id:agent-settings-tab");
+  expect(app.count("id:agent-settings-delete")).toBe(0);
+  expect(app.count("id:agent-settings-engine-trigger")).toBe(1);
+  expect(app.layout("id:agent-settings-tab")!.width).toBeLessThanOrEqual(640);
+  await app.press("id:agent-settings-engine-trigger");
+  await app.waitFor("id:agent-settings-run-engine-panel");
+  for (const id of ENGINES) expect(app.count(`id:agent-settings-run-engine-${id}`)).toBe(1);
   await app.keyboard.press("escape");
-  await app.waitUntil(() => app.count("id:persona-panel") === 0);
+  await app.waitUntil(() => app.count("id:agent-settings-run-engine-panel") === 0);
+  expect(app.count("id:agent-space")).toBe(1);
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => app.count("id:agent-space") === 0);
 
   // A custom persona can be deleted only through the confirmation dialog; its row
   // and header leave while the protected default Pip remains.
@@ -627,7 +573,7 @@ test("delete is protected on the default persona and removes a confirmed custom 
   await app.waitFor("id:create-sheet");
   await app.press("id:create-option-blank");
   await app.waitFor("id:persona-create-form");
-  await app.type("id:persona-name-input", "Nova");
+  await app.type("label:Super Agent name", "Nova");
   await app.press("id:create-submit");
   await app.waitUntil(() => app.count("id:persona-create-form") === 0);
   await openPersonaConversation(app);
@@ -635,8 +581,8 @@ test("delete is protected on the default persona and removes a confirmed custom 
 
   app.onDialog(() => "Delete");
   await openIdentity(app);
-  await app.waitFor("id:persona-delete-button");
-  await app.press("id:persona-delete-button");
+  await app.waitFor("id:agent-settings-delete");
+  await app.press("id:agent-settings-delete");
   await app.waitUntil(() => app.dialogs().length === 1);
   expect(app.dialogs()[0]?.title).toBe("Delete this Super Agent?");
   await app.waitUntil(() => app.count("id:sidebar-persona-nova") === 0);
@@ -740,7 +686,7 @@ test("a persona the daemon already holds is adopted instead of started again", a
   await app.waitFor("id:create-sheet");
   await app.press("id:create-option-blank");
   await app.waitFor("id:persona-create-form");
-  await app.type("id:persona-name-input", "Nova");
+  await app.type("label:Super Agent name", "Nova");
   await app.press("id:create-submit");
   await app.waitUntil(() => app.count("id:persona-create-form") === 0);
   await app.waitUntil(() => app.count("id:sidebar-persona-nova") === 1);
@@ -780,7 +726,7 @@ test("a custom persona start upgrades a deferred stale daemon instead of collidi
   await app.waitFor("id:create-sheet");
   await app.press("id:create-option-blank");
   await app.waitFor("id:persona-create-form");
-  await app.type("id:persona-name-input", "nsh");
+  await app.type("label:Super Agent name", "nsh");
   await app.type("id:persona-description-input", "Native shell helper");
   await app.press("id:create-submit");
   await app.waitUntil(() => app.count("id:persona-create-form") === 0);
@@ -1135,20 +1081,21 @@ test("cross-engine preview cancels cleanly with the original capsule or Escape",
 
   await openRuns(app);
   expect(runValue(app, "engine")).toBe("Pi");
-  await app.press("id:persona-run-engine-claude");
-  await app.waitFor("id:persona-run-apply");
+  await app.press("id:agent-settings-run-engine-claude");
+  await app.waitFor("id:agent-settings-run-apply");
 
   // Clicking the live engine's capsule is the explicit zero-side-effect cancel.
-  await app.press("id:persona-run-engine-pi");
-  await app.waitUntil(() => app.count("id:persona-run-apply") === 0);
+  await app.press("id:agent-settings-run-engine-pi");
+  await app.waitUntil(() => app.count("id:agent-settings-run-apply") === 0);
   expect(app.count("text:Switched agent from Pi to Claude Code")).toBe(0);
   expect(runValue(app, "engine")).toBe("Pi");
 
-  // Escape after browsing cross-engine likewise commits nothing and inserts no handoff divider.
-  await app.press("id:persona-run-engine-claude");
-  await app.waitFor("id:persona-run-apply");
+  // Escape after browsing cross-engine closes only the popover, commits nothing, and inserts no handoff divider.
+  await app.press("id:agent-settings-run-engine-claude");
+  await app.waitFor("id:agent-settings-run-apply");
   await app.keyboard.press("escape");
-  await app.waitUntil(() => app.count(`id:${RUN_PANEL}`) === 0, { timeout: 1500 }).catch(() => undefined);
+  await app.waitUntil(() => app.count(`id:${RUN_PANEL}`) === 0, { timeout: 1500 });
+  expect(app.count("id:agent-space")).toBe(1);
   expect(app.count("text:Switched agent from Pi to Claude Code")).toBe(0);
 
   await openRuns(app);
@@ -1297,8 +1244,8 @@ test("Dynamic Island creation dialog handles folded summary, single engine, dire
 
   await app.press("id:create-submit");
   await app.waitFor("id:persona-configure-main");
-  await app.clear("id:persona-name-input");
-  await app.type("id:persona-name-input", "Sora");
+  await app.clear("label:Super Agent name");
+  await app.type("label:Super Agent name", "Sora");
   await app.press("id:create-submit");
   await app.waitUntil(() => app.count("id:persona-create-form") === 0);
   await app.waitFor("text:Hey, I'm Sora.");
@@ -1393,13 +1340,13 @@ test("empty personal agent welcome exposes the shared engine panel before the fi
 
   // Same-engine model and thinking picks apply immediately while the panel stays open.
   await app.press("id:persona-welcome-engine");
-  await app.waitFor(`id:${RUN_PANEL}`);
-  expect(runValue(app, "engine")).toBe("Pi");
-  expect(runValue(app, "model")).toBe("Claude Sonnet 4.5");
-  expect(runValue(app, "thinking")).toBe("Medium");
+  await app.waitFor("id:persona-run-engine-panel");
+  expect(runValue(app, "engine", "persona-run")).toBe("Pi");
+  expect(runValue(app, "model", "persona-run")).toBe("Claude Sonnet 4.5");
+  expect(runValue(app, "thinking", "persona-run")).toBe("Medium");
   await app.press("id:persona-run-model-gpt-5.1");
   await app.waitUntil(() => app.count("id:persona-welcome-engine >> text:Pi · GPT-5.1 · Medium") === 1);
-  expect(app.count(`id:${RUN_PANEL}`)).toBe(1);
+  expect(app.count("id:persona-run-engine-panel")).toBe(1);
 
   await app.press("id:persona-run-thinking-high");
   await app.waitUntil(() => app.count("id:persona-welcome-engine >> text:Pi · GPT-5.1 · High") === 1);
@@ -1423,9 +1370,18 @@ test("empty personal agent welcome exposes the shared engine panel before the fi
   // Sending the first message hands identity to PersonaHeader with the chosen run config intact.
   await openPersonaConversation(app);
   await app.waitUntil(() => app.count("id:persona-welcome-engine") === 0);
+  await openIdentity(app);
+  await app.waitFor("id:agent-settings-config-speed");
+  expect(app.count("id:agent-settings-engine >> text:Claude Code")).toBe(1);
+  expect(app.count("id:agent-settings-engine-trigger >> text:Claude Opus 4.6")).toBe(1);
+  expect(app.accessibility("id:agent-settings-config-speed-fast")?.selected).toBe(true);
+  await app.press("id:agent-settings-config-speed-standard");
+  await app.waitUntil(() => app.accessibility("id:agent-settings-config-speed-standard")?.selected === true);
+  await app.press("id:agent-settings-config-speed-fast");
+  await app.waitUntil(() => app.accessibility("id:agent-settings-config-speed-fast")?.selected === true);
   await openRuns(app);
   expect(runValue(app, "engine")).toBe("Claude Code");
   expect(runValue(app, "model")).toBe("Claude Opus 4.6");
-  expect(pickedWeight(app, "id:persona-run-config-speed-fast >> text:Fast")).toBe(true);
+  expect(pickedWeight(app, "id:agent-settings-run-config-speed-fast >> text:Fast")).toBe(true);
   await closeRuns(app);
 }, 120000);

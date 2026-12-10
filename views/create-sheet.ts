@@ -1,5 +1,6 @@
-import { signal } from "nsh";
+import { batch, platform, signal } from "nsh";
 import type { PresetId } from "../lib/persona-presets";
+import { currentView, leaveStage, openCreateStage } from "../store/app";
 import { MAX_GROUP_MEMBERS } from "./create-sheet-model";
 
 /** Where the one panel stands: the browse list, one draft being configured, or the bots this Mac already has. */
@@ -23,10 +24,24 @@ export const createSheetView = signal<CreateSheetView>("browse");
 export const createChips = signal<string[]>([]);
 export const createQuery = signal("");
 export const createDraft = signal<CreateDraft | undefined>(undefined);
+export const createSheetIntent = signal<"group" | undefined>(undefined);
 /** Which configure sub-view is visible; leaving configure always folds it back to the summary. */
 export const createConfigSubView = signal<CreateConfigSubView>("main");
 
-export function openCreate(options: { presetId?: PresetId; name?: string; view?: CreateSheetView; chips?: string[] } = {}) {
+function syncCreateStage() {
+  if (!platform.desktop || !createSheetOpen()) return;
+  const draft = createDraft();
+  openCreateStage({
+    view: createSheetView(),
+    ...(draft?.kind === "preset" && draft.presetId ? { presetId: draft.presetId } : {}),
+    ...(draft?.kind === "blank" ? { nameDraft: draft.name } : {}),
+    chips: createChips(),
+    ...(createSheetIntent() ? { intent: createSheetIntent() } : {}),
+  });
+}
+
+export function openCreate(options: { presetId?: PresetId; name?: string; view?: CreateSheetView; chips?: string[]; intent?: "group" } = {}) {
+  createSheetIntent.set(options.intent);
   const initialChips = Array.isArray(options.chips)
     ? [...new Set(options.chips.filter(Boolean))].slice(0, MAX_GROUP_MEMBERS)
     : [];
@@ -43,33 +58,46 @@ export function openCreate(options: { presetId?: PresetId; name?: string; view?:
   }
   createDraft.set(undefined);
   createSheetView.set(options.view ?? "browse");
-  createSheetOpen.set(true);
+  batch(() => {
+    createSheetOpen.set(true);
+    syncCreateStage();
+  });
 }
 
 export function chooseBlank(name: string) {
   createConfigSubView.set("main");
   createDraft.set({ kind: "blank", name });
   createSheetView.set("configure");
-  createSheetOpen.set(true);
+  batch(() => {
+    createSheetOpen.set(true);
+    syncCreateStage();
+  });
 }
 
 export function choosePreset(presetId: PresetId) {
   createConfigSubView.set("main");
   createDraft.set({ kind: "preset", presetId, name: "" });
   createSheetView.set("configure");
-  createSheetOpen.set(true);
+  batch(() => {
+    createSheetOpen.set(true);
+    syncCreateStage();
+  });
 }
 
 export function showImport() {
   createConfigSubView.set("main");
   createSheetView.set("import");
-  createSheetOpen.set(true);
+  batch(() => {
+    createSheetOpen.set(true);
+    syncCreateStage();
+  });
 }
 
 export function backToBrowse() {
   createConfigSubView.set("main");
   createDraft.set(undefined);
   createSheetView.set("browse");
+  syncCreateStage();
 }
 
 export function closeCreate() {
@@ -79,14 +107,18 @@ export function closeCreate() {
   createChips.set([]);
   createQuery.set("");
   createDraft.set(undefined);
+  createSheetIntent.set(undefined);
+  if (platform.desktop && currentView().name === "create") leaveStage();
 }
 
 export function toggleChip(personaId: string) {
   createChips.update((current) =>
     current.includes(personaId) ? current.filter((id) => id !== personaId) : current.length >= MAX_GROUP_MEMBERS ? current : [...current, personaId],
   );
+  syncCreateStage();
 }
 
 export function removeChip(personaId: string) {
   createChips.update((current) => current.filter((id) => id !== personaId));
+  syncCreateStage();
 }

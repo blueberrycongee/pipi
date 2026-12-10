@@ -86,25 +86,20 @@ test("compact/mobile top bar has floating Liquid Glass buttons only and no renam
   await shot(app, "mobile-native-chat-dark");
 });
 
-test("composer pickers open mobile bottom sheets instead of desktop popovers", async () => {
+test("compact composer engine panel and workspace sheet fit cleanly inside a narrow window", async () => {
   const app = await open("./Harness.tsx", phoneOpts("welcome"));
   await app.waitFor("text:What are we building?");
   await shot(app, "mobile-native-welcome");
 
-  // Agent picker opens a bottom sheet with header "Agent".
-  await app.press("id:agent-chip");
-  await app.waitFor("id:agent-picker");
-  await shot(app, "mobile-native-agent-sheet");
-  await app.press("label:Close");
-  await app.waitUntil(() => !app.shows("id:agent-picker"));
-
-  // Model picker opens a bottom sheet with header "Model" + Thinking strip.
-  await app.press("text:Claude Sonnet 4.5");
-  await app.waitFor("text:Model");
+  // Unified engine/model/thinking panel opens from the compact 24x24 engine icon inside the capsule.
+  await app.press("id:composer-engine");
+  await app.waitFor("id:composer-run-engine-panel");
   await app.waitFor("text:Thinking");
+  const panel = app.layout("id:composer-run-engine-panel")!;
+  expect(panel.width).toBeLessThanOrEqual(390);
   await shot(app, "mobile-native-model-sheet");
-  await app.press("label:Close");
-  await app.waitUntil(() => !app.shows("text:Thinking"));
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => !app.shows("id:composer-run-engine-panel"));
 
   // Workspace switcher on welcome opens a bottom sheet.
   await app.press("label:Project this session works in");

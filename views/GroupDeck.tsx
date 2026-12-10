@@ -1,5 +1,5 @@
 import { computed, View } from "nsh";
-import { currentView } from "../store/app";
+import { underlyingView } from "../store/app";
 import { GroupChat } from "./GroupChat";
 
 /**
@@ -9,9 +9,8 @@ import { GroupChat } from "./GroupChat";
 export function GroupDeck() {
   let under = "";
   const active = computed(() => {
-    const v = currentView();
+    const v = underlyingView();
     if (v.name === "group") return (under = v.groupId);
-    if (v.name === "settings") return under;
     return (under = "");
   });
 

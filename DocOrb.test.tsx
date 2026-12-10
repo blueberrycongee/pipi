@@ -219,8 +219,8 @@ test("read-only document still supports inline AI replies without exposing edit 
   });
   await app.waitFor("text:What are we building?");
   await app.press("id:session-pill");
-  await app.waitFor("id:session-pill-tab-0");
-  await app.press("id:session-pill-tab-0");
+  await app.waitFor("id:session-pill-doc-0");
+  await app.press("id:session-pill-doc-0");
   await app.waitFor(EDITOR);
   await app.waitUntil(() => mentions(app, "Read-only"));
 
@@ -299,9 +299,7 @@ test("inline mini-composer adjusts model, thinking effort, and permission mode i
   expect(mentions(app, "High")).toBe(true);
 
   // Main chat tab stays completely untouched on its own original model and effort.
-  await app.press("id:doc-pill");
-  await app.waitFor("id:session-pill-tab-0");
-  await app.press("id:session-pill-tab-0");
+  await app.keyboard.press("mod+shift+[");
   await app.waitFor("text:What are we building?");
   expect(mentions(app, "Claude Sonnet 4.5")).toBe(true);
   expect(mentions(app, "Medium")).toBe(true);

@@ -39,16 +39,6 @@ import {
 } from "./PersonaEnginePanel";
 export { reconcileThinkingLevel, thinkingLevelsForSelection } from "./PersonaEnginePanel";
 
-type Preset = { id: string; label: () => string; description: () => string };
-
-const PRESETS: Preset[] = [
-  { id: "general", label: () => tr("General", "全能"), description: () => tr("A warm all-round assistant who knows how I work.", "温暖全能的助手，懂我的工作方式。") },
-  { id: "coding", label: () => tr("Coding", "编码"), description: () => tr("A pragmatic pair programmer who knows my projects.", "务实的结对程序员，熟悉我的项目。") },
-  { id: "design", label: () => tr("Design", "设计"), description: () => tr("A restrained design critic with a sharp eye.", "克制敏锐的设计伙伴，注重细节。") },
-  { id: "writing", label: () => tr("Writing", "写作"), description: () => tr("A careful writing companion for clear ideas.", "细心的写作伙伴，帮我表达清楚。") },
-  { id: "research", label: () => tr("Research", "调研"), description: () => tr("A patient researcher who gathers and synthesizes.", "耐心的调研助手，擅长收集和归纳。") },
-];
-
 /** Duo-style left/right wing dimensions and critically damped horizontal spring constants. */
 const LEFT_WING_W = 420;
 const RIGHT_WING_W = 300;
@@ -99,7 +89,6 @@ export function PersonaForm(props: {
   initialName?: string | (() => string | undefined);
   initialDescription?: string | (() => string | undefined);
   initialCoat?: CoatId | (() => CoatId | undefined);
-  initialCoatTouched?: boolean | (() => boolean | undefined);
   initialImage?: string | (() => string | undefined);
   /** Falls back to the first available engine, then the requested id itself. */
   initialEngine?: string | (() => string | undefined);
@@ -140,7 +129,6 @@ export function PersonaForm(props: {
   const coat = signal<CoatId>("ginger");
   const image = signal<string | undefined>(undefined);
   const engine = signal(activeAgentId());
-  const coatTouched = signal(false);
   const expanded = signal(false);
   const selectedModel = signal<Model | undefined>(undefined);
   const selectedThinking = signal<ThinkingLevel | undefined>(undefined);
@@ -305,7 +293,6 @@ export function PersonaForm(props: {
         name.set(readInit(props.initialName) ?? "");
         description.set(readInit(props.initialDescription) ?? "");
         coat.set(readInit(props.initialCoat) ?? nextUnusedPersonaCoat());
-        coatTouched.set(Boolean(readInit(props.initialCoatTouched)));
         image.set(readInit(props.initialImage));
         engine.set(initialEngine);
         expanded.set(false);
@@ -416,12 +403,6 @@ export function PersonaForm(props: {
     }
   };
 
-  const choosePreset = (preset: Preset) => {
-    const next = preset.description();
-    description.set(next);
-    if (!coatTouched()) coat.set(nextUnusedPersonaCoat(preset.id));
-  };
-
   const chooseEngine = (agentId: string) => {
     if (engine() === agentId) return;
     engine.set(agentId);
@@ -529,35 +510,17 @@ export function PersonaForm(props: {
                 onBlur={() => props.onInputFocusChange?.(false)}
                 class={`${uiHeight(36)} w-full rounded-lg corner-squircle px-3 ${uiType("base")} font-medium text-foreground caret-brand placeholder:text-subtle ${FIELD_SURFACE}`}
               />
-              <View class="w-full gap-1.5">
-                <Input
-                  value={description()}
-                  placeholder={tr("Role or personality (optional)", "角色或性格（可选）")}
-                  accessibilityLabel={tr("Super Agent description", "Super Agent 描述")}
-                  testID={`${tid}-description-input`}
-                  onChange={({ value }) => description.set(value)}
-                  onSubmit={requestSubmit}
-                  onFocus={() => props.onInputFocusChange?.(true)}
-                  onBlur={() => props.onInputFocusChange?.(false)}
-                  class={`${uiHeight(36)} w-full rounded-lg corner-squircle px-3 ${uiType("base")} text-foreground caret-brand placeholder:text-subtle ${FIELD_SURFACE}`}
-                />
-                <View testID={`${tid}-preset-quick-picks`} class="w-full flex-row flex-wrap gap-1.5">
-                  {PRESETS.map((preset) => {
-                    const selected = () => description() === preset.description();
-                    return (
-                      <BaseButton
-                        testID={`${tid}-preset-${preset.id}`}
-                        onPress={() => choosePreset(preset)}
-                        class={`${uiHeight(24)} shrink-0 flex-row items-center justify-center rounded-full border-[0.5px] px-2.5 ${PRESS} ${FOCUS_RING} ${
-                          selected() ? "border-hairline-hover bg-accent" : "border-hairline hover:bg-accent"
-                        }`}
-                      >
-                        <Text class={`${uiType("xs")} ${selected() ? "font-medium text-foreground" : "text-muted-foreground"}`}>{preset.label()}</Text>
-                      </BaseButton>
-                    );
-                  })}
-                </View>
-              </View>
+              <Input
+                value={description()}
+                placeholder={tr("Role or personality (optional)", "角色或性格（可选）")}
+                accessibilityLabel={tr("Super Agent description", "Super Agent 描述")}
+                testID={`${tid}-description-input`}
+                onChange={({ value }) => description.set(value)}
+                onSubmit={requestSubmit}
+                onFocus={() => props.onInputFocusChange?.(true)}
+                onBlur={() => props.onInputFocusChange?.(false)}
+                class={`${uiHeight(36)} w-full rounded-lg corner-squircle px-3 ${uiType("base")} text-foreground caret-brand placeholder:text-subtle ${FIELD_SURFACE}`}
+              />
               <CreateSummaryCard
                 testIDPrefix={tid}
                 coat={coat}
@@ -584,7 +547,6 @@ export function PersonaForm(props: {
                 allowUpload
                 onChooseCoat={(id) => {
                   coat.set(id);
-                  coatTouched.set(true);
                   image.set(undefined);
                 }}
                 onChooseImage={() => void pickImage()}
@@ -636,7 +598,6 @@ export function PersonaForm(props: {
               image={image}
               onChooseCoat={(id) => {
                 coat.set(id);
-                coatTouched.set(true);
                 image.set(undefined);
               }}
               onChooseImage={() => void pickImage()}
@@ -657,25 +618,6 @@ export function PersonaForm(props: {
           onBlur={() => props.onInputFocusChange?.(false)}
           class={`${uiHeight(32)} ${props.embedded ? "mt-1" : "mt-4"} w-full rounded-lg corner-squircle px-3 ${props.embedded ? "" : "text-center"} ${uiType("base")} font-medium text-foreground caret-brand placeholder:text-subtle ${FIELD_SURFACE}`}
         />
-        </If>
-
-        <If when={!props.embedded}>
-        <Scroll horizontal class="mt-2.5 w-full" contentClass="flex-row justify-center gap-1.5 px-1">
-          {PRESETS.map((preset) => {
-            const selected = () => description() === preset.description();
-            return (
-              <BaseButton
-                testID={`${tid}-preset-${preset.id}`}
-                onPress={() => choosePreset(preset)}
-                class={`${uiHeight(24)} shrink-0 flex-row items-center justify-center rounded-full border-[0.5px] px-2.5 ${PRESS} ${FOCUS_RING} ${
-                  selected() ? "border-hairline-hover bg-accent" : "border-hairline hover:bg-accent"
-                }`}
-              >
-                <Text class={`${uiType("xs")} ${selected() ? "font-medium text-foreground" : "text-muted-foreground"}`}>{preset.label()}</Text>
-              </BaseButton>
-            );
-          })}
-        </Scroll>
         </If>
 
         <If when={!props.embedded}>

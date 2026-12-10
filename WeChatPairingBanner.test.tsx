@@ -1,4 +1,4 @@
-import { expect, open, test } from "nsh/test";
+import { expect, open, test, type App } from "nsh/test";
 
 // The WeChat companion pairing banner: compact pairing card, one-step QR entry,
 // automatic disappearance after pairing, and zero pixels for every other agent.
@@ -39,7 +39,7 @@ const launchHarness = (storage: Record<string, string> = {}) =>
       "harness.daemonSessions": JSON.stringify([
         personaSeed("default", "Pip", now - 80_000),
         personaSeed("researcher", "Researcher", now - 70_000),
-        personaSeed("wechat", "WeChat", now - 60_000, { presetId: "wechat-companion" }),
+        personaSeed("wechat-companion", "WeChat", now - 60_000, { presetId: "wechat-companion" }),
       ]),
       ...storage,
     },
@@ -52,6 +52,9 @@ const openStage = () =>
     platform: "macos",
     locale: "en-US",
   });
+
+const wechatProbe = (app: App) =>
+  JSON.parse(app.storage()["harness.wechatProbe"] ?? "{}") as { status?: { boundPersonaId?: string }; bindCalls?: string[] };
 
 test("state A copies the pairing code and fades away completely when paired", async () => {
   const app = await openStage();
@@ -105,31 +108,47 @@ test("non-WeChat personas render zero pixels in every WeChat status", async () =
   await app.waitFor("id:wechat-pairing-banner");
 });
 
-test("scan connect opens the drawer straight into QR login, then the pairing card works in welcome and transcript", async () => {
+test("scan connect opens Agent Space straight into QR login, then the pairing card works in welcome and transcript", async () => {
   const app = await launchHarness();
-  await app.press("id:sidebar-persona-wechat");
+  await app.press("id:sidebar-persona-wechat-companion");
   await app.waitFor("id:wechat-connect-banner");
   expect(app.count("text:WeChat is not connected yet")).toBe(1);
 
   await app.press("id:wechat-scan-connect");
-  await app.waitFor("id:persona-info-drawer");
+  await app.waitFor("id:agent-space");
+  await app.waitFor("id:agent-settings-wechat");
   await app.waitFor("text:Scan with WeChat to connect");
 
   await app.waitFor("id:wechat-pairing-banner", { timeout: 6000 });
   expect(app.count("id:wechat-pairing-banner >> text:654321")).toBe(1);
+  await app.waitUntil(() => wechatProbe(app).status?.boundPersonaId === "wechat-companion" && wechatProbe(app).bindCalls?.includes("wechat-companion") === true, { timeout: 5000 });
+  expect(wechatProbe(app).bindCalls).toEqual(["wechat-companion"]);
 
-  await app.press("id:wechat-reset-pairing");
+  await app.press("id:agent-settings-wechat-reset-pairing");
   await app.waitUntil(() => app.count("id:wechat-pairing-banner >> text:123456") === 1, { timeout: 5000 });
-  await app.press("id:wechat-copy-pairing");
+  await app.press("id:agent-settings-wechat-copy-pairing");
   await app.waitUntil(() => app.clipboard() === "123456");
 
-  if (app.count("id:persona-drawer-close")) await app.press("id:persona-drawer-close");
+  if (app.count("id:agent-space")) await app.press("id:agent-space-back");
+  await app.waitUntil(() => app.count("id:agent-space") === 0);
   await app.type("id:composer-input", "Hello");
   await app.submit("id:composer-input");
   await app.waitFor("text:Hello");
   await app.waitFor("id:persona-header");
   await app.waitFor("id:wechat-pairing-banner");
   expect(app.count("id:wechat-pairing-banner >> text:123456")).toBe(1);
+});
+
+test("an already connected but unbound WeChat companion heals its persona binding once", async () => {
+  const app = await launchHarness({
+    "harness.wechat": JSON.stringify({ status: "connected", accountId: "fake-wechat-bot", pairingCode: "654321", pairedCount: 0 }),
+  });
+  await app.press("id:sidebar-persona-wechat-companion");
+  await app.waitFor("id:wechat-pairing-banner");
+  await app.keyboard.press("mod+shift+i");
+  await app.waitFor("id:agent-space");
+  await app.waitUntil(() => wechatProbe(app).status?.boundPersonaId === "wechat-companion", { timeout: 5000 });
+  expect(wechatProbe(app).bindCalls).toEqual(["wechat-companion"]);
 });
 
 test("ordinary Super Agents and ordinary coding sessions never render the banner", async () => {

@@ -237,3 +237,92 @@ test("a hot Keep-Alive return lands on the same pixels without an end-scroll jum
   expect(pixelDiff(first, settled, x0, x1, 2, y1)).toBeLessThan(0.02);
   expect(pixelDiff(next, settled, x0, x1, 2, y1)).toBeLessThan(0.02);
 }, 120000);
+
+test("a Super Agent warm cold switch and hot return keep PersonaHeader mounted with at most one atomic flip", async () => {
+  const now = Date.now();
+  const makePersona = (idx: number) => ({
+    daemon: {
+      id: `s_land_p${idx}`,
+      title: `Persona ${idx}`,
+      titleLocked: true,
+      persona: true,
+      personaId: `land_p${idx}`,
+      cwd: `/Users/pip/.pipi/personas/land_p${idx}`,
+      file: `/sessions/land-p${idx}.pipi-agent.jsonl`,
+      agentId: "pi",
+      agentName: "Pi",
+      driver: "pi",
+      runtimeMode: "full-access",
+      status: "idle",
+      unread: false,
+      loaded: true,
+      depth: 0,
+      createdAt: now - (10 - idx) * 60_000,
+      lastActive: now - (10 - idx) * 10_000,
+    },
+    session: {
+      path: `/sessions/land-p${idx}.pipi-agent.jsonl`,
+      id: `land_p${idx}`,
+      name: `Land Persona ${idx} Topic`,
+      firstMessage: `Land Persona ${idx} Topic`,
+      messageCount: 2,
+      created: now - (10 - idx) * 60_000,
+      modified: now - (10 - idx) * 10_000,
+      agentId: "pi",
+    },
+  });
+  const p1 = makePersona(1);
+  const p2 = makePersona(2);
+  const app = await open("./Harness.tsx", {
+    width: 1180,
+    height: 780,
+    platform: "macos",
+    locale: "en-US",
+    storage: {
+      "harness.scenario": "welcome",
+      "harness.distinct": "1",
+      "harness.startDelay": "200",
+      "harness.snapshotDelay": "30",
+      "harness.sessions": JSON.stringify([p1.session, p2.session]),
+      "harness.daemonSessions": JSON.stringify([p1.daemon, p2.daemon]),
+      "harness.then": "1200:daemon:s_land_p1",
+    },
+  });
+  await app.waitFor("label:Conversation >> text:Land Persona 1 Topic", { timeout: 20000 });
+  await app.waitFor("id:persona-header-capsule", { timeout: 10000 });
+  await app.wait(400);
+
+  const probeBefore = JSON.parse(app.storage()["harness.personaHeaderProbe"] ?? "{}") as { mounts: number; unmounts: number };
+  let previous = decodeLumGrid(await app.screenshot(`${OUT}-persona-before.png`), 8);
+
+  // Warm cold switch to Persona 2: sample frames and verify at most 1 atomic flip and 0 header unmounts.
+  await app.press("id:sidebar-persona-land_p2");
+  let largeFlips = 0;
+  for (let frame = 0; frame < 16; frame++) {
+    await app.wait(32);
+    const current = decodeLumGrid(await app.screenshot(`${OUT}-persona-cold-${String(frame).padStart(2, "0")}.png`), 8);
+    const x0 = Math.round(current.width * 0.3);
+    const x1 = current.width - 4;
+    const y1 = Math.round(current.height * 0.8);
+    if (pixelDiff(previous, current, x0, x1, 2, y1) > 0.18) largeFlips++;
+    previous = current;
+  }
+  await app.waitFor("label:Conversation >> text:Land Persona 2 Topic", { timeout: 10000 });
+  expect(largeFlips).toBeLessThanOrEqual(1);
+
+  // Hot return to Persona 1: first frame already matches settled pixels.
+  await app.press("id:sidebar-persona-land_p1");
+  const hotFirst = decodeLumGrid(await app.screenshot(`${OUT}-persona-hot-first.png`), 8);
+  await app.wait(450);
+  const hotSettled = decodeLumGrid(await app.screenshot(`${OUT}-persona-hot-settled.png`), 8);
+  const x0 = Math.round(hotSettled.width * 0.3);
+  const x1 = hotSettled.width - 4;
+  const y1 = Math.round(hotSettled.height * 0.8);
+  expect(pixelDiff(hotFirst, hotSettled, x0, x1, 2, y1)).toBeLessThan(0.02);
+
+  const probeAfter = JSON.parse(app.storage()["harness.personaHeaderProbe"] ?? "{}") as { mounts: number; unmounts: number };
+  expect(probeAfter.mounts - probeBefore.mounts).toBe(0);
+  expect(probeAfter.unmounts - probeBefore.unmounts).toBe(0);
+  expect(app.count("id:persona-header")).toBe(1);
+  expect(app.count("id:composer-docked")).toBe(1);
+}, 120000);

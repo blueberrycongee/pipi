@@ -16,7 +16,7 @@ test("greets with Pip and lists the folder's sessions", async () => {
   expect(app.count("label:pipi")).toBeGreaterThan(0);
   expect(app.texts()).toContain("Refactor the transcript reducer");
   expect(app.texts()).not.toContain("Today");
-  expect(app.texts()).toContain("Claude Sonnet 4.5");
+  expect(app.texts()).toContain("Sonnet 4.5");
 });
 
 test("streams a run: thinking, a tool call, then the reply", async () => {
@@ -126,28 +126,22 @@ test("a blank tab comes back in the folder it was left in", async () => {
   await app.waitFor("text:What are we building?");
   await app.press("id:sidebar-workspaces >> id:sidebar-chat-workspace");
   await app.waitFor("text:What's on your mind?");
-  const switchTab = async (index: number) => {
-    await app.press("id:session-pill");
-    await app.waitFor(`id:session-pill-tab-${index}`);
-    await app.press(`id:session-pill-tab-${index}`);
-  };
-  await app.press("id:session-pill");
-  await app.waitFor("id:session-pill-new-tab");
-  await app.press("id:session-pill-new-tab");
+  const toggleTab = () => app.keyboard.press("mod+shift+]");
+  await app.keyboard.press("mod+t");
   await app.waitFor("text:What are we building?");
-  await switchTab(0);
+  await toggleTab();
   await app.waitFor("text:What's on your mind?");
-  await switchTab(1);
+  await toggleTab();
   await app.waitFor("text:What are we building?");
-  await switchTab(0);
+  await toggleTab();
   await app.waitFor("text:What's on your mind?");
 
   // Moved from the chat to a project in the folder picker, the tab stays in the project.
   await app.press("text:Pi · Chat");
   await app.press("text:pip >> nth=1");
   await app.waitFor("text:What are we building?");
-  await switchTab(1);
-  await switchTab(0);
+  await toggleTab();
+  await toggleTab();
   await app.waitFor("text:What are we building?");
   expect(app.texts()).toContain("Pi · ~");
 });
@@ -165,11 +159,8 @@ test("the blank tab a closed chat leaves stays a chat", async () => {
 
   await app.rightClick("id:sidebar-recents >> text:make a plan");
   await app.chooseMenuItem("Open in New Tab");
-  await app.waitFor("id:session-pill-tab-count >> text:2");
   await app.waitFor("text:Here is the plan.");
-  await app.press("id:session-pill");
-  await app.waitFor("id:session-pill-tab-0");
-  await app.press("id:session-pill-tab-0");
+  await app.keyboard.press("mod+shift+[");
   await app.waitFor("text:What's on your mind?");
 });
 
@@ -224,8 +215,11 @@ test("Settings keeps the same sections whichever agent is active; Pi's providers
   await app.waitUntil(() => app.count("id:settings-nav-agents") === 0);
 
   // On another agent: the same sections, and Pi's keys still there to manage.
-  await app.press("id:agent-chip");
-  await app.press("id:agent-picker >> text:Claude Code");
+  await app.press("id:composer-engine");
+  await app.waitFor("id:composer-run-engine-panel");
+  await app.press("id:composer-run-engine-claude");
+  await app.waitFor("id:composer-run-apply");
+  await app.press("id:composer-run-apply");
   await app.waitFor("text:Default");
   await app.press("label:Settings");
   await app.waitFor("id:settings-nav-agents");
@@ -242,30 +236,32 @@ test("Settings keeps the same sections whichever agent is active; Pi's providers
 test("changes the model from the composer", async () => {
   const app = await launch();
   await app.waitFor("text:What are we building?");
-  await app.press("text:Claude Sonnet 4.5");
-  await app.press("text:GPT-5.1");
-  // The list closes, and the chip names the model Pi switched to.
-  await app.waitUntil(() => !app.texts().includes("DeepSeek Chat"));
+  await app.press("id:composer-engine");
+  await app.waitFor("id:composer-run-engine-panel");
+  await app.press("id:composer-run-model-gpt-5.1");
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => app.count("id:composer-run-engine-panel") === 0);
   expect(app.texts()).toContain("GPT-5.1");
-  expect(app.texts()).not.toContain("Claude Sonnet 4.5");
+  expect(app.texts()).not.toContain("Sonnet 4.5");
 });
 
 test("remembers the chosen model and thinking depth for the next session", async () => {
   const app = await launch();
   await app.waitFor("text:What are we building?");
-  // Pick a different model and a deeper thinking level.
-  await app.press("text:Claude Sonnet 4.5");
-  await app.press("text:GPT-5.1");
-  await app.waitUntil(() => !app.texts().includes("DeepSeek Chat"));
-  await app.press("text:Medium");
-  await app.press("text:High");
-  await app.waitUntil(() => app.texts().includes("High"));
+  // Pick a different model and a deeper thinking level inside the unified engine panel.
+  await app.press("id:composer-engine");
+  await app.waitFor("id:composer-run-engine-panel");
+  await app.press("id:composer-run-model-gpt-5.1");
+  await app.press("id:composer-run-thinking-high");
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => app.count("id:composer-run-engine-panel") === 0);
+  expect(app.accessibility("id:composer-engine")?.label).toContain("Pi · GPT-5.1 · High");
   // A fresh session opens on the engine's own default; pipi puts the picks back.
   await app.press("id:sidebar-new-session");
   await app.waitFor("text:What are we building?");
   await app.waitUntil(() => app.texts().includes("GPT-5.1"));
-  expect(app.texts()).toContain("High");
-  expect(app.texts()).not.toContain("Claude Sonnet 4.5");
+  expect(app.accessibility("id:composer-engine")?.label).toContain("Pi · GPT-5.1 · High");
+  expect(app.texts()).not.toContain("Sonnet 4.5");
 });
 
 test("restores the last picks on the fresh session of a relaunch", async () => {
@@ -283,8 +279,8 @@ test("restores the last picks on the fresh session of a relaunch", async () => {
   });
   await app.waitFor("text:What are we building?");
   await app.waitUntil(() => app.texts().includes("GPT-5.1"));
-  expect(app.texts()).toContain("High");
-  expect(app.texts()).not.toContain("Claude Sonnet 4.5");
+  expect(app.accessibility("id:composer-engine")?.label).toContain("Pi · GPT-5.1 · High");
+  expect(app.texts()).not.toContain("Sonnet 4.5");
 });
 
 test("says so when Pi cannot start, and offers a restart", async () => {
@@ -508,11 +504,12 @@ test("switches external coding agent mid-session with portable context handoff",
   const app = await launch("history");
   await app.waitFor("text:Here is the plan.");
 
-  // Switch active agent harness in the composer from Pi -> Claude Code. Scope
-  // both presses: the sidebar's engine line names the same harnesses.
-  await app.press("id:agent-chip");
-  await app.waitFor("id:agent-picker");
-  await app.press("id:agent-picker >> text:Claude Code");
+  // Switch active agent harness in the composer from Pi -> Claude Code via unified PersonaRunPanel.
+  await app.press("id:composer-engine");
+  await app.waitFor("id:composer-run-engine-panel");
+  await app.press("id:composer-run-engine-claude");
+  await app.waitFor("id:composer-run-apply");
+  await app.press("id:composer-run-apply");
 
   // Portable Context Handoff divider appears while preserving prior transcript rows, and Claude Code's models load
   await app.waitFor("text:Switched agent from Pi to Claude Code");
@@ -614,21 +611,23 @@ test("answers an Antigravity form in place, stepping cleanly while preserving th
   await app.submit("label:Message");
   await app.waitFor("id:question-form");
   await app.waitFor("text:Which fruit should we use for the recipe?");
-  // A normal coding session keeps the card in the composer's own bottom surface, never in the stream.
+  // A normal coding session floats the question card above the intact three-island bar.
   expect(app.count("id:composer-docked >> id:question-form")).toBe(1);
+  expect(app.count("id:composer-question-card")).toBe(1);
+  expect(app.count("id:composer-message-bar")).toBe(1);
   expect(app.count("label:Conversation >> id:question-form")).toBe(0);
   expect(app.count("id:persona-question-bubble")).toBe(0);
+  const questionCard = app.layout("id:composer-question-card")!;
+  const messageBar = app.layout("id:composer-message-bar")!;
+  expect(questionCard.y + questionCard.height).toBeLessThanOrEqual(messageBar.y + 1);
   // Boilerplate count-only message is suppressed and step 2 stays hidden until step 1 advances.
   expect(app.texts()).not.toContain("The agent has 2 questions.");
   expect(app.texts()).not.toContain("Which toppings do you want?");
 
-  // Stepping out to queue a separate draft preserves it intact when returning to answer.
-  await app.press("id:question-to-draft");
-  await app.waitFor("label:Message");
+  // The three-island bar stays live beneath the card: draft text can be typed to queue directly without hiding the card.
   await app.type("label:Message", "a separate chat draft");
   await app.waitFor("label:Queue");
-  await app.press("id:question-resume");
-  await app.waitFor("id:question-form");
+  expect(app.shows("id:question-form")).toBe(true);
 
   // "Other…" stays folded until chosen, then expands inline and submits into step 2.
   await app.press("text:Other…");
@@ -852,9 +851,9 @@ test("displays the sent user bubble before any thinking or writing indicator on 
     for (let elapsed = 0; elapsed < 25_000; elapsed += 50) {
       expect(app.count(`label:对话 >> text:${promptText}`)).toBeGreaterThan(0);
       const allTexts = app.texts();
-      // Slice before the composer's model chip so the TitleBar overlay's session title
+      // Slice before the composer's model pill so the TitleBar overlay's session title
       // (mounted after `<Chat>`) is excluded and `lastIndexOf` finds the bubble inside `<List>`.
-      const composerAt = allTexts.indexOf("Claude Sonnet 4.5");
+      const composerAt = allTexts.indexOf("Sonnet 4.5");
       const chatTexts = composerAt >= 0 ? allTexts.slice(0, composerAt) : allTexts;
       const userAt = chatTexts.lastIndexOf(promptText);
       expect(userAt).toBeGreaterThanOrEqual(0);

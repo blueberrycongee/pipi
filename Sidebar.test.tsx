@@ -137,9 +137,11 @@ test("switching the engine keeps the open draft's row in place", async () => {
   await app.waitFor("text:What are we building?");
   await app.waitUntil(() => app.count(DRAFT) === 1);
 
-  await app.press("id:agent-chip");
-  await app.waitFor("id:agent-picker");
-  await app.press("id:agent-picker >> text:Claude Code");
+  await app.press("id:composer-engine");
+  await app.waitFor("id:composer-run-engine-panel");
+  await app.press("id:composer-run-engine-claude");
+  await app.waitFor("id:composer-run-apply");
+  await app.press("id:composer-run-apply");
   const drafts = await frames(app, () => app.count(DRAFT));
 
   expect(drafts.every((count) => count === 1)).toBe(true);
@@ -1475,7 +1477,6 @@ test("collapsed workspace running dot stays steady across every 16ms frame durin
   // Tab 1: open another pipi session in a new tab and start a long background run.
   await app.rightClick("id:sidebar-workspaces >> text:Refactor the transcript reducer");
   await app.chooseMenuItem("Open in New Tab");
-  await app.waitFor("id:session-pill-tab-count >> text:2");
   await app.waitUntil(() => weight(app, "id:sidebar-workspaces >> text:Refactor the transcript reducer") > 400);
   await app.type("label:Message", "long work in pipi");
   await app.submit("label:Message");
@@ -1484,7 +1485,6 @@ test("collapsed workspace running dot stays steady across every 16ms frame durin
   // Tab 2: open an nsh session in a new tab so pipi's run is parked in the background.
   await app.rightClick("id:sidebar-workspaces >> text:Fix QuickJS GC mark phase");
   await app.chooseMenuItem("Open in New Tab");
-  await app.waitFor("id:session-pill-tab-count >> text:3");
   await app.waitUntil(() => weight(app, "id:sidebar-workspaces >> text:Fix QuickJS GC mark phase") > 400);
 
   // Collapse both pipi and Recent so the collapsed pipi folder row carries the running dot.
@@ -1493,9 +1493,7 @@ test("collapsed workspace running dot stays steady across every 16ms frame durin
   await app.waitUntil(() => app.count("id:sidebar-project-running") === 1);
 
   // Switch back to Tab 0 (cold saved session in pipi): startingHere must not hide the collapsed running dot.
-  await app.press("id:session-pill");
-  await app.waitFor("id:session-pill-tab-0");
-  await app.press("id:session-pill-tab-0");
+  await app.keyboard.press("mod+shift+]");
   const seen = await frames(app, () => ({
     runningDot: app.count("id:sidebar-project-running"),
     pipiCollapsed: app.count("label:Expand pipi"),

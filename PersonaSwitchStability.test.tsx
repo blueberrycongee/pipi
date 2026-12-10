@@ -3,6 +3,7 @@ import os from "os";
 import { effect } from "nsh";
 import { expect, open, test } from "nsh/test";
 import { fakeBackend } from "./dev/fake-pi";
+import { countOpacityValleys, KEEP_ALIVE_PERSONA_LIMIT } from "./lib/session-switch";
 import type { AgentMessage } from "./pi/protocol";
 import { readSessionSnapshot, type SessionSnapshotOptions } from "./pi/session-file";
 import { type Row, sameVisualRows } from "./pi/transcript";
@@ -682,3 +683,465 @@ test("in-place sidebar session switch keeps the SessionPill mounted and fully vi
   expect(landed).toBe(true);
   expect(app.count("id:session-pill")).toBe(1);
 }, 120000);
+
+type PersonaHeaderProbe = { mounts: number; unmounts: number; viewMounts: number; viewUnmounts: number; active: number };
+type MotionSample = { t: number; id: string; v: Record<string, number> };
+
+function makePersonaFixture(index: number, opts: { withFile?: boolean; status?: "idle" | "working"; agentId?: string } = {}) {
+  const now = Date.now();
+  const id = `s_p${index}`;
+  const personaId = `p${index}`;
+  const title = `Agent ${index}`;
+  const file = opts.withFile === false ? undefined : `/sessions/persona-${index}.pipi-agent.jsonl`;
+  const agentId = opts.agentId ?? "pi";
+  return {
+    daemon: {
+      id,
+      title,
+      titleLocked: true,
+      persona: true,
+      personaId,
+      cwd: `/Users/pip/.pipi/personas/${personaId}`,
+      ...(file ? { file } : {}),
+      agentId,
+      agentName: agentId === "claude" ? "Claude Code" : "Pi",
+      driver: agentId === "claude" ? "claude" : "pi",
+      runtimeMode: "full-access" as const,
+      status: opts.status ?? ("idle" as const),
+      unread: false,
+      loaded: true,
+      depth: 0,
+      createdAt: now - (20 - index) * 60_000,
+      lastActive: now - (20 - index) * 10_000,
+    },
+    session: file
+      ? {
+          path: file,
+          id: personaId,
+          name: `Persona ${index} topic`,
+          firstMessage: `Persona ${index} topic`,
+          messageCount: 2,
+          created: now - (20 - index) * 60_000,
+          modified: now - (20 - index) * 10_000,
+          agentId,
+        }
+      : undefined,
+  };
+}
+
+function readHeaderProbe(app: Awaited<ReturnType<typeof open>>): PersonaHeaderProbe {
+  return JSON.parse(app.storage()["harness.personaHeaderProbe"] ?? '{"mounts":0,"unmounts":0,"viewMounts":0,"viewUnmounts":0,"active":0}') as PersonaHeaderProbe;
+}
+
+test("Super Agent warm & hot switches keep PersonaHeader mount count at 1, TopChrome rock-solid, composer docked, and canvas flicker-free", async () => {
+  const a = makePersonaFixture(1);
+  const b = makePersonaFixture(2);
+  const app = await open("./Harness.tsx", {
+    width: 1180,
+    height: 780,
+    platform: "macos",
+    locale: "en-US",
+    clock: {},
+    storage: {
+      "harness.scenario": "welcome",
+      "harness.distinct": "1",
+      "harness.startDelay": "260",
+      "harness.snapshotDelay": "35",
+      "harness.trace": "3400:3500",
+      "harness.traceFilter": "^chat-pane$",
+      "harness.sessions": JSON.stringify([a.session!, b.session!]),
+      "harness.daemonSessions": JSON.stringify([a.daemon, b.daemon]),
+      // Boot -> settle on Agent 1 at 1500ms -> warm cold switch to Agent 2 at 3500ms -> hot switch back to Agent 1 at 5200ms.
+      "harness.then": "1500:daemon:s_p1;3500:daemon:s_p2;5200:daemon:s_p1",
+    },
+  });
+
+  await app.waitUntil(
+    () => app.count("id:persona-header") === 1 && app.count("label:Conversation >> text:Persona 1 topic") > 0,
+    { timeout: 10_000 },
+  );
+  await app.wait(400);
+
+  const probeBefore = readHeaderProbe(app);
+  expect(probeBefore.active).toBe(1);
+  const splitBoxBefore = app.layout("id:top-chrome-split")!;
+  const infoBoxBefore = app.layout("id:top-chrome-persona-panel")!;
+  expect(splitBoxBefore).toBeTruthy();
+  expect(infoBoxBefore).toBeTruthy();
+
+  let headerMissing = 0;
+  let heroFlashes = 0;
+  let blankCanvasFrames = 0;
+  let crossPersonaMismatches = 0;
+  let chromeJumps = 0;
+  let sawAgent2 = false;
+  let sawReturnAgent1 = false;
+
+  for (let elapsed = 0; elapsed < 4200; elapsed += 16) {
+    await app.wait(16);
+    if (app.count("id:persona-header") !== 1) headerMissing++;
+    if (app.count("id:composer-hero") > 0 || app.count("id:composer-docked") !== 1) heroFlashes++;
+
+    const splitNow = app.layout("id:top-chrome-split");
+    const infoNow = app.layout("id:top-chrome-persona-panel");
+    const splitOp = app.viewStyle("id:top-chrome-split")?.opacity;
+    const infoOp = app.viewStyle("id:top-chrome-persona-panel")?.opacity;
+    if (
+      !splitNow ||
+      !infoNow ||
+      Math.abs(splitNow.x - splitBoxBefore.x) > 0.5 ||
+      Math.abs(splitNow.y - splitBoxBefore.y) > 0.5 ||
+      Math.abs(infoNow.x - infoBoxBefore.x) > 0.5 ||
+      Math.abs(infoNow.y - infoBoxBefore.y) > 0.5 ||
+      (splitOp !== undefined && splitOp < 0.99) ||
+      (infoOp !== undefined && infoOp < 0.99)
+    ) {
+      chromeJumps++;
+    }
+
+    const hasA = app.count("label:Conversation >> text:Persona 1 topic") > 0;
+    const hasB = app.count("label:Conversation >> text:Persona 2 topic") > 0;
+    if (!hasA && !hasB) blankCanvasFrames++;
+    if (hasA && hasB) crossPersonaMismatches++;
+
+    const headerSaysA = app.count("id:persona-header-name >> text:Agent 1") > 0;
+    const headerSaysB = app.count("id:persona-header-name >> text:Agent 2") > 0;
+    const placeholderA = app.shows("text:Message Agent 1…");
+    const placeholderB = app.shows("text:Message Agent 2…");
+    if (hasA && (headerSaysB || placeholderB)) crossPersonaMismatches++;
+    if (hasB && (headerSaysA || placeholderA)) crossPersonaMismatches++;
+
+    if (hasB && headerSaysB && placeholderB) sawAgent2 = true;
+    if (sawAgent2 && hasA && headerSaysA && placeholderA) sawReturnAgent1 = true;
+  }
+
+  const probeAfter = readHeaderProbe(app);
+  await app.waitUntil(() => Boolean(app.storage()["harness.traceOut"]), { timeout: 10_000 });
+  const paneSamples = (JSON.parse(app.storage()["harness.traceOut"]!) as MotionSample[])
+    .filter((sample) => sample.id === "chat-pane")
+    .map((sample) => sample.v.opacity);
+
+  expect(sawAgent2).toBe(true);
+  expect(sawReturnAgent1).toBe(true);
+  expect(headerMissing).toBe(0);
+  expect(probeAfter.mounts - probeBefore.mounts).toBe(0);
+  expect(probeAfter.unmounts - probeBefore.unmounts).toBe(0);
+  expect(probeAfter.viewUnmounts - probeBefore.viewUnmounts).toBe(0);
+  expect(heroFlashes).toBe(0);
+  expect(blankCanvasFrames).toBe(0);
+  expect(crossPersonaMismatches).toBe(0);
+  expect(chromeJumps).toBe(0);
+  expect(paneSamples.length).toBeGreaterThan(20);
+  expect(Math.min(...paneSamples)).toBeGreaterThanOrEqual(0.99);
+  expect(countOpacityValleys(paneSamples)).toBe(0);
+}, 120000);
+
+test("slow Super Agent switch (>250ms) produces a single monotonic curtain valley without double-flash or PersonaHeader unmount", async () => {
+  const a = makePersonaFixture(1);
+  const b = makePersonaFixture(2);
+  const app = await open("./Harness.tsx", {
+    width: 1180,
+    height: 780,
+    platform: "macos",
+    locale: "en-US",
+    clock: {},
+    storage: {
+      "harness.scenario": "welcome",
+      "harness.distinct": "1",
+      "harness.startDelay": "900",
+      "harness.snapshotDelay": "550",
+      "harness.trace": "3400:2200",
+      "harness.traceFilter": "^chat-pane$",
+      "harness.sessions": JSON.stringify([a.session!, b.session!]),
+      "harness.daemonSessions": JSON.stringify([a.daemon, b.daemon]),
+      "harness.then": "1200:daemon:s_p1;3500:daemon:s_p2",
+    },
+  });
+
+  await app.waitUntil(
+    () => app.count("id:persona-header") === 1 && app.count("label:Conversation >> text:Persona 1 topic") > 0,
+    { timeout: 10_000 },
+  );
+  await app.wait(400);
+  const probeBefore = readHeaderProbe(app);
+
+  let headerMissing = 0;
+  let heroFlashes = 0;
+  let landedB = false;
+  for (let elapsed = 0; elapsed < 2600; elapsed += 16) {
+    await app.wait(16);
+    if (app.count("id:persona-header") !== 1) headerMissing++;
+    if (app.count("id:composer-hero") > 0 || app.count("id:composer-docked") !== 1) heroFlashes++;
+    if (app.count("label:Conversation >> text:Persona 2 topic") > 0 && app.count("id:persona-header-name >> text:Agent 2") > 0) {
+      landedB = true;
+    }
+  }
+
+  const probeAfter = readHeaderProbe(app);
+  await app.waitUntil(() => Boolean(app.storage()["harness.traceOut"]), { timeout: 10_000 });
+  const paneSamples = (JSON.parse(app.storage()["harness.traceOut"]!) as MotionSample[])
+    .filter((sample) => sample.id === "chat-pane")
+    .map((sample) => sample.v.opacity);
+
+  expect(landedB).toBe(true);
+  expect(headerMissing).toBe(0);
+  expect(probeAfter.mounts - probeBefore.mounts).toBe(0);
+  expect(probeAfter.unmounts - probeBefore.unmounts).toBe(0);
+  expect(heroFlashes).toBe(0);
+  expect(paneSamples.length).toBeGreaterThan(20);
+  expect(Math.min(...paneSamples)).toBeLessThan(0.2);
+  expect(paneSamples.at(-1)).toBeGreaterThanOrEqual(0.99);
+  expect(countOpacityValleys(paneSamples)).toBe(1);
+}, 120000);
+
+test("hot persona pool retains 6 Super Agents at 0ms, evicts on 7th, and re-settles cleanly after window resize", async () => {
+  const fixtures = Array.from({ length: KEEP_ALIVE_PERSONA_LIMIT + 1 }, (_, i) => makePersonaFixture(i + 1));
+  const app = await open("./Harness.tsx", {
+    width: 1180,
+    height: 780,
+    platform: "macos",
+    locale: "en-US",
+    clock: {},
+    storage: {
+      "harness.scenario": "welcome",
+      "harness.distinct": "1",
+      "harness.resizeDebug": "1",
+      "harness.startDelay": "80",
+      "harness.sessions": JSON.stringify(fixtures.map((f) => f.session!)),
+      "harness.daemonSessions": JSON.stringify(fixtures.map((f) => f.daemon)),
+    },
+  });
+  await app.waitFor("text:What are we building?");
+
+  // Open 6 Super Agents — all 6 remain in the hot Keep-Alive pool.
+  for (let i = 0; i < KEEP_ALIVE_PERSONA_LIMIT; i++) {
+    await app.press(`id:sidebar-persona-p${i + 1}`);
+    await app.waitFor(`label:Conversation >> text:Persona ${i + 1} topic`);
+    await app.wait(60);
+  }
+  const parkingAt6 = Object.values(JSON.parse(app.storage()["harness.surfaceParking"] ?? "{}") as Record<string, { live: boolean; hidden: boolean }>);
+  expect(parkingAt6.length).toBe(KEEP_ALIVE_PERSONA_LIMIT);
+  expect(parkingAt6.filter((p) => p.live).length).toBe(1);
+  expect(parkingAt6.filter((p) => p.hidden).length).toBe(KEEP_ALIVE_PERSONA_LIMIT - 1);
+
+  // Returning to Agent 1 hits the hot pool immediately without losing PersonaHeader.
+  const probeBeforeHot = readHeaderProbe(app);
+  await app.press("id:sidebar-persona-p1");
+  expect(app.count("label:Conversation >> text:Persona 1 topic")).toBeGreaterThan(0);
+  expect(app.count("id:persona-header-name >> text:Agent 1")).toBe(1);
+  expect(readHeaderProbe(app).unmounts - probeBeforeHot.unmounts).toBe(0);
+
+  // Resize window while Agent 2 is parked, then switch back to Agent 2: zero blank frame, zero unmount, geometry matches new viewport.
+  await app.setViewport(920, 720);
+  await app.wait(80);
+  const probeBeforeResizeReturn = readHeaderProbe(app);
+  await app.press("id:sidebar-persona-p2");
+  await app.waitFor("label:Conversation >> text:Persona 2 topic");
+  expect(readHeaderProbe(app).unmounts - probeBeforeResizeReturn.unmounts).toBe(0);
+  expect(app.count("id:persona-header")).toBe(1);
+  expect(app.count("id:composer-docked")).toBe(1);
+
+  // Opening 7th Super Agent stays strictly bounded at KEEP_ALIVE_PERSONA_LIMIT (6).
+  await app.press(`id:sidebar-persona-p${KEEP_ALIVE_PERSONA_LIMIT + 1}`);
+  await app.waitFor(`label:Conversation >> text:Persona ${KEEP_ALIVE_PERSONA_LIMIT + 1} topic`);
+  await app.wait(80);
+  const parkingAt7 = Object.values(JSON.parse(app.storage()["harness.surfaceParking"] ?? "{}") as Record<string, { live: boolean; hidden: boolean }>);
+  expect(parkingAt7.length).toBe(KEEP_ALIVE_PERSONA_LIMIT);
+}, 120000);
+
+test("boundary switches: populated Persona <-> empty Welcome, Persona <-> Coding, wallpaper, per-session drafts, and rapid A->B->C preemption", async () => {
+  const a = makePersonaFixture(1);
+  const b = makePersonaFixture(2);
+  const c = makePersonaFixture(3);
+  const emptyPersona = makePersonaFixture(4, { withFile: false });
+  const codingSessions = [
+    { path: "/sessions/code-1.jsonl", id: "c1", name: "Coding Alpha", firstMessage: "Coding Alpha", messageCount: 2, created: Date.now() - 40_000, modified: Date.now() - 40_000 },
+  ];
+  const app = await open("./Harness.tsx", {
+    width: 1180,
+    height: 780,
+    platform: "macos",
+    locale: "en-US",
+    clock: {},
+    storage: {
+      "harness.scenario": "welcome",
+      "harness.distinct": "1",
+      "harness.wallpaper": "{}",
+      "harness.startDelay": "220",
+      "harness.snapshotDelay": "30",
+      "harness.sessions": JSON.stringify([...codingSessions, a.session!, b.session!, c.session!]),
+      "harness.daemonSessions": JSON.stringify([a.daemon, b.daemon, c.daemon, emptyPersona.daemon]),
+    },
+  });
+  await app.waitFor("text:What are we building?");
+
+  // 1) Per-session drafts across Super Agent 1 <-> Super Agent 2 (with wallpaper active).
+  await app.press("id:sidebar-persona-p1");
+  await app.waitFor("label:Conversation >> text:Persona 1 topic");
+  await app.type("label:Message", "draft for agent 1");
+  expect(app.value("label:Message")).toBe("draft for agent 1");
+
+  const probeBeforeDraftSwitch = readHeaderProbe(app);
+  await app.press("id:sidebar-persona-p2");
+  await app.waitFor("label:Conversation >> text:Persona 2 topic");
+  expect(app.value("label:Message") ?? "").toBe("");
+  expect(readHeaderProbe(app).unmounts - probeBeforeDraftSwitch.unmounts).toBe(0);
+  await app.type("label:Message", "draft for agent 2");
+
+  await app.press("id:sidebar-persona-p1");
+  await app.waitFor("label:Conversation >> text:Persona 1 topic");
+  expect(app.value("label:Message")).toBe("draft for agent 1");
+  await app.press("id:sidebar-persona-p2");
+  await app.waitFor("label:Conversation >> text:Persona 2 topic");
+  expect(app.value("label:Message")).toBe("draft for agent 2");
+
+  // 2) Populated Super Agent -> Brand New Empty Super Agent (Welcome): collapses capsule once & enters hero cleanly.
+  await app.press("id:sidebar-persona-p4");
+  await app.waitFor("text:Hey, I'm Agent 4.");
+  expect(app.count("id:persona-header")).toBe(0);
+  expect(app.count("id:composer-hero")).toBe(1);
+  expect(app.count("id:persona-welcome-avatar")).toBe(1);
+
+  // 3) Empty Welcome -> Cold Populated Super Agent 3: never flashes "Hey, I'm Agent 3." welcome hero before transcript lands.
+  await app.press("id:sidebar-persona-p3");
+  let flashedWelcome3 = false;
+  for (let elapsed = 0; elapsed < 500; elapsed += 16) {
+    if (app.texts().includes("Hey, I'm Agent 3.")) flashedWelcome3 = true;
+    if (app.count("label:Conversation >> text:Persona 3 topic") > 0) break;
+    await app.wait(16);
+  }
+  expect(flashedWelcome3).toBe(false);
+  expect(app.count("label:Conversation >> text:Persona 3 topic")).toBeGreaterThan(0);
+  expect(app.count("id:persona-header-name >> text:Agent 3")).toBe(1);
+  expect(app.count("id:composer-docked")).toBe(1);
+
+  // 4) Super Agent <-> Coding Session: single clean chrome swap (never overlapping PersonaHeader + SessionPill, never neither).
+  const splitBoxBefore = app.layout("id:top-chrome-split")!;
+  await app.press("id:sidebar-recents >> text:Coding Alpha");
+  let overlapOrGap = 0;
+  let splitMoved = 0;
+  for (let elapsed = 0; elapsed < 500; elapsed += 16) {
+    const hasPersonaHeader = app.count("id:persona-header") > 0;
+    const hasSessionPill = app.count("id:session-pill") > 0;
+    if (hasPersonaHeader === hasSessionPill) overlapOrGap++;
+    const box = app.layout("id:top-chrome-split");
+    if (!box || Math.abs(box.x - splitBoxBefore.x) > 0.5 || Math.abs(box.y - splitBoxBefore.y) > 0.5) splitMoved++;
+    if (app.count("label:Conversation >> text:Coding Alpha") > 0 && hasSessionPill) break;
+    await app.wait(16);
+  }
+  expect(overlapOrGap).toBe(0);
+  expect(splitMoved).toBe(0);
+  expect(app.count("id:session-pill")).toBe(1);
+  expect(app.count("id:composer-docked")).toBe(1);
+}, 120000);
+
+test("mid-dim arrival (310ms) and rapid A->B->C UI multi-click never double-flash, unmount PersonaHeader, or leak intermediate target", async () => {
+  const a = makePersonaFixture(1);
+  const b = makePersonaFixture(2);
+  const c = makePersonaFixture(3);
+  const app = await open("./Harness.tsx", {
+    width: 1180,
+    height: 780,
+    platform: "macos",
+    locale: "en-US",
+    clock: {},
+    storage: {
+      "harness.scenario": "welcome",
+      "harness.distinct": "1",
+      "harness.startDelay": "700",
+      "harness.snapshotDelay": "310",
+      "harness.trace": "3400:2600",
+      "harness.traceFilter": "^chat-pane$",
+      "harness.sessions": JSON.stringify([a.session!, b.session!, c.session!]),
+      "harness.daemonSessions": JSON.stringify([a.daemon, b.daemon, c.daemon]),
+      // Settle on Agent 1 -> at 3500ms click Agent 2 -> 60ms later (at 3560ms, before B loads) click Agent 3.
+      // Agent 3's snapshot arrives at 3560 + 310 = 3870ms, right mid-dim (250..370ms after 3560ms)!
+      "harness.then": "1200:daemon:s_p1;3500:daemon:s_p2;3560:daemon:s_p3",
+    },
+  });
+
+  await app.waitUntil(
+    () => app.count("id:persona-header") === 1 && app.count("label:Conversation >> text:Persona 1 topic") > 0,
+    { timeout: 10_000 },
+  );
+  await app.wait(400);
+  const probeBefore = readHeaderProbe(app);
+
+  let headerMissing = 0;
+  let heroFlashes = 0;
+  let leakedB = false;
+  let landedC = false;
+  for (let elapsed = 0; elapsed < 2600; elapsed += 16) {
+    await app.wait(16);
+    if (app.count("id:persona-header") !== 1) headerMissing++;
+    if (app.count("id:composer-hero") > 0 || app.count("id:composer-docked") !== 1) heroFlashes++;
+    if (app.count("label:Conversation >> text:Persona 2 topic") > 0) leakedB = true;
+    if (
+      app.count("label:Conversation >> text:Persona 3 topic") > 0 &&
+      app.count("id:persona-header-name >> text:Agent 3") > 0 &&
+      app.shows("text:Message Agent 3…")
+    ) {
+      landedC = true;
+    }
+  }
+
+  const probeAfter = readHeaderProbe(app);
+  await app.waitUntil(() => Boolean(app.storage()["harness.traceOut"]), { timeout: 10_000 });
+  const paneSamples = (JSON.parse(app.storage()["harness.traceOut"]!) as MotionSample[])
+    .filter((sample) => sample.id === "chat-pane")
+    .map((sample) => sample.v.opacity);
+
+  expect(landedC).toBe(true);
+  expect(leakedB).toBe(false);
+  expect(headerMissing).toBe(0);
+  expect(probeAfter.mounts - probeBefore.mounts).toBe(0);
+  expect(probeAfter.unmounts - probeBefore.unmounts).toBe(0);
+  expect(heroFlashes).toBe(0);
+  expect(paneSamples.length).toBeGreaterThan(20);
+  expect(paneSamples.at(-1)).toBeGreaterThanOrEqual(0.99);
+  expect(countOpacityValleys(paneSamples)).toBeLessThanOrEqual(1);
+}, 120000);
+
+test("SplitPane switching between Super Agents keeps chrome mounted and never flashes Welcome hero while loading", async () => {
+  const a = makePersonaFixture(1);
+  const b = makePersonaFixture(2);
+  const app = await open("./Harness.tsx", {
+    width: 1280,
+    height: 780,
+    platform: "macos",
+    locale: "en-US",
+    clock: {},
+    storage: {
+      "harness.scenario": "welcome",
+      "harness.distinct": "1",
+      "harness.startDelay": "200",
+      "harness.sessions": JSON.stringify([a.session!, b.session!]),
+      "harness.daemonSessions": JSON.stringify([a.daemon, b.daemon]),
+    },
+  });
+  await app.waitFor("text:What are we building?");
+
+  await app.rightClick("id:sidebar-persona-p1");
+  await app.chooseMenuItem("Split Right");
+  await app.waitFor("id:split-pane >> text:Persona 1 topic");
+  expect(app.count("id:split-pane >> id:persona-header")).toBe(1);
+
+  // Switch split pane to cold Agent 2: must NEVER flash "Hey, I'm Agent 2." Welcome hero while Agent 2 loads.
+  await app.rightClick("id:sidebar-persona-p2");
+  await app.chooseMenuItem("Split Right");
+  let flashedWelcome = false;
+  let missingSplitChrome = 0;
+  for (let elapsed = 0; elapsed < 600; elapsed += 16) {
+    if (app.count("id:split-pane >> id:split-persona-welcome-avatar") > 0 || app.texts().includes("Hey, I'm Agent 2.")) {
+      flashedWelcome = true;
+    }
+    if (app.count("id:split-top-chrome") !== 1) missingSplitChrome++;
+    if (app.count("id:split-pane >> text:Persona 2 topic") > 0) break;
+    await app.wait(16);
+  }
+  expect(flashedWelcome).toBe(false);
+  expect(missingSplitChrome).toBe(0);
+  expect(app.count("id:split-pane >> text:Persona 2 topic")).toBeGreaterThan(0);
+  expect(app.count("id:split-pane >> id:persona-header")).toBe(1);
+}, 120000);
+

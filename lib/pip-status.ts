@@ -1,5 +1,5 @@
 import { trFor, type Lang } from "./i18n";
-import type { DaemonSession } from "../pi/daemon";
+import { daemonSessionHasLiveWork, type DaemonSession } from "../pi/daemon";
 import type { Row, ToolRow } from "../pi/transcript";
 import { classifyTool, describePipActiveStep, elapsedSeconds, type ProcessStep, selectActiveStep } from "../pi/turns";
 
@@ -137,9 +137,7 @@ function trailingTextState(rows: readonly Row[]): { streaming: boolean; landed: 
  */
 export function derivePipLiveStatus(input: PipStatusInput): PipLiveStatus {
   const t = (en: string, cn: string) => trFor(input.lang, en, cn);
-  const activeChildSessions = input.childSessions.filter(
-    (s) => s.status === "working" || s.status === "blocked" || s.starting === true || s.stopping === true,
-  );
+  const activeChildSessions = input.childSessions.filter((s) => daemonSessionHasLiveWork(s));
   const turnRows = input.running ? activeTurnRows(input.rows) : [];
   const turnSteps = turnRows.filter((r): r is ProcessStep => r.kind === "thinking" || r.kind === "tool");
   const activeStep = selectActiveStep(turnSteps);
@@ -156,7 +154,7 @@ export function derivePipLiveStatus(input: PipStatusInput): PipLiveStatus {
   };
 
   // 0. Stop owns the surface while it is being enforced — even over a dialog or child wait.
-  if (input.stopping) {
+  if (input.stopping || input.daemonSession?.stopping === true) {
     return {
       ...base,
       phase: "stopping",
@@ -254,7 +252,36 @@ export function derivePipLiveStatus(input: PipStatusInput): PipLiveStatus {
     };
   }
 
-  // 3. Pip itself is idle, but descendant sessions are still working or blocked.
+  // 3. A reattaching daemon session can know it is working before its stream replay
+  // has reconstructed the local run. `starting` alone is not work: it also happens
+  // when an idle process is merely reopened for an attach or engine switch.
+  if (input.daemonSession?.status === "working") {
+    const activity = input.daemonSession.activity;
+    if (activity === "tool") {
+      return {
+        ...base,
+        phase: "tool",
+        active: true,
+        headline: t("Working", "正在处理"),
+      };
+    }
+    if (activity === "writing") {
+      return {
+        ...base,
+        phase: "writing",
+        active: true,
+        headline: t("Writing reply", "正在整理回复"),
+      };
+    }
+    return {
+      ...base,
+      phase: "thinking",
+      active: true,
+      headline: t("Thinking", "正在思考"),
+    };
+  }
+
+  // 4. Pip itself is idle, but descendant sessions are still working or blocked.
   if (activeChildSessions.length > 0) {
     const blocked = activeChildSessions.some((c) => c.status === "blocked");
     const count = activeChildSessions.length;

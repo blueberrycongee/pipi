@@ -5,7 +5,7 @@
 // registered `AnimatedValue` where it moves (`getValue`, on the UI thread) and
 // each registered view's laid-out frame, once per display frame.
 
-import { type AnimatedValue, cleanup, type ViewRef } from "nsh";
+import { type AnimatedValue, cleanup, signal, type ViewRef } from "nsh";
 
 export interface MotionSample {
   /** ms since the recording began. */
@@ -22,17 +22,17 @@ interface Probe {
   node?: () => ViewRef | undefined;
 }
 
-let enabled = false;
+const enabled = signal(false);
 const probes = new Set<Probe>();
 
-export const motionTraceOn = () => enabled;
+export const motionTraceOn = () => enabled();
 export function enableMotionTrace() {
-  enabled = true;
+  enabled.set(true);
 }
 
 /** Registers what a row moves with (and the view whose frame it moves), for the life of the calling component. */
 export function traceMotion(id: () => string, values: Record<string, AnimatedValue>, node?: () => ViewRef | undefined) {
-  if (!enabled) return;
+  if (!enabled()) return;
   const probe: Probe = { id, values, node };
   probes.add(probe);
   cleanup(() => probes.delete(probe));

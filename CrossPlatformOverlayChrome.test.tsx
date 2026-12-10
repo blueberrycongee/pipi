@@ -218,7 +218,7 @@ test("Harness Windows: SidebarRail top strip is 51pt, SwipeDrawer skips 44pt top
   expect(app.layout("id:sidebar-new-session")!.y).toBeLessThanOrEqual(24);
 });
 
-test("Harness Linux: compact and narrow Settings clamp width cleanly and non-macOS copy says this computer", async () => {
+test("Harness Linux: compact and narrow Settings fill the window cleanly and non-macOS copy says this computer", async () => {
   const app = await open("./Harness.tsx", {
     width: 1180,
     height: 780,
@@ -238,14 +238,14 @@ test("Harness Linux: compact and narrow Settings clamp width cleanly and non-mac
   await app.waitFor("id:settings-modal-panel");
 
   const compactPanel = app.layout("id:settings-modal-panel")!;
-  expect(compactPanel.width).toBeLessThanOrEqual(680 - 48);
-  expect(compactPanel.y).toBeGreaterThanOrEqual(24);
+  expect(compactPanel.width).toBe(680);
+  expect(compactPanel.y).toBe(0);
 
   await app.setViewport(760, 780);
-  await app.waitUntil(() => app.layout("id:settings-modal-panel")!.width > 632);
+  await app.waitUntil(() => app.layout("id:settings-modal-panel")!.width === 760);
   const narrowPanel = app.layout("id:settings-modal-panel")!;
-  expect(narrowPanel.width).toBeLessThanOrEqual(760 - 64);
-  expect(narrowPanel.y).toBeGreaterThanOrEqual(24);
+  expect(narrowPanel.width).toBe(760);
+  expect(narrowPanel.y).toBe(0);
   await app.keyboard.press("escape");
   await app.waitUntil(() => app.count("id:settings-modal-panel") === 0);
 

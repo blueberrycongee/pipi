@@ -130,6 +130,7 @@ function stripTrailingAttachments(text) {
 // addressing/context for the agent, never the words a session is titled by.
 // The app side keeps the same reading in `lib/doc-wire.ts`.
 const PERSONA_WRAPPER = /^<pipi-persona\b[^>]*>[\s\S]*?<\/pipi-persona>\s*/;
+const CAPABILITIES_UPDATE_WRAPPER = /^<pipi-capabilities-update\b[^>]*>[\s\S]*?<\/pipi-capabilities-update>\s*/;
 const HANDOFF_WRAPPER = /^<conversation_handoff\b[^>]*>[\s\S]*?<\/conversation_handoff>\s*(?:User message:\n)?/;
 const PIPI_MESSAGE_WRAPPER = /<pipi-message\b[^>]*>([\s\S]*?)<\/pipi-message>/g;
 const PIPI_MESSAGE_OPEN = /^\s*<pipi-message\b[^>]*>\s*/;
@@ -148,6 +149,7 @@ function withoutProtocolShells(text) {
   for (let round = 0; round < 4; round++) {
     const before = out;
     out = out.replace(PERSONA_WRAPPER, "");
+    out = out.replace(CAPABILITIES_UPDATE_WRAPPER, "");
     out = out.replace(HANDOFF_WRAPPER, "");
     out = out.replace(PIPI_REPLY_WRAPPER, "");
     out = out.replace(PIPI_MESSAGE_WRAPPER, (_tag, body) => body.trim());
@@ -180,13 +182,14 @@ export function titleWords(text) {
 // The personal agent's fresh conversations open with its persona (`withPersona` in
 // `sidecar/pipi-daemon.mjs`); the person's words follow it.
 const PERSONA_PREFIX = /^<pipi-persona\b[^>]*>[\s\S]*?<\/pipi-persona>\n\n/;
+const CAPABILITIES_UPDATE_PREFIX = /^<pipi-capabilities-update\b[^>]*>[\s\S]*?<\/pipi-capabilities-update>\n\n/;
 
 function messageText(message) {
   const content = message?.content;
-  if (typeof content === "string") return titleWords(content.replace(PERSONA_PREFIX, ""));
+  if (typeof content === "string") return titleWords(content.replace(PERSONA_PREFIX, "").replace(CAPABILITIES_UPDATE_PREFIX, ""));
   if (Array.isArray(content)) {
     for (const block of content) {
-      if (block?.type === "text" && typeof block.text === "string") return titleWords(withoutImageNotes(block.text.replace(PERSONA_PREFIX, "")));
+      if (block?.type === "text" && typeof block.text === "string") return titleWords(withoutImageNotes(block.text.replace(PERSONA_PREFIX, "").replace(CAPABILITIES_UPDATE_PREFIX, "")));
     }
   }
   return "";

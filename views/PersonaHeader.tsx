@@ -11,7 +11,7 @@ import {
   currentView,
   daemonSessionOfId,
   personaCoatOf,
-  openLocalFile,
+  openAgentSpace,
   renamePersonalAgent,
   resetPersonalAgentAvatar,
   setPersonalAgentAvatar,
@@ -20,9 +20,8 @@ import {
 } from "../store/app";
 import { backend } from "../store/backend";
 import { pipListeningCompanion } from "../store/prefs";
-import { personaDrawerOpen, setPersonaDrawerOpen } from "../store/triggers";
 import { Button, IconButton } from "../ui/Button";
-import { Icon, type IconName } from "../ui/Icon";
+import { Icon } from "../ui/Icon";
 import { appForeground, EASING, LayerActive, popupHiddenStyle, popupLeavingStyle, popupStyle } from "../ui/motion";
 import { FIELD_SURFACE, FOCUS_RING, GLASS_ISLAND_INTERACTIVE, GLASS_ISLAND_STYLE, GLASS_ISLAND_SURFACE, LIQUID_GLASS_ANDROID, LIQUID_GLASS_IOS, LIQUID_GLASS_STYLE, LIQUID_GLASS_SURFACE, POPUP, PRESS } from "../ui/styles";
 import { tip } from "../ui/Tip";
@@ -36,7 +35,6 @@ import {
   createPersonaRun,
   defaultPersonaEngineAdapter,
   personaAdapterRunSummary,
-  PersonaEngineChips,
   PersonaRunPanel,
   type PersonaEngineAdapter,
 } from "./PersonaEnginePanel";
@@ -70,6 +68,9 @@ export const personaCapsuleRef = () => drawerCapsule;
 /** The capsule's glass as last mounted, exported for headless resize tests. */
 export const personaCapsuleGlassProbe = { glassEffect: "", backdropFilter: "" };
 
+/** Primary `PersonaHeader` mount/unmount probe, exported for switch-stability regression tests. */
+export const personaHeaderProbe = { mounts: 0, unmounts: 0, viewMounts: 0, viewUnmounts: 0, active: 0 };
+
 function probePersonaCapsuleStyle(style: ViewStyle): ViewStyle {
   personaCapsuleGlassProbe.glassEffect = style.glassEffect ?? "";
   personaCapsuleGlassProbe.backdropFilter = style.backdropFilter ?? "";
@@ -82,23 +83,22 @@ export function personaRunSummary(): string {
 }
 
 const PANEL_EDGE_MARGIN = 24;
-const PANEL_MAX_WIDTH = 620;
 const PANEL_NARROW_MAX_WIDTH = 380;
-const DUO_MIN_WIDTH = 272 + 248 + 1;
-const DUO_LEFT_MAX = 320;
-const DUO_LEFT_MIN = 272;
-const DUO_RIGHT_TARGET = 300;
 const PANEL_DIVIDER = 1;
+const DUO_LEFT_WIDTH = 320;
+const DUO_RIGHT_WIDTH = 368;
+const PANEL_MAX_WIDTH = DUO_LEFT_WIDTH + PANEL_DIVIDER + DUO_RIGHT_WIDTH;
+const DUO_MIN_WIDTH = PANEL_MAX_WIDTH;
 
 type PersonaHeaderSession = Pick<DaemonSession, "id" | "title" | "cwd" | "persona" | "personaId" | "avatar" | "coat" | "description"> &
   Partial<Pick<DaemonSession, "status" | "starting" | "stopping">>;
 
 /**
  * What a Super Agent's identity panel holds, wherever it stands: its face and
- * coat, its name and engine on the left, the engine's models on the right, and
- * deletion — one body for the split header's popover and the window's centered
- * `PersonaSettingsModal`. Only the popover carries the PERSONA.md
- * door: in the window, the drawer behind the layer already holds it.
+ * coat, its name on the left, the running engine and its models on the right,
+ * and deletion — one body for the split header's popover and the window's centered
+ * Agent Space. Only the popover carries quick engine switching
+ * before the person opens the full space.
  *
  * `open` is the surface it stands in (a popover or the layer): the name field is
  * seeded once per opening, and a close applies the valid draft the field's own
@@ -124,7 +124,7 @@ export function PersonaPanelContent(props: {
   const title = () => persona()?.title || "Pip";
   const engineAdapter = () => (props.engineAdapter === undefined ? defaultPersonaEngineAdapter() : props.engineAdapter);
   const engineTestIDPrefix = props.engineTestIDPrefix ?? "persona-run";
-  // The engine chips on the left and the model wing on the right browse one engine together.
+  // The adaptive engine strip and the model wing on the right browse one engine together.
   const initialAdapter = untracked(engineAdapter);
   const run = initialAdapter ? createPersonaRun({ adapter: initialAdapter, active: () => props.open(), onClose: props.onRequestClose }) : undefined;
   const personaId = () => persona()?.personaId ?? "default";
@@ -186,21 +186,13 @@ export function PersonaPanelContent(props: {
   const hasEnginePanel = () => Boolean(engineAdapter());
   const duo = () => hasEnginePanel() && availablePanelWidth() >= DUO_MIN_WIDTH;
   const panelWidth = () => Math.min(duo() ? PANEL_MAX_WIDTH : PANEL_NARROW_MAX_WIDTH, availablePanelWidth());
-  const leftWidth = () => {
-    if (!duo()) return panelWidth();
-    return Math.min(DUO_LEFT_MAX, Math.max(DUO_LEFT_MIN, panelWidth() - DUO_RIGHT_TARGET - PANEL_DIVIDER));
-  };
-  const engineWidth = () => (duo() ? panelWidth() - leftWidth() - PANEL_DIVIDER : panelWidth());
+  const leftWidth = () => (duo() ? DUO_LEFT_WIDTH : panelWidth());
+  const engineWidth = () => (duo() ? DUO_RIGHT_WIDTH : panelWidth());
   const panelMaxHeight = () =>
     Math.max(420, windowSize().height - headerTop(props.topInset) - headerHeight() - 28);
   const narrowListMaxHeight = () => Math.max(88, Math.min(144, windowSize().height - 560));
+  const runPanelHeight = () => Math.min(panelMaxHeight(), Math.min(480, Math.max(leftHeight(), 420)));
 
-  const openPersonaFile = (file: "PERSONA.md") => {
-    const current = persona();
-    if (!current?.id) return;
-    props.onRequestClose();
-    void openLocalFile(`${current.cwd.replace(/\/$/, "")}/${file}`);
-  };
   const removePersona = async () => {
     const current = persona();
     if (!current?.id) return;
@@ -222,22 +214,10 @@ export function PersonaPanelContent(props: {
     />
   );
 
-  const footerAction = (testID: string, icon: IconName, label: string, onPress: () => void) => (
-    <BaseButton
-      testID={testID}
-      accessibilityLabel={label}
-      onPress={onPress}
-      class={`${uiHeight(28)} shrink-0 flex-row items-center gap-1.5 rounded-md corner-squircle px-2 ${PRESS} ${FOCUS_RING} hover:bg-accent active:bg-accent`}
-    >
-      <Icon name={icon} size={12} tone="muted-foreground" />
-      <Text class={`${uiType("xs")} text-muted-foreground`}>{label}</Text>
-    </BaseButton>
-  );
-
   const renderIdentityWing = () => (
     <View
       testID="persona-avatar-picker"
-      class="relative self-start items-center p-4"
+      class={`relative items-center p-4 ${duo() ? "self-stretch" : "self-start"}`}
       style={{ width: leftWidth() }}
       onLayout={(e) => {
         const h = Math.round(e.bounds.size.height);
@@ -274,13 +254,6 @@ export function PersonaPanelContent(props: {
         class={`mt-3 ${uiHeight(32)} w-full rounded-lg corner-squircle px-3 text-center ${uiType("base")} font-medium text-foreground caret-brand placeholder:text-subtle ${FIELD_SURFACE}`}
       />
 
-      <If when={Boolean(run)}>
-        <View testID="persona-engine-picker" class="mt-4 w-full gap-2">
-          <Text class={`text-center ${uiType("2xs")} font-medium text-subtle`}>{tr("Engine", "运行引擎")}</Text>
-          <PersonaEngineChips run={run!} testIDPrefix={engineTestIDPrefix} />
-        </View>
-      </If>
-
       <If when={props.inModal && deletable()}>
         <View class={`${duo() ? "mt-auto pt-4" : "mt-4"} w-full items-center`}>{deleteButton()}</View>
       </If>
@@ -295,7 +268,7 @@ export function PersonaPanelContent(props: {
         testIDPrefix={engineTestIDPrefix}
         adapter={adapter}
         run={run}
-        headerMode="title"
+        headerMode="tabs"
         fillHeight={duo}
         headerAccessory={props.inModal && duo() ? closeButton() : undefined}
         active={() => props.open()}
@@ -320,7 +293,7 @@ export function PersonaPanelContent(props: {
           <View
             testID="persona-engine-panel-host"
             class={`shrink-0 ${duo() ? "flex-col" : ""} bg-muted/28 dark:bg-muted/22`}
-            style={{ width: engineWidth(), ...(duo() && leftHeight() > 0 ? { height: leftHeight() } : {}) }}
+            style={{ width: engineWidth(), ...(duo() ? { height: runPanelHeight() } : {}) }}
           >
             {renderRunPanel()}
           </View>
@@ -328,11 +301,19 @@ export function PersonaPanelContent(props: {
       </View>
 
       <If when={!props.inModal}>
-        <View testID="persona-panel-footer" class="h-11 shrink-0 flex-row items-center justify-between gap-2 border-t border-border/80 px-2.5">
-          <Scroll horizontal class="min-w-0 flex-1" contentClass="flex-row items-center gap-1 pr-1">
-            {footerAction("persona-open-persona-md", "file", "PERSONA.md", () => openPersonaFile("PERSONA.md"))}
-          </Scroll>
-          <If when={deletable()}>{deleteButton()}</If>
+        <View testID="persona-panel-footer" class="h-11 shrink-0 flex-row items-center justify-end border-t border-border/80 px-2.5">
+          <BaseButton
+            testID="persona-open-space"
+            accessibilityLabel={tr("Open Details", "查看详情")}
+            onPress={() => {
+              props.onRequestClose();
+              openAgentSpace(personaId());
+            }}
+            class={`${uiHeight(30)} flex-row items-center gap-1.5 rounded-full px-3 ${PRESS} ${FOCUS_RING} hover:bg-accent`}
+          >
+            <Text class={`${uiType("sm")} font-medium text-foreground`}>{tr("Open Details", "查看详情")}</Text>
+            <Icon name="arrowRight" size={12} tone="muted-foreground" />
+          </BaseButton>
         </View>
       </If>
     </View>
@@ -456,10 +437,8 @@ export function MobilePersonaCapsule(props: {
 /**
  * The personal agent's identity floating over its conversation: its avatar
  * standing over a slim Liquid Glass name plate. In the main conversation
- * (`drawer`) it opens and closes the Super Agent's side drawer — the identity
- * panel itself stands in the window's own layer (`PersonaSettingsModal`),
- * opened by the drawer's gear and engine row. In a split pane (`!drawer`) it
- * carries its panel in a popover, as before.
+ * (`drawer`) it enters Agent Space directly. In a split pane (`!drawer`) it
+ * keeps the light engine popover with one door into the full space.
  */
 export function PersonaHeader(props: {
   reading?: boolean;
@@ -487,6 +466,15 @@ export function PersonaHeader(props: {
   // A phone's identity is inline in `ConversationBar` (`MobilePersonaCapsule`),
   // never this second absolutely positioned layer under it.
   if (ON_BAR) return null;
+
+  if (props.drawer) {
+    personaHeaderProbe.mounts++;
+    personaHeaderProbe.active++;
+    cleanup(() => {
+      personaHeaderProbe.unmounts++;
+      personaHeaderProbe.active = Math.max(0, personaHeaderProbe.active - 1);
+    });
+  }
 
   const panelOpen = signal(false);
   const hovered = signal(false);
@@ -596,9 +584,9 @@ export function PersonaHeader(props: {
     return (
       <BaseButton
         testID="persona-header-capsule"
-        accessibilityLabel={props.drawer ? tr("Super Agent Panel", "Super Agent 面板") : tr("Edit Super Agent", "编辑 Super Agent")}
-        tooltip={props.drawer ? tip(tr("Super Agent Panel", "Super Agent 面板"), "mod+shift+i", "bottom") : undefined}
-        onPress={props.drawer ? () => setPersonaDrawerOpen(!personaDrawerOpen()) : undefined}
+        accessibilityLabel={props.drawer ? tr("Super Agent Details", "Super Agent 详情") : tr("Edit Super Agent", "编辑 Super Agent")}
+        tooltip={props.drawer ? tip(tr("Super Agent Details", "Super Agent 详情"), "mod+shift+i", "bottom") : undefined}
+        onPress={props.drawer ? () => openAgentSpace(persona()?.personaId ?? "default") : undefined}
         class="pointer-events-auto items-center"
       >
         <View
@@ -692,10 +680,21 @@ export function PersonaHeader(props: {
     </View>
   );
 
+  let viewNodeMounted = false;
   return (
     <If when={Boolean(persona()) && props.reading !== false}>
       <View
         testID="persona-header"
+        ref={(node: ViewRef | undefined) => {
+          if (!props.drawer) return;
+          if (node && !viewNodeMounted) {
+            viewNodeMounted = true;
+            personaHeaderProbe.viewMounts++;
+          } else if (!node && viewNodeMounted) {
+            viewNodeMounted = false;
+            personaHeaderProbe.viewUnmounts++;
+          }
+        }}
         class={`pointer-events-none absolute inset-x-0 ${ON_BAR ? "z-20" : "z-30"} items-center`}
         style={{ top: headerTop(props.topInset), ...(ON_BAR ? {} : { height: identityHeight() }) }}
       >

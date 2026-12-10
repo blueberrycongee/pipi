@@ -60,7 +60,7 @@ import wallpaperPicture from "./assets/brand/dmg-background@2x.png";
 import { fakeAcpRegistryHarness, fakeAudioHarness, fakeBackend, fakeDaemonHarness, sampleHistory } from "./dev/fake-pi";
 import { setListeningTimingForTest } from "./store/music";
 import { setPrefsPersistDebounceForTest } from "./store/prefs";
-import { bootEvents, boot, newSession, openSession, send, setBootProbeEnabled, setDraft, showSettings, type SettingsSection } from "./store/app";
+import { bootEvents, boot, newSession, openDaemonSession, openSession, send, setBootProbeEnabled, setDraft, showSettings, type SettingsSection } from "./store/app";
 import { backend as machine, useBackend } from "./store/backend";
 import { resetMemoryStoreForTest } from "./store/memory";
 import { setMobileBetaUnlockedForTests } from "./store/mobile-beta";
@@ -76,9 +76,8 @@ import { GLASS_REGULAR, PAGE_GLASS } from "./ui/styles";
 import { applicationMenuInstallLog, applicationMenuInstalls, Shell, sidebarGlassProbe } from "./views/Shell";
 import { composerCaretProbe, composerGlassProbe } from "./views/Composer";
 import { sidebarMetrics } from "./views/Sidebar";
-import { chatSurfaceParking } from "./views/Chat";
-import { personaCapsuleGlassProbe } from "./views/PersonaHeader";
-import { personaDrawerProbe } from "./views/PersonaInfoDrawer";
+import { chatResizeMetrics, chatSurfaceParking } from "./views/Chat";
+import { personaCapsuleGlassProbe, personaHeaderProbe } from "./views/PersonaHeader";
 import { topChromeGlassProbe } from "./views/TopChrome";
 import { clearPipReply, pipMessageMenu } from "./store/pip-interactions";
 import { docSyncProbe } from "./store/doc-assistant";
@@ -101,7 +100,7 @@ setInterval(() => {
   void Storage.setItem("harness.docSync", JSON.stringify(docSyncProbe));
   void Storage.setItem("harness.sidebarMetrics", JSON.stringify(sidebarMetrics));
   void Storage.setItem("harness.floatingLayers", JSON.stringify(floatingLayerProbe));
-  void Storage.setItem("harness.personaDrawer", JSON.stringify(personaDrawerProbe));
+  void Storage.setItem("harness.personaHeaderProbe", JSON.stringify(personaHeaderProbe));
   void Storage.setItem("harness.menuInstallLog", JSON.stringify(applicationMenuInstallLog));
   void Storage.setItem("harness.bootEvents", JSON.stringify(bootEvents));
 }, 50);
@@ -330,6 +329,7 @@ Storage.getItem("harness.scenario").then(async (scenario) => {
       );
       void Storage.setItem("harness.resizeBurst", burst ? "1" : "");
       void Storage.setItem("harness.transcriptMaskBuilds", String(transcriptMaskMetrics.builds));
+      void Storage.setItem("harness.chatResizeMetrics", JSON.stringify(chatResizeMetrics));
     }, 20);
   }
   markHarness("beforeBoot");
@@ -412,6 +412,8 @@ Storage.getItem("harness.scenario").then(async (scenario) => {
           x,
           y,
         });
+      } else if (target.startsWith("daemon:")) {
+        openDaemonSession(target.slice(7));
       } else {
         const [file, cwd] = target.split("@");
         void openSession(file, cwd);

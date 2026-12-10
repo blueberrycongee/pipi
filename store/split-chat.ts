@@ -57,6 +57,7 @@ import {
   ensurePersonalAgent,
   findKnownSessionSummary,
   onStoreTeardown,
+  peekWarmTranscriptRows,
   personaCoatOf,
   personalAgents,
   registerInlineDaemon,
@@ -528,11 +529,19 @@ export function createSplitChatController(target: Extract<SplitTarget, { kind: "
   const personaPane = () => target.personaId !== undefined || daemonSessionOfId(daemonIdSignal())?.persona === true;
   const newTranscript = () => new Transcript(() => activeLanguage(), { persona: personaPane });
 
+  const warmRows = peekWarmTranscriptRows(held?.file ?? target.file, held?.id ?? target.daemonId);
+  if (warmRows?.length) {
+    const ids = displayRowIds(warmRows);
+    markRowsSeen(ids);
+    markVeilsSeeded(ids);
+    markPacersSeeded(ids);
+  }
+
   const s: SplitChatInternal = {
     key: target.file || target.ref,
     transcript: newTranscript(),
-    rows: signal<Row[]>([]),
-    loading: signal(Boolean(target.file || target.daemonId)),
+    rows: signal<Row[]>(warmRows ?? []),
+    loading: signal(Boolean(target.file || target.daemonId) && !(warmRows && warmRows.length > 0)),
     running: signal(false),
     runStartedAt: signal(0),
     activity: signal<SplitChatActivity>({ kind: "idle" }),

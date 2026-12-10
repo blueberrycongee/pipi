@@ -54,6 +54,7 @@ export const HTTP_TIMEOUT_MS = 20_000;
 export const HTTP_BODY_LIMIT = 2 * 1024 * 1024;
 export const REDACTED = "•••";
 export const TEST_MODES = ["baseline", "dry-run", "fire"];
+const RETRYABLE_INGEST_OUTCOMES = new Set(["skipped_busy", "rate_limited", "error", "paused"]);
 
 const DEFAULT_GUARD = { dedupWindowMs: 60_000, debounceMs: 0, cooldownMs: 0, maxPerHour: 30 };
 const FS_DEFAULT_DEBOUNCE_MS = 1500;
@@ -201,23 +202,35 @@ const cronDayMatches = (cron, date) => {
 
 /** The first minute after `after` (ms) the expression matches, in local time; undefined when none within 5 years. */
 export function nextCronTime(cron, after) {
-  const date = new Date(after);
-  date.setSeconds(0, 0);
-  date.setMinutes(date.getMinutes() + 1);
+  let cursor = Math.floor(after / 60_000) * 60_000 + 60_000;
   const limit = after + 5 * 366 * 24 * 3600 * 1000;
-  while (date.getTime() <= limit) {
+  const forwardLocal = (at, mutate, fallbackMs) => {
+    const next = new Date(at);
+    mutate(next);
+    return next.getTime() > at ? next.getTime() : at + fallbackMs;
+  };
+  while (cursor <= limit) {
+    const date = new Date(cursor);
     if (!cron.month.has(date.getMonth() + 1)) {
-      date.setMonth(date.getMonth() + 1, 1);
-      date.setHours(0, 0, 0, 0);
+      cursor = forwardLocal(cursor, (next) => {
+        next.setMonth(next.getMonth() + 1, 1);
+        next.setHours(0, 0, 0, 0);
+      }, 3600 * 1000);
     } else if (!cronDayMatches(cron, date)) {
-      date.setDate(date.getDate() + 1);
-      date.setHours(0, 0, 0, 0);
+      cursor = forwardLocal(cursor, (next) => {
+        next.setDate(next.getDate() + 1);
+        next.setHours(0, 0, 0, 0);
+      }, 3600 * 1000);
     } else if (!cron.hour.has(date.getHours())) {
-      date.setHours(date.getHours() + 1, 0, 0, 0);
+      cursor = forwardLocal(cursor, (next) => {
+        next.setHours(next.getHours() + 1, 0, 0, 0);
+      }, 3600 * 1000);
     } else if (!cron.minute.has(date.getMinutes())) {
-      date.setMinutes(date.getMinutes() + 1, 0, 0);
+      cursor += 60_000;
+    } else if (cursor > after) {
+      return cursor;
     } else {
-      return date.getTime();
+      cursor += 60_000;
     }
   }
   return undefined;
@@ -1160,6 +1173,28 @@ function sendSimpleRequest(request, body, signal, redirectsLeft, follow) {
 }
 
 
+async function readFileBounded(file, limit) {
+  let handle;
+  try {
+    handle = await fsp.open(file, "r");
+    const stat = await handle.stat();
+    const size = Math.max(0, Math.min(limit, Number(stat.size) || 0));
+    if (!size) return Buffer.alloc(0);
+    const buffer = Buffer.alloc(size);
+    let offset = 0;
+    while (offset < size) {
+      const { bytesRead } = await handle.read(buffer, offset, size - offset, offset);
+      if (!bytesRead) break;
+      offset += bytesRead;
+    }
+    return buffer.subarray(0, offset);
+  } catch {
+    return Buffer.alloc(0);
+  } finally {
+    await handle?.close?.().catch(() => undefined);
+  }
+}
+
 function curlProxiedRequest(target, init, proxy) {
   return new Promise((resolve, reject) => {
     const id = `${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`;
@@ -1187,7 +1222,7 @@ function curlProxiedRequest(target, init, proxy) {
         for (const line of last.split(/\r?\n/).slice(1)) {
           const at = line.indexOf(":"); if (at > 0) headers[line.slice(0, at).trim().toLowerCase()] = line.slice(at + 1).trim();
         }
-        const body = await fsp.readFile(bodyFile).catch(() => Buffer.alloc(0));
+        const body = await readFileBounded(bodyFile, HTTP_BODY_LIMIT);
         resolve(bufferedResponse(Number(statusText) || 0, headers, body));
       } catch (error) { reject(error); }
       finally { fs.rmSync(bodyFile, { force: true }); fs.rmSync(headerFile, { force: true }); }
@@ -1301,30 +1336,71 @@ export function proxiedFetch(env) {
 // ── Command runner ───────────────────────────────────────────────────────────
 
 
-function defaultRunCommand(command, { cwd, timeoutMs, env }) {
+function defaultRunCommand(command, { cwd, timeoutMs, env, signal }) {
   return new Promise((resolve) => {
     let stdout = "";
     let stderr = "";
     let done = false;
     let timedOut = false;
+    let aborted = false;
     let child;
+    let timer;
+    let killFallback;
+    const output = (code, error) => ({
+      stdout: stdout.length > COMMAND_OUTPUT_LIMIT ? detachString(stdout.slice(0, COMMAND_OUTPUT_LIMIT)) : stdout,
+      stderr: stderr.length > COMMAND_OUTPUT_LIMIT ? detachString(stderr.slice(0, COMMAND_OUTPUT_LIMIT)) : stderr,
+      code: code ?? -1,
+      timedOut,
+      ...(error ? { error } : {}),
+      ...(aborted ? { aborted: true } : {}),
+    });
+    const cleanup = () => {
+      clearTimeout(timer);
+      clearTimeout(killFallback);
+      signal?.removeEventListener?.("abort", onAbort);
+    };
     const finish = (result) => {
       if (done) return;
       done = true;
-      clearTimeout(timer);
+      cleanup();
       resolve(result);
     };
-    const timer = setTimeout(() => {
-      timedOut = true;
+    const armKillFallback = () => {
+      clearTimeout(killFallback);
+      killFallback = setTimeout(() => finish(output(-1, aborted ? "the command was aborted" : undefined)), 1500);
+      killFallback.unref?.();
+    };
+    const killTree = () => {
+      if (!child?.pid) {
+        armKillFallback();
+        return;
+      }
       try {
-        if (process.platform !== "win32" && child?.pid) process.kill(-child.pid, "SIGKILL");
-        else child?.kill("SIGKILL");
+        if (process.platform === "win32") {
+          const killer = spawn("taskkill", ["/pid", String(child.pid), "/T", "/F"], { stdio: "ignore", windowsHide: true });
+          killer.once("error", () => {});
+          try {
+            child.kill("SIGKILL");
+          } catch {}
+        } else {
+          process.kill(-child.pid, "SIGKILL");
+        }
       } catch {
         try {
-          child?.kill("SIGKILL");
+          child.kill("SIGKILL");
         } catch {}
       }
-    }, timeoutMs);
+      armKillFallback();
+    };
+    function onAbort() {
+      aborted = true;
+      killTree();
+    }
+    if (signal?.aborted) {
+      aborted = true;
+      finish({ stdout: "", stderr: "", code: -1, timedOut: false, aborted: true, error: "the command was aborted" });
+      return;
+    }
     try {
       child = spawn(command, {
         shell: true,
@@ -1335,9 +1411,15 @@ function defaultRunCommand(command, { cwd, timeoutMs, env }) {
         detached: process.platform !== "win32",
       });
     } catch (error) {
-      finish({ stdout: "", stderr: "", code: -1, error: error.message });
+      finish({ stdout: "", stderr: "", code: -1, timedOut: false, error: error.message });
       return;
     }
+    timer = setTimeout(() => {
+      timedOut = true;
+      killTree();
+    }, timeoutMs);
+    timer.unref?.();
+    signal?.addEventListener?.("abort", onAbort, { once: true });
     child.stdout.setEncoding("utf8");
     child.stdout.on("data", (chunk) => {
       if (stdout.length < COMMAND_OUTPUT_LIMIT) stdout += chunk;
@@ -1345,15 +1427,8 @@ function defaultRunCommand(command, { cwd, timeoutMs, env }) {
     child.stderr.on("data", (chunk) => {
       if (stderr.length < COMMAND_OUTPUT_LIMIT) stderr += chunk;
     });
-    child.on("error", (error) => finish({ stdout: "", stderr: "", code: -1, error: error.message }));
-    child.on("close", (code) =>
-      finish({
-        stdout: stdout.length > COMMAND_OUTPUT_LIMIT ? detachString(stdout.slice(0, COMMAND_OUTPUT_LIMIT)) : stdout,
-        stderr: stderr.length > COMMAND_OUTPUT_LIMIT ? detachString(stderr.slice(0, COMMAND_OUTPUT_LIMIT)) : stderr,
-        code: code ?? -1,
-        timedOut,
-      }),
-    );
+    child.on("error", (error) => finish({ stdout: "", stderr: "", code: -1, timedOut, error: error.message, ...(aborted ? { aborted: true } : {}) }));
+    child.on("close", (code) => finish(output(code, aborted ? "the command was aborted" : undefined)));
   });
 }
 
@@ -1573,11 +1648,11 @@ export function createTriggerEngine(options) {
 
   function startSource(trigger) {
     stopSource(trigger.id);
-    if (stopped || state.pausedAll || !trigger.enabled) return;
+    if (stopped || state.pausedAll || !trigger.enabled || !state.triggers.includes(trigger)) return;
     const rt = runtimeFor(trigger);
     if (trigger.source.type === "fs") startFs(trigger, rt);
-    else if (trigger.source.type === "http") startPolling(trigger, rt, (closed) => pollHttp(trigger, rt, closed), trigger.source.intervalSeconds ?? DEFAULT_HTTP_INTERVAL_SECONDS, options.httpFirstDelayMs);
-    else if (trigger.source.type === "command") startPolling(trigger, rt, (closed) => pollCommand(trigger, rt, closed), trigger.source.intervalSeconds ?? 60, options.commandFirstDelayMs);
+    else if (trigger.source.type === "http") startPolling(trigger, rt, (closed, signal) => pollHttp(trigger, rt, closed, signal), trigger.source.intervalSeconds ?? DEFAULT_HTTP_INTERVAL_SECONDS, options.httpFirstDelayMs);
+    else if (trigger.source.type === "command") startPolling(trigger, rt, (closed, signal) => pollCommand(trigger, rt, closed, signal), trigger.source.intervalSeconds ?? 60, options.commandFirstDelayMs);
     else if (trigger.source.type === "schedule") startSchedule(trigger, rt);
   }
 
@@ -1596,11 +1671,18 @@ export function createTriggerEngine(options) {
 
   function startFs(trigger, rt) {
     const source = trigger.source;
+    let closed = false;
+    rt.closers.push(() => {
+      closed = true;
+    });
     let root = source.path;
     let only;
     const retry = (message) => {
+      if (closed || !state.triggers.includes(trigger)) return;
       setSourceError(trigger, message);
-      const timer = timers.setTimeout(() => startSource(trigger), FS_RETRY_MS);
+      const timer = timers.setTimeout(() => {
+        if (!closed && state.triggers.includes(trigger)) startSource(trigger);
+      }, FS_RETRY_MS);
       rt.closers.push(() => timers.clearTimeout(timer));
     };
     let stat;
@@ -1616,6 +1698,7 @@ export function createTriggerEngine(options) {
     }
     const startedAt = now();
     const onEvent = (_kind, filename) => {
+      if (closed || !state.triggers.includes(trigger)) return;
       if (!filename) return;
       const relative = String(filename);
       if (only ? relative !== only : ignoredPath(relative)) return;
@@ -1636,6 +1719,7 @@ export function createTriggerEngine(options) {
     const fileSettled = async (relative) => {
       const full = path.join(root, relative);
       const info = await fsp.stat(full).catch(() => undefined);
+      if (closed || !state.triggers.includes(trigger)) return;
       if (!info?.isFile()) return;
       const kind = rt.seen.has(relative) || info.birthtimeMs < startedAt - 2000 ? "change" : "add";
       rt.seen.add(relative);
@@ -1658,7 +1742,10 @@ export function createTriggerEngine(options) {
       return;
     }
     watcher?.on?.("error", () => {
-      stopSource(trigger.id);
+      if (closed || !state.triggers.includes(trigger)) return;
+      try {
+        watcher?.close?.();
+      } catch {}
       retry("the watcher stopped");
     });
     rt.closers.push(() => watcher?.close?.());
@@ -1669,13 +1756,14 @@ export function createTriggerEngine(options) {
   function startPolling(trigger, rt, poll, intervalSeconds, firstDelayMs) {
     let timer;
     let closed = false;
+    const abort = new AbortController();
     const interval = Math.max(minInterval, intervalSeconds) * 1000;
     const arm = (delay) => {
       if (closed) return;
       timer = timers.setTimeout(
         () =>
           track(
-            poll(() => closed)
+            poll(() => closed, abort.signal)
               .catch(() => {})
               .finally(() => {
                 if (closed) return;
@@ -1690,6 +1778,7 @@ export function createTriggerEngine(options) {
     rt.closers.push(() => {
       closed = true;
       timers.clearTimeout(timer);
+      abort.abort();
     });
     arm(firstDelayMs ?? 1000);
   }
@@ -1706,9 +1795,9 @@ export function createTriggerEngine(options) {
     setSourceError(trigger, undefined);
   }
 
-  async function readCommand(trigger) {
+  async function readCommand(trigger, { signal } = {}) {
     const source = trigger.source;
-    const result = await runCommand(source.command, { cwd: source.cwd, timeoutMs: options.commandTimeoutMs ?? COMMAND_TIMEOUT_MS, env: commandEnv() });
+    const result = await runCommand(source.command, { cwd: source.cwd, timeoutMs: options.commandTimeoutMs ?? COMMAND_TIMEOUT_MS, env: commandEnv(), ...(signal ? { signal } : {}) });
     if (result.error || result.timedOut) throw new Error(result.timedOut ? "the command timed out" : `the command could not run: ${result.error}`);
     const stdout = normalizeOutput(result.stdout);
     const stderr = normalizeOutput(result.stderr);
@@ -1720,44 +1809,42 @@ export function createTriggerEngine(options) {
     return { output, stdout, stderr, hash: sha256(output), code: result.code };
   }
 
-  async function pollCommand(trigger, rt, closed = () => false) {
+  async function pollCommand(trigger, rt, closed = () => false, signal) {
     const source = trigger.source;
     let reading;
     try {
-      reading = await readCommand(trigger);
+      reading = await readCommand(trigger, { signal });
     } catch (error) {
-      if (!closed()) {
-        trigger.state.errorStreak = (trigger.state.errorStreak ?? 0) + 1;
-        save();
-        sourceFailed(trigger, rt, "command.error", error.message);
-      }
+      if (!closed()) sourceFailed(trigger, rt, "command.error", error.message);
       return;
     }
     if (closed()) return;
-    if ((trigger.state.errorStreak ?? 0) !== 0) {
-      trigger.state.errorStreak = 0;
-      save();
-    }
     sourceRecovered(trigger, rt);
     const { output, stdout, stderr, hash, code } = reading;
     const previous = trigger.state.command;
-    if (!previous || previous.hash !== hash || previous.code !== code) {
+    const baselineChanged = !previous || previous.hash !== hash || previous.code !== code;
+    const commitBaseline = () => {
+      if (!baselineChanged) return;
       trigger.state.command = { hash, code, value: clip(output, SNAPSHOT_BUDGET) };
       save();
-    }
+    };
     let topic;
     if (source.mode === "on-non-empty") topic = output && previous?.hash !== hash ? "command.output" : undefined;
     else if (source.mode === "on-exit-nonzero") topic = code !== 0 && !(previous && previous.code !== 0) ? "command.failed" : undefined;
     else topic = previous && previous.hash !== hash ? "command.changed" : undefined;
-    if (!topic) return;
+    if (!topic) {
+      commitBaseline();
+      return;
+    }
     const firstLine = output.split("\n").find((line) => line.trim());
     const stderrLine = stderr.split("\n").find((line) => line.trim());
-    await ingest(trigger, {
+    const outcome = await ingest(trigger, {
       topic,
       summary: topic === "command.failed" ? `Command exited ${code}${firstLine ? `: ${firstLine}` : ""}${stderrLine ? ` (stderr: ${clip(stderrLine, 100)})` : ""}` : firstLine || "Command output changed (now empty)",
       text: output,
       payload: { command: source.command, exitCode: code, stdout: clip(stdout, PAYLOAD_BUDGET), ...(stderr ? { stderr: clip(stderr, PAYLOAD_BUDGET) } : {}) },
     });
+    if (!RETRYABLE_INGEST_OUTCOMES.has(outcome?.outcome)) commitBaseline();
   }
 
   async function readCapped(response) {
@@ -1779,13 +1866,16 @@ export function createTriggerEngine(options) {
   }
 
   /** One request. With a validator from the last one the server may answer 304, and nothing is read at all. */
-  async function readHttp(trigger, { conditional = true } = {}) {
+  async function readHttp(trigger, { conditional = true, signal } = {}) {
     const source = trigger.source;
     const prior = trigger.state.http;
     const headers = { "user-agent": "pipi-watch/1", accept: "*/*", ...(source.headers ?? {}) };
     if (conditional && prior?.etag) headers["if-none-match"] = prior.etag;
     if (conditional && prior?.lastModified) headers["if-modified-since"] = prior.lastModified;
     const controller = new AbortController();
+    const abortFromSource = () => controller.abort();
+    if (signal?.aborted) controller.abort();
+    else signal?.addEventListener?.("abort", abortFromSource, { once: true });
     const timer = setTimeout(() => controller.abort(), options.httpTimeoutMs ?? HTTP_TIMEOUT_MS);
     try {
       const response = await fetchImpl(source.url, { method: source.method ?? "GET", headers, ...(source.body ? { body: source.body } : {}), redirect: "follow", signal: controller.signal });
@@ -1818,6 +1908,7 @@ export function createTriggerEngine(options) {
       throw new Error(`the request failed: ${error?.message ?? error}${detail ? ` (${detail})` : ""}`);
     } finally {
       clearTimeout(timer);
+      signal?.removeEventListener?.("abort", abortFromSource);
     }
   }
 
@@ -1831,10 +1922,10 @@ export function createTriggerEngine(options) {
     return true;
   }
 
-  async function pollHttp(trigger, rt, closed = () => false) {
+  async function pollHttp(trigger, rt, closed = () => false, signal) {
     let reading;
     try {
-      reading = await readHttp(trigger);
+      reading = await readHttp(trigger, { signal });
     } catch (error) {
       if (!closed()) sourceFailed(trigger, rt, "http.error", error.message);
       return;
@@ -1843,8 +1934,12 @@ export function createTriggerEngine(options) {
     sourceRecovered(trigger, rt);
     if (reading.notModified) return;
     const verdict = judgeWatch(trigger.source, trigger.state.http, reading.current);
-    keepBaseline(trigger, reading, verdict.next);
-    if (verdict.event) await ingest(trigger, verdict.event);
+    if (!verdict.event) {
+      keepBaseline(trigger, reading, verdict.next);
+      return;
+    }
+    const outcome = await ingest(trigger, verdict.event);
+    if (!RETRYABLE_INGEST_OUTCOMES.has(outcome?.outcome)) keepBaseline(trigger, reading, verdict.next);
   }
 
   /**
@@ -2119,16 +2214,16 @@ export function createTriggerEngine(options) {
       },
       dedupKey: `schedule:${due}`,
       ...(missed ? { missed: true } : {}),
-    });
+    }, source.at ? { bypassDebounce: true } : {});
+    await firing;
     if (source.at) {
       // A one-shot is spent whatever the guards decided.
       trigger.state.completedAt = now();
       trigger.enabled = false;
       save();
-      stopSource(trigger.id);
+      if (state.triggers.includes(trigger)) stopSource(trigger.id);
       onChange();
     }
-    await firing;
   }
 
   function startSchedule(trigger, rt) {
@@ -2290,7 +2385,7 @@ export function createTriggerEngine(options) {
     trigger.state.disabledReason = readable;
     delete trigger.state.backoffUntil;
     save();
-    stopSource(trigger.id);
+    if (state.triggers.includes(trigger)) stopSource(trigger.id);
     return readable;
   }
 
@@ -2376,16 +2471,24 @@ export function createTriggerEngine(options) {
 
   function gate(trigger, event) {
     const rt = runtimeFor(trigger);
-    const at = now();
-    const guard = trigger.guard ?? DEFAULT_GUARD;
-    if (guard.cooldownMs > 0 && trigger.state.lastFiredAt && at - trigger.state.lastFiredAt < guard.cooldownMs) {
-      return Promise.resolve(record(trigger, event, "rate_limited", `cooling down for another ${Math.ceil((guard.cooldownMs - (at - trigger.state.lastFiredAt)) / 1000)}s`));
-    }
-    rt.fires = rt.fires.filter((fired) => at - fired < 3600 * 1000);
-    if (rt.fires.length >= guard.maxPerHour) {
-      return Promise.resolve(record(trigger, event, "rate_limited", `reached ${guard.maxPerHour} fires this hour`));
-    }
-    return fire(trigger, event);
+    const step = async () => {
+      if (state.pausedAll) return record(trigger, event, "paused", "all automations are paused");
+      if (!trigger.enabled || !state.triggers.includes(trigger)) return record(trigger, event, "paused", "this trigger is turned off");
+      const at = now();
+      const guard = trigger.guard ?? DEFAULT_GUARD;
+      if (guard.cooldownMs > 0 && trigger.state.lastFiredAt && at - trigger.state.lastFiredAt < guard.cooldownMs) {
+        return record(trigger, event, "rate_limited", `cooling down for another ${Math.ceil((guard.cooldownMs - (at - trigger.state.lastFiredAt)) / 1000)}s`);
+      }
+      rt.fires = rt.fires.filter((fired) => at - fired < 3600 * 1000);
+      if (rt.fires.length >= guard.maxPerHour) {
+        return record(trigger, event, "rate_limited", `reached ${guard.maxPerHour} fires this hour`);
+      }
+      return fire(trigger, event);
+    };
+    const previous = rt.fireChain ?? Promise.resolve();
+    const result = previous.then(step);
+    rt.fireChain = result.catch(() => undefined);
+    return result;
   }
 
   function flushBatch(trigger) {
@@ -2399,7 +2502,7 @@ export function createTriggerEngine(options) {
   }
 
   /** One event through the guards. Resolves to what became of it (`pending` while it waits out a debounce). */
-  async function ingest(trigger, raw, { causedBy } = {}) {
+  async function ingest(trigger, raw, { causedBy, bypassDebounce = false } = {}) {
     const event = makeEvent(trigger, raw);
     // What this event came out of rides on to whatever it wakes: a chain of
     // triggers feeding each other ends where it would come round again.
@@ -2422,7 +2525,7 @@ export function createTriggerEngine(options) {
       miss = `filter error: ${error.message}`;
     }
     if (miss) return record(trigger, event, "filtered", miss);
-    if (guard.debounceMs > 0) {
+    if (guard.debounceMs > 0 && !bypassDebounce) {
       const batch = rt.batch ?? (rt.batch = { events: [], startedAt: at, timer: undefined });
       batch.events.push(event);
       timers.clearTimeout(batch.timer);

@@ -237,3 +237,95 @@ test("Devin's past-tense titles yield to the real tool names riding in _meta", a
     "ask turn settle",
   );
 });
+
+
+function writeDevinAuthFixture(file, rpcLog) {
+  fs.writeFileSync(
+    file,
+    `#!/usr/bin/env node
+import fs from "node:fs";
+const LOG = process.env.FAKE_DEVIN_AUTH_LOG || "RPC_LOG_PLACEHOLDER";
+const log = (row) => { try { fs.appendFileSync(LOG, JSON.stringify(row) + "\\n"); } catch {} };
+const send = (msg) => process.stdout.write(JSON.stringify(msg) + "\\n");
+const reply = (id, result) => send({ jsonrpc: "2.0", id, result });
+const replyErr = (id, code, message) => send({ jsonrpc: "2.0", id, error: { code, message } });
+let authenticated = false;
+let buf = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk) => {
+  buf += chunk;
+  for (let at = buf.indexOf("\\n"); at >= 0; at = buf.indexOf("\\n")) {
+    const line = buf.slice(0, at);
+    buf = buf.slice(at + 1);
+    if (!line.trim()) continue;
+    const msg = JSON.parse(line);
+    if (msg.id === undefined || msg.method === undefined) continue;
+    const p = msg.params || {};
+    log({ method: msg.method, params: p });
+    if (msg.method === "initialize") {
+      reply(msg.id, {
+        protocolVersion: 1,
+        authMethods: [{ id: "devin-key", name: "Devin API key" }],
+        agentCapabilities: { loadSession: true },
+        agentInfo: { name: "affogato", title: "Devin Agent", version: "3000.14.30821" },
+      });
+    } else if (msg.method === "authenticate") {
+      authenticated = p.methodId === "devin-key";
+      reply(msg.id, {});
+    } else if (msg.method === "session/load") {
+      if (!authenticated) replyErr(msg.id, -32000, "AUTH_REQUIRED");
+      else reply(msg.id, { sessionId: p.sessionId, configOptions: [] });
+    } else if (msg.method === "session/new") {
+      reply(msg.id, { sessionId: "unexpected-new-session", configOptions: [] });
+    } else if (msg.method === "session/prompt") {
+      send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: p.sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "authenticated reply" } } } });
+      reply(msg.id, { stopReason: "end_turn" });
+    } else if (msg.method === "session/close" || msg.method === "session/delete") {
+      reply(msg.id, {});
+    } else {
+      replyErr(msg.id, -32601, "unknown method " + msg.method);
+    }
+  }
+});
+`,
+    { mode: 0o755 },
+  );
+}
+
+test("Devin session/load AUTH_REQUIRED authenticates and retries the same thread instead of blanking it", async (t) => {
+  const work = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-devin-auth-load-"));
+  t.after(() => fs.rmSync(work, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
+  const fixture = path.join(work, "fake-devin-auth.mjs");
+  const rpcLog = path.join(work, "auth-rpc.jsonl");
+  writeDevinAuthFixture(fixture, rpcLog);
+  fs.writeFileSync(fixture, fs.readFileSync(fixture, "utf8").replace("RPC_LOG_PLACEHOLDER", rpcLog.replace(/\\/g, "\\\\")), { mode: 0o755 });
+  const savedNativeId = "devin-thread-saved";
+  const sessionFile = path.join(work, "saved.pipi-agent.jsonl");
+  fs.writeFileSync(
+    sessionFile,
+    `${JSON.stringify({ type: "pipi_external_session", version: 2, id: "saved", driver: "acp", agentId: "devin", nativeThreadId: savedNativeId, cwd: work })}\n`,
+  );
+  const bridge = startBridge(
+    t,
+    { FAKE_DEVIN_AUTH_LOG: rpcLog },
+    { cwd: work, customAgent: { id: "devin", name: "Devin", command: process.execPath, args: [fixture] } },
+  );
+  await bridge.ok({ type: "switch_session", sessionPath: sessionFile });
+  await bridge.ok({ type: "prompt", message: "hello" });
+
+  const deadline = Date.now() + 6000;
+  let calls = [];
+  while (Date.now() < deadline) {
+    if (fs.existsSync(rpcLog)) {
+      calls = fs.readFileSync(rpcLog, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line).method);
+      if (calls.includes("session/prompt")) break;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  const loadIndexes = calls.map((method, index) => (method === "session/load" ? index : -1)).filter((index) => index >= 0);
+  assert.equal(loadIndexes.length, 2, `session/load must be retried after authenticate; saw ${calls.join(",")}`);
+  assert.equal(calls[loadIndexes[0] + 1], "authenticate", "authenticate must sit between the failed load and its retry");
+  assert.equal(calls.filter((method) => method === "authenticate").length, 1);
+  assert.equal(calls.includes("session/new"), false, `must not blank the saved thread through session/new: ${calls.join(",")}`);
+  assert.equal(calls.at(-1), "session/prompt");
+});

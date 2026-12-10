@@ -11,6 +11,28 @@ Format guidelines for contributors and agents are defined in `AGENTS.md` (`## Re
 
 ### Fixed
 
+## v0.3.0 (2026-12-10)
+
+### New
+
+- **Full-canvas workspace pages**: Reimagined Settings, Super Agent profiles, creation, and multi-agent comparison as spacious full-stage pages instead of stacked dialogs, with a clean global Automations watchboard in the sidebar and unified Memory management in Settings.
+- **Studio color palettes & accents**: Added 6 curated palettes (Default, Notion, Linear, Nord, Tokyo Night, and Catppuccin) paired with 7 independent accent colors in Settings → Appearance.
+- **Unified three-island message bar**: Every desktop conversation — Super Agents, coding sessions, group chats, and split panes — now shares one compact Liquid Glass message bar with an inline engine/model switcher, a side-by-side Stop + Send action while running, and decoupled question cards.
+- **Left icon-rail engine & model switcher**: Redesigned the engine and model popover with a compact vertical icon rail alongside a focused model, reasoning effort, and speed panel.
+
+### Improved
+
+- **Flicker-free session switching & smoother resizing**: Rebuilt conversation switching for instant, atomic transitions across frequently visited Super Agents and coding sessions with zero header unmounts, zero double-flashes, per-session draft preservation, and steady layout when resizing windows.
+- **Focused session header & cleaner creation**: Removed the confusing hidden open-tabs list from the top session popover so it focuses purely on the active session, workspace, branch, parent link, and open documents; streamlined Super Agent creation and aligned list rows cleanly.
+- **Smarter, always-current Super Agents**: Super Agents now dynamically reflect the latest capabilities, installed engines, and app locations across updates, and describe what they can help with in plain language.
+- **Community PRs welcome**: Opened the public repository to external pull requests with clear contributor guidelines and automated PR checks.
+
+### Fixed
+
+- **Instant engine switching for busy Super Agents**: Eliminated UI freezes when switching engines on Super Agents with hundreds of historical child sessions, while preserving preset routing (including WeChat companions) and applying saved model/effort choices on cold startup.
+- **WeChat companion reliability & background delivery**: Fixed long-polling recovery, media retries, and automatic delivery of asynchronous colleague updates, reminders, and shared files back to WeChat.
+- **Markdown tables, popovers & presence polish**: Sized Markdown table columns proportionally by content and fixed wrapped inline code shifting down a blank line, fixed mouse-opened popovers highlighting the first option, removed redundant idle footer labels and failed-delivery text under retry icons, and unified sidebar running avatars to stay still.
+
 ## v0.2.98 (2026-12-10)
 
 ### New

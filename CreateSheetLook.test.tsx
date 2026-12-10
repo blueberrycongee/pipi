@@ -1,4 +1,5 @@
 import { expect, open, test } from "nsh/test";
+import personaAvatarFixture from "./dev/persona-avatar-fixture.png";
 
 // macOS visual acceptance for the unified create panel and WeChat pairing banner:
 //
@@ -52,9 +53,18 @@ const launch = (colorScheme: Scheme) =>
       "harness.scenario": "multi",
       "harness.agents": JSON.stringify(TEN_ENGINES),
       "harness.daemonSessions": JSON.stringify([
-        personaSeed("default", "Pip", "主对话"),
-        personaSeed("researcher", "研究员", "查资料，并逐条给出来源"),
-        personaSeed("wechat", "微信助理", "通过微信收发消息", { presetId: "wechat-companion", coat: "shiba" }),
+        personaSeed("default", "Pip", "", { avatar: personaAvatarFixture.url, createdAt: now - 120_000 }),
+        personaSeed("desktop-craft", "桌面交互工坊", "负责 pipi 桌面端信息架构、表面容器抽象、组件系统与交互规范。", { coat: "black", createdAt: now - 110_000 }),
+        personaSeed("wechat", "微信助理", "手机微信 1:1 遥控桌面 pipi。", { presetId: "wechat-companion", coat: "shiba", createdAt: now - 100_000 }),
+        personaSeed("designer", "屁屁设计师", "克制敏锐的设计伙伴，注重细节。", { coat: "cow", createdAt: now - 95_000 }),
+        personaSeed("researcher", "推特调研", "", { avatar: personaAvatarFixture.url, createdAt: now - 90_000 }),
+        personaSeed("mobile", "移动与多端", "专注负责 pipi 手机端（iOS-first）与多端云同步、跨设备协作。", { avatar: personaAvatarFixture.url, createdAt: now - 85_000 }),
+        personaSeed("core-engine", "核心引擎与通道", "负责 pipi 后台守护进程、多引擎运行时（Pi/ACP/Codex）与消息通道。", { coat: "ginger", createdAt: now - 80_000 }),
+        personaSeed("memory-arch", "记忆架构", "专注负责 pipi 的 Memory 记忆系统架构、SQLite/FTS5 索引与检索。", { coat: "border", createdAt: now - 75_000 }),
+        personaSeed("wallpaper", "macOS 壁纸引擎", "专攻在 macOS 上完整移植 Wallpaper Engine 生态与渲染管线。", { coat: "golden", createdAt: now - 70_000 }),
+        personaSeed("nsh-core", "nsh", "", { avatar: personaAvatarFixture.url, createdAt: now - 65_000 }),
+        personaSeed("i18n-craft", "多语言工坊", "负责 pipi 多语言国际化（i18n）与首次引导（Onboarding）。", { avatar: personaAvatarFixture.url, createdAt: now - 60_000 }),
+        personaSeed("nsh-capture", "nsh 截图", "基于 nsh 打造极致低内存的开源 macOS 原生截图工具。", { coat: "blue", createdAt: now - 55_000 }),
       ]),
       "pipi.prefs.v1": JSON.stringify({ appearance: colorScheme, language: "zh" }),
     },
@@ -73,26 +83,38 @@ for (const colorScheme of ["light", "dark"] as const) {
 
     // 2. WeChat companion conversation — State A (connected, pairing code floating banner)
     await app.press("id:wechat-scan-connect");
-    await app.waitFor("id:persona-info-drawer");
+    await app.waitFor("id:agent-space");
     await app.waitFor("id:wechat-pairing-banner", { timeout: 6000 });
-    // Close drawer so the banner sits cleanly over the full conversation stage.
-    await app.press("id:persona-drawer-close");
-    await app.waitUntil(() => app.count("id:persona-info-drawer") === 0);
+    // Close Agent Space so the banner sits cleanly over the conversation stage.
+    await app.press("id:agent-space-back");
+    await app.waitUntil(() => app.count("id:agent-space") === 0);
     await app.wait(320);
     await shot(app, `.nsh/shots/create-w6-5-wechat-banner-pairing-${colorScheme}.png`);
 
-    // 3. CreateSheet — golden dimensions (780×560, 268px preview)
+    // 3. CreateSheet — golden dimensions (816×760, 300px preview) + long list alignment check
     await app.press("id:sidebar-create");
     await app.waitFor("id:create-option-blank");
+    await app.waitFor("id:create-option-agent-default");
     await app.wait(280);
     const panel = app.layout("id:create-sheet")!;
-    expect(Math.round(panel.width)).toBe(780);
-    expect(Math.round(panel.height)).toBe(560);
-    expect(Math.round(app.layout("id:create-preview")!.width)).toBe(268);
+    const layer = app.layout("id:create-sheet-layer")!;
+    expect(Math.round(panel.width)).toBe(816);
+    expect(Math.round(panel.height)).toBe(Math.round(layer.height) - 100);
+    expect(Math.round(app.layout("id:create-preview")!.width)).toBe(300);
+    // Every visible list row keeps its full 36pt height (no flex compression inside Scroll).
+    expect(Math.round(app.layout("id:create-option-blank")!.height)).toBe(36);
+    expect(Math.round(app.layout("id:create-option-preset-repo-auditor")!.height)).toBe(36);
+    expect(Math.round(app.layout("id:create-option-agent-default")!.height)).toBe(36);
+    expect(Math.round(app.layout("id:create-option-agent-desktop-craft")!.height)).toBe(36);
+    expect(app.layout("id:create-option-agent-default")!.y).toBeGreaterThan(
+      app.layout("id:create-option-preset-wechat-companion")!.y + app.layout("id:create-option-preset-wechat-companion")!.height,
+    );
+    await shot(app, `.nsh/shots/create-w6-0-browse-list-${colorScheme}.png`);
 
-    // 4. Blank Super Agent configure main page (0-scroll 2-row summary card)
+    // 4. Blank Super Agent configure main page (0-scroll 2-row summary card, no role preset pills)
     await app.press("id:create-option-blank");
     await app.waitFor("id:persona-create-form");
+    expect(app.count("id:persona-preset-quick-picks")).toBe(0);
     await app.type("id:persona-name-input", "暗坑猎手");
     await app.waitFor("id:create-preview-name");
     await app.wait(280);
@@ -105,14 +127,12 @@ for (const colorScheme of ["light", "dark"] as const) {
     await app.wait(280);
     await shot(app, `.nsh/shots/create-w6-3-look-subview-${colorScheme}.png`);
 
-    // Back to main, then into Engine & model sub-view with 10 engines expanded + fixed bottom Effort
+    // Back to main, then into Engine & model sub-view with 10 engines in the left icon rail + fixed bottom Effort
     await app.press("id:create-submit");
     await app.waitFor("id:persona-configure-main");
     await app.press("id:persona-engine-row");
     await app.waitFor("id:persona-engine-subview");
-    await app.waitFor("id:persona-engine-picker-toggle");
-    await app.press("id:persona-engine-picker-toggle");
-    await app.waitFor("id:persona-engine-picker-grid");
+    await app.waitFor("id:persona-engine-rail");
     await app.wait(280);
     await shot(app, `.nsh/shots/create-w6-4-engine-10-open-${colorScheme}.png`);
 

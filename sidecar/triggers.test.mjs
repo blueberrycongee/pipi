@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -16,6 +17,7 @@ import {
   LEDGER_LIMIT,
   newWebhookSecret,
   nextCronTime,
+  proxiedFetch,
   normalizeTrigger,
   parseCron,
   parseFeed,
@@ -27,6 +29,7 @@ import {
   topicMatches,
   verifyWebhook,
   WEBHOOK_BODY_LIMIT,
+  HTTP_BODY_LIMIT,
 } from "./triggers.mjs";
 
 /** A manual clock: timers run only when `advance` reaches them, and each waits for the engine to go quiet. */
@@ -407,14 +410,15 @@ test("command on-change treats a non-zero exit as collection failure, never as w
   assert.equal(engine.find(trigger.id).state.command.value, "stable output", "the last valid baseline is preserved");
   assert.match(engine.view(trigger).sourceError, /command exited 3/);
   assert.match(engine.view(trigger).sourceError, /temporary upstream outage/);
-  assert.equal(engine.find(trigger.id).state.errorStreak, 1);
+  assert.equal(engine.find(trigger.id).state.errorStreak ?? 0, 0, "source collection errors never feed the delivery breaker");
   assert.deepEqual(engine.recentEvents().map((entry) => entry.outcome), ["error"]);
 
+  engine.find(trigger.id).state.errorStreak = 2;
   result = { stdout: "stable output\n", stderr: "", code: 0 };
   await clock.advance(15_000);
   assert.equal(fired.length, 0, "recovery alone is not a false change");
   assert.equal(engine.view(trigger).sourceError, undefined);
-  assert.equal(engine.find(trigger.id).state.errorStreak, 0);
+  assert.equal(engine.find(trigger.id).state.errorStreak, 2, "a successful source poll never wipes a delivery failure streak");
 
   result = { stdout: "stable output v2\n", stderr: "", code: 0 };
   await clock.advance(15_000);
@@ -1098,7 +1102,8 @@ test("http watches use an environment HTTP proxy and surface the real network ca
   const seen = [];
   const proxy = http.createServer((req, res) => {
     seen.push({ url: req.url, host: req.headers.host });
-    res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ price: 42 }));
+    const large = String(req.url || "").includes("large=1");
+    res.writeHead(200, { "content-type": large ? "text/plain" : "application/json" }).end(large ? "x".repeat(HTTP_BODY_LIMIT + 128 * 1024) : JSON.stringify({ price: 42 }));
   });
   await new Promise((resolve) => proxy.listen(0, "127.0.0.1", resolve));
   t.after(() => new Promise((resolve) => proxy.close(resolve)));
@@ -1112,6 +1117,9 @@ test("http watches use an environment HTTP proxy and surface the real network ca
   assert.equal(seen.length, 1);
   assert.equal(seen[0].url, "http://market.example/api");
   assert.equal(seen[0].host, "market.example");
+
+  const largeResponse = await proxiedFetch({ http_proxy: proxyUrl, HTTP_PROXY: proxyUrl })("http://market.example/api?large=1");
+  assert.ok((await largeResponse.text()).length <= HTTP_BODY_LIMIT, "proxied response reads are bounded");
 
   const cause = new Error("connect ETIMEDOUT 203.0.113.1:443");
   cause.code = "ETIMEDOUT";
@@ -1496,4 +1504,172 @@ test("an agent can lower a trigger's permission ceiling but never raise it", () 
   assert.equal(normalizeTrigger({ ceiling: "approval-required" }, made).ceiling, "approval-required");
   assert.equal(normalizeTrigger({ name: "Renamed" }, made).ceiling, "auto-accept-edits");
   assert.equal(normalizeTrigger({ createdBy: "s_2" }, made).createdBy, "s_1");
+});
+
+
+test("nextCronTime advances monotonically through the DST fall-back repeated hour", () => {
+  const moduleUrl = new URL("./triggers.mjs", import.meta.url).href;
+  const script = `import { nextCronTime, parseCron } from ${JSON.stringify(moduleUrl)};\nconst after = Date.parse("2025-11-02T09:05:10Z");\nconst next = nextCronTime(parseCron("*/5 * * * *"), after);\nconsole.log(JSON.stringify({ next, delta: next - after }));`;
+  const result = spawnSync(process.execPath, ["--input-type=module", "-e", script], {
+    env: { ...process.env, TZ: "America/Los_Angeles" },
+    encoding: "utf8",
+    timeout: 3000,
+  });
+  assert.equal(result.status, 0, result.stderr);
+  const parsed = JSON.parse(result.stdout.trim());
+  assert.equal(parsed.next, Date.parse("2025-11-02T09:10:00Z"));
+  assert.ok(parsed.delta > 0);
+});
+
+test("command and http baselines survive retryably deferred ingestion", async (t) => {
+  let commandOutput = "one\n";
+  let busy = true;
+  const ctx = setup(t, {
+    runCommand: async () => ({ stdout: commandOutput, code: 0 }),
+    isTargetBusy: () => ({ busy, reason: "target is busy" }),
+  });
+  const engine = ctx.make();
+  const trigger = engine.create({
+    name: "Deferred command",
+    source: { type: "command", command: "read-version", intervalSeconds: 15 },
+    target: { type: "persona" },
+    skipIfBusy: true,
+  });
+  await ctx.clock.advance(0);
+  assert.equal(engine.find(trigger.id).state.command.value, "one");
+  commandOutput = "two\n";
+  await ctx.clock.advance(15_000);
+  assert.equal(ctx.fired.length, 0);
+  assert.equal(engine.recentEvents({ trigger: trigger.id })[0].outcome, "skipped_busy");
+  assert.equal(engine.find(trigger.id).state.command.value, "one", "a busy target must not swallow the new baseline");
+  busy = false;
+  await ctx.clock.advance(15_000);
+  assert.equal(ctx.fired.length, 1, "the deferred change fires on a later poll");
+  assert.equal(engine.find(trigger.id).state.command.value, "two");
+
+  let page = "one";
+  const httpCtx = setup(t, {
+    fetch: async () => new Response(page, { status: 200, headers: { "content-type": "text/plain" } }),
+    isTargetBusy: () => ({ busy, reason: "target is busy" }),
+  });
+  busy = true;
+  const httpEngine = httpCtx.make();
+  const watch = httpEngine.create(httpTrigger("https://watch.example/state", {}, { skipIfBusy: true }));
+  await httpCtx.clock.advance(0);
+  assert.equal(httpEngine.find(watch.id).state.http.value, "one");
+  page = "two";
+  await httpCtx.clock.advance(60_000);
+  assert.equal(httpEngine.recentEvents({ trigger: watch.id })[0].outcome, "skipped_busy");
+  assert.equal(httpEngine.find(watch.id).state.http.value, "one", "the HTTP baseline and validators stay uncommitted while ingestion is retryable");
+  busy = false;
+  await httpCtx.clock.advance(60_000);
+  assert.equal(httpCtx.fired.length, 1);
+  assert.equal(httpEngine.find(watch.id).state.http.value, "two");
+});
+
+test("gate serialization lets a once trigger fire only once under concurrent events", async (t) => {
+  let calls = 0;
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const ctx = setup(t, {
+    deliver: async () => {
+      calls += 1;
+      await gate;
+      return { sessionId: "s_target" };
+    },
+  });
+  const engine = ctx.make();
+  const trigger = engine.create(topicTrigger({ once: true }));
+  const first = engine.emitTopic({ topic: "mail.new", text: "one" });
+  const second = engine.emitTopic({ topic: "mail.new", text: "two" });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(calls, 1);
+  release();
+  const [firstResult, secondResult] = await Promise.all([first, second]);
+  assert.equal(firstResult.results[0].outcome, "fired");
+  assert.equal(secondResult.results[0].outcome, "paused");
+  assert.equal(calls, 1);
+  assert.equal(engine.find(trigger.id).enabled, false);
+});
+
+test("a one-shot schedule bypasses debounce instead of disappearing", async (t) => {
+  const ctx = setup(t);
+  const engine = ctx.make();
+  const at = new Date(ctx.clock.now() + 50).toISOString();
+  const trigger = engine.create({
+    name: "One shot",
+    source: { type: "schedule", at },
+    target: { type: "persona" },
+    debounceMs: 10_000,
+  });
+  await ctx.clock.advance(100);
+  assert.equal(ctx.fired.length, 1);
+  assert.equal(ctx.fired[0].event.topic, "schedule.at");
+  assert.equal(engine.find(trigger.id).enabled, false);
+});
+
+test("removed filesystem triggers never ingest stale watcher callbacks", async (t) => {
+  const { make, fired, watchers, clock, home } = setup(t);
+  const dir = path.join(home, "watched");
+  fs.mkdirSync(dir);
+  const engine = make();
+  const trigger = engine.create({ name: "Files", source: { type: "fs", path: dir, settleMs: 100 }, target: { type: "persona" } });
+  assert.equal(watchers.length, 1);
+  engine.remove(trigger.id);
+  fs.writeFileSync(path.join(dir, "late.txt"), "x");
+  watchers[0].listener("change", "late.txt");
+  await clock.advance(1000);
+  assert.equal(fired.length, 0);
+  assert.equal(engine.recentEvents().length, 0);
+});
+
+test("engine stop aborts in-flight http reads and kills in-flight command process trees", async (t) => {
+  const home = tempDir("pipi-trigger-stop-test-");
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+
+  let httpSignal;
+  const httpEngine = createTriggerEngine({
+    home,
+    deliver: async () => ({}),
+    httpFirstDelayMs: 0,
+    fetch: (_url, init) => {
+      httpSignal = init.signal;
+      return new Promise((resolve, reject) => {
+        init.signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+      });
+    },
+  });
+  t.after(() => httpEngine.stop());
+  httpEngine.create(httpTrigger("https://slow.example/feed"));
+  for (let i = 0; i < 100 && !httpSignal; i++) await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.ok(httpSignal, "the first HTTP poll started");
+  httpEngine.stop();
+  assert.equal(httpSignal.aborted, true);
+
+  if (process.platform === "win32") return;
+  const shellPidFile = path.join(home, "shell.pid");
+  const childPidFile = path.join(home, "child.pid");
+  const commandEngine = createTriggerEngine({ home, deliver: async () => ({}), commandFirstDelayMs: 0 });
+  t.after(() => commandEngine.stop());
+  commandEngine.create({
+    name: "Sleeper",
+    source: { type: "command", command: `echo $$ > ${JSON.stringify(shellPidFile)}; sleep 30 & echo $! > ${JSON.stringify(childPidFile)}; wait`, intervalSeconds: 15 },
+    target: { type: "persona" },
+  });
+  for (let i = 0; i < 200 && !(fs.existsSync(shellPidFile) && fs.existsSync(childPidFile)); i++) await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.ok(fs.existsSync(shellPidFile), "the command shell started");
+  assert.ok(fs.existsSync(childPidFile), "the grandchild started");
+  const pids = [shellPidFile, childPidFile].map((file) => Number(fs.readFileSync(file, "utf8")));
+  commandEngine.stop();
+  const deadline = Date.now() + 2500;
+  const alive = (pid) => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  while (Date.now() < deadline && pids.some(alive)) await new Promise((resolve) => setTimeout(resolve, 25));
+  assert.deepEqual(pids.map(alive), [false, false], "stop kills the shell and its sleep grandchild");
 });

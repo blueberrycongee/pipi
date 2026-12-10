@@ -5,6 +5,7 @@
 //
 //   nsh test PickerDismiss.test.tsx
 import { expect, open, test } from "nsh/test";
+import { ROW } from "./ui/styles";
 
 const launch = (scenario = "history", locale = "en-US") =>
   open("./Harness.tsx", { width: 1180, height: 780, platform: "macos", locale, storage: { "harness.scenario": scenario } });
@@ -12,13 +13,13 @@ const launch = (scenario = "history", locale = "en-US") =>
 const MESSAGE = "label:Message";
 const MENU = "label:Commands";
 
-test("the agent picker closes on a press in the conversation", async () => {
+test("the engine panel closes on a press in the conversation", async () => {
   const app = await launch();
   await app.waitFor("text:Here is the plan.");
-  await app.press("id:agent-chip");
-  await app.waitFor("id:agent-picker");
+  await app.press("id:composer-engine");
+  await app.waitFor("id:composer-run-engine-panel");
   await app.press("text:Finished in under 1 second");
-  await app.waitUntil(() => app.count("id:agent-picker") === 0);
+  await app.waitUntil(() => app.count("id:composer-run-engine-panel") === 0);
 });
 
 test("the sidebar closes the model picker", async () => {
@@ -29,9 +30,9 @@ test("the sidebar closes the model picker", async () => {
   await app.submit(MESSAGE);
   await app.waitUntil(() => app.value(MESSAGE) === "/model ");
   await app.submit(MESSAGE);
-  await app.waitFor("text:Search models");
+  await app.waitFor("id:composer-run-engine-panel");
   await app.press("text:Workspaces");
-  await app.waitUntil(() => app.count("text:Search models") === 0);
+  await app.waitUntil(() => app.count("id:composer-run-engine-panel") === 0);
 });
 
 test("the slash menu closes on a press in the conversation, and stays closed until a new slash", async () => {
@@ -56,8 +57,8 @@ test("opening a composer picker closes the slash menu under it", async () => {
   await app.waitFor("text:What are we building?");
   await app.type(MESSAGE, "/");
   await app.waitFor(MENU);
-  await app.press("id:agent-chip");
-  await app.waitFor("id:agent-picker");
+  await app.press("id:composer-engine");
+  await app.waitFor("id:composer-run-engine-panel");
   await app.waitUntil(() => app.count(MENU) === 0);
 });
 
@@ -85,3 +86,29 @@ test("cancelling a phone attachment sheet adds nothing and leaves the composer's
   await app.wait(150);
   expect(app.value("id:composer-input") ?? "").toBe("a");
 }, 20000);
+
+test("permission popover marks only the active runtime mode as selected when opened by click", async () => {
+  // Menu rows use focus-visible:bg-accent rather than focus:bg-accent so opening a Popover
+  // by pointer click never paints a solid accent over the first non-selected item.
+  expect(ROW).toContain("focus-visible:bg-accent");
+  expect(ROW).not.toContain(" focus:bg-accent");
+
+  const app = await launch("welcome");
+  await app.waitFor("text:What are we building?");
+  await app.waitFor("id:composer-permission");
+  await app.press("id:composer-permission");
+  await app.waitFor("id:permission-option-full-access");
+
+  expect(app.accessibility("id:permission-option-approval-required")?.selected).toBe(false);
+  expect(app.accessibility("id:permission-option-auto-accept-edits")?.selected).toBe(false);
+  expect(app.accessibility("id:permission-option-full-access")?.selected).toBe(true);
+
+  await app.press("id:permission-option-auto-accept-edits");
+  await app.waitUntil(() => app.count("id:permission-option-full-access") === 0);
+
+  await app.press("id:composer-permission");
+  await app.waitFor("id:permission-option-auto-accept-edits");
+  expect(app.accessibility("id:permission-option-approval-required")?.selected).toBe(false);
+  expect(app.accessibility("id:permission-option-auto-accept-edits")?.selected).toBe(true);
+  expect(app.accessibility("id:permission-option-full-access")?.selected).toBe(false);
+});

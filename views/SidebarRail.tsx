@@ -1,12 +1,13 @@
 import { cleanup, computed, effect, keymap, Scroll, Text, untracked, View } from "nsh";
 import type { KeyEvent, ScrollRef, ViewRef } from "nsh";
-import { tr } from "../lib/i18n";
+import { tf, tr } from "../lib/i18n";
 import { effectiveTitleBarBottom } from "../lib/platform-chrome";
 import {
   currentView,
   ensurePersonalAgent,
   groupIdFromBoardId,
   leaveSettings,
+  leaveStage,
   listedPersonalAgentIds,
   pinnedPersonalAgentIds,
   showSettings,
@@ -14,6 +15,7 @@ import {
 import { sidebarOpen } from "../store/prefs";
 import { revealGroupChat } from "../store/split";
 import { openDaemonSessionTab } from "../store/tabs";
+import { activeAutomationCount, openAutomations } from "../store/triggers";
 import { IconButton } from "../ui/Button";
 import { WALLPAPER_FROST } from "../ui/styles";
 import { openCreate } from "./create-sheet";
@@ -51,6 +53,7 @@ export function SidebarRail() {
     return ordered;
   });
   const settingsOpen = computed(() => currentView().name === "settings");
+  const automationsOpen = computed(() => currentView().name === "automations");
   const tileRefs = new Map<string, ViewRef>();
 
   const tileOrder = computed<string[]>(() => personas().map((p) => p.personaId));
@@ -160,19 +163,36 @@ export function SidebarRail() {
         </Each>
       </Scroll>
 
-      {/* Quiet footer: centered `+` (the one create surface) and `gear` (Settings) */}
-      <View testID="sidebar-rail-footer" class="shrink-0 flex-row items-center justify-center gap-3 border-t border-sidebar-border px-2 py-2">
+      {/* Quiet footer: centered `+` (New), `bolt` (Automations) and `gear` (Settings) */}
+      <View testID="sidebar-rail-footer" class="shrink-0 flex-row items-center justify-center gap-1 border-t border-sidebar-border px-1.5 py-2">
         <IconButton
           testID="sidebar-rail-add"
           icon="plus"
+          size="sm"
           label={tr("New", "新建")}
           tipPlacement="top"
           onPress={() => openCreate()}
           class="hover:bg-sidebar-accent active:bg-sidebar-accent"
         />
         <IconButton
+          testID="sidebar-rail-automations"
+          icon="bolt"
+          size="sm"
+          selected={automationsOpen()}
+          onPress={() => (automationsOpen() ? leaveStage() : openAutomations({ scope: "all" }))}
+          label={
+            activeAutomationCount() > 0
+              ? tf("Automations ({count} active)", "自动化（{count} 项运行中）", { count: activeAutomationCount() })
+              : tr("Automations", "自动化")
+          }
+          tone={automationsOpen() ? "foreground" : "muted-foreground"}
+          tipPlacement="top"
+          class="hover:bg-sidebar-accent active:bg-sidebar-accent selected:bg-sidebar-accent"
+        />
+        <IconButton
           testID="sidebar-rail-settings"
           icon="gear"
+          size="sm"
           selected={settingsOpen()}
           onPress={() => (settingsOpen() ? leaveSettings() : showSettings())}
           label={tr("Settings", "设置")}

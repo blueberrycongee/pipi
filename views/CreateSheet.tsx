@@ -1,6 +1,8 @@
-import { cleanup, computed, effect, keymap, platform, Scroll, signal, Text, View, windowSize } from "nsh";
+import { cleanup, computed, effect, keymap, Overlay, platform, Scroll, signal, Text, View, windowSize } from "nsh";
 import { Button as BaseButton, Input } from "nsh/base";
 import { thinkingText, tr, tf } from "../lib/i18n";
+import { compactLayout, paneTopInset, titleBarArea } from "../lib/layout";
+import { glassDuringResize } from "../lib/resize";
 import { visiblePersonaPresets, type PresetId, type PresetDefinition } from "../lib/persona-presets";
 import type { CoatId } from "../mascot/geometry";
 import type { PersonaPresetAdoptInput } from "../pi/daemon";
@@ -11,12 +13,14 @@ import {
   cachedModelsForAgent,
   createGroupAction,
   createPersonalAgent,
+  currentView,
   ensurePersonalAgent,
   hasProbedAgents,
   personalAgents,
   sendPersonalAgentPresetKickoff,
   setPersonalAgentAvatar,
   toast,
+  wallpaper,
 } from "../store/app";
 import {
   botsScanned,
@@ -29,12 +33,16 @@ import {
   importedBotIds,
   unimportedBots,
 } from "../store/bot-import";
+import { sidebarOpen } from "../store/prefs";
 import { revealGroupChat } from "../store/split";
 import { openDaemonSessionTab } from "../store/tabs";
 import { AgentLogo } from "../ui/AgentLogo";
 import { Icon } from "../ui/Icon";
-import { FloatingLayer } from "../ui/motion";
-import { FOCUS_RING, PRESS } from "../ui/styles";
+import { InkTag } from "../ui/InkTag";
+import { LayerActive } from "../ui/motion";
+import { StudioMat } from "../ui/StudioMat";
+import { stageCanvasClass, stageCanvasStyle } from "../ui/StageSurface";
+import { FOCUS_RING, PRESS, WALLPAPER_FROST } from "../ui/styles";
 import { uiHeight, uiType } from "../ui/typography";
 import { BotImportEmpty, BotImportList } from "./BotImportList";
 import {
@@ -46,6 +54,7 @@ import {
   createConfigSubView,
   createDraft,
   createQuery,
+  createSheetIntent,
   createSheetOpen,
   createSheetView,
   removeChip,
@@ -68,9 +77,8 @@ interface Row extends CreateRow {
   avatar?: string;
 }
 
-const PANEL_W = 780;
-const PANEL_H = 560;
-const PREVIEW_W = 268;
+const PREVIEW_W = 300;
+const STAGE_FROST = { backdropFilter: "blur(36px) saturate(160%)" } as const;
 const BLANK_SATELLITE_COATS: CoatId[] = ["shiba", "black", "border", "calico"];
 
 const caretColor = "text-foreground caret-brand";
@@ -83,6 +91,7 @@ interface Preview {
   coat?: CoatId;
   avatar?: string;
   members?: GroupMemberRef[];
+  presetId?: PresetId;
 }
 
 function agentRows(): Row[] {
@@ -115,6 +124,21 @@ function presetById(id: PresetId | undefined): PresetDefinition | undefined {
   return visiblePersonaPresets().find((preset) => preset.id === id);
 }
 
+function presetKindLabel(id: PresetId): string {
+  switch (id) {
+    case "repo-auditor":
+      return tr("Code", "编码");
+    case "github-steward":
+      return "GitHub";
+    case "tech-radar":
+      return tr("Radar", "情报");
+    case "docs-notes":
+      return tr("Writing", "写作");
+    case "wechat-companion":
+      return tr("WeChat", "微信");
+  }
+}
+
 /**
  * The one creation surface: a preview on the left and a `To:` line on the
  * right. Adding one Super Agent starts a chat, adding two makes a group, and a
@@ -137,6 +161,7 @@ export function CreateSheet() {
 
   const importSelection = signal<string[]>([]);
   const importing = signal(false);
+  const rightPaneWidth = signal(0);
 
   const presets = computed(() => presetRows());
   const agents = computed(() => agentRows());
@@ -174,16 +199,15 @@ export function CreateSheet() {
     return collision ? undefined : { id: "__typed", kind: "blank", name, blurb: tr("New Super Agent", "新建 Super Agent") };
   });
 
+  const groupIntent = () => createSheetIntent() === "group";
+  const startRow = computed<Row>(() =>
+    typedRow() ?? { id: "blank", kind: "blank", name: tr("Blank Super Agent", "空白 Super Agent"), blurb: tr("Start from scratch", "从零开始") },
+  );
+  const creationRows = computed<Row[]>(() => (chips().length === 0 ? [startRow(), ...filtered().presets] : []));
   const visibleRows = computed(() => {
-    const list: Row[] = [];
-    if (chips().length === 0) {
-      const typed = typedRow();
-      if (typed) list.push(typed);
-      else list.push({ id: "blank", kind: "blank", name: tr("Blank Super Agent", "空白 Super Agent"), blurb: tr("Start from scratch", "从零开始") });
-      list.push(...filtered().presets);
-    }
-    list.push(...filtered().agents);
-    return list;
+    const creations = creationRows();
+    const agentList = filtered().agents;
+    return groupIntent() ? [...agentList, ...creations] : [...creations, ...agentList];
   });
   const focusedRow = computed(() => {
     const list = visibleRows();
@@ -213,6 +237,7 @@ export function CreateSheet() {
         line: (value?.description ?? preset?.tagline() ?? "").trim() || tr("Pick a look and an engine.", "挑一个形象和引擎。"),
         coat: value?.coat ?? preset?.preferredCoat ?? "ginger",
         ...(value?.image ? { avatar: value.image } : {}),
+        ...(preset ? { presetId: preset.id } : {}),
       };
     }
     if (chips().length >= 2) {
@@ -231,7 +256,36 @@ export function CreateSheet() {
     if (!row) {
       return { name: "", line: tr("Start blank or from a preset, or name a Super Agent you have.", "先从空白或预设开始，也可以直接点名已有的 Super Agent。") };
     }
-    return { name: row.name, line: row.blurb, coat: row.coat, avatar: row.avatar };
+    return {
+      name: row.name,
+      line: row.blurb,
+      coat: row.coat,
+      avatar: row.avatar,
+      ...(row.kind === "preset" && row.presetId ? { presetId: row.presetId } : {}),
+    };
+  });
+
+
+  // Desktop routing owns the stage's open lifetime: a direct `openCreateStage`
+  // hydrates this sheet, while clicking any sidebar destination closes the sheet
+  // state as the router leaves `create` (without overwriting the return target).
+  effect(() => {
+    if (!platform.desktop) return;
+    const route = currentView();
+    if (route.name === "create") {
+      if (createSheetOpen()) return;
+      createSheetIntent.set(route.intent);
+      createChips.set(route.chips ? [...route.chips] : []);
+      createQuery.set("");
+      createConfigSubView.set("main");
+      if (route.presetId) createDraft.set({ kind: "preset", presetId: route.presetId, name: "" });
+      else if (route.view === "configure") createDraft.set({ kind: "blank", name: route.nameDraft ?? "" });
+      else createDraft.set(undefined);
+      createSheetView.set(route.view ?? (route.presetId || route.view === "configure" ? "configure" : "browse"));
+      createSheetOpen.set(true);
+      return;
+    }
+    if (createSheetOpen()) closeCreate();
   });
 
   const close = () => {
@@ -497,7 +551,13 @@ export function CreateSheet() {
           testID="create-recipient-input"
           autoFocus
           value={query()}
-          placeholder={chips().length ? tr("Add another", "再加一位…") : tr("Name or search", "输入名字，或搜索")}
+          placeholder={
+            chips().length
+              ? tr("Add another", "再加一位…")
+              : groupIntent()
+                ? tr("Pick 2+ members to start a group…", "选择 2 位以上成员创建群聊…")
+                : tr("Name or search", "输入名字，或搜索")
+          }
           accessibilityLabel={tr("To", "参与者")}
           onChange={({ value }) => {
             query.set(value);
@@ -552,7 +612,7 @@ export function CreateSheet() {
         accessibilityLabel={row.name}
         onPress={() => open(row)}
         onMouseEnter={() => focus.set(row.id)}
-        class={`${uiHeight(36)} w-full flex-row items-center gap-2.5 rounded-lg px-2.5 ${PRESS} ${FOCUS_RING} ${highlighted() ? "bg-accent" : "hover:bg-accent"} disabled:opacity-40`}
+        class={`${uiHeight(36)} w-full shrink-0 flex-row items-center gap-2.5 rounded-lg px-2.5 ${PRESS} ${FOCUS_RING} ${highlighted() ? "bg-accent" : "hover:bg-accent"} disabled:opacity-40`}
       >
         <View class={`size-6 shrink-0 items-center justify-center overflow-hidden ${row.kind === "agent" ? "rounded-full" : "rounded-lg bg-sunken"}`}>
           {row.kind === "blank" ? (
@@ -561,7 +621,7 @@ export function CreateSheet() {
             <PersonaAvatar avatar={row.avatar} coat={row.coat} size={22} still />
           )}
         </View>
-        <View class="min-w-0 flex-1 flex-row items-baseline gap-2 overflow-hidden">
+        <View class="min-w-0 flex-1 flex-row items-center gap-2 overflow-hidden">
           <Text class={`max-w-[60%] shrink-0 truncate ${uiType("base")} font-medium text-foreground`}>{row.name}</Text>
           {row.blurb ? <Text class={`min-w-0 flex-1 truncate ${uiType("xs")} text-muted-foreground`}>{row.blurb}</Text> : null}
         </View>
@@ -573,33 +633,52 @@ export function CreateSheet() {
   };
 
   const browseList = () => {
-    const list = visibleRows();
     const showBlankGroup = chips().length === 0;
-    return (
-      <Scroll testID="create-list" class="min-h-0 flex-1" contentClass="gap-0.5 px-2 py-1.5">
-        <If when={showBlankGroup}>
-          <If when={Boolean(typedRow())}>
-            <Text class={`px-2.5 pb-1 pt-1.5 ${uiType("xs")} text-subtle`}>{tr("New", "新建")}</Text>
-          </If>
-          {rowLabel(list[0]!)}
-          <If when={filtered().presets.length > 0}>
-            <Text class={`px-2.5 pb-1 pt-1.5 ${uiType("xs")} text-subtle`}>{tr("Presets", "预设")}</Text>
-            <Each of={filtered().presets} key={(row) => row.id}>
-              {(row) => rowLabel(row())}
-            </Each>
-          </If>
-          <Text class={`px-2.5 pb-1 pt-1.5 ${uiType("xs")} text-subtle`}>{tr("Super Agents · pick 2+ for a group", "已有 Super Agent · 选 2 位以上即建群")}</Text>
+    const creationSection = () => (
+      <>
+        <If when={Boolean(typedRow())}>
+          <Text class={`shrink-0 px-2.5 pb-1 pt-1.5 ${uiType("xs")} text-subtle`}>{tr("New", "新建")}</Text>
         </If>
-        <If when={!showBlankGroup}>
-          <Text class={`px-2.5 pb-1 pt-1.5 ${uiType("xs")} text-subtle`}>{tr("Add members", "添加成员")}</Text>
+        {rowLabel(startRow())}
+        <If when={filtered().presets.length > 0}>
+          <Text class={`shrink-0 px-2.5 pb-1 pt-1.5 ${uiType("xs")} text-subtle`}>{tr("Presets", "预设")}</Text>
+          <Each of={filtered().presets} key={(row) => row.id}>
+            {(row) => rowLabel(row())}
+          </Each>
         </If>
+      </>
+    );
+    const agentsSection = () => (
+      <>
         <Each of={filtered().agents} key={(row) => row.id}>
           {(row) => rowLabel(row())}
         </Each>
         {showBlankGroup ? null : (
           <If when={filtered().agents.length === 0}>
-            <Text class={`px-2.5 py-5 ${uiType("sm")} text-subtle`}>{tr("No matching Super Agent.", "没有匹配的 Super Agent。")}</Text>
+            <Text class={`shrink-0 px-2.5 py-5 ${uiType("sm")} text-subtle`}>{tr("No matching Super Agent.", "没有匹配的 Super Agent。")}</Text>
           </If>
+        )}
+      </>
+    );
+    const membersHeader = () => (
+      <Text class={`shrink-0 px-2.5 pb-1 pt-1.5 ${uiType("xs")} text-subtle`}>
+        {showBlankGroup ? tr("Super Agents · pick 2+ for a group", "已有 Super Agent · 选 2 位以上即建群") : tr("Add members", "添加成员")}
+      </Text>
+    );
+    return (
+      <Scroll testID="create-list" class="min-h-0 flex-1" contentClass="gap-0.5 px-2 py-1.5">
+        {groupIntent() ? (
+          <>
+            {membersHeader()}
+            {agentsSection()}
+            {showBlankGroup ? creationSection() : null}
+          </>
+        ) : (
+          <>
+            {showBlankGroup ? creationSection() : null}
+            {membersHeader()}
+            {agentsSection()}
+          </>
         )}
       </Scroll>
     );
@@ -671,11 +750,18 @@ export function CreateSheet() {
     </View>
   );
 
-  const width = () => Math.min(PANEL_W, Math.max(320, windowSize().width - 48));
-  const height = () => Math.min(PANEL_H, Math.max(360, windowSize().height - 48));
-  const previewVisible = () => windowSize().width >= 620;
-  const previewWidth = () => (windowSize().width < 760 ? 220 : PREVIEW_W);
-  const rightContentWidth = () => Math.max(240, Math.min(496, width() - (previewVisible() ? previewWidth() : 0) - 16));
+  const previewVisible = () => windowSize().width >= 700;
+  const previewWidth = () => PREVIEW_W;
+  const rightContentWidth = () => Math.max(240, (rightPaneWidth() || 512) - 16);
+  const stageLeftInset = () => {
+    if (!sidebarOpen() || compactLayout()) {
+      const lights = titleBarArea().left;
+      return lights ? lights + 12 : 12;
+    }
+    return 12;
+  };
+  const stageSurfaceClass = stageCanvasClass;
+  const stageFrostStyle = stageCanvasStyle;
 
   const previewPane = () => {
     const blankCluster = () => state() === "browse" && chips().length === 0 && focusedRow()?.id === "blank" && !preview().members;
@@ -687,7 +773,8 @@ export function CreateSheet() {
     ] as const;
     return (
       <View testID="create-preview" class="p-3" style={{ width: previewWidth() }}>
-        <View class={`relative min-h-0 flex-1 items-center justify-center gap-3.5 rounded-2xl corner-squircle border-[0.5px] border-hairline/70 bg-sunken px-4 dark:bg-sunken/80 ${state() === "configure" ? "pb-12 pt-5" : "py-5"}`}>
+        <View class={`relative min-h-0 flex-1 items-center justify-center gap-3.5 overflow-hidden rounded-2xl corner-squircle border-[0.5px] border-hairline/70 bg-sunken px-4 dark:bg-sunken/80 ${state() === "configure" ? "pb-12 pt-5" : "py-5"}`}>
+          <StudioMat testID="create-preview-studio-mat" />
           <View class="relative size-[108px] items-center justify-center overflow-hidden rounded-[30px] corner-squircle border-[0.5px] border-hairline bg-card shadow-raised">
             <If
               when={!blankCluster()}
@@ -736,6 +823,11 @@ export function CreateSheet() {
               {preview().name}
             </Text>
           ) : null}
+          {preview().presetId ? (
+            <View class="items-center">
+              <InkTag testID="create-preview-preset-kind" label={presetKindLabel(preview().presetId!)} />
+            </View>
+          ) : null}
           {preview().line ? <Text class={`max-w-52 text-center ${uiType("sm")} leading-relaxed text-muted-foreground`}>{preview().line}</Text> : null}
           {preview().meta ? <Text class={`text-center ${uiType("xs")} text-subtle`}>{preview().meta}</Text> : null}
           <If when={state() === "configure"}>
@@ -756,116 +848,163 @@ export function CreateSheet() {
     );
   };
 
+  const layerActive = () => createSheetOpen();
+  const stageBack = () => {
+    if (state() === "browse") close();
+    else back();
+  };
+  const bodyTitle = () => {
+    if (state() === "browse") return tr("What would you like to create?", "想创建什么？");
+    if (state() === "import") return tr("Bring your bots along", "发现你电脑上的已有 Bot");
+    return "";
+  };
+
   return (
-    <FloatingLayer open={createSheetOpen()} onClose={close} onEscape={escape} closeLabel={tr("Close", "关闭")} panelClass="max-h-full max-w-full rounded-[22px] corner-squircle" testID="create-sheet-layer">
-      <View testID="create-sheet" class="flex-row items-stretch" style={{ width: width(), height: height() }}>
-        <If when={windowSize().width >= 620}>{previewPane()}</If>
-        <View class="min-w-0 flex-1 flex-col">
-          <View class="flex-row items-start gap-2.5 px-5 pb-3 pt-5">
-            <If when={state() !== "browse"}>
-              <BaseButton
-                testID="create-back"
-                onPress={back}
-                accessibilityLabel={tr("Back", "返回")}
-                class={`size-6 items-center justify-center rounded-md ${PRESS} ${FOCUS_RING} hover:bg-accent`}
-              >
-                <Icon name="arrowLeft" size={14} tone="muted-foreground" />
-              </BaseButton>
-            </If>
-            <View class="min-w-0 flex-1">
-              <Text class={`${uiType("xl")} font-semibold text-foreground`}>
-                {sheetTitle()}
-              </Text>
-              <Text class={`mt-0.5 ${uiType("xs")} leading-relaxed text-muted-foreground`}>{subtitle()}</Text>
-            </View>
+    <LayerActive.Provider value={layerActive}>
+      <View
+        testID="create-sheet-layer"
+        class={`absolute inset-0 z-20 flex-col ${stageSurfaceClass()}`}
+        style={{
+          ...(stageFrostStyle() ?? {}),
+          ...(createSheetOpen() ? {} : { display: "none" as const }),
+        }}
+      >
+        <If when={createSheetOpen()}>
+          <Overlay onCancel={escape} class="pointer-events-none" />
+        </If>
+        <View
+          testID="create-stage-header"
+          desktop={{ windowDrag: true }}
+          class="h-[52px] shrink-0 flex-row items-center gap-2 border-b-[0.5px] border-hairline pr-3"
+          style={{ paddingTop: paneTopInset(), paddingLeft: stageLeftInset() }}
+        >
+          <View desktop={{ windowDrag: false }} class="shrink-0">
+            <BaseButton
+              testID="create-back"
+              onPress={stageBack}
+              accessibilityLabel={tr("Back", "返回")}
+              class={`${uiHeight(30)} flex-row items-center gap-1.5 rounded-full px-2.5 ${PRESS} ${FOCUS_RING} hover:bg-accent`}
+            >
+              <Icon name="arrowLeft" size={13} tone="muted-foreground" />
+              <Text class={`${uiType("sm")} font-medium text-foreground`}>{tr("Back", "返回")}</Text>
+            </BaseButton>
+          </View>
+          <View class="min-w-0 flex-1">
+            <Text role="header" class={`truncate ${uiType("lg")} font-semibold text-foreground`}>
+              {sheetTitle()}
+            </Text>
+          </View>
+          <View desktop={{ windowDrag: false }} class="shrink-0">
             <BaseButton
               testID="create-close"
               onPress={close}
               accessibilityLabel={tr("Close", "关闭")}
-              class={`size-6 items-center justify-center rounded-md ${PRESS} ${FOCUS_RING} hover:bg-accent`}
+              class={`size-7 items-center justify-center rounded-full ${PRESS} ${FOCUS_RING} hover:bg-accent`}
             >
               <Icon name="x" size={12} tone="muted-foreground" />
             </BaseButton>
           </View>
+        </View>
 
-          <If when={state() === "browse"}>
-            <View class="mx-5 mb-3 min-h-0 flex-1 overflow-hidden rounded-xl corner-squircle border-[0.5px] border-hairline bg-card/85">
-              {recipientField()}
-              <If when={chips().length >= 2}>
-                <View class="mx-3 h-[0.5px] bg-hairline" />
-                {groupNameRow()}
-              </If>
-              <View class="h-[0.5px] bg-hairline" />
-              {browseList()}
-            </View>
-          </If>
-          <If when={state() === "configure"}>
-            <View testID="create-configure-stage" class={`min-h-0 flex-1 pb-2 pt-1 ${createConfigSubView() === "engine" ? "px-2" : "px-5"}`}>
-              <If when={createConfigSubView() === "main" && enginesProbed() && !hasUsableEngine()}>
-                <Text testID="create-no-engine" class={`mb-2 ${uiType("sm")} leading-relaxed text-muted-foreground`}>
-                  {tr("No coding engine is available. Install or sign in to one first.", "没有可用的编码引擎。请先安装或登录一个引擎。")}
-                </Text>
-              </If>
-              <If when={createConfigSubView() === "main" && !enginesProbed()}>
-                <Text testID="create-engine-probe" class={`mb-2 ${uiType("sm")} leading-relaxed text-muted-foreground`}>
-                  {tr("Checking which coding engines are available…", "正在检查可用的编码引擎…")}
-                </Text>
-              </If>
-              {configureContent()}
-            </View>
-          </If>
-          <If when={state() === "import"}>{importView()}</If>
-
-          {error() ? <Text class={`px-5 pb-1 ${uiType("xs")} text-destructive`}>{error()}</Text> : null}
-          <View class="flex-row items-center gap-2.5 border-t-[0.5px] border-hairline px-5 pb-3.5 pt-2.5">
-            <If when={state() === "browse" && chips().length === 0}>
-              <BaseButton
-                testID="create-import"
-                onPress={showImport}
-                class={`${uiHeight(24)} flex-row items-center gap-1 rounded-md px-1.5 ${PRESS} ${FOCUS_RING} hover:bg-accent`}
-              >
-                <Icon name="sparkle" size={12} tone="subtle" />
-                <Text class={`${uiType("sm")} text-muted-foreground`}>
-                  {platform.os === "macos" ? tr("Import from this Mac…", "从本机导入…") : tr("Import from this computer…", "从本机导入…")}
-                </Text>
-              </BaseButton>
-            </If>
-            <If when={state() === "import"}>
-              <BaseButton
-                testID="persona-import-create-by-hand"
-                onPress={() => chooseBlank("")}
-                class={`${uiHeight(30)} flex-row items-center gap-1.5 rounded-full px-3 ${PRESS} ${FOCUS_RING} hover:bg-accent`}
-              >
-                <Icon name="plus" size={12} tone="muted-foreground" />
-                <Text class={`${uiType("sm")} text-muted-foreground`}>{tr("Start blank", "从零开始")}</Text>
-              </BaseButton>
-            </If>
-            <If when={chips().length >= MAX_GROUP_MEMBERS}>
-              <Text class={`${uiType("xs")} text-subtle`}>{tf("A group holds {count} people at most", "群聊最多 {count} 人", { count: MAX_GROUP_MEMBERS })}</Text>
-            </If>
-            <View class="flex-1" />
-            <BaseButton
-              testID={state() === "import" ? "persona-import-submit" : "create-submit"}
-              disabled={!primaryEnabled()}
-              onPress={submit}
-              class={`${uiHeight(34)} flex-row items-center gap-1.5 rounded-full bg-foreground px-5 ${PRESS} ${FOCUS_RING} disabled:opacity-40 hover:bg-foreground/90`}
+        <View testID="create-stage-body" class="max-w-[880px] w-full flex-1 min-h-0 mx-auto px-8 py-6">
+          <View testID="create-sheet" class="min-h-0 flex-1 flex-row items-stretch gap-4">
+            <If when={previewVisible()}>{previewPane()}</If>
+            <View
+              class="min-w-0 flex-1 flex-col"
+              onLayout={(e) => {
+                const width = Math.round(e.bounds.size.width);
+                if (width > 0 && width !== rightPaneWidth()) rightPaneWidth.set(width);
+              }}
             >
-              <Text class={`${uiType("sm")} font-medium text-background`}>{primaryLabel()}</Text>
-            </BaseButton>
+              <View class="px-5 pb-3 pt-1">
+                <If when={state() === "browse" || state() === "import"}>
+                  <Text class={`${uiType("xl")} font-semibold text-foreground`}>{bodyTitle()}</Text>
+                </If>
+                <Text class={`mt-0.5 ${uiType("xs")} leading-relaxed text-muted-foreground`}>{subtitle()}</Text>
+              </View>
+
+              <If when={state() === "browse"}>
+                <View class="mx-5 mb-3 min-h-0 flex-1 overflow-hidden rounded-xl corner-squircle border-[0.5px] border-hairline bg-card/85">
+                  {recipientField()}
+                  <If when={chips().length >= 2}>
+                    <View class="mx-3 h-[0.5px] bg-hairline" />
+                    {groupNameRow()}
+                  </If>
+                  <View class="h-[0.5px] bg-hairline" />
+                  {browseList()}
+                </View>
+              </If>
+              <If when={state() === "configure"}>
+                <View testID="create-configure-stage" class={`min-h-0 flex-1 pb-2 pt-1 ${createConfigSubView() === "engine" ? "px-2" : "px-5"}`}>
+                  <If when={createConfigSubView() === "main" && enginesProbed() && !hasUsableEngine()}>
+                    <Text testID="create-no-engine" class={`mb-2 ${uiType("sm")} leading-relaxed text-muted-foreground`}>
+                      {tr("No coding engine is available. Install or sign in to one first.", "没有可用的编码引擎。请先安装或登录一个引擎。")}
+                    </Text>
+                  </If>
+                  <If when={createConfigSubView() === "main" && !enginesProbed()}>
+                    <Text testID="create-engine-probe" class={`mb-2 ${uiType("sm")} leading-relaxed text-muted-foreground`}>
+                      {tr("Checking which coding engines are available…", "正在检查可用的编码引擎…")}
+                    </Text>
+                  </If>
+                  {configureContent()}
+                </View>
+              </If>
+              <If when={state() === "import"}>{importView()}</If>
+
+              {error() ? <Text class={`px-5 pb-1 ${uiType("xs")} text-destructive`}>{error()}</Text> : null}
+              <View class="flex-row items-center gap-2.5 border-t-[0.5px] border-hairline px-5 pt-2.5">
+                <If when={state() === "browse" && chips().length === 0}>
+                  <BaseButton
+                    testID="create-import"
+                    onPress={showImport}
+                    class={`${uiHeight(24)} flex-row items-center gap-1 rounded-md px-1.5 ${PRESS} ${FOCUS_RING} hover:bg-accent`}
+                  >
+                    <Icon name="sparkle" size={12} tone="subtle" />
+                    <Text class={`${uiType("sm")} text-muted-foreground`}>
+                      {platform.os === "macos" ? tr("Import from this Mac…", "从本机导入…") : tr("Import from this computer…", "从本机导入…")}
+                    </Text>
+                  </BaseButton>
+                </If>
+                <If when={state() === "import"}>
+                  <BaseButton
+                    testID="persona-import-create-by-hand"
+                    onPress={() => chooseBlank("")}
+                    class={`${uiHeight(30)} flex-row items-center gap-1.5 rounded-full px-3 ${PRESS} ${FOCUS_RING} hover:bg-accent`}
+                  >
+                    <Icon name="plus" size={12} tone="muted-foreground" />
+                    <Text class={`${uiType("sm")} text-muted-foreground`}>{tr("Start blank", "从零开始")}</Text>
+                  </BaseButton>
+                </If>
+                <If when={chips().length >= MAX_GROUP_MEMBERS}>
+                  <Text class={`${uiType("xs")} text-subtle`}>{tf("A group holds {count} people at most", "群聊最多 {count} 人", { count: MAX_GROUP_MEMBERS })}</Text>
+                </If>
+                <View class="flex-1" />
+                <BaseButton
+                  testID={state() === "import" ? "persona-import-submit" : "create-submit"}
+                  disabled={!primaryEnabled()}
+                  onPress={submit}
+                  class={`${uiHeight(34)} flex-row items-center gap-1.5 rounded-full bg-foreground px-5 ${PRESS} ${FOCUS_RING} disabled:opacity-40 hover:bg-foreground/90`}
+                >
+                  <Text class={`${uiType("sm")} font-medium text-background`}>{primaryLabel()}</Text>
+                </BaseButton>
+              </View>
+            </View>
           </View>
         </View>
       </View>
-    </FloatingLayer>
+    </LayerActive.Provider>
   );
 }
 
 function sheetTitle(): string {
   const state = createSheetView();
-  if (state === "browse") return tr("What would you like to create?", "想创建什么？");
-  if (state === "import") return tr("Bring your bots along", "发现你电脑上的已有 Bot");
+  if (state === "browse") return tr("New", "新建");
+  if (state === "import") return platform.os === "macos" ? tr("Import from this Mac", "从本机导入") : tr("Import from this computer", "从本机导入");
   if (createConfigSubView() === "look") return tr("Choose a look", "选择外观");
   if (createConfigSubView() === "engine") return tr("Engine and model", "引擎与模型");
-  return tr("New Super Agent", "新建 Super Agent");
+  const preset = presetById(createDraft()?.presetId);
+  if (preset) return preset.shortName();
+  return tr("Configure Super Agent", "配置 Super Agent");
 }
 
 function subtitle(): string {

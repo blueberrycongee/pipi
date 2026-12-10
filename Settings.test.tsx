@@ -25,7 +25,7 @@ async function tryShotBytes(app: App, path: string): Promise<Uint8Array | null> 
   }
 }
 
-test("Linux Settings fits proportionally as the window resizes", async () => {
+test("Linux Settings covers the full window as a stage as the window resizes", async () => {
   const app = await open("./Harness.tsx", {
     width: 1180,
     height: 780,
@@ -36,19 +36,21 @@ test("Linux Settings fits proportionally as the window resizes", async () => {
   });
   await app.waitFor("text:What are we building?");
   await app.press("label:Settings");
-  await app.waitFor("id:settings-modal-panel");
+  await app.waitFor("id:settings-modal");
 
-  const assertPanelSize = (width: number, height: number) => {
-    const panel = app.layout("id:settings-modal-panel")!;
+  const assertStageSize = (width: number, height: number) => {
+    const stage = app.layout("id:settings-modal")!;
     expect({
-      width: Math.round(panel.width),
-      height: Math.round(panel.height),
-    }).toEqual({ width, height });
-    expect(panel.y).toBeGreaterThanOrEqual(24);
+      x: Math.round(stage.x),
+      y: Math.round(stage.y),
+      width: Math.round(stage.width),
+      height: Math.round(stage.height),
+    }).toEqual({ x: 0, y: 0, width, height });
+    expect(Math.round(app.layout("id:settings-nav")!.width)).toBe(232);
   };
-  assertPanelSize(873, 626);
+  assertStageSize(1180, 780);
   await app.setViewport(1000, 650);
-  assertPanelSize(740, 514);
+  assertStageSize(1000, 650);
 });
 
 test("Settings switches sections and subpages without remounting or leaking hidden panes", async () => {
@@ -125,6 +127,65 @@ test("Settings switches sections and subpages without remounting or leaking hidd
   await app.waitUntil(() => app.count("id:settings-nav-agents") === 0);
 });
 
+test("Escape steps out of an agent providers page before leaving Settings", async () => {
+  const app = await open("./Harness.tsx", {
+    width: 1180,
+    height: 780,
+    platform: "macos",
+    locale: "en-US",
+    storage: { "harness.scenario": "welcome" },
+  });
+  await app.waitFor("text:What are we building?");
+  await app.press("label:Settings");
+  await app.press("id:settings-nav-agents");
+  await app.waitFor("text:Coding Agent Harnesses");
+  await app.press("text:Providers");
+  await app.waitFor("text:Anthropic");
+
+  await app.keyboard.press("escape");
+  await app.waitFor("text:Coding Agent Harnesses");
+  expect(app.count("id:settings-nav-agents")).toBe(1);
+
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => app.count("id:settings-nav-agents") === 0);
+});
+
+test("General appearance mounts the studio theme picker in one wide row and persists palette and accent choices", async () => {
+  const key = "pipi.prefs.v1";
+  const app = await open("./Harness.tsx", {
+    width: 1180,
+    height: 900,
+    platform: "macos",
+    locale: "en-US",
+    storage: { "harness.scenario": "welcome" },
+  });
+  await app.waitFor("text:What are we building?");
+  await app.press("label:Settings");
+  await app.waitFor("id:theme-preset-default");
+
+  const presetIds = ["default", "paper", "graphite", "nord", "tokyo", "catppuccin"];
+  const boxes = presetIds.map((id) => {
+    expect(app.count(`id:theme-preset-${id}`)).toBe(1);
+    return app.layout(`id:theme-preset-${id}`)!;
+  });
+  expect(new Set(boxes.map((box) => Math.round(box.y))).size).toBe(1);
+  const panel = app.layout("id:settings-modal-panel")!;
+  for (const box of boxes) {
+    expect(box.x).toBeGreaterThanOrEqual(panel.x - 0.5);
+    expect(box.x + box.width).toBeLessThanOrEqual(panel.x + panel.width + 0.5);
+  }
+  for (const id of ["auto", "cobalt", "frost", "violet", "rose", "terracotta", "emerald", "graphite"]) {
+    expect(app.count(`id:theme-accent-${id}`)).toBe(1);
+  }
+
+  const prefs = () => JSON.parse(app.storage()[key] ?? "{}") as { themePreset?: string; accentColor?: string };
+  await app.press("id:theme-preset-paper");
+  await app.waitUntil(() => prefs().themePreset === "paper");
+  await app.press("id:theme-accent-terracotta");
+  await app.waitUntil(() => prefs().accentColor === "terracotta");
+  expect(prefs().themePreset).toBe("paper");
+});
+
 test("About offers the repository link and leaves coat selection to General", async () => {
   const app = await open("./Harness.tsx", {
     width: 1180, height: 780, platform: "macos", locale: "en-US",
@@ -140,6 +201,45 @@ test("About offers the repository link and leaves coat selection to General", as
   await app.waitFor("text:pipi on GitHub");
   expect(app.texts()).toContain("Open Link");
   expect(app.texts()).not.toContain("Change its coat");
+});
+
+test("About uses the studio mat and InkTag version while keeping the five-tap Mobile Beta unlock", async () => {
+  const app = await open("./Harness.tsx", {
+    width: 1180,
+    height: 780,
+    platform: "macos",
+    locale: "en-US",
+    storage: { "harness.scenario": "welcome" },
+  });
+  await app.waitFor("text:What are we building?");
+  await app.press("label:Settings");
+  await app.press("id:settings-nav-about");
+  await app.waitFor("id:about-version");
+
+  expect(app.count("id:about-studio-mat")).toBe(1);
+  expect(app.texts().some((text) => /^v\d+\.\d+/.test(text))).toBe(true);
+  expect(app.count("id:mobile-beta-panel")).toBe(0);
+  for (let i = 0; i < 5; i++) await app.press("id:about-version");
+  await app.waitFor("id:mobile-beta-panel");
+});
+
+test("an empty archive uses the archive EmptyMark", async () => {
+  const app = await open("./Harness.tsx", {
+    width: 1180,
+    height: 780,
+    platform: "macos",
+    locale: "en-US",
+    storage: { "harness.scenario": "welcome" },
+  });
+  await app.waitFor("text:What are we building?");
+  await app.press("label:Settings");
+  await app.press("id:settings-nav-archive");
+  await app.waitFor("text:No archived conversations");
+
+  expect(app.count("id:settings-archive-empty-mark")).toBe(1);
+  const mark = app.layout("id:settings-archive-empty-mark")!;
+  expect(Math.round(mark.width)).toBe(48);
+  expect(Math.round(mark.height)).toBe(48);
 });
 
 test("Agents settings offers no session Switch or Active badge, so a press cannot change the running agent", async () => {
@@ -381,7 +481,7 @@ test("dynamic wallpaper entry points show in Settings and Command Palette, and s
   expect(staticTexts).not.toContain("Video click action");
 });
 
-test("Settings opened over a document never brings the Super Agent drawer up, and leaves it to come back with Pip's chat", async () => {
+test("Settings opened over a document never opens Agent Space or brings it back with Pip's chat", async () => {
   const now = Date.now();
   const pip = {
     id: "s_pip", title: "Pip", titleLocked: true, persona: true, personaId: "default", cwd: "/Users/pip/.pipi/persona",
@@ -405,29 +505,29 @@ test("Settings opened over a document never brings the Super Agent drawer up, an
   await app.press("id:sidebar-pip");
   await app.waitFor("text:Hey, I'm Pip.");
   await app.keyboard.press("mod+shift+i");
-  await app.waitFor("id:persona-drawer-sash-hit");
+  await app.waitFor("id:agent-space");
 
-  // A document comes forward in a tab of its own: the drawer is the chat's, so it goes.
+  // A document comes forward in a tab of its own: Agent Space belongs to the
+  // chat surface it covered, so switching the base surface exits the stage.
   await app.keyboard.press("mod+shift+n");
   await app.waitFor("label:Document");
-  await app.waitUntil(() => !app.shows("id:persona-info-drawer"));
+  await app.waitUntil(() => app.count("id:agent-space") === 0);
 
   // Settings over the document is still over the document.
   await app.press("label:Settings");
   await app.waitFor("id:settings-nav-agents");
   await app.wait(320);
-  expect(app.shows("id:persona-info-drawer")).toBe(false);
+  expect(app.count("id:agent-space")).toBe(0);
   await app.keyboard.press("escape");
   await app.waitUntil(() => app.count("id:settings-nav-agents") === 0);
   await app.wait(320);
   expect(app.shows("label:Document")).toBe(true);
-  expect(app.shows("id:persona-info-drawer")).toBe(false);
+  expect(app.count("id:agent-space")).toBe(0);
 
-  // Pip's tab brings its drawer back, still open.
-  await app.press("id:doc-pill");
-  await app.waitFor("id:session-pill-open-tabs");
-  await app.press("id:session-pill-tab-0");
-  await app.waitUntil(() => app.shows("id:persona-info-drawer"));
+  // Returning to Pip's chat does not resurrect the abandoned stage.
+  await app.press("id:sidebar-pip");
+  await app.waitFor("text:Hey, I'm Pip.");
+  expect(app.count("id:agent-space")).toBe(0);
 });
 
 test("Sessions settings offers one cleanup row for missing folders and finished temp runs, and clears both", async () => {
@@ -678,4 +778,48 @@ test("Settings → Usage displays 2-tier pricing, cache hit rate, and switches t
   await app.waitFor("text:Last 7 days");
   await app.press("text:All");
   await app.waitFor("text:≈$8.31");
+});
+
+test("Settings → Memory presents cross-agent memories cleanly without schema jargon or budget meters", async () => {
+  const now = Date.now();
+  const app = await open("./Harness.tsx", {
+    width: 1180,
+    height: 780,
+    platform: "macos",
+    locale: "en-US",
+    storage: {
+      "harness.scenario": "welcome",
+      "pipi.prefs.v1": "{}",
+      "harness.daemonSessions": JSON.stringify([
+        {
+          id: "s_pip", title: "Pip", titleLocked: true, persona: true, personaId: "default", cwd: "/Users/pip/.pipi/persona",
+          agentId: "pi", agentName: "Pi", driver: "pi", runtimeMode: "full-access", status: "idle", unread: false, loaded: true,
+          depth: 0, createdAt: now - 90_000, lastActive: now - 90_000,
+        },
+        {
+          id: "s_researcher", title: "Researcher", titleLocked: true, persona: true, personaId: "researcher", cwd: "/Users/pip/.pipi/personas/researcher",
+          agentId: "pi", agentName: "Pi", driver: "pi", runtimeMode: "full-access", status: "idle", unread: false, loaded: true,
+          depth: 0, createdAt: now - 80_000, lastActive: now - 80_000,
+        },
+      ]),
+      "harness.memories": JSON.stringify([
+        { id: "m_shared", persona_id: "global", scope: "global", kind: "preference", title: "Prefer concise replies", content: "Always **keep** answers crisp", tags: "", pinned: 1, created_at: now - 3600_000, updated_at: now - 3600_000, archived_at: null },
+        { id: "m_res", persona_id: "researcher", scope: "persona", kind: "decision", title: "Track systems papers", content: "Focus on `OSDI` and `SOSP`", tags: "", pinned: 0, created_at: now - 1800_000, updated_at: now - 1800_000, archived_at: null },
+      ]),
+    },
+  });
+  await app.waitFor("text:What are we building?");
+  await app.press("label:Settings");
+  await app.waitFor("id:settings-nav-memory");
+  await app.press("id:settings-nav-memory");
+  await app.waitFor("id:agent-memory-row-m_shared");
+  await app.waitFor("id:agent-memory-row-m_res");
+
+  expect(app.count("id:agent-memory-owner-global-m_shared")).toBe(1);
+  expect(app.count("id:agent-memory-owner-persona-m_res")).toBe(1);
+  expect(app.count("id:agent-memory-pinned-icon-m_shared")).toBe(1);
+  expect(app.count("id:agent-memory-budget-value")).toBe(0);
+  expect(app.count("id:agent-memory-capture")).toBe(0);
+  expect(app.texts().some((t) => t.includes("Always keep answers crisp"))).toBe(true);
+  expect(app.texts().some((t) => t.includes("Focus on OSDI and SOSP"))).toBe(true);
 });

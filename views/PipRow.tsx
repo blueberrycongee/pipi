@@ -7,11 +7,13 @@ import type { DaemonSession } from "../pi/daemon";
 import {
   currentDaemonId,
   currentView,
+  isStageView,
   daemonStatusOf,
   daemonUnreadCountOf,
   ensurePersonalAgent,
   groupIdFromBoardId,
   isRunning,
+  leaveStage,
   listedPersonalAgentIds,
   pendingSession,
   personaCoatOf,
@@ -22,6 +24,7 @@ import {
   renamePersonalAgent,
   unpinPersonalAgent,
   updateGroupAction,
+  underlyingView,
 } from "../store/app";
 import { openDaemonSessionTab } from "../store/tabs";
 import { endSplitDrag, openSplit, revealGroupChat, splitDrag, splitTarget, type SplitTarget } from "../store/split";
@@ -235,8 +238,13 @@ function personaEntryOpen(entry: PersonaListEntry) {
 
 /** The resting selected state a tile wears in the conversation view. */
 function personaEntrySelected(entry: PersonaListEntry) {
-  if (entry.groupId) return currentView().name === "group" && (currentView() as any).groupId === entry.groupId;
-  return personaEntryOpen(entry) && currentView().name === "chat";
+  const view = currentView();
+  if (view.name === "automations") return false;
+  const base = underlyingView();
+  if (entry.groupId) return base.name === "group" && base.groupId === entry.groupId;
+  if (!personaEntryOpen(entry)) return false;
+  if (base.name === "chat") return true;
+  return view.name === "agent-space" && view.personaId === entry.personaId;
 }
 
 /** Whether the entry's session or its attached conversation is at work. */
@@ -267,7 +275,7 @@ function usePersona(persona: () => PersonaListEntry) {
   const splitViewing = () => {
     const current = persona();
     const target = splitTarget();
-    if (currentView().name === "settings") return false;
+    if (isStageView()) return false;
     if (current.groupId) return target?.kind === "group" && target.groupId === current.groupId;
     const daemonId = current.id;
     if (!daemonId || target?.kind !== "chat") return false;
@@ -342,6 +350,11 @@ function usePersona(persona: () => PersonaListEntry) {
     const groupId = persona().groupId;
     if (groupId) {
       revealGroupChat(groupId);
+      return;
+    }
+    const view = currentView();
+    if (!newTab && view.name === "agent-space" && view.personaId === id) {
+      leaveStage();
       return;
     }
     void openPersonalAgent(id, newTab);
@@ -765,7 +778,7 @@ function PersonaRowItem(props: { persona: () => PersonaListEntry }) {
         <View class={`size-5 shrink-0 items-center justify-center overflow-hidden ${persona().groupId ? "rounded-[5px]" : "rounded-full"}`} style={{ transform: [{ scale: avatarBirthScale }] }}>
           <If
             when={Boolean(persona().groupId)}
-            else={<PersonaAvatar avatar={() => persona().avatar} coat={() => personaCoatOf(persona())} size={16} mood={working() ? "work" : "idle"} still={!working()} />}
+            else={<PersonaAvatar avatar={() => persona().avatar} coat={() => personaCoatOf(persona())} size={16} mood={working() ? "work" : "idle"} still />}
           >
             <GroupAvatar members={persona().groupMembers ?? []} size={18} />
           </If>
@@ -907,7 +920,7 @@ function BoardPreview() {
                     coat={() => personaCoatOf(persona())}
                     size={24}
                     mood={personaEntryWorking(persona()) ? "work" : "idle"}
-                    still={!personaEntryWorking(persona())}
+                    still
                   />
                 }
               >

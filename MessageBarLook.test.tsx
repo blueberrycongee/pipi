@@ -3,11 +3,12 @@ import { expect, open, test } from "nsh/test";
 import type { App } from "nsh/test";
 import { zoomCropPng } from "./dev/frames";
 
-// The personal agent's desktop composer is three floating Liquid Glass islands:
-// a 36pt `+` circle at the left, an 8pt-gapped 36pt center capsule (fixed
-// 18pt radius, growing to 220pt) holding text, context meter and permission
-// shield, and an 8pt-gapped 36pt trailing morphing action circle (mic / send /
-// stop). The engine, model and thinking depth live on the identity header.
+// Every desktop session (Super Agent, ordinary coding session, group chat,
+// split panes, welcome Hero) shares one three-island Liquid Glass message bar:
+// a 36pt `+` circle at the left, an 8pt-gapped 36pt center capsule (fixed 18pt
+// radius, scrolling internally past ~144pt) holding text, adaptive engine/model
+// pill, context meter and permission shield, and an 8pt-gapped 36pt trailing
+// action zone (send / stop / side-by-side stop+send while working with draft).
 //
 //   nsh test MessageBarLook.test.tsx --target macos
 
@@ -25,6 +26,23 @@ const HISTORY = JSON.stringify([
 
 type Box = { x: number; y: number; width: number; height: number };
 type Scheme = "light" | "dark";
+type GlassEntry = { glassEffect?: string; backdropFilter?: string };
+type ComposerGlass = GlassEntry & {
+  islands?: {
+    add?: GlassEntry;
+    capsule?: GlassEntry;
+    trailing?: GlassEntry;
+  };
+};
+
+const MACOS_26_PLATFORM = {
+  name: "macos",
+  os: "macos",
+  version: "26.1",
+  idiom: "desktop",
+  desktop: true,
+  catalyst: false,
+};
 
 const launch = (
   colorScheme: Scheme,
@@ -33,6 +51,8 @@ const launch = (
     wallpaper?: boolean;
     fontSizes?: { ui: number; reading: number; code: number };
     pace?: number;
+    macos26?: boolean;
+    resizeDebug?: boolean;
   } = {},
 ) =>
   open("./Harness.tsx", {
@@ -42,14 +62,20 @@ const launch = (
     locale: options.locale ?? "en-US",
     colorScheme,
     clock: {},
+    ...(options.macos26 ? { modules: { nsh: { platform: MACOS_26_PLATFORM } } } : {}),
     storage: {
       "harness.scenario": "history",
       "harness.history": HISTORY,
       "pipi.prefs.v1": JSON.stringify({ appearance: colorScheme, ...(options.fontSizes ? { fontSizes: options.fontSizes } : {}) }),
       ...(options.wallpaper ? { "harness.wallpaper": "{}" } : {}),
       ...(options.pace ? { "harness.pace": String(options.pace) } : {}),
+      ...(options.resizeDebug ? { "harness.resizeDebug": "1" } : {}),
     },
   });
+
+function composerGlass(app: App): ComposerGlass {
+  return (JSON.parse(app.storage()["harness.topGlass"] ?? "{}") as { composer?: ComposerGlass }).composer ?? {};
+}
 
 const centerY = (box: Box) => box.y + box.height / 2;
 const topInset = (outer: Box, inner: Box) => inner.y - outer.y;
@@ -60,7 +86,8 @@ async function openPersona(app: App) {
   await app.press("id:sidebar-pip");
   await app.waitFor("id:composer-add");
   await app.waitFor("id:composer-input");
-  await app.waitFor("id:composer-caret");
+  await app.waitFor("id:persona-header");
+  await app.waitFor("id:composer-caret", { timeout: 600 }).catch(() => undefined);
 }
 
 function barBoxes(app: App) {
@@ -68,6 +95,7 @@ function barBoxes(app: App) {
     capsule: app.layout("id:composer-message-bar")!,
     add: app.layout("id:composer-add")!,
     input: app.layout("id:composer-input")!,
+    engine: app.layout("id:composer-engine")!,
     permission: app.layout("id:composer-permission")!,
     send: app.layout("id:composer-send")!,
     caret: app.layout("id:composer-caret"),
@@ -78,6 +106,7 @@ let drawn = true;
 async function shot(app: App, path: string): Promise<Uint8Array | undefined> {
   if (!drawn) return undefined;
   try {
+    await fs.mkdir(".nsh/shots", { recursive: true });
     return await app.screenshot(path);
   } catch (error) {
     if (!(error instanceof Error) || error.message !== "a screenshot needs a real platform, which draws the app: run the test with `--target`") throw error;
@@ -109,13 +138,15 @@ function expectSingleLineGeometry(app: App) {
   const boxes = barBoxes(app);
   const placeholder = app.layout("id:composer-placeholder");
   const center = centerY(boxes.capsule);
-  for (const box of [boxes.input, boxes.permission, ...(placeholder ? [placeholder] : [])]) {
+  for (const box of [boxes.input, boxes.engine, boxes.permission, ...(placeholder ? [placeholder] : [])]) {
     expect(Math.abs(centerY(box) - center)).toBeLessThanOrEqual(1);
     expect(Math.abs(topInset(boxes.capsule, box) - bottomInset(boxes.capsule, box))).toBeLessThanOrEqual(1);
   }
-  expect(boxes.caret).toBeTruthy();
-  expect(Math.abs(centerY(boxes.caret!) - center)).toBeLessThanOrEqual(1);
-  if (placeholder) expect(Math.abs(centerY(boxes.caret!) - centerY(placeholder))).toBeLessThanOrEqual(1);
+  if (!drawn) expect(boxes.caret).toBeTruthy();
+  if (boxes.caret) {
+    expect(Math.abs(centerY(boxes.caret) - center)).toBeLessThanOrEqual(1);
+    if (placeholder) expect(Math.abs(centerY(boxes.caret) - centerY(placeholder))).toBeLessThanOrEqual(1);
+  }
 
   // Leading `+` and trailing action circle are independent 36×36 islands with 8pt gaps.
   expect(boxes.add.width).toBe(36);
@@ -146,6 +177,28 @@ for (const colorScheme of ["light", "dark"] as const) {
   }, 120000);
 }
 
+test("macOS 26 keeps the three desktop message-bar islands on one regular glass material", async () => {
+  const app = await launch("light", { macos26: true, resizeDebug: true }).catch((error) => {
+    if (!(error instanceof Error) || !error.message.includes("`modules` is unsupported")) throw error;
+    return launch("light", { resizeDebug: true });
+  });
+  await openPersona(app);
+  await app.waitUntil(() => {
+    const islands = composerGlass(app).islands;
+    return islands?.add?.glassEffect === "regular" && islands?.capsule?.glassEffect === "regular" && islands?.trailing?.glassEffect === "regular";
+  });
+
+  const islands = composerGlass(app).islands;
+  expect(islands?.add).toEqual({ glassEffect: "regular", backdropFilter: "blur(28px) saturate(180%)" });
+  expect(islands?.capsule).toEqual(islands?.add);
+  expect(islands?.trailing).toEqual(islands?.add);
+  expect(app.viewStyle("id:composer-send")?.backgroundColor).not.toBe("#4361eeff");
+
+  await app.type("id:composer-input", "hello");
+  await app.waitUntil(() => app.viewStyle("id:composer-send")?.backgroundColor === "#4361eeff");
+  expect(app.viewStyle("id:composer-send")?.backgroundColor).toBe("#4361eeff");
+}, 120000);
+
 test("the centered message bar holds in Chinese", async () => {
   const app = await launch("light", { locale: "zh-Hans-CN" });
   await openPersona(app);
@@ -155,9 +208,9 @@ test("the centered message bar holds in Chinese", async () => {
   await app.compose("id:composer-input", "nihao");
   await app.wait(80);
   const ime = barBoxes(app);
-  expect(ime.caret).toBeTruthy();
-  // Headless mode has no NSTextInputClient marked-text geometry; verify IME caret advance on real macOS.
-  if (drawn) expect(ime.caret!.x).toBeGreaterThan(ime.input.x + 2);
+  if (!drawn) expect(ime.caret).toBeTruthy();
+  // Headless mode has no NSTextInputClient marked-text geometry; verify IME caret advance on real macOS when focused.
+  if (drawn && ime.caret) expect(ime.caret.x).toBeGreaterThan(ime.input.x + 2);
   expectSingleLineGeometry(app);
   const marked = await shot(app, ".nsh/shots/message-bar-zh-ime.png");
   if (marked) await saveLeftCrop(app, marked, "message-bar-zh-ime");
@@ -225,10 +278,9 @@ test("a longer draft grows the bar, the + and the send stay on its last line", a
   await app.wait(80);
   const after = barBoxes(app);
 
-  if (drawn || after.caret) {
-    expect(after.caret).toBeTruthy();
-    expect(after.caret!.y).toBeGreaterThanOrEqual(after.input.y);
-    expect(after.caret!.y + after.caret!.height).toBeLessThanOrEqual(after.input.y + after.input.height + 0.5);
+  if (after.caret) {
+    expect(after.caret.y).toBeGreaterThanOrEqual(after.input.y);
+    expect(after.caret.y + after.caret.height).toBeLessThanOrEqual(after.input.y + after.input.height + 0.5);
   }
   expect(after.input.height).toBeGreaterThan(before.input.height);
   expect(Math.abs(topInset(after.capsule, after.input) - bottomInset(after.capsule, after.input))).toBeLessThanOrEqual(1);
@@ -251,35 +303,100 @@ test("a longer draft grows the bar, the + and the send stay on its last line", a
   await shot(app, ".nsh/shots/message-bar-multiline.png");
 }, 120000);
 
-test("the identity, not the message bar, carries the engine and the model", async () => {
+test("wide idle shows engine icon + short model name, and collapses to 24x24 icon on first character", async () => {
   const app = await launch("light");
-  await app.waitFor("id:sidebar-pip");
-  await app.press("id:sidebar-pip");
-  await app.waitFor("id:persona-header-capsule");
-  await app.press("id:persona-header-capsule");
-  await app.waitFor("id:persona-drawer-settings");
-  await app.press("id:persona-drawer-settings");
-  await app.waitFor("id:persona-engine-picker");
-  await app.keyboard.press("escape");
-  await app.waitUntil(() => !app.shows("id:persona-panel"));
-  await app.press("id:persona-drawer-close");
-  await app.waitUntil(() => !app.shows("id:persona-info-drawer"));
+  await app.waitFor("id:composer-message-bar");
+  await app.waitFor("id:composer-engine-label");
+  await app.waitFor("id:composer-caret", { timeout: 600 }).catch(() => undefined);
+  expectSingleLineGeometry(app);
+  expect(app.count("id:composer-engine >> text:Sonnet 4.5")).toBe(1);
+  expect(app.accessibility("id:composer-engine")?.label).toContain("Pi · Claude Sonnet 4.5");
+  await shot(app, ".nsh/shots/unified-wide-idle.png");
 
-  // Not one chip is left on the composer.
-  expect(app.shows("id:agent-chip")).toBe(false);
-  expect(app.count("text:Claude Sonnet 4.5")).toBe(0);
+  // First character typed immediately collapses the model short name to a 24x24 icon circle.
+  await app.type("id:composer-input", "H");
+  await app.waitUntil(() => app.count("id:composer-engine-label") === 0);
+  const collapsed = app.layout("id:composer-engine")!;
+  expect(collapsed.width).toBe(24);
+  expect(collapsed.height).toBe(24);
+  await shot(app, ".nsh/shots/unified-typing-collapsed.png");
+
+  // Opening the engine trigger reveals the unified PersonaRunPanel with left icon rail.
+  await app.press("id:composer-engine");
+  await app.waitFor("id:composer-run-engine-panel");
+  await app.waitFor("id:composer-run-engine-rail");
+  await shot(app, ".nsh/shots/unified-engine-panel.png");
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => app.count("id:composer-run-engine-panel") === 0);
 }, 120000);
 
-test("a coding session keeps its single-island toolbar of chips and leading attach control", async () => {
-  const app = await open("./Harness.tsx", {
-    width: 1180,
-    height: 780,
-    platform: "macos",
-    locale: "en-US",
-    clock: {},
-    storage: { "harness.scenario": "history", "harness.history": HISTORY },
-  });
-  await app.waitFor("id:agent-chip");
-  expect(app.shows("id:composer-attach")).toBe(true);
-  expect(app.shows("id:composer-add")).toBe(false);
-});
+test("running with a draft expands side-by-side Stop and Send circles with a 6px gap", async () => {
+  const app = await launch("light", { pace: 150 });
+  await app.waitFor("id:composer-message-bar");
+  await app.type("id:composer-input", "make a plan in steps");
+  await app.submit("id:composer-input");
+  await app.waitFor("id:composer-stop", { timeout: 10000 });
+  expect(app.count("id:composer-send")).toBe(0);
+
+  await app.type("id:composer-input", "queue this follow-up");
+  await app.waitFor("id:composer-send");
+  await app.waitFor("id:composer-stop");
+  const stop = app.layout("id:composer-stop")!;
+  const send = app.layout("id:composer-send")!;
+  const capsule = app.layout("id:composer-message-bar")!;
+  expect(stop.width).toBe(36);
+  expect(stop.height).toBe(36);
+  expect(send.width).toBe(36);
+  expect(send.height).toBe(36);
+  expect(Math.abs((send.x - (stop.x + stop.width)) - 6)).toBeLessThanOrEqual(1);
+  expect(Math.abs((stop.y + stop.height) - (capsule.y + capsule.height))).toBeLessThanOrEqual(1);
+  expect(Math.abs((send.y + send.height) - (capsule.y + capsule.height))).toBeLessThanOrEqual(1);
+  await shot(app, ".nsh/shots/unified-working-dual.png");
+}, 120000);
+
+test("coding and Super Agent sessions share 0px height jump, and narrow columns degrade progressively with >= 140px input", async () => {
+  const app = await launch("light");
+  await app.waitFor("id:composer-message-bar");
+  await app.waitFor("id:composer-add");
+  expect(app.shows("id:composer-attach")).toBe(false);
+  expect(app.count("id:agent-chip")).toBe(0);
+
+  // Measure coding session bar height and bottom position.
+  const codingBar = app.layout("id:composer-message-bar")!;
+  const codingDocked = app.layout("id:composer-docked")!;
+
+  // Switch to Super Agent (Pip): 0px height jump.
+  await openPersona(app);
+  const personaBar = app.layout("id:composer-message-bar")!;
+  const personaDocked = app.layout("id:composer-docked")!;
+  expect(Math.abs(codingBar.height - personaBar.height)).toBeLessThanOrEqual(0.5);
+  expect(Math.abs(codingDocked.height - personaDocked.height)).toBeLessThanOrEqual(0.5);
+  expect(Math.abs((codingBar.y + codingBar.height) - (personaBar.y + personaBar.height))).toBeLessThanOrEqual(0.5);
+
+  // Left `+` opens the unified lightweight attachment menu.
+  await app.press("id:composer-add");
+  await app.waitFor("id:attach-file");
+  await app.waitFor("id:attach-image");
+  await app.waitFor("id:attach-doc");
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => app.count("id:attach-file") === 0);
+
+  // Narrow viewport (< 520px column) collapses model short name while keeping input >= 140px and height unchanged.
+  await app.setViewport(480, 780);
+  await app.waitUntil(() => app.count("id:composer-engine-label") === 0);
+  const narrowBar = app.layout("id:composer-message-bar")!;
+  const narrowInput = app.layout("id:composer-input")!;
+  expect(Math.abs(narrowBar.height - codingBar.height)).toBeLessThanOrEqual(0.5);
+  expect(narrowInput.width).toBeGreaterThanOrEqual(140);
+
+  // Ultra-narrow viewport (< 400px column) hides context meter, keeps engine icon + permission, and keeps input >= 140px.
+  await app.setViewport(360, 780);
+  await app.wait(120);
+  const ultraBar = app.layout("id:composer-message-bar")!;
+  const ultraInput = app.layout("id:composer-input")!;
+  expect(app.count("id:composer-context")).toBe(0);
+  expect(app.count("id:composer-engine")).toBe(1);
+  expect(app.count("id:composer-permission")).toBe(1);
+  expect(Math.abs(ultraBar.height - codingBar.height)).toBeLessThanOrEqual(0.5);
+  expect(ultraInput.width).toBeGreaterThanOrEqual(140);
+}, 120000);

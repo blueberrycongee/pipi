@@ -146,7 +146,6 @@ export function OnboardingPersonaStep(props: {
           initialName={() => lastValue()?.name ?? defaultPersona()?.title ?? "Pip"}
           initialDescription={() => lastValue()?.description ?? defaultPersona()?.description ?? ""}
           initialCoat={() => props.seedCoat?.() ?? lastValue()?.coat ?? defaultPersona()?.coat ?? pipCoat()}
-          initialCoatTouched={() => Boolean(props.seedCoat?.())}
           initialImage={() => lastValue()?.image ?? defaultPersona()?.avatar}
           initialEngine={() => props.seedEngine?.() ?? lastValue()?.agentId ?? preferredAgentId()}
           preferredChoice={(agentId) => storedPersonaAgentChoice("default", agentId)}

@@ -370,7 +370,7 @@ export function PersonaAvatar(props: {
   );
 }
 
-/** A working persona's compact running mark: its image in an exact circular frame, or its animated mascot coat. */
+/** A working persona's compact running mark: its image in an exact circular frame, or its still mascot coat. */
 export function PersonaRunningAvatar(props: {
   avatar?: string | (() => string | undefined);
   coat?: CoatId | (() => CoatId | undefined);
@@ -379,7 +379,7 @@ export function PersonaRunningAvatar(props: {
 }) {
   return (
     <View testID={props.testID} class="items-center justify-center" style={{ width: props.size, height: props.size }}>
-      <PersonaAvatar avatar={props.avatar} coat={props.coat} size={props.size} mood="work" still={!appForeground()} framed />
+      <PersonaAvatar avatar={props.avatar} coat={props.coat} size={props.size} mood="work" still framed />
     </View>
   );
 }

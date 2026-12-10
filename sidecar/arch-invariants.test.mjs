@@ -16,6 +16,17 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { daemonToolSurface, unhandedNodeChildren } from "../scripts/check-agent-invariants.mjs";
 import { sidecarHandoffEnv } from "./env-paths.mjs";
+import {
+  buildCapabilitiesUpdateBlock,
+  buildExternalOrchestrationPrompt,
+  buildMcpInstructions,
+  buildPiOrchestrationInstructions,
+  CAPABILITIES_HELP,
+  CAPABILITIES_VERSION,
+  OBSOLETE_CAPABILITY_COPY_RULES,
+  PIPI_CAPABILITY_REGISTRY,
+  renderCapabilitiesDoc,
+} from "./pipi-capabilities.mjs";
 import { CLIENT_SCOPE_FULL_CONTROL, CLIENT_SCOPE_READ_ONLY, controlOpAllowed, READ_ONLY_CONTROL_OPS, requiredControlScope } from "./remote-scope.mjs";
 import { signStandardWebhook, verifyWebhook } from "./triggers.mjs";
 
@@ -184,6 +195,55 @@ test("INV-19 · read-only tables name only tools the daemon exposes, and only ac
   for (const tool of fromScope) assert.ok(extensionReadOnly.has(tool), `the extension does not treat ${tool} as read-only`);
   // And the surface parser really does separate a ghost from a real tool.
   assert.equal(daemonToolSurface('const SESSION_TOOLS = [\n  {\n    name: "agents_list",\n  },\n];').tools.includes("triggers_list"), false);
+});
+
+test("INV-19 · PIPI_CAPABILITY_REGISTRY covers every Super Agent SESSION_TOOL and forbids obsolete UI copy", () => {
+  const daemon = read("pipi-daemon.mjs");
+  const surface = daemonToolSurface(daemon);
+  assert.ok(surface.personaTools.length >= 10, "Super Agent SESSION_TOOLS surface could not be read");
+  assert.match(CAPABILITIES_VERSION, /^cap_[0-9a-f]{12}$/, "CAPABILITIES_VERSION is a deterministic content fingerprint");
+
+  const registeredTools = new Set();
+  for (const entry of PIPI_CAPABILITY_REGISTRY) {
+    assert.equal(typeof entry.id, "string");
+    assert.ok(entry.id.length > 0);
+    assert.equal(typeof entry.userSummary, "string");
+    assert.ok(entry.userSummary.length > 10, `${entry.id} needs a meaningful userSummary`);
+    assert.ok(Array.isArray(entry.examples) && entry.examples.length >= 1 && entry.examples.length <= 2, `${entry.id} needs 1-2 examples`);
+    assert.equal(typeof entry.appEntry, "string");
+    assert.ok(entry.appEntry.length > 0, `${entry.id} needs a current v0.3.0 appEntry`);
+    assert.equal(typeof entry.availableWhen, "function", `${entry.id} needs an availableWhen predicate`);
+    assert.ok(Array.isArray(entry.tools) && entry.tools.length > 0, `${entry.id} must bind at least one tool`);
+    for (const tool of entry.tools) {
+      assert.ok(surface.tools.includes(tool), `PIPI_CAPABILITY_REGISTRY entry "${entry.id}" names unknown tool "${tool}"`);
+      registeredTools.add(tool);
+    }
+    // User-facing plain language must never leak internal tool names or jargon.
+    const plainText = [entry.title, entry.userSummary, ...entry.examples].join("\n");
+    for (const jargon of ["session_start", "present_files", "SQL-first MCP", 'mode: "baseline"', "automations"]) {
+      assert.equal(plainText.includes(jargon), false, `${entry.id} plain-language copy leaks internal jargon "${jargon}"`);
+    }
+  }
+  for (const tool of surface.personaTools) {
+    assert.ok(registeredTools.has(tool), `Super Agent tool "${tool}" in SESSION_TOOLS is missing from PIPI_CAPABILITY_REGISTRY`);
+  }
+
+  // Rendered runtime capability docs & prompts must never carry retired pre-v0.3.0 UI paths.
+  const renderedSurfaces = [
+    ["CAPABILITIES_HELP", CAPABILITIES_HELP],
+    ["renderCapabilitiesDoc(persona+mesh)", renderCapabilitiesDoc({ persona: true, mobileBeta: true })],
+    ["buildMcpInstructions(persona)", buildMcpInstructions({ persona: true, allowAgentTools: true, mobileBeta: true })],
+    ["buildMcpInstructions(coding)", buildMcpInstructions({ persona: false, external: false, allowAgentTools: true })],
+    ["buildMcpInstructions(external)", buildMcpInstructions({ external: true, allowAgentTools: true })],
+    ["buildExternalOrchestrationPrompt(persona)", buildExternalOrchestrationPrompt({ persona: true, mobileBeta: true })],
+    ["buildPiOrchestrationInstructions(persona)", buildPiOrchestrationInstructions({ persona: true, mobileBeta: true })],
+    ["buildCapabilitiesUpdateBlock", buildCapabilitiesUpdateBlock({ previousVersion: "cap_000000000000", persona: true, mobileBeta: true })],
+  ];
+  for (const [label, text] of renderedSurfaces) {
+    for (const rule of OBSOLETE_CAPABILITY_COPY_RULES) {
+      assert.equal(rule.pattern.test(text), false, `${label} reintroduced obsolete UI copy (${rule.id}): ${rule.reason}`);
+    }
+  }
 });
 
 // ── INV-23 ──────────────────────────────────────────────────────────────────

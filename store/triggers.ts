@@ -1,8 +1,8 @@
 import { batch, computed, signal } from "nsh";
-import { testResultText } from "../lib/automation";
+import { standing, testResultText, triggerOwnerPersonaId } from "../lib/automation";
 import { tr } from "../lib/i18n";
 import type { Trigger, TriggerInput, TriggerSourceType, TriggersSnapshot, TriggerTestMode, TriggerTestResult } from "../pi/triggers";
-import { automationDaemon, toast } from "./app";
+import { activePersonaId, automationDaemon, openAutomationsStage, toast } from "./app";
 import { undoableAction } from "../lib/undoable";
 
 /**
@@ -30,6 +30,14 @@ export const webhookPortError = () => snapshot().webhookPortError;
 export const automationsReady = () => ready();
 export const isTestingAutomation = (id: string) => testing().has(id);
 export const automationOf = (id: string | undefined) => (id ? snapshot().triggers.find((trigger) => trigger.id === id) : undefined);
+/** Number of triggers currently enabled and actively watching (or waiting under a global pause). */
+export const activeAutomationCount = computed(() => {
+  const paused = automationsPaused();
+  return automations().filter((trigger) => {
+    const s = standing(trigger, paused);
+    return s === "watching" || (paused && trigger.enabled);
+  }).length;
+});
 
 /** The daemon's push: the whole list and the recent events, replacing what was shown. */
 export function receiveTriggers(next: TriggersSnapshot) {
@@ -153,55 +161,70 @@ export async function setAutomationWebhookPort(port: number | undefined): Promis
   return done === true;
 }
 
-// ── The one automation layer and the Super Agent drawer ─────────────────────
+// ── Global Automations watchboard routes ──────────────────────────────────
 
-/**
- * What the window's one automation layer shows (`views/AutomationModal.tsx`,
- * mounted at the top of `Shell`): a trigger read whole, the same trigger being
- * changed, or a new one being made. Every way in — the chat's receipt line, a
- * `pipi://automation/<id>` link in a reply, a Super Agent's drawer — opens
- * this, so there is one detail view in the app.
- */
-export type AutomationModalState =
-  | { mode: "detail"; triggerId: string }
-  | { mode: "edit"; triggerId: string }
-  | { mode: "create"; preset?: TriggerSourceType; personaId?: string };
-
-const modal = signal<AutomationModalState | null>(null);
-export const automationModal = () => modal();
-export const isAutomationModalOpen = computed(() => modal() !== null);
-
-export function openAutomationDetail(triggerId: string) {
-  if (!ready()) void loadAutomations();
-  modal.set({ mode: "detail", triggerId });
+/** Resolves the owner metadata of a trigger when jumping to it directly. */
+export function resolveAutomationStageTarget(triggerId: string): { personaId: string; automationScope?: "persona" | "all" } {
+  const trigger = automationOf(triggerId);
+  const owner = trigger ? triggerOwnerPersonaId(trigger) : undefined;
+  return owner ? { personaId: owner } : { personaId: "default", automationScope: "all" };
 }
-/**
- * A `pipi://automation/<triggerId>` link an agent wrote in its reply opens that
- * automation in the window's layer, never the system's browser. True when the
- * link was one.
- */
-export function openAutomationLink(url: string): boolean {
+
+/** Opens one existing automation in the global watchboard once the daemon's latest list has arrived. */
+export async function openAutomationInStage(triggerId: string) {
+  await loadAutomations();
+  openAutomationsStage({ triggerId });
+}
+
+/** Opens the global watchboard directly in the automation-create form. */
+export function openAutomationCreateInStage(options: { preset?: TriggerSourceType; personaId?: string } = {}) {
+  openAutomationsStage({
+    createAutomation: {
+      ...(options.preset ? { preset: options.preset } : {}),
+      ...(options.personaId ?? activePersonaId() ? { personaId: options.personaId ?? activePersonaId() } : {}),
+    },
+  });
+}
+
+/** Opens the global Automations watchboard, optionally pre-filtered to one Super Agent. */
+export function openAutomationsInStage(personaId?: string, options: { scope?: "persona" | "all" } = {}) {
+  openAutomationsStage({
+    ...(options.scope === "persona" && personaId ? { filterPersonaId: personaId } : {}),
+  });
+}
+
+/** Handles a `pipi://automation/<id>` deep link by focusing that trigger on the global watchboard. */
+export function openAutomationLinkInStage(url: string): boolean {
   const match = /^pipi:\/\/automation\/([^/?#\s]+)\/?$/i.exec(url.trim());
   if (!match) return false;
-  openAutomationDetail(decodeURIComponent(match[1]!));
+  void openAutomationInStage(decodeURIComponent(match[1]!));
   return true;
 }
-export function openAutomationEdit(triggerId: string) {
-  modal.set({ mode: "edit", triggerId });
-}
-export function openAutomationCreate(options: { preset?: TriggerSourceType; personaId?: string } = {}) {
-  modal.set({ mode: "create", ...(options.preset ? { preset: options.preset } : {}), ...(options.personaId ? { personaId: options.personaId } : {}) });
-}
-export function closeAutomationModal() {
-  modal.set(null);
+
+/** Opens one existing automation directly in its edit form on the global watchboard. */
+export async function openAutomationEditInStage(triggerId: string) {
+  await loadAutomations();
+  openAutomationsStage({ editTriggerId: triggerId });
 }
 
-/** The Super Agent's side drawer (`views/PersonaInfoDrawer.tsx`): open or not, for whichever Super Agent is in front. */
-const drawer = signal(false);
-export const personaDrawerOpen = () => drawer();
-export function setPersonaDrawerOpen(open: boolean) {
-  drawer.set(open);
+/** Compatibility entry points kept for chat receipts, deep links, menus and mobile callers. */
+export function openAutomationDetail(triggerId: string) {
+  void openAutomationInStage(triggerId);
 }
-export function togglePersonaDrawer() {
-  drawer.update((open) => !open);
+
+export function openAutomationEdit(triggerId: string) {
+  void openAutomationEditInStage(triggerId);
+}
+
+export function openAutomationCreate(options: { preset?: TriggerSourceType; personaId?: string } = {}) {
+  openAutomationCreateInStage(options);
+}
+
+/** Opens the global Automations watchboard. */
+export function openAutomations(options: { personaId?: string; scope?: "persona" | "all" } = {}) {
+  openAutomationsInStage(options.personaId, { ...(options.scope ? { scope: options.scope } : {}) });
+}
+
+export function openAutomationLink(url: string): boolean {
+  return openAutomationLinkInStage(url);
 }

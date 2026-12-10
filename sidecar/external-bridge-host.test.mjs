@@ -509,3 +509,105 @@ test("the daemon transparently relaunches an idle-exited shared host for the nex
   const read = await ctrl.call("tool", { name: "session_read", args: { session: external.id, verbose: true } });
   assert.equal(JSON.stringify(read.result.messages ?? []).includes("after idle relaunch"), true, "first post-relaunch message was lost");
 });
+
+
+test("stale bridge generations cannot close or write into a replacement session", async (t) => {
+  const tmp = tempDir("pipi-host-instance-fencing-");
+  const cwd = path.join(tmp, "work");
+  fs.mkdirSync(cwd, { recursive: true });
+  const host = spawn(process.execPath, [path.join(__dirname, "external-bridge-host.mjs")], {
+    env: { ...process.env, PIPI_BRIDGE_IDLE_EXIT_MS: "0", PIPI_EXTERNAL_HOST_IDLE_MS: "", PI_CODING_AGENT_DIR: path.join(tmp, "agent"), HOME: tmp },
+    stdio: ["pipe", "pipe", "ignore"],
+  });
+  t.after(() => {
+    try {
+      host.kill("SIGKILL");
+    } catch {}
+  });
+  t.after(() => removeTmp(tmp));
+  const frames = [];
+  let outBuf = "";
+  host.stdout.setEncoding("utf8");
+  host.stdout.on("data", (chunk) => {
+    outBuf += chunk;
+    for (let at = outBuf.indexOf("\n"); at >= 0; at = outBuf.indexOf("\n")) {
+      const line = outBuf.slice(0, at);
+      outBuf = outBuf.slice(at + 1);
+      if (line.trim()) frames.push(JSON.parse(line));
+    }
+  });
+  const send = (frame) => host.stdin.write(`${JSON.stringify(frame)}\n`);
+  const config = {
+    cwd,
+    agentId: "fake",
+    driver: "acp",
+    runtimeMode: "full-access",
+    customAgent: { id: "fake", name: "Fake", command: process.execPath, args: [FAKE_ACP] },
+  };
+  const waitFrame = async (pred, label) => {
+    const deadline = Date.now() + 4000;
+    while (Date.now() < deadline) {
+      const hit = frames.find(pred);
+      if (hit) return hit;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    throw new Error(`timed out waiting for ${label}`);
+  };
+
+  send({ op: "open", sessionId: "s", instanceId: 1, config });
+  const opened1 = await waitFrame((frame) => frame.type === "opened" && frame.sessionId === "s" && frame.instanceId === 1, "first generation open");
+  assert.equal(opened1.instanceId, 1);
+  send({ op: "open", sessionId: "s", instanceId: 2, config });
+  const replaced = await waitFrame((frame) => frame.type === "exit" && frame.sessionId === "s" && frame.instanceId === 1, "old generation exit");
+  assert.equal(replaced.signal, "SIGKILL");
+  const opened2 = await waitFrame((frame) => frame.type === "opened" && frame.sessionId === "s" && frame.instanceId === 2, "replacement generation open");
+  assert.equal(opened2.instanceId, 2);
+
+  const before = frames.length;
+  send({ op: "close", sessionId: "s", instanceId: 1, force: true, signal: "SIGKILL" });
+  send({ op: "in", sessionId: "s", instanceId: 1, line: JSON.stringify({ id: "stale", type: "get_state" }) });
+  await new Promise((resolve) => setTimeout(resolve, 180));
+  assert.equal(frames.slice(before).some((frame) => frame.type === "exit" && frame.instanceId === 2), false, "a stale close killed the replacement");
+  assert.equal(frames.slice(before).some((frame) => frame.type === "out" && String(frame.line || "").includes('"stale"')), false, "a stale input reached the replacement");
+
+  send({ op: "close", sessionId: "s", instanceId: 2, force: true });
+  const exit2 = await waitFrame((frame) => frame.type === "exit" && frame.sessionId === "s" && frame.instanceId === 2, "current generation close");
+  assert.equal(exit2.instanceId, 2);
+});
+
+test("a message written in the POSIX idle-eviction window survives the external host restart", async (t) => {
+  if (process.platform === "win32") {
+    t.skip("POSIX process-group eviction window");
+    return;
+  }
+  const tmp = tempDir("pipi-host-eviction-");
+  const home = path.join(tmp, "home");
+  const cwd = path.join(tmp, "work");
+  fs.mkdirSync(cwd, { recursive: true });
+  const mockPi = writeMockPi(tmp);
+  const ctrl = await openControl(t, home, {
+    HOME: tmp,
+    PI_CODING_AGENT_DIR: path.join(tmp, "agent"),
+    PIPI_EXTERNAL_HOST_IDLE_MS: "700",
+    PIPI_DAEMON_POOL_LIMIT: "0",
+  });
+  t.after(() => removeTmp(tmp));
+  await configureAgents(ctrl, mockPi);
+  const sessionId = (await ctrl.call("attach", { session: fakeSessionSpec(cwd) })).session.id;
+  await ctrl.call("send", { sessionId, message: "echo eviction-warm" });
+  await ctrl.waitUntil(() => settledEvents(ctrl, sessionId) >= 1, 9000, "warm external turn");
+
+  // The two control frames are written back-to-back: the send is handled while
+  // killProcess has ended stdin/SIGTERM'd the group but before the child exit
+  // event can clear loaded/exitExpected.
+  const killReply = ctrl.call("kill", { sessionId });
+  const sendReply = ctrl.call("send", { sessionId, message: "echo eviction-survivor" });
+  await killReply;
+  const sent = await sendReply;
+  assert.equal(sent.queued, true);
+  assert.equal(sent.delivery, "reviving");
+  await ctrl.waitUntil(() => settledEvents(ctrl, sessionId) >= 2, 15_000, "surviving external turn");
+  const read = await ctrl.call("tool", { name: "session_read", args: { session: sessionId, verbose: true } });
+  assert.ok(JSON.stringify(read.result.messages ?? []).includes("eviction-survivor"), `surviving prompt was lost: ${JSON.stringify(read.result.messages ?? [])}`);
+  assert.ok(!read.result.lastAnswer?.includes("was stopped"), `revived prompt was falsely reported stopped: ${read.result.lastAnswer}`);
+});

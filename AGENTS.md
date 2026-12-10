@@ -3,17 +3,49 @@
 Native desktop control surface for coding agents built with Native Shell (nsh TSX/QuickJS) + Node sidecar daemon.
 
 ## Commands
-- `nsh check .` — typecheck
-- `npm run check:invariants` — static & architectural invariants (must pass before finish)
+- `nsh check .` — TypeScript / nsh typecheck
+- `npm run i18n:check` — verify `lib/locales/source-messages.json` matches extracted `tr`/`tf`/`tp` calls (`npm run i18n:extract` updates the baseline)
+- `npm run check:invariants` — static & architectural invariants (`INV-01`–`INV-23`), negative rule tests, and mounted runtime invariant tests (must pass before finishing)
 - `nsh test <file.test.tsx>` — headless UI/unit tests (`--target macos` for native screenshots)
-- `node --test sidecar/*.test.mjs` — Node sidecar & daemon tests
+- `node --test sidecar/<suite>.test.mjs` — targeted Node sidecar & daemon tests (`node --test sidecar/*.test.mjs` for the full sidecar suite)
 - `node dev/mock-llm.mjs` + `PI_CODING_AGENT_DIR=$PWD/dev/agent nsh dev .` — local dev without API keys
 
+## Pull Request & Anti-Slop Rules
+
+Read this section completely before making changes. These rules apply equally to human contributors and AI coding agents.
+
+### Scope discipline
+- **One PR, one clear problem**: Keep every diff small, cohesive, and strictly tied to the stated issue or bug.
+- **No drive-by edits**: Do not bundle unrelated refactors, reformatting, import reordering, speculative abstractions, or gratuitous comments/doc churn.
+- **No unapproved dependencies**: pipi's Node sidecar and scripts are intentionally zero-dependency. Do not add npm packages, native binaries, or build tools without prior agreement in an Issue.
+- **Discuss big changes first**: Architectural changes, new subsystems, protocol changes, or large features **must** reach consensus in an Issue before a PR is opened.
+
+### Design & i18n discipline
+- **Minimalist, restrained UI**: Follow pipi's four-layer container hierarchy:
+  1. **Main stage / canvas** (`StageCanvas`, primary workspace, document tabs) — heavy, structured, or long-lived content belongs here.
+  2. **Panels / drawers** (`Drawer`, sidebars) — navigation and secondary context.
+  3. **Floating sheets & dialogs** (`FloatingLayer`, `MobileSheet`) — focused transient interactions. **Never stack a modal dialog on top of a drawer.**
+  4. **Popovers & tooltips** (`Tip`, menus) — lightweight contextual controls and labels.
+- **No visual clutter**: Do not pile on decorative badges, nested cards, or redundant status bars.
+- **Reuse `ui/` primitives and semantic tokens**: Build with existing components in `ui/` (`Button`, `Controls`, `StageSurface`, `Drawer`, `Reveal`, `StudioMat`, `EmptyMark`, `InkTag`, `Tip`, etc.) and tokens in `theme.json`. Raw hex colors and Tailwind palette classes are forbidden (`INV-01`).
+- **Complete i18n for all user-facing copy**: Route every user-visible string through `tr()` / `tf()` / `tp()` in `lib/i18n.ts` (keep copy calm — no stray exclamation marks, enforced by `INV-16`), run `npm run i18n:extract`, and add matching translations to all 6 locale packs in `lib/locales/` (`zh-Hant.ts`, `ja.ts`, `ko.ts`, `fr.ts`, `de.ts`, `es.ts`). Both `npm run i18n:check` and `nsh test lib/i18n-coverage.test.ts` must pass.
+
+### Mandatory real verification
+- Before opening or updating a PR, **actually run** the verification commands on your final commit and paste the real output into the PR description:
+  - `nsh check .`
+  - `npm run i18n:check`
+  - `npm run check:invariants`
+  - Relevant `nsh test <file.test.tsx>` and/or `node --test sidecar/<suite>.test.mjs` covering your changes.
+- **Never** claim a check passed without running it.
+- **Never** fabricate or edit verification output.
+- **Never** weaken assertions, skip failing tests, or bypass/silence invariant checks in `scripts/check-agent-invariants.mjs` to make a gate pass.
+
+### Zero-tolerance policy
+- Unverified AI slop, bloated or out-of-scope diffs, unapproved architectural rewrites, and PRs that bypass invariants or weaken tests will be **closed immediately without review**.
+
 ## Non-automatable constraints
-- **Capabilities**: Expose only what the active harness documents (for Pi, `docs/pi/` is canonical). Never invent engine capabilities.
-- **Sources of truth**: Code, `theme.json`, `nsh.json`, and automated tests win over prose. Run `npm run check:invariants` to enforce UI/protocol invariants.
-- **Remotes & publishing**: Develop only on `dev` (`blueberrycongee/pipi-dev`). `public` (`blueberrycongee/pipi`) receives curated squash snapshots from `main` via `git read-tree --reset -u main` and `v*` release tags only — never push feature branches or PRs to `public`. Bump `nsh.json` `build` on every release.
-- **Signing**: Keep `keys/root.secret` offline; never issue a second Apple Developer ID certificate or revoke the team-shared one.
+- **Capabilities**: Expose only what the active harness or engine genuinely documents and supports. Never invent engine capabilities, flags, or protocol fields.
+- **Sources of truth**: Code, `theme.json`, `nsh.json`, and automated tests win over prose. Run `npm run check:invariants` to enforce UI and protocol invariants.
 
 ## Release notes & changelog
 `scripts/release-notes.mjs` reads user-facing highlights from the annotated tag body first, then the matching `## vX.Y.Z` section in `CHANGELOG.md`. Every release must have curated, human-friendly notes — never fall back to raw commit dumps.

@@ -7,14 +7,14 @@ test("composer popups over the welcome screen", async () => {
       storage: { "harness.scenario": "welcome" },
     });
     await app.waitFor("text:What are we building?");
-    await app.press("text:Claude Sonnet 4.5");
-    await app.waitFor("text:Search models");
+    await app.press("id:composer-engine");
+    await app.waitFor("id:composer-run-engine-panel");
     await app.wait(500);
     await app.screenshot(`.nsh/shots/popup-models-${colorScheme}.png`);
     await app.keyboard.press("escape");
-    await app.press("id:agent-chip");
-    await app.waitFor("id:agent-picker");
+    await app.press("id:composer-add");
+    await app.waitFor("id:attach-file");
     await app.wait(500);
-    await app.screenshot(`.nsh/shots/popup-agents-${colorScheme}.png`);
+    await app.screenshot(`.nsh/shots/popup-attach-${colorScheme}.png`);
   }
 }, 30000);

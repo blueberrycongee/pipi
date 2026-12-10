@@ -32,10 +32,13 @@ export function Segmented<T extends string>(props: {
   fullWidth?: boolean;
   /** Segments a thumb can hit (36pt) instead of a pointer's (24pt). */
   large?: boolean;
+  testID?: string;
+  optionTestID?: (value: T) => string;
 }) {
   const stacked = () => Boolean(props.large && !platform.desktop && isAccessibilityTextSize());
   return (
     <View
+      testID={props.testID}
       class={`${props.fullWidth ? "w-full" : "shrink-0"} rounded-lg corner-squircle bg-muted p-0.5`}
       accessibilityLabel={props.label}
     >
@@ -51,6 +54,7 @@ export function Segmented<T extends string>(props: {
             <Each of={props.options}>
               {(option) => (
                 <Tab
+                  testID={props.optionTestID?.(option().value)}
                   selected={props.value === option().value}
                   onPress={() => {
                     if (props.value !== option().value) props.onChange(option().value);
@@ -70,6 +74,7 @@ export function Segmented<T extends string>(props: {
               const selected = () => props.value === option().value;
               return (
                 <BaseButton
+                  testID={props.optionTestID?.(option().value)}
                   onPress={() => {
                     if (props.value !== option().value) props.onChange(option().value);
                   }}
@@ -104,6 +109,7 @@ export function TextField(props: {
   mono?: boolean;
   autoFocus?: boolean;
   onSubmit?: () => void;
+  onBlur?: () => void;
   label: string;
   ref?: (input: InputRef) => void;
   /** Classes for the wrapper: the field's footprint in the layout (`flex-1`, `w-full`, …). */
@@ -137,6 +143,7 @@ export function TextField(props: {
         onBlur={() => {
           focused.set(false);
           composing.set(false);
+          props.onBlur?.();
         }}
         onCompositionChange={({ composing: now }) => composing.set(now)}
         masked={props.masked}
@@ -170,13 +177,20 @@ export function SettingRow(props: { title: string; description?: string; childre
 }
 
 /** A titled group of settings rows, ruled between rows. */
-export function SettingGroup(props: { title?: string; children?: JSX.Element }) {
+export function SettingGroup(props: { title?: string; headerAccessory?: JSX.Element; testID?: string; children?: JSX.Element }) {
   return (
-    <View class="gap-1.5">
-      {props.title ? (
-        <Text class={`px-1 ${uiType("sm")} text-muted-foreground`} role="header">
-          {props.title}
-        </Text>
+    <View testID={props.testID} class="gap-1.5">
+      {props.title || props.headerAccessory ? (
+        <View class="flex-row items-center justify-between gap-2 px-1">
+          {props.title ? (
+            <Text class={`${uiType("sm")} text-muted-foreground`} role="header">
+              {props.title}
+            </Text>
+          ) : (
+            <View />
+          )}
+          {props.headerAccessory}
+        </View>
       ) : null}
       <View class="rounded-xl corner-squircle bg-muted/50 px-4">{props.children}</View>
     </View>

@@ -17,12 +17,11 @@ async function removeTree(target: string) {
   await fs.rmdir(target).catch(() => undefined);
 }
 
-// Tabs now live inside the per-pane floating `TopChrome` + `SessionPill` /
-// `DocPill` popover while `store/tabs.ts` preserves the exact tab model: a
-// plain sidebar click navigates inside the current tab, while explicit gestures
-// (⌘T, popover "New Tab", ⌘-click, "Open in New Tab", dropped .md file) open a
-// second tab. `⌘W`, `⌘⇧[` / `⌘⇧]`, context menus, hover top bar, inline
-// rename, and document disk watch all work seamlessly.
+// `SessionPill` / `DocPill` popovers focus on the current session or document's
+// own context (inline rename, workspace/worktree, parent-session jump, open
+// documents when any exist, and New Document) without listing hidden chat tabs.
+// `store/tabs.ts` preserves keyboard multi-tab & document navigation (`⌘T`,
+// `⌘W`, `⌘⇧[` / `⌘⇧]`, context menus, dropped `.md` files, and disk watch).
 //
 //   nsh test Tabs.test.tsx
 
@@ -44,15 +43,16 @@ const shows = (app: { count: (s: string) => number }, title: string) => app.coun
 type Launched = Awaited<ReturnType<typeof launch>>;
 
 async function openPillPopover(app: Launched) {
-  const pill = app.count("id:doc-pill") > 0 ? "id:doc-pill" : "id:session-pill";
-  await app.press(pill);
-  await app.waitFor("id:session-pill-open-tabs");
+  const isDoc = app.count("id:doc-pill") > 0;
+  await app.press(isDoc ? "id:doc-pill" : "id:session-pill");
+  await app.waitFor(isDoc ? "id:doc-pill-popover" : "id:session-pill-popover");
 }
 
 async function closePillPopover(app: Launched) {
-  if (app.count("id:session-pill-open-tabs") > 0) {
+  const popover = app.count("id:doc-pill-popover") > 0 ? "id:doc-pill-popover" : "id:session-pill-popover";
+  if (app.count(popover) > 0) {
     await app.keyboard.press("escape");
-    await app.waitUntil(() => app.count("id:session-pill-open-tabs") === 0);
+    await app.waitUntil(() => app.count(popover) === 0);
   }
 }
 
@@ -63,7 +63,6 @@ async function twoTabs(app: Launched) {
   await app.waitFor("label:Refactor the transcript reducer");
   await app.rightClick(row(NOTES));
   await app.chooseMenuItem("Open in New Tab");
-  await app.waitFor("id:session-pill-tab-count >> text:2");
   await app.waitFor("label:Release notes for 0.1");
 }
 
@@ -91,60 +90,67 @@ test("clicking in the sidebar switches inside the current tab without adding tab
   await app.waitFor("label:Release notes for 0.1");
   expect(app.count("id:session-pill-tab-count")).toBe(0);
   expect(app.count("id:session-pill-title >> text:Refactor the transcript reducer")).toBe(0);
+
+  // Cycling tabs stays on Release notes because no extra chat tab was spawned.
+  await app.keyboard.press("mod+shift+[");
+  await app.wait(150);
+  expect(shows(app, NOTES)).toBe(true);
 });
 
-test("New Tab in SessionPill popover or pressing ⌘T opens a new tab; sidebar clicks navigate inside the active tab", async () => {
+test("SessionPill popover focuses on current session context with no hidden tab list or New Tab, while ⌘T still works", async () => {
   const app = await launch();
   await app.waitFor("text:What are we building?");
   await app.press(row(REFACTOR));
   await app.waitFor("label:Refactor the transcript reducer");
-  expect(app.count("id:session-pill-tab-count")).toBe(0);
 
-  // Popover "New Tab" opens a second tab with a fresh session.
+  // Popover omits the old Open tabs list, Recent list, and New Tab button, and hides Open documents when none exist.
   await openPillPopover(app);
-  await app.press("id:session-pill-new-tab");
-  await app.waitFor("id:session-pill-tab-count >> text:2");
-  await app.waitFor("text:What are we building?");
-
-  // Clicking a session in the sidebar replaces only the active tab (tab 1), keeping tab 0 intact.
-  await app.press(row(NOTES));
-  await app.waitFor("label:Release notes for 0.1");
-  expect(app.count("id:session-pill-tab-count >> text:2")).toBe(1);
-
-  await openPillPopover(app);
-  expect(app.count("id:session-pill-tab-0 >> text:Refactor the transcript reducer")).toBe(1);
-  expect(app.count("id:session-pill-tab-1 >> text:Release notes for 0.1")).toBe(1);
-  expect(app.count("id:session-pill-tab-2")).toBe(0);
+  expect(app.count("id:session-pill-open-tabs")).toBe(0);
+  expect(app.count("id:session-pill-recent")).toBe(0);
+  expect(app.count("id:session-pill-new-tab")).toBe(0);
+  expect(app.count("id:session-pill-open-docs")).toBe(0);
+  expect(app.count("id:session-pill-parent")).toBe(0);
+  expect(app.count("id:session-pill-rename-input")).toBe(1);
+  expect(app.count("id:session-pill-workspace-row")).toBe(1);
+  expect(app.count("id:session-pill-new-doc")).toBe(1);
   await closePillPopover(app);
 
-  // Clicking an already-open session switches to its existing tab rather than duplicating it.
-  await app.press(row(REFACTOR));
+  // Pressing ⌘T still opens a fresh tab; sidebar clicks navigate inside the active tab without leaking chat rows into SessionPill.
+  await app.keyboard.press("mod+t");
+  await app.waitFor("text:What are we building?");
+  await app.press(row(NOTES));
+  await app.waitFor("label:Release notes for 0.1");
+
+  await openPillPopover(app);
+  expect(app.count("id:session-pill-open-tabs")).toBe(0);
+  expect(app.count("id:session-pill-open-docs")).toBe(0);
+  expect(app.count("id:session-pill-tab-count")).toBe(0);
+  await closePillPopover(app);
+
+  // ⌘⇧[ walks back to Refactor; clicking an already-open session switches to it rather than duplicating.
+  await app.keyboard.press("mod+shift+[");
   await app.waitUntil(() => shows(app, REFACTOR));
-  expect(app.count("id:session-pill-tab-count >> text:2")).toBe(1);
+  await app.press(row(NOTES));
+  await app.waitUntil(() => shows(app, NOTES));
 
   // ⌘T opens a third tab; clicking another session populates it.
   await app.keyboard.press("mod+t");
-  await app.waitFor("id:session-pill-tab-count >> text:3");
   await app.waitFor("text:What are we building?");
   await app.press(row(LINUX));
   await app.waitFor(`label:${LINUX}`);
-  expect(app.count("id:session-pill-tab-count >> text:3")).toBe(1);
+  await app.keyboard.press("mod+shift+[");
+  await app.waitUntil(() => shows(app, NOTES));
 });
 
-test("New Tab works even from a fresh welcome tab and switches back via the Open list", async () => {
+test("⌘T works even from a fresh welcome tab and ⌘⇧[ switches back cleanly", async () => {
   const app = await launch();
   await app.waitFor("text:What are we building?");
-  expect(app.count("id:session-pill-tab-count")).toBe(0);
 
-  await openPillPopover(app);
-  await app.press("id:session-pill-new-tab");
-  await app.waitFor("id:session-pill-tab-count >> text:2");
+  await app.keyboard.press("mod+t");
   await app.press(row(REFACTOR));
   await app.waitFor("label:Refactor the transcript reducer");
-  expect(app.count("id:session-pill-tab-count >> text:2")).toBe(1);
 
-  await openPillPopover(app);
-  await app.press("id:session-pill-tab-0");
+  await app.keyboard.press("mod+shift+[");
   await app.waitFor("text:What are we building?");
 });
 
@@ -153,14 +159,15 @@ test("New session in the sidebar replaces the current tab without growing the ta
   await app.waitFor("text:What are we building?");
   await app.press(row(REFACTOR));
   await app.waitFor("label:Refactor the transcript reducer");
-  expect(app.count("id:session-pill-tab-count")).toBe(0);
 
   await app.press("id:sidebar-new-session");
   await app.waitFor("text:What are we building?");
-  expect(app.count("id:session-pill-tab-count")).toBe(0);
+  await app.keyboard.press("mod+shift+[");
+  await app.wait(150);
+  expect(app.count("text:What are we building?")).toBeGreaterThan(0);
 });
 
-test("sidebar documents open in the current tab by default and in a new tab when asked", async () => {
+test("sidebar documents open in the current tab by default and appear alone in Open documents when kept open", async () => {
   const dir = tempDir("pipi-tabs-docs");
   const app = await open("./Harness.tsx", {
     width: 1180,
@@ -192,22 +199,26 @@ test("sidebar documents open in the current tab by default and in a new tab when
   // Plain click on Beta Note replaces Alpha Note in place.
   await app.press("id:sidebar-docs >> text:Beta Note");
   await app.waitFor("label:Beta Note");
-  expect(app.count("id:session-pill-tab-count")).toBe(0);
 
   // Open in New Tab keeps Beta Note and opens Alpha Note beside it.
   await app.rightClick("id:sidebar-docs >> text:Alpha Note");
   await app.chooseMenuItem("Open in New Tab");
-  await app.waitFor("id:session-pill-tab-count >> text:2");
   await app.waitFor("label:Alpha Note");
 
   // Plain click on a session replaces only the active doc tab (Alpha Note), keeping Beta Note.
+  // SessionPill popover lists ONLY the open document (Beta Note), never historical chat sessions.
   await app.press(row(REFACTOR));
   await app.waitFor("label:Refactor the transcript reducer");
-  expect(app.count("id:session-pill-tab-count >> text:2")).toBe(1);
   await openPillPopover(app);
-  expect(app.count("id:session-pill-tab-0 >> text:Beta Note")).toBe(1);
-  expect(app.count("id:session-pill-tab-1 >> text:Refactor the transcript reducer")).toBe(1);
-  expect(app.count("id:session-pill-tab-2")).toBe(0);
+  await app.waitFor("id:session-pill-open-docs");
+  expect(app.count("id:session-pill-doc-0 >> text:Beta Note")).toBe(1);
+  expect(app.count("id:session-pill-doc-1")).toBe(0);
+  expect(app.count(`id:session-pill-open-docs >> text:${REFACTOR}`)).toBe(0);
+
+  // Clicking the document switches straight to it.
+  await app.press("id:session-pill-doc-0");
+  await app.waitFor("id:doc-editor");
+  await app.waitFor("label:Beta Note");
 });
 
 test("the Windows top chrome keeps explicit full-bleed drag regions and centers the session pill", async () => {
@@ -283,33 +294,104 @@ test("switching between default and wallpaper skins keeps top chrome pills and s
   }
 });
 
-test("closing the front tab from the popover opens its neighbour", async () => {
+test("closing an open document from the popover returns to its neighbour and clears Open documents", async () => {
   const app = await launch();
-  await twoTabs(app);
+  await app.waitFor("text:What are we building?");
+  await app.press(row(REFACTOR));
+  await app.waitFor("label:Refactor the transcript reducer");
+
+  // Open a new document via the SessionPill popover footer.
+  await openPillPopover(app);
+  await app.press("id:session-pill-new-doc");
+  await app.waitFor("id:doc-editor");
+  await app.waitFor("id:doc-pill");
+
+  // Close the document from DocPill's Open documents list: returns to Refactor and hides Open documents.
+  await openPillPopover(app);
+  await app.waitFor("id:session-pill-open-docs");
+  await app.press("id:session-pill-doc-close-0");
+  await app.waitUntil(() => app.count("id:doc-editor") === 0);
+  await app.waitUntil(() => shows(app, REFACTOR));
+  await closePillPopover(app);
 
   await openPillPopover(app);
-  await app.press("id:session-pill-tab-close-1");
-  await app.waitUntil(() => app.count("id:session-pill-tab-1") === 0);
-  await closePillPopover(app);
-  await app.waitUntil(() => shows(app, REFACTOR));
-  expect(app.count("id:session-pill-tab-count")).toBe(0);
+  expect(app.count("id:session-pill-open-docs")).toBe(0);
 });
 
-test("SessionPill popover lists recent sessions and supports inline rename", async () => {
-  const app = await launch();
+test("SessionPill popover supports inline rename and parent-session quick jump for delegated sessions", async () => {
+  const now = Date.now();
+  const app = await open("./Harness.tsx", {
+    width: 1180,
+    height: 780,
+    platform: "macos",
+    locale: "en-US",
+    storage: {
+      "harness.scenario": "welcome",
+      "harness.distinct": "1",
+      "harness.daemonSessions": JSON.stringify([
+        {
+          id: "s_parent_root",
+          title: "Release notes for 0.1",
+          titleLocked: true,
+          file: "/sessions/four.jsonl",
+          cwd: "/Users/pip/code/pipi",
+          agentId: "pi",
+          agentName: "Pi",
+          driver: "pi",
+          initiator: "user",
+          runtimeMode: "full-access",
+          status: "idle",
+          unread: false,
+          loaded: true,
+          depth: 0,
+          createdAt: now - 10_000,
+          lastActive: now - 2_000,
+        },
+        {
+          id: "s_child_task",
+          title: "Refactor the transcript reducer",
+          titleLocked: true,
+          file: "/sessions/two.jsonl",
+          parentId: "s_parent_root",
+          initiator: "s_parent_root",
+          cwd: "/Users/pip/code/pipi",
+          agentId: "pi",
+          agentName: "Pi",
+          driver: "pi",
+          runtimeMode: "full-access",
+          status: "idle",
+          unread: false,
+          loaded: true,
+          depth: 1,
+          createdAt: now - 5_000,
+          lastActive: now - 1_000,
+        },
+      ]),
+      "pipi.prefs.v1": "{}",
+    },
+  });
   await app.waitFor("text:What are we building?");
   await app.press(row(REFACTOR));
   await app.waitFor("label:Refactor the transcript reducer");
 
   await openPillPopover(app);
   await app.waitFor("id:session-pill-rename-input");
-  await app.waitFor("id:session-pill-recent");
-  expect(app.count("id:session-pill-recent >> text:Release notes for 0.1")).toBe(1);
+  await app.waitFor("id:session-pill-parent");
+  expect(app.count("id:session-pill-recent")).toBe(0);
+  expect(app.count("id:session-pill-parent >> text:Back to Release notes for 0.1")).toBe(1);
 
-  // Click a recent session from the popover to open it cleanly.
-  await app.press("id:session-pill-recent >> text:Release notes for 0.1");
+  // Clicking the parent row jumps directly back to the parent session.
+  await app.press("id:session-pill-parent");
   await app.waitUntil(() => shows(app, NOTES));
   await app.waitFor("label:Release notes for 0.1");
+
+  // On the top-level parent session, no parent row is shown and inline rename works.
+  await openPillPopover(app);
+  expect(app.count("id:session-pill-parent")).toBe(0);
+  await app.clear("id:session-pill-rename-input");
+  await app.type("id:session-pill-rename-input", "Release 0.1 checklist");
+  await app.submit("id:session-pill-rename-input");
+  await app.waitFor("id:session-pill >> text:Release 0.1 checklist");
 });
 
 test("⌘⇧] and ⌘⇧[ walk open tabs and ⌘B / ⇧⌘B cycle and hide the sidebar", async () => {
@@ -351,7 +433,9 @@ test("a dropped .md file on TopChrome opens as a document tab", async () => {
   await app.waitFor("id:doc-editor");
   await app.waitFor("id:doc-pill");
   await app.waitFor("label:field notes");
-  expect(app.count("id:session-pill-tab-count >> text:2")).toBe(1);
+  await openPillPopover(app);
+  await app.waitFor("id:session-pill-open-docs");
+  expect(app.count("id:session-pill-doc-0 >> text:field notes")).toBe(1);
 });
 
 test("typing a heading into the editor renames its document pill", async () => {
@@ -394,8 +478,6 @@ test("a document's disk watch follows the front document and pauses when backgro
   await app.waitFor("label:Document");
   await app.waitUntil(() => docWatch(app).active === 1, { timeout: 5000 });
   expect(docWatch(app).starts).toBe(1);
-  // While the other chat tab is still working, the doc pill shows the busy brand dot.
-  expect(app.count("id:session-pill-other-working")).toBe(1);
 
   await app.setLifecycle("background");
   await app.waitUntil(() => docWatch(app).active === 0, { timeout: 3000 });

@@ -7,6 +7,8 @@ test("desktop persona rest figure is the 36pt message capsule plus its dock marg
   expect(restFigureOf(true, 22)).toBe(66);
 });
 
-test("desktop coding rest figure keeps its toolbar figure", () => {
-  expect(restFigureOf(false, 14)).toBe(125);
+test("desktop coding and persona rest figures share the exact same 36pt three-island height", () => {
+  expect(restFigureOf(false, 12)).toBe(57);
+  expect(restFigureOf(false, 14)).toBe(57);
+  expect(restFigureOf(false, 22)).toBe(66);
 });

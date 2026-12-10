@@ -173,20 +173,52 @@ test("derivePipLiveStatus handles child sessions, confirmations, retries, errors
   expect(retrying.headline).toBe("Retrying (2/3)");
   expect(retrying.detail).toBe("529 overloaded");
 
-  // Idle with engine label
+  // Idle with engine label. Lifecycle-only process starts and finished/failed children are not work.
   const idle = derivePipLiveStatus({
     name: "Pip",
     lang: "en",
     rows: [],
     running: false,
     activity: { kind: "idle" },
-    childSessions: [childIdle],
+    daemonSession: makeDaemon({ id: "s_pip", status: "idle", starting: true }),
+    childSessions: [
+      childIdle,
+      makeDaemon({ id: "s_failed", status: "failed" }),
+      makeDaemon({ id: "s_interrupted", status: "interrupted" }),
+      makeDaemon({ id: "s_starting", status: "idle", starting: true }),
+    ],
     engineLabel: "Pi · Claude Sonnet 4.5",
   });
   expect(idle.phase).toBe("idle");
   expect(idle.active).toBe(false);
   expect(idle.headline).toBe("Ready");
   expect(idle.engineLabel).toBe("Pi · Claude Sonnet 4.5");
+
+  // A reattaching daemon session reports real work before the stream replay catches up.
+  const reattaching = derivePipLiveStatus({
+    name: "Pip",
+    lang: "en",
+    rows: [],
+    running: false,
+    activity: { kind: "idle" },
+    daemonSession: makeDaemon({ id: "s_pip", status: "working", activity: "writing" }),
+    childSessions: [],
+  });
+  expect(reattaching.phase).toBe("writing");
+  expect(reattaching.active).toBe(true);
+  expect(reattaching.headline).toBe("Writing reply");
+
+  const stopping = derivePipLiveStatus({
+    name: "Pip",
+    lang: "en",
+    rows: [],
+    running: false,
+    activity: { kind: "idle" },
+    daemonSession: makeDaemon({ id: "s_pip", status: "idle", stopping: true }),
+    childSessions: [],
+  });
+  expect(stopping.phase).toBe("stopping");
+  expect(stopping.active).toBe(true);
 
   expect(formatElapsedCompact(8400)).toBe("8s");
   expect(formatElapsedCompact(74_000)).toBe("1m 14s");

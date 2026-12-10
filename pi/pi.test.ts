@@ -1719,7 +1719,7 @@ test("DaemonClient advertises outBatch, and a coalesced out_batch reaches a stre
   const connectPromise = DaemonClient.connect(link, { onSession: () => undefined });
   // The capability is a notification, written before the daemon's hello is read:
   // a daemon that predates it ignores an op-less frame.
-  expect(JSON.parse(written[0])).toEqual({ type: "capabilities", outBatch: true });
+  expect(JSON.parse(written[0])).toEqual({ type: "capabilities", outBatch: true, sessionsBatch: true });
   pushStdout(`${JSON.stringify({ type: "hello", pid: 42, sessions: [] })}\n`);
   const daemon = await connectPromise;
 
@@ -2084,6 +2084,57 @@ test("DaemonClient.startSession resolves on the session-shaped response, which s
   expect((await startPromise).id).toBe("s_pip");
   expect(pushed).toEqual(["s_pip", "s_pip"]);
   expect(daemon.session("s_pip")?.personaId).toBe("default");
+});
+
+test("DaemonClient coalesces session bursts without reordering removals", async () => {
+  const written: string[] = [];
+  let pushStdout: (chunk: string) => void = () => undefined;
+  const link: Transport = {
+    write: (text) => void written.push(text),
+    onStdout: (handler) => void (pushStdout = handler),
+    onStderr: () => undefined,
+    onExit: () => undefined,
+    end: () => undefined,
+    kill: () => undefined,
+  };
+  const calls: string[] = [];
+  const connectPromise = DaemonClient.connect(link, {
+    onSession: (session) => calls.push(`single:${session.id}:${session.title}`),
+    onSessions: (sessions) => calls.push(`batch:${sessions.map((session) => `${session.id}:${session.title}`).join(",")}`),
+    onSessionRemoved: (sessionId) => calls.push(`removed:${sessionId}`),
+  });
+  pushStdout(`${JSON.stringify({ type: "hello", pid: 42, sessions: [] })}\n`);
+  const daemon = await connectPromise;
+  calls.length = 0;
+
+  const session = (id: string, title = id) => ({
+    id,
+    title,
+    cwd: "/repo",
+    agentId: "pi",
+    agentName: "Pi",
+    driver: "pi",
+    runtimeMode: "full-access" as const,
+    status: "idle" as const,
+    unread: false,
+    loaded: false,
+    depth: 0,
+    createdAt: 1,
+    lastActive: 2,
+  });
+  const frames = Array.from({ length: 220 }, (_, index) => JSON.stringify({ type: "session", session: session(`s_${index}`, "old") }));
+  frames[0] = JSON.stringify({ type: "session", session: session("s_0", "first") });
+  frames.push(JSON.stringify({ type: "session", session: session("s_0", "latest") }));
+  frames.push(JSON.stringify({ type: "session_removed", sessionId: "s_10" }));
+  frames.push(JSON.stringify({ type: "sessions_updated", sessions: [session("s_11", "after-remove"), session("s_220", "bulk")] }));
+  pushStdout(`${frames.join("\n")}\n`);
+  expect(calls).toEqual([]);
+  await new Promise<void>((resolve) => queueMicrotask(resolve));
+
+  const firstBatch = `batch:${["s_0:latest", ...Array.from({ length: 219 }, (_, index) => `s_${index + 1}:old`)].join(",")}`;
+  expect(calls).toEqual([firstBatch, "removed:s_10", "batch:s_11:after-remove,s_220:bulk"]);
+  expect(daemon.session("s_0")?.title).toBe("latest");
+  expect(daemon.session("s_10")).toBeUndefined();
 });
 
 test("DaemonClient marks a deferred stale daemon and treats its upgrade restart as expected", async () => {
@@ -3022,6 +3073,16 @@ test("the personal agent's persona block never shows in the person's bubble, liv
   const reloaded = new Transcript();
   reloaded.load([{ role: "user", content: wire, timestamp: 1 }] as never);
   expect(reloaded.rows().map((r) => ("text" in r ? r.text : r.kind))).toEqual(["<pipi-persona> is what I typed"]);
+
+  const updateWire = [
+    '<pipi-capabilities-update from="cap_000000000000" to="cap_111111111111">',
+    "pipi was updated.",
+    "</pipi-capabilities-update>",
+    "",
+    "What can you do now?",
+  ].join("\n");
+  expect(withoutPreamble(updateWire)).toBe("What can you do now?");
+  expect(withoutPreamble("<pipi-capabilities-update> is literal")).toBe("<pipi-capabilities-update> is literal");
 });
 
 test("a persona opening carrying a session delivery is a delivery, never the person's bubble", () => {

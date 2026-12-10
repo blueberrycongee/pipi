@@ -6,35 +6,30 @@ import { tr, tf } from "../lib/i18n";
 import { glassDuringResize } from "../lib/resize";
 import { Pip } from "../mascot/Pip";
 import type { DaemonSession } from "../pi/daemon";
-import type { SessionSummary } from "../pi/sessions";
 import {
   activeAgentId,
   activeProjectPath,
   cancelRenaming,
   currentDaemonSession,
+  currentParentSession,
   currentTitle,
-  currentView,
   drivingPersonaOf,
   isChatFolder,
   isCurrentSessionArchived,
   isRenaming,
-  isSwitching,
+  openDaemonSession,
   openWorkspace,
   personaCoatOf,
   renameSession,
-  savedSessions,
-  sessionDisplayTitle,
   sessionState,
   sidecarPhase,
   startRenaming,
   unarchiveCurrentSession,
   workspacePath,
-  workspaceSessions,
 } from "../store/app";
 import { backend } from "../store/backend";
 import { docTabTitle, revealDoc } from "../store/docs";
 import { revealLabel } from "../store/editors";
-import { isSessionArchived, recentWorkspaces } from "../store/prefs";
 import {
   closeSplit,
   endSplitDrag,
@@ -58,13 +53,11 @@ import {
   addDocToNewSession,
   addDocToTab,
   chatTabSession,
-  chatTabTitle,
   closeTab,
   docChatTargets,
   isDraftRef,
   newDocTab,
   openNewSessionTab,
-  openSessionTab,
   openTabs,
   saveDocAs,
   selectTab,
@@ -145,22 +138,7 @@ export function notifySessionPillPointerUp() {
   disarmPillSplitDrag();
 }
 
-// ── Shared tab helpers ───────────────────────────────────────────────────────
-
-/** Live title of an open tab: follows `currentTitle()` once landed so switches never blink. */
-export function tabDisplayTitle(tab: OpenTab): string {
-  if (tab.kind === "doc") return docTabTitle(tab.ref);
-  if (!isSwitching() && activeTabId() === tabId(tab) && currentView().name === "chat") return currentTitle();
-  return chatTabTitle(tab);
-}
-
-/** True when a session is actively working, blocked, or finished unread in the background. */
-export function isTabBusyOrUnread(tab: OpenTab): boolean {
-  if (tab.kind !== "chat") return false;
-  const s = chatTabSession(tab);
-  if (!s) return false;
-  return s.status === "working" || s.status === "blocked" || s.starting === true || s.stopping === true || s.unread === true;
-}
+// ── Shared status & context menu helpers ─────────────────────────────────────
 
 /** The live chat status mark of a session (working Pip/Super Agent avatar, blocked, failed, or unread dot). */
 export function StatusMark(props: { session: () => DaemonSession | undefined }) {
@@ -176,7 +154,7 @@ export function StatusMark(props: { session: () => DaemonSession | undefined }) 
     <If when={hasAny()}>
       <View class="relative size-3.5 shrink-0 items-center justify-center">
         <Presence show={working() && !blocked()} accessibilityLabel={tr("Running in the background", "后台运行中")}>
-          <If when={persona()} else={<Pip size={14} mood="work" />}>
+          <If when={persona()} else={<Pip size={14} mood="work" still />}>
             {(owner) => (
               <PersonaRunningAvatar
                 avatar={() => owner().avatar}
@@ -213,7 +191,7 @@ export function StatusMark(props: { session: () => DaemonSession | undefined }) 
   );
 }
 
-/** Context menu for any open tab row (shared between SessionPill and DocPill popovers). */
+/** Context menu for the active session pill or an open document row. */
 export function openTabContextMenuItems(tab: OpenTab): MenuItem[] {
   const id = tabId(tab);
   const items: MenuItem[] = [];
@@ -228,14 +206,6 @@ export function openTabContextMenuItems(tab: OpenTab): MenuItem[] {
   items.push({ label: tr("Split Left", "向左分屏"), onSelect: () => openSplit(splitTargetFromTab(tab), "left") });
   items.push({ type: "separator" });
   items.push({ label: tr("Close Tab", "关闭标签页"), onSelect: () => closeTab(id) });
-  if (openTabs().length > 1) {
-    items.push({
-      label: tr("Close Other Tabs", "关闭其他标签页"),
-      onSelect: () => {
-        for (const t of openTabs()) if (tabId(t) !== id) closeTab(tabId(t));
-      },
-    });
-  }
   if (tab.kind === "doc") {
     const targets = docChatTargets();
     items.push({ type: "separator" });
@@ -269,158 +239,136 @@ export function openTabContextMenuItems(tab: OpenTab): MenuItem[] {
   return items;
 }
 
-/** Shared Open Tabs list rendered inside both SessionPill and DocPill popovers. */
-export function OpenTabsSection(props: { onClosePopover: () => void }) {
+/** Progressive-disclosure list of currently open documents (never lists historical chat sessions). */
+export function OpenDocumentsSection(props: { onClosePopover: () => void; borderedTop?: boolean }) {
+  const docs = computed(() => openTabs().filter((tab): tab is OpenTab & { kind: "doc" } => tab.kind === "doc"));
   return (
-    <View testID="session-pill-open-tabs" class="gap-0.5 py-1.5">
-      <View class="flex-row items-center justify-between px-3 pb-1">
-        <Text class={`${uiType("2xs")} font-medium text-subtle`}>{tr("Open", "已打开")}</Text>
-        <Text class={`${uiType("2xs")} tabular-nums text-subtle`}>{openTabs().length}</Text>
-      </View>
-      <Each of={openTabs()} key={(tab) => tabId(tab)}>
-        {(tab, index) => {
-          const id = () => tabId(tab());
-          const active = () => activeTabId() === id();
-          const label = computed(() => tabDisplayTitle(tab()));
-          const session = () => chatTabSession(tab());
-          let touchX0 = 0;
-          let touchY0 = 0;
-          let touchSplitStarted = false;
-          return (
-            <View
-              testID={`session-pill-tab-${index()}`}
-              role="tab"
-              accessibilityLabel={label()}
-              accessibilityState={{ selected: active() }}
-              class={`group mx-1.5 ${uiHeight(30)} flex-row items-center gap-2 rounded-lg corner-squircle px-2 transition-colors duration-120 ease-out-quint motion-reduce:transition-none ${
-                active() ? "bg-accent" : "hover:bg-accent/70"
-              }`}
-              onPressDown={(e) => {
-                armPillSplitDrag({
-                  startX: e.pagePosition.x,
-                  startY: e.pagePosition.y,
-                  downwardOnly: false,
-                  target: splitTargetFromTab(tab()),
-                  title: label(),
-                  agentId: session()?.agentId,
-                  onStart: props.onClosePopover,
-                });
-              }}
-              onPress={() => {
-                if (didStartSplitDrag) {
-                  didStartSplitDrag = false;
-                  return;
-                }
-                if (!openTabs().some((t) => tabId(t) === id())) return;
-                selectTab(tab());
-                props.onClosePopover();
-              }}
-              onPressUp={disarmPillSplitDrag}
-              onMouseUp={(e) => {
-                if (e.button === "middle") closeTab(id());
-              }}
-              onTouchStart={(e: GestureResponderEvent) => {
-                touchX0 = e.pageX;
-                touchY0 = e.pageY;
-                touchSplitStarted = false;
-              }}
-              onTouchMove={(e: GestureResponderEvent) => {
-                if (splitDrag()) {
-                  moveSplitDrag(e.pageX, e.pageY);
-                  return;
-                }
-                if (!touchSplitStarted && Math.hypot(e.pageX - touchX0, e.pageY - touchY0) > 14 && isPointInWorkspace(e.pageX, e.pageY)) {
-                  touchSplitStarted = true;
-                  didStartSplitDrag = true;
-                  disarmPillSplitDrag();
-                  startSplitDrag({
-                    source: "tab",
-                    target: splitTargetFromTab(tab()),
-                    title: label(),
-                    agentId: session()?.agentId,
-                    x: e.pageX,
-                    y: e.pageY,
-                  });
-                }
-              }}
-              onTouchEnd={() => {
-                if (splitDrag()) {
-                  endSplitDrag(true);
-                  props.onClosePopover();
-                }
-                touchSplitStarted = false;
-                disarmPillSplitDrag();
-              }}
-              onTouchCancel={() => {
-                if (splitDrag()) {
-                  endSplitDrag(false);
-                  props.onClosePopover();
-                }
-                touchSplitStarted = false;
-                disarmPillSplitDrag();
-              }}
-              onContextMenu={(e: ContextMenuEvent) => Menu.popup(openTabContextMenuItems(tab()), e.pagePosition)}
-            >
-              {tab().kind === "chat" ? (
-                session()?.agentId ? (
-                  <AgentLogo id={session()!.agentId} size={uiIconSize(13)} tone={active() ? "foreground" : "muted-foreground"} />
-                ) : (
-                  <Icon
-                    name={isDraftRef(tab().ref) ? "pencil" : "terminal"}
-                    size={uiIconSize(13)}
-                    tone={active() ? "foreground" : "subtle"}
-                    class="shrink-0"
-                  />
-                )
-              ) : (
-                <Icon name="file" size={uiIconSize(13)} tone={active() ? "foreground" : "subtle"} class="shrink-0" />
-              )}
-              <Text
-                class={`min-w-0 flex-1 truncate ${uiType("sm")} ${
-                  active() ? "font-medium text-foreground" : "text-muted-foreground group-hover:text-foreground"
-                }`}
-              >
-                {label()}
-              </Text>
-              <If when={isTabInSplit(tab())}>
-                <Icon name="split" size={11} tone="brand-text" class="shrink-0" />
-              </If>
-              {tab().kind === "chat" ? <StatusMark session={session} /> : null}
-              <BaseButton
-                testID={`session-pill-tab-close-${index()}`}
-                accessibilityLabel={tr("Close tab", "关闭标签页")}
-                onPress={() => closeTab(id())}
-                class={`size-5 shrink-0 items-center justify-center rounded transition-opacity ${PRESS} ${
-                  active() ? "opacity-65 hover:opacity-100" : "opacity-0 group-hover:opacity-100"
-                }`}
-              >
-                <Icon name="x" size={11} tone="muted-foreground" />
-              </BaseButton>
-            </View>
-          );
-        }}
-      </Each>
-    </View>
+    <If when={docs().length > 0}>
+      <Scroll class="max-h-60">
+        <View
+          testID="session-pill-open-docs"
+          class={`gap-0.5 py-1.5 ${props.borderedTop ? "border-t border-border/70" : ""}`}
+        >
+          <Text class={`px-3 pb-1 ${uiType("2xs")} font-medium text-subtle`}>{tr("Open documents", "已打开文档")}</Text>
+          <Each of={docs()} key={(tab) => tabId(tab)}>
+            {(tab, index) => {
+              const id = () => tabId(tab());
+              const active = () => activeTabId() === id();
+              const label = computed(() => docTabTitle(tab().ref));
+              let touchX0 = 0;
+              let touchY0 = 0;
+              let touchSplitStarted = false;
+              return (
+                <View
+                  testID={`session-pill-doc-${index()}`}
+                  role="tab"
+                  accessibilityLabel={label()}
+                  accessibilityState={{ selected: active() }}
+                  class={`group mx-1.5 ${uiHeight(30)} flex-row items-center gap-2 rounded-lg corner-squircle px-2 transition-colors duration-120 ease-out-quint motion-reduce:transition-none ${
+                    active() ? "bg-accent" : "hover:bg-accent/70"
+                  }`}
+                  onPressDown={(e) => {
+                    armPillSplitDrag({
+                      startX: e.pagePosition.x,
+                      startY: e.pagePosition.y,
+                      downwardOnly: false,
+                      target: splitTargetFromTab(tab()),
+                      title: label(),
+                      onStart: props.onClosePopover,
+                    });
+                  }}
+                  onPress={() => {
+                    if (didStartSplitDrag) {
+                      didStartSplitDrag = false;
+                      return;
+                    }
+                    if (!openTabs().some((t) => tabId(t) === id())) return;
+                    selectTab(tab());
+                    props.onClosePopover();
+                  }}
+                  onPressUp={disarmPillSplitDrag}
+                  onMouseUp={(e) => {
+                    if (e.button === "middle") closeTab(id());
+                  }}
+                  onTouchStart={(e: GestureResponderEvent) => {
+                    touchX0 = e.pageX;
+                    touchY0 = e.pageY;
+                    touchSplitStarted = false;
+                  }}
+                  onTouchMove={(e: GestureResponderEvent) => {
+                    if (splitDrag()) {
+                      moveSplitDrag(e.pageX, e.pageY);
+                      return;
+                    }
+                    if (!touchSplitStarted && Math.hypot(e.pageX - touchX0, e.pageY - touchY0) > 14 && isPointInWorkspace(e.pageX, e.pageY)) {
+                      touchSplitStarted = true;
+                      didStartSplitDrag = true;
+                      disarmPillSplitDrag();
+                      startSplitDrag({
+                        source: "tab",
+                        target: splitTargetFromTab(tab()),
+                        title: label(),
+                        x: e.pageX,
+                        y: e.pageY,
+                      });
+                    }
+                  }}
+                  onTouchEnd={() => {
+                    if (splitDrag()) {
+                      endSplitDrag(true);
+                      props.onClosePopover();
+                    }
+                    touchSplitStarted = false;
+                    disarmPillSplitDrag();
+                  }}
+                  onTouchCancel={() => {
+                    if (splitDrag()) {
+                      endSplitDrag(false);
+                      props.onClosePopover();
+                    }
+                    touchSplitStarted = false;
+                    disarmPillSplitDrag();
+                  }}
+                  onContextMenu={(e: ContextMenuEvent) => Menu.popup(openTabContextMenuItems(tab()), e.pagePosition)}
+                >
+                  <Icon name="file" size={uiIconSize(13)} tone={active() ? "foreground" : "subtle"} class="shrink-0" />
+                  <Text
+                    class={`min-w-0 flex-1 truncate ${uiType("sm")} ${
+                      active() ? "font-medium text-foreground" : "text-muted-foreground group-hover:text-foreground"
+                    }`}
+                  >
+                    {label()}
+                  </Text>
+                  <If when={isTabInSplit(tab())}>
+                    <Icon name="split" size={11} tone="brand-text" class="shrink-0" />
+                  </If>
+                  <BaseButton
+                    testID={`session-pill-doc-close-${index()}`}
+                    accessibilityLabel={tr("Close document", "关闭文档")}
+                    onPress={() => closeTab(id())}
+                    class={`size-5 shrink-0 items-center justify-center rounded transition-opacity ${PRESS} ${
+                      active() ? "opacity-65 hover:opacity-100" : "opacity-0 group-hover:opacity-100"
+                    }`}
+                  >
+                    <Icon name="x" size={11} tone="muted-foreground" />
+                  </BaseButton>
+                </View>
+              );
+            }}
+          </Each>
+        </View>
+      </Scroll>
+    </If>
   );
 }
 
-/** Shared popover footer: New Tab & New Document. */
-export function PopoverTabFooter(props: { onClosePopover: () => void }) {
+/** Shared popover footer: New Document. */
+export function PopoverDocFooter(props: { onClosePopover: () => void; bordered?: boolean }) {
   return (
-    <View testID="session-pill-footer" class="flex-row items-center gap-1 border-t border-border/70 p-1.5">
-      <BaseButton
-        testID="session-pill-new-tab"
-        accessibilityLabel={tr("New Tab", "新建标签页")}
-        onPress={() => {
-          props.onClosePopover();
-          void openNewSessionTab({ newTab: true });
-        }}
-        class={`${uiHeight(28)} flex-1 flex-row items-center justify-center gap-1.5 rounded-lg corner-squircle px-2 ${PRESS} ${FOCUS_RING} hover:bg-accent active:bg-accent`}
-      >
-        <Icon name="plus" size={13} tone="muted-foreground" />
-        <Text class={`${uiType("xs")} font-medium text-foreground`}>{tr("New Tab", "新建标签页")}</Text>
-      </BaseButton>
-      <View class="h-4 w-px bg-border/70" />
+    <View
+      testID="session-pill-footer"
+      class={`flex-row items-center p-1.5 ${props.bordered === false ? "" : "border-t border-border/70"}`}
+    >
       <BaseButton
         testID="session-pill-new-doc"
         accessibilityLabel={tr("New Document", "新建文档")}
@@ -467,68 +415,22 @@ function InlinePillRenameField() {
   );
 }
 
-interface RecentSessionEntry {
-  cwd: string;
-  session: SessionSummary;
-  title: string;
-}
-
-const RECENT_LIMIT = 5;
-
-/** Collects up to 5 recent non-archived sessions across workspaces, skipping ones already open in tabs. */
-function recentSessionsForPopover(): RecentSessionEntry[] {
-  const openPaths = new Set<string>();
-  for (const tab of openTabs()) {
-    if (tab.kind !== "chat") continue;
-    if (tab.ref) openPaths.add(tab.ref);
-    if (tab.file) openPaths.add(tab.file);
-    const ds = chatTabSession(tab);
-    if (ds?.file) openPaths.add(ds.file);
-  }
-  const activeFile = sessionState()?.sessionFile;
-  if (activeFile) openPaths.add(activeFile);
-
-  const activeProj = activeProjectPath();
-  const saved = savedSessions();
-  const byWs = workspaceSessions();
-  const seenWorkspaces = new Set<string>();
-  const seenFiles = new Set<string>();
-  const candidates: RecentSessionEntry[] = [];
-
-  for (const cwd of recentWorkspaces()) {
-    if (!cwd || seenWorkspaces.has(cwd)) continue;
-    seenWorkspaces.add(cwd);
-    const list = cwd === activeProj ? saved : (byWs[cwd] ?? []);
-    for (const session of list) {
-      if (!session.path || seenFiles.has(session.path) || openPaths.has(session.path)) continue;
-      if (isSessionArchived(session.path)) continue;
-      seenFiles.add(session.path);
-      candidates.push({
-        cwd,
-        session,
-        title: sessionDisplayTitle(session, tr("New session", "新会话")),
-      });
-    }
-  }
-  candidates.sort((a, b) => (b.session.modified ?? 0) - (a.session.modified ?? 0));
-  return candidates.slice(0, RECENT_LIMIT);
-}
-
 /**
  * The centered floating Liquid Glass pill for a Coding Session pane.
  *
  * - Primary pane: shows engine logo, title, workspace, worktree branch, live
- *   status mark, quiet tab count (plus brand dot if another tab is busy/unread),
- *   and chevron. Click opens a 320pt popover with inline rename, workspace &
- *   worktree actions, open tabs switcher (with close & drag-to-split), recent
- *   sessions, and New Tab / New Document footer. Double-click renames in place;
- *   dragging downward starts a split.
+ *   status mark, and chevron. Click opens a focused 320pt popover for the
+ *   current session's own context: inline rename, workspace & worktree actions,
+ *   parent-session quick jump (when delegated), currently open documents (only
+ *   when any document is open), and a New Document footer. Double-click renames
+ *   in place; dragging downward starts a split.
  * - Split pane: shows the split chat's engine logo, title, workspace, branch,
  *   live status, and focused brand dot.
  */
 export function SessionPill(props: {
   pane: "primary" | "split";
   splitMeta?: () => SplitSessionPillMeta | undefined;
+  holdMeta?: () => boolean;
   probeStyle?: (style: ViewStyle | undefined) => ViewStyle | undefined;
   onWidth?: (width: number) => void;
 }) {
@@ -548,14 +450,38 @@ export function SessionPill(props: {
     return tab ? chatTabSession(tab) : undefined;
   });
 
+  let heldPrimaryMeta:
+    | {
+        title: string;
+        cwd: string;
+        agentId: string | undefined;
+        worktree: { branch: string; path: string } | undefined;
+        session: DaemonSession | undefined;
+      }
+    | undefined;
+  const primaryMeta = computed(() => {
+    if (isSplit) return undefined;
+    if (props.holdMeta?.() && heldPrimaryMeta) return heldPrimaryMeta;
+    const session = primarySession();
+    const next = {
+      title: currentTitle(),
+      cwd: activeProjectPath() || workspacePath() || session?.cwd || "",
+      agentId: session?.agentId ?? activeAgentId(),
+      worktree: currentDaemonSession()?.worktree,
+      session,
+    };
+    heldPrimaryMeta = next;
+    return next;
+  });
+
   const title = computed(() => {
     if (isSplit) return props.splitMeta?.()?.title || tr("New session", "新会话");
-    return currentTitle();
+    return primaryMeta()!.title;
   });
 
   const cwd = computed(() => {
     if (isSplit) return props.splitMeta?.()?.cwd ?? "";
-    return activeProjectPath() || workspacePath() || primarySession()?.cwd || "";
+    return primaryMeta()!.cwd;
   });
 
   const place = computed(() => {
@@ -570,12 +496,12 @@ export function SessionPill(props: {
       const branch = props.splitMeta?.()?.branch;
       return branch ? { branch, path: props.splitMeta?.()?.cwd ?? "" } : undefined;
     }
-    return currentDaemonSession()?.worktree;
+    return primaryMeta()!.worktree;
   });
 
   const agentId = computed(() => {
     if (isSplit) return props.splitMeta?.()?.agentId;
-    return primarySession()?.agentId ?? activeAgentId();
+    return primaryMeta()!.agentId;
   });
 
   const isDraft = computed(() => {
@@ -586,14 +512,11 @@ export function SessionPill(props: {
 
   const canRename = computed(() => !isSplit && !isDraft() && sidecarPhase().name === "ready");
   const isFocused = computed(() => isSplitOpen() && focusedPane() === props.pane);
-  const tabCount = computed(() => openTabs().length);
-  const otherTabWorking = computed(() => {
-    if (isSplit || tabCount() <= 1) return false;
-    const active = activeTabId();
-    return openTabs().some((t) => tabId(t) !== active && isTabBusyOrUnread(t));
-  });
-
-  const recents = computed(() => (open() && !isSplit ? recentSessionsForPopover() : []));
+  const parentSession = computed(() => (isSplit ? undefined : currentParentSession()));
+  const hasContextSection = computed(() =>
+    Boolean((cwd() && !isChatFolder(cwd())) || worktree() || isCurrentSessionArchived()),
+  );
+  const hasOpenDocs = computed(() => openTabs().some((t) => t.kind === "doc"));
 
   // Sync the popover's inline rename draft when opening.
   let wasOpen = false;
@@ -628,7 +551,7 @@ export function SessionPill(props: {
 
   const pillTrigger = () => {
     const renaming = !isSplit && isRenaming();
-    const session = () => (isSplit ? props.splitMeta?.()?.session : primarySession());
+    const session = () => (isSplit ? props.splitMeta?.()?.session : primaryMeta()?.session);
     return (
       <View
         testID={isSplit ? "split-session-pill" : "session-pill"}
@@ -756,17 +679,6 @@ export function SessionPill(props: {
         <If when={!renaming}>
           <StatusMark session={session} />
         </If>
-        <If when={!isSplit && !renaming && tabCount() > 1}>
-          <View
-            testID="session-pill-tab-count"
-            class="pointer-events-none absolute opacity-0 shrink-0 flex-row items-center gap-1 rounded-full bg-muted/75 px-1.5 py-0.5"
-          >
-            <Text class={`${uiType("2xs")} font-medium tabular-nums text-muted-foreground`}>{tabCount()}</Text>
-            <If when={otherTabWorking()}>
-              <View testID="session-pill-other-working" class="size-1.5 rounded-full bg-brand" />
-            </If>
-          </View>
-        </If>
         <If when={!renaming}>
           <Icon name="chevronDown" size={11} tone="subtle" class="shrink-0" />
         </If>
@@ -882,7 +794,7 @@ export function SessionPill(props: {
       >
         {/* 1. Inline rename field */}
         <If when={canRename()}>
-          <View class="border-b border-border/70 p-2.5">
+          <View class="p-2.5">
             <Input
               testID="session-pill-rename-input"
               value={renameDraft()}
@@ -900,8 +812,8 @@ export function SessionPill(props: {
         </If>
 
         {/* 2. Workspace row, worktree row, unarchive if archived */}
-        <If when={Boolean((cwd() && !isChatFolder(cwd())) || worktree() || isCurrentSessionArchived())}>
-          <View class="gap-1 border-b border-border/70 px-2.5 py-2">
+        <If when={hasContextSection()}>
+          <View class={`gap-1 px-2.5 py-2 ${canRename() ? "border-t border-border/70" : ""}`}>
             <If when={Boolean(cwd() && !isChatFolder(cwd()))}>
               <View testID="session-pill-workspace-row" class="flex-row items-center gap-2">
                 <Icon name="folder" size={13} tone="subtle" class="shrink-0" />
@@ -971,43 +883,43 @@ export function SessionPill(props: {
           </View>
         </If>
 
-        <Scroll class="max-h-80">
-          {/* 3. Open tabs list */}
-          <OpenTabsSection onClosePopover={() => open.set(false)} />
-
-          {/* 4. Recent 5 sessions */}
-          <If when={recents().length > 0}>
-            <View testID="session-pill-recent" class="gap-0.5 border-t border-border/70 py-1.5">
-              <Text class={`px-3 pb-1 ${uiType("2xs")} font-medium text-subtle`}>{tr("Recent", "最近")}</Text>
-              <Each of={recents()} key={(item) => `${item.cwd}:${item.session.path}`}>
-                {(item, index) => (
-                  <BaseButton
-                    testID={`session-pill-recent-${index()}`}
-                    onPress={() => {
-                      open.set(false);
-                      void openSessionTab(item().session.path, item().cwd, { agentId: item().session.agentId });
-                    }}
-                    class={`mx-1.5 ${uiHeight(30)} flex-row items-center gap-2 rounded-lg corner-squircle px-2 ${PRESS} ${FOCUS_RING} hover:bg-accent`}
-                  >
-                    <If
-                      when={Boolean(item().session.agentId)}
-                      else={<Icon name="terminal" size={13} tone="subtle" class="shrink-0" />}
-                    >
-                      <AgentLogo id={item().session.agentId!} size={13} tone="muted-foreground" />
-                    </If>
-                    <Text class={`min-w-0 flex-1 truncate ${uiType("sm")} text-foreground`}>{item().title}</Text>
-                    <If when={!isChatFolder(item().cwd)}>
-                      <Text class={`max-w-20 shrink-0 truncate ${uiType("2xs")} text-subtle`}>{basename(item().cwd)}</Text>
-                    </If>
-                  </BaseButton>
-                )}
-              </Each>
+        {/* 3. Parent session quick jump (only for delegated child sessions) */}
+        <If when={parentSession()}>
+          {(up) => (
+            <View
+              testID="session-pill-parent-section"
+              class={`p-1.5 ${canRename() || hasContextSection() ? "border-t border-border/70" : ""}`}
+            >
+              <BaseButton
+                testID="session-pill-parent"
+                accessibilityLabel={tf("Back to {title}", "回到 {title}", { title: up().title })}
+                onPress={() => {
+                  open.set(false);
+                  openDaemonSession(up().id);
+                }}
+                class={`${uiHeight(30)} flex-row items-center gap-2 rounded-lg corner-squircle px-2 ${PRESS} ${FOCUS_RING} hover:bg-accent`}
+              >
+                <Icon name="arrowLeft" size={13} tone="muted-foreground" class="shrink-0" />
+                <Text class={`min-w-0 flex-1 truncate ${uiType("sm")} text-foreground`}>
+                  {tf("Back to {title}", "回到 {title}", { title: up().title })}
+                </Text>
+                <Text class={`shrink-0 ${uiType("2xs")} text-subtle`}>{tr("Parent session", "父会话")}</Text>
+              </BaseButton>
             </View>
-          </If>
-        </Scroll>
+          )}
+        </If>
 
-        {/* 5. Footer: New Tab, New Document */}
-        <PopoverTabFooter onClosePopover={() => open.set(false)} />
+        {/* 4. Currently open documents (only shown when at least one document is open) */}
+        <OpenDocumentsSection
+          onClosePopover={() => open.set(false)}
+          borderedTop={canRename() || hasContextSection() || Boolean(parentSession())}
+        />
+
+        {/* 5. Footer: New Document */}
+        <PopoverDocFooter
+          onClosePopover={() => open.set(false)}
+          bordered={canRename() || hasContextSection() || Boolean(parentSession()) || hasOpenDocs()}
+        />
       </View>
     </Popover>
   );

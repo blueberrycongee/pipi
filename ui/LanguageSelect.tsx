@@ -28,9 +28,9 @@ export function LanguageSelect(props: { testIDPrefix?: string; onOpenChange?: (o
         role="radio"
         selected={selected()}
         onPress={() => { setLanguage(id); changeOpen(false); }}
-        class={`${uiMinHeight(34)} flex-row items-center gap-2 rounded-md corner-squircle px-2 py-1 ${PRESS} hover:bg-accent focus:bg-accent active:bg-accent`}
+        class={`${uiMinHeight(34)} flex-row items-center gap-2 rounded-md corner-squircle px-2 py-1 ${PRESS} hover:bg-accent focus-visible:bg-accent active:bg-accent`}
       >
-        <View class="min-w-0 flex-1 flex-row items-baseline gap-2">
+        <View class="min-w-0 flex-1 flex-row items-center gap-2">
           <Text class={`shrink truncate ${uiType("base")} ${selected() ? "font-medium text-foreground" : "text-muted-foreground"}`}>{label()}</Text>
           {detail ? <Text class={`min-w-0 flex-1 truncate ${uiType("xs")} text-subtle`}>{detail()}</Text> : null}
         </View>

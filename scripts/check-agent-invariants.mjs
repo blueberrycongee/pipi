@@ -652,11 +652,101 @@ export function daemonToolSurface(source) {
     for (const row of annotationsBlock[1].matchAll(/^\s{2}([a-z_]+):\s*\{([^}]*)\}/gm)) annotations[row[1]] = /readOnlyHint:\s*true/.test(row[2]);
   }
   const actions = /const AUTOMATION_ACTIONS = new Set\(\[([^\]]*)\]\)/.exec(source);
+  const personaToolsMatch = /const PERSONA_SESSION_TOOL_NAMES = \[([^\]]*)\];/.exec(source);
   return {
     tools: sessionTools.length ? sessionTools : tools,
+    personaTools: personaToolsMatch ? [...personaToolsMatch[1].matchAll(/"([a-z_]+)"/g)].map((m) => m[1]) : (sessionTools.length ? sessionTools : tools),
     readOnly: Object.keys(annotations).filter((name) => annotations[name]),
     automationActions: actions ? [...actions[1].matchAll(/"([^"]+)"/g)].map((m) => m[1]) : [],
   };
+}
+
+/** Tool names registered across `PIPI_CAPABILITY_REGISTRY` in `sidecar/pipi-capabilities.mjs`. */
+export function capabilityRegistryTools(source) {
+  const block = /export const PIPI_CAPABILITY_REGISTRY = (?:Object\.freeze\()?\[([\s\S]*?)\n\]\)?;/.exec(source);
+  if (!block) return [];
+  const tools = [];
+  for (const match of block[1].matchAll(/tools:\s*(?:Object\.freeze\()?\[([\s\S]*?)\]\)?/g)) {
+    for (const item of match[1].matchAll(/"([a-z_]+)"/g)) tools.push(item[1]);
+  }
+  return tools;
+}
+
+const OBSOLETE_CAPABILITY_PATTERNS = [
+  { pattern: /⌘⇧I/, label: "⌘⇧I (retired automation shortcut)" },
+  { pattern: /name pill at the top of the chat/i, label: "name pill at the top of the chat (retired webhook path)" },
+  { pattern: /Super Agent panel/i, label: "Super Agent panel (retired automation entry)" },
+  { pattern: /\bMEMORY\.md\b/, label: "MEMORY.md (retired memory path)" },
+];
+
+/** INV-19: Super Agent tools stay registered in PIPI_CAPABILITY_REGISTRY and obsolete UI paths stay out of capability docs/prompts. */
+function checkCapabilitySurface(files) {
+  const daemon = files.get("sidecar/pipi-daemon.mjs");
+  const capabilities = files.get("sidecar/pipi-capabilities.mjs");
+  if (!daemon || !capabilities) return [];
+  const found = [];
+  const surface = daemonToolSurface(daemon);
+  const registered = new Set(capabilityRegistryTools(capabilities));
+  for (const tool of surface.personaTools) {
+    if (!registered.has(tool)) {
+      found.push({
+        rule: "INV-19",
+        file: "sidecar/pipi-capabilities.mjs",
+        line: 1,
+        message: `Super Agent tool "${tool}" is exposed in SESSION_TOOLS but missing from PIPI_CAPABILITY_REGISTRY`,
+      });
+    }
+  }
+  for (const tool of registered) {
+    if (!surface.tools.includes(tool)) {
+      found.push({
+        rule: "INV-19",
+        file: "sidecar/pipi-capabilities.mjs",
+        line: lineAt(capabilities, capabilities.indexOf(`"${tool}"`)),
+        message: `PIPI_CAPABILITY_REGISTRY names "${tool}", which the daemon does not expose in SESSION_TOOLS`,
+      });
+    }
+  }
+  // Mask out the obsolete-rule definition block itself before scanning capability text.
+  const capabilitiesBody = capabilities.replace(
+    /export const OBSOLETE_CAPABILITY_COPY_RULES = [\s\S]*?\n\]\);/,
+    (match) => match.replace(/[^\n]/g, " "),
+  );
+  for (const { pattern, label } of OBSOLETE_CAPABILITY_PATTERNS) {
+    const hit = pattern.exec(capabilitiesBody);
+    if (hit) {
+      found.push({
+        rule: "INV-19",
+        file: "sidecar/pipi-capabilities.mjs",
+        line: lineAt(capabilities, hit.index),
+        message: `obsolete UI entry copy "${label}" must not appear in capability guidance`,
+      });
+    }
+  }
+  const daemonPromptBlocks = [
+    /const AUTOMATIONS_HELP = `[\s\S]*?`;/,
+    /const ORCHESTRATION_HELP = `[\s\S]*?`;/,
+    /const TRIGGER_GUIDANCE = \[[\s\S]*?\n\];/,
+    /function personaBlock\(session\) \{[\s\S]*?\n\}/,
+    /function webhookReceipt\(trigger\) \{[\s\S]*?\n\}/,
+    /a command watch runs a shell command unattended[^\n]*/,
+  ];
+  for (const blockPattern of daemonPromptBlocks) {
+    const blockMatch = blockPattern.exec(daemon);
+    if (!blockMatch) continue;
+    for (const { pattern, label } of OBSOLETE_CAPABILITY_PATTERNS) {
+      const hit = pattern.exec(blockMatch[0]);
+      if (hit) {
+        found.push({
+          rule: "INV-19",
+          file: "sidecar/pipi-daemon.mjs",
+          line: lineAt(daemon, blockMatch.index + hit.index),
+          message: `obsolete UI entry copy "${label}" must not appear in daemon capability/prompt guidance`,
+        });
+      }
+    }
+  }
+  return found;
 }
 
 const setLiteral = (source, name) => {
@@ -758,6 +848,7 @@ export function lintRepo({ files, nsh, pkg, theme, root = process.cwd(), extract
     if (/^(?:pi|sidecar)\//.test(file) && /\.(?:ts|mjs)$/.test(file)) found.push(...checkNode(file, files.get(file)));
   }
   found.push(...checkToolTables(files));
+  found.push(...checkCapabilitySurface(files));
   found.push(...checkManifests(nsh, pkg));
   const surface = files.get("sidecar/pipi-daemon.mjs");
   if (surface) {

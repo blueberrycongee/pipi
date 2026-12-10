@@ -60,7 +60,8 @@ test("first run walks all four steps, applies choices live, and completes", asyn
   await app.waitFor("id:onboarding-persona-step");
   await app.clear("id:onboarding-name-input");
   await app.type("id:onboarding-name-input", "Nova");
-  await app.press("id:onboarding-preset-coding");
+  expect(app.count("id:onboarding-preset-coding")).toBe(0);
+  await app.type("id:onboarding-description-input", "A pragmatic pair programmer.");
   await app.press("id:onboarding-engine-codex");
   expect(await app.value("id:onboarding-name-input")).toBe("Nova");
   await app.press("id:onboarding-continue");

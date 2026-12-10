@@ -11,7 +11,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { createFileFactsCache } from "./media-cache.mjs";
+import { createFileFactsCache, materializeMediaCache, materializeMediaCacheBuffer, mediaExtensionForMime } from "./media-cache.mjs";
 
 const sha256 = (bytes) => crypto.createHash("sha256").update(bytes).digest("hex");
 
@@ -250,4 +250,24 @@ test("rewriting one path keeps one entry, and a deleted file keeps none", async 
   const missing = await cache.lookup(file, { hash: true });
   assert.deepEqual(missing, { exists: false, isFile: false });
   assert.equal(cache.stats().size, 0, "a path that is gone holds no slot");
+});
+
+
+test("media cache keeps base64 compatibility and writes byte buffers under real media extensions", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-media-cache-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const bytes = Buffer.from("%PDF-1.7 test bytes");
+
+  const fromBase64 = await materializeMediaCache(tmp, bytes.toString("base64"), "application/pdf");
+  assert.equal(path.extname(fromBase64.path), ".pdf");
+  assert.deepEqual(fs.readFileSync(fromBase64.path), bytes);
+
+  const fromBuffer = await materializeMediaCacheBuffer(tmp, Buffer.from("a silk voice note"), "application/octet-stream", "../Voice Note.SILK");
+  assert.equal(path.extname(fromBuffer.path), ".silk");
+  assert.deepEqual(fs.readFileSync(fromBuffer.path), Buffer.from("a silk voice note"));
+
+  assert.equal(mediaExtensionForMime("video/mp4"), "mp4");
+  assert.equal(mediaExtensionForMime("audio/mpeg"), "mp3");
+  assert.equal(mediaExtensionForMime("text/csv"), "csv");
+  assert.equal(mediaExtensionForMime("application/zip"), "zip");
 });

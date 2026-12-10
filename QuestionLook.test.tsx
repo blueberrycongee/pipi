@@ -1,8 +1,8 @@
-// The agent's stepped question card inside the composer surface:
+// The agent's stepped question card floating above the intact three-island bar:
 // single-question focus, folded "Other…" option, and clear progress across steps.
 //
 //   nsh test QuestionLook.test.tsx --target macos   # writes .nsh/shots/question-*.png
-import { open, test } from "nsh/test";
+import { expect, open, test } from "nsh/test";
 import type { App } from "nsh/test";
 
 type Scheme = "dark" | "light";
@@ -30,6 +30,11 @@ test("the stepped question card", async () => {
     await app.submit("label:Message");
     await app.waitFor("id:question-form");
     await app.waitFor("text:Which fruit should we use for the recipe?");
+    const card = app.layout("id:composer-question-card")!;
+    const bar = app.layout("id:composer-message-bar")!;
+    expect(card).toBeTruthy();
+    expect(bar).toBeTruthy();
+    expect(card.y + card.height).toBeLessThanOrEqual(bar.y + 1);
     await shot(app, `.nsh/shots/question-${scheme}.png`);
 
     // Expanding "Other…" inline on step 1

@@ -8,6 +8,7 @@ import { removeTempDir, stopChildProcess, tempDir } from "../tests/node-temp.mjs
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { connectDaemon } from "./daemon-client.mjs";
+import { CAPABILITIES_VERSION } from "./pipi-capabilities.mjs";
 import { ControlWebSocketConnection, conversationStarted, createWsFrameReader } from "./pipi-daemon.mjs";
 
 /** A boot-time agent probe can still be writing its cache while a daemon test
@@ -64,6 +65,8 @@ const MOCK_INPUT = ${mockInput};
 const MOCK_ENTRIES = ${mockEntries};
 const MOCK_LEAF_ID = ${mockLeafId};
 const DYNAMIC_ENTRIES = ${dynamicEntries};
+const COMMAND_LOG = ${JSON.stringify(options.commandLog || "")};
+const PI_STYLE_ENTRIES = ${JSON.stringify(Boolean(options.piStyleEntries))};
 if (process.env.PIPI_MOCK_BOOTLOG) {
   try { fs.appendFileSync(process.env.PIPI_MOCK_BOOTLOG, String(process.pid) + "\\n"); } catch {}
 }
@@ -72,6 +75,10 @@ let sessionFile = path.join(SESSION_DIR, \`sess-\${process.pid}-\${Date.now()}.j
 let messages = [];
 let isStreaming = false;
 let runtimeMode = process.env.PIPI_RUNTIME_MODE || "full-access";
+let currentModel = { id: "mock-1", name: "Mock 1", api: "mock", provider: "mock", reasoning: true, input: MOCK_INPUT, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } };
+let thinkingLevel = "medium";
+let modelSelectionChanged = false;
+let thinkingSelectionChanged = false;
 let currentAbort = null;
 const pendingUi = new Map();
 const queued = { steering: [], followUp: [] };
@@ -80,10 +87,23 @@ function saveMessages() {
   if (!sessionFile) {
     sessionFile = path.join(SESSION_DIR, \`sess-\${process.pid}-\${Date.now()}-\${++seq}.jsonl\`);
   }
-  fs.writeFileSync(
-    sessionFile,
-    messages.map((m) => JSON.stringify({ type: "message", message: m })).join("\\n") + (messages.length ? "\\n" : ""),
-  );
+  if (!PI_STYLE_ENTRIES) {
+    fs.writeFileSync(
+      sessionFile,
+      messages.map((m) => JSON.stringify({ type: "message", message: m })).join("\\n") + (messages.length ? "\\n" : ""),
+    );
+    return;
+  }
+  const entries = [{ type: "session", version: 3, id: \`sess-\${process.pid}\`, timestamp: new Date().toISOString(), cwd: process.cwd() }];
+  let parentId = null;
+  const appendEntry = (entry) => {
+    entries.push({ ...entry, parentId });
+    parentId = entry.id;
+  };
+  if (modelSelectionChanged) appendEntry({ type: "model_change", id: "mock-model", timestamp: new Date().toISOString(), provider: currentModel.provider, modelId: currentModel.id });
+  if (thinkingSelectionChanged) appendEntry({ type: "thinking_level_change", id: "mock-thinking", timestamp: new Date().toISOString(), thinkingLevel });
+  messages.forEach((message, index) => appendEntry({ type: "message", id: \`mock-message-\${index}\`, timestamp: new Date().toISOString(), message }));
+  fs.writeFileSync(sessionFile, entries.map((entry) => JSON.stringify(entry)).join("\\n") + (entries.length ? "\\n" : ""));
 }
 
 function loadMessages(targetPath) {
@@ -92,16 +112,51 @@ function loadMessages(targetPath) {
     messages = [];
     return;
   }
-  messages = fs
+  const rows = fs
     .readFileSync(targetPath, "utf8")
     .split("\\n")
     .filter(Boolean)
     .map((line) => {
-      const parsed = JSON.parse(line);
-      return parsed?.type === "message" ? parsed.message : parsed;
-    });
+      try {
+        return JSON.parse(line);
+      } catch {
+        return undefined;
+      }
+    })
+    .filter(Boolean);
+  for (const row of rows) {
+    if (row?.type === "model_change") {
+      currentModel = { ...currentModel, provider: row.provider || currentModel.provider, id: row.modelId || currentModel.id, name: row.modelId || currentModel.name };
+      modelSelectionChanged = true;
+    } else if (row?.type === "thinking_level_change") {
+      thinkingLevel = row.thinkingLevel || thinkingLevel;
+      thinkingSelectionChanged = true;
+    }
+  }
+  messages = rows.map((row) => (row?.type === "message" ? row.message : row?.role ? row : undefined)).filter(Boolean);
 }
 saveMessages();
+
+function recordCommand(cmd) {
+  if (!COMMAND_LOG) return;
+  try {
+    fs.appendFileSync(
+      COMMAND_LOG,
+      JSON.stringify({
+        session: process.env.PIPI_SESSION_ID || "",
+        pid: process.pid,
+        type: cmd.type,
+        provider: cmd.provider,
+        modelId: cmd.modelId,
+        level: cmd.level,
+        configId: cmd.configId,
+        message: cmd.type === "prompt" ? String(cmd.message || "") : undefined,
+        model: cmd.type === "prompt" ? { provider: currentModel.provider, id: currentModel.id } : undefined,
+        thinkingLevel: cmd.type === "prompt" ? thinkingLevel : undefined,
+      }) + "\\n",
+    );
+  } catch {}
+}
 
 function emit(obj) {
   process.stdout.write(JSON.stringify(obj) + "\\n");
@@ -152,6 +207,10 @@ async function runSingleTurn(promptText, promptImages = []) {
   if (cmdText.startsWith("<pipi-persona") && cmdText.includes("</pipi-persona>")) {
     const endTag = cmdText.indexOf("</pipi-persona>");
     cmdText = cmdText.slice(endTag + "</pipi-persona>".length).trim();
+  }
+  if (cmdText.startsWith("<pipi-capabilities-update") && cmdText.includes("</pipi-capabilities-update>")) {
+    const endTag = cmdText.indexOf("</pipi-capabilities-update>");
+    cmdText = cmdText.slice(endTag + "</pipi-capabilities-update>".length).trim();
   }
   if (cmdText.startsWith("<pipi-message") && cmdText.includes("</pipi-message>")) {
     const gt = cmdText.indexOf(">");
@@ -234,10 +293,11 @@ async function runSingleTurn(promptText, promptImages = []) {
     await new Promise(() => {});
   }
 
-  if (cmdText.startsWith("die:")) {
+  const dieMatch = /(?:^|[\\n>])die:(\\d+)/.exec(cmdText);
+  if (dieMatch) {
     // Crash mid-run on its own: agent_start went out, then the process exits —
     // an exit the daemon never asked for.
-    const ms = Number(cmdText.slice(4)) || 300;
+    const ms = Number(dieMatch[1]) || 300;
     setTimeout(() => process.exit(1), ms);
     await new Promise(() => {});
   }
@@ -577,6 +637,7 @@ process.stdin.on("data", (chunk) => {
     } catch {
       continue;
     }
+    recordCommand(cmd);
     if (cmd.type === "extension_ui_response") {
       const fn = pendingUi.get(cmd.id);
       if (fn) {
@@ -598,11 +659,11 @@ process.stdin.on("data", (chunk) => {
           isCompacting: false,
           messageCount: messages.length,
           pendingMessageCount: queued.steering.length + queued.followUp.length,
-          thinkingLevel: "medium",
+          thinkingLevel,
           steeringMode: "one-at-a-time",
           followUpMode: "one-at-a-time",
           autoCompactionEnabled: true,
-          model: { id: "mock-1", name: "Mock 1", api: "mock", provider: "mock", reasoning: true, input: MOCK_INPUT, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } },
+          model: currentModel,
         },
       });
       continue;
@@ -632,7 +693,10 @@ process.stdin.on("data", (chunk) => {
       queued.steering.length = 0;
       queued.followUp.length = 0;
       loadMessages(cmd.sessionPath);
-      emit({ id: cmd.id, type: "response", command: "switch_session", success: true, data: { cancelled: false } });
+      const respondSwitch = () => emit({ id: cmd.id, type: "response", command: "switch_session", success: true, data: { cancelled: false } });
+      const switchDelay = Number(process.env.PIPI_MOCK_SWITCH_DELAY_MS || 0);
+      if (switchDelay > 0) setTimeout(respondSwitch, switchDelay);
+      else respondSwitch();
       continue;
     }
     if (cmd.type === "clear_queue") {
@@ -641,6 +705,18 @@ process.stdin.on("data", (chunk) => {
       queued.followUp.length = 0;
       emit({ type: "queue_update", steering: [], followUp: [] });
       emit({ id: cmd.id, type: "response", command: "clear_queue", success: true, data: cleared });
+      continue;
+    }
+    if (cmd.type === "set_model") {
+      currentModel = { ...currentModel, provider: cmd.provider || currentModel.provider, id: cmd.modelId || currentModel.id, name: cmd.modelId || currentModel.name };
+      modelSelectionChanged = true;
+      emit({ id: cmd.id, type: "response", command: "set_model", success: true, data: currentModel });
+      continue;
+    }
+    if (cmd.type === "set_thinking_level") {
+      thinkingLevel = String(cmd.level || thinkingLevel);
+      thinkingSelectionChanged = true;
+      emit({ id: cmd.id, type: "response", command: "set_thinking_level", success: true, data: {} });
       continue;
     }
     if (cmd.type === "set_runtime_mode") {
@@ -660,6 +736,10 @@ process.stdin.on("data", (chunk) => {
     }
     if (cmd.type === "prompt" || cmd.type === "steer" || cmd.type === "follow_up") {
       const msg = String(cmd.message ?? "");
+      if (!isStreaming && msg.includes("reject:")) {
+        emit({ id: cmd.id, type: "response", command: cmd.type, success: false, error: msg.split("reject:", 2)[1] || "prompt rejected" });
+        continue;
+      }
       if (isStreaming) {
         const isSteer = cmd.type === "steer" || cmd.streamingBehavior === "steer";
         (isSteer ? queued.steering : queued.followUp).push(msg);
@@ -677,6 +757,15 @@ process.stdin.on("data", (chunk) => {
 `;
   fs.writeFileSync(scriptPath, code, { mode: 0o755 });
   return scriptPath;
+}
+
+function readCommandLog(file) {
+  if (!fs.existsSync(file)) return [];
+  return fs
+    .readFileSync(file, "utf8")
+    .split("\n")
+    .filter(Boolean)
+    .map((line) => JSON.parse(line));
 }
 
 /** Opens a request/event helper around `connectDaemon`. */
@@ -720,6 +809,10 @@ async function openControl(homeDir, envOverrides) {
     }
     if ((msg.type === "session" || msg.type === "attach_start") && msg.session && !msg.id) {
       sessions.set(msg.session.id, msg.session);
+      return;
+    }
+    if (msg.type === "sessions_updated" && Array.isArray(msg.sessions) && !msg.id) {
+      for (const session of msg.sessions) sessions.set(session.id, session);
       return;
     }
     if (msg.type === "session_removed" && msg.sessionId) {
@@ -4424,6 +4517,113 @@ test("message_edit from a black-box ACP engine updates repeatedly, restores snap
   assert.deepEqual(replay.find((message) => message.versions).versions, repeated.at(-1).versions);
 });
 
+test("persona engine choices persist, cold-wake before the first prompt, and never override transcript model changes", async (t) => {
+  const tmp = tempDir("pipi-persona-choice-coldwake-");
+  const homeDir = path.join(tmp, "home");
+  const commandLog = path.join(tmp, "pi-commands.jsonl");
+  const mockBin = writeMockAgent(tmp, { commandLog, piStyleEntries: true });
+  const ctrl = await openControl(homeDir, { HOME: tmp, PIPI_DAEMON_POOL: "0" });
+  t.after(() => {
+    ctrl.client.close();
+    try {
+      process.kill(JSON.parse(fs.readFileSync(path.join(homeDir, "daemon.json"), "utf8")).pid, "SIGTERM");
+    } catch {}
+  });
+  await configureMockAgents(ctrl, mockBin);
+
+  const original = (await ctrl.call("start_session", { input: { persona: true, agentId: "pi" } })).session;
+  await ctrl.waitUntil(() => ctrl.sessions.get(original.id)?.loaded === true);
+  const replacement = (
+    await ctrl.call("start_session", {
+      input: { persona: true, replacePersona: original.id, agentId: "pi", model: "mock/mock-2", thinking: "high" },
+    })
+  ).session;
+  assert.deepEqual(replacement.choice, { model: { provider: "mock", id: "mock-2" }, thinkingLevel: "high" });
+  await ctrl.waitUntil(() => readCommandLog(commandLog).some((row) => row.session === replacement.id && row.type === "set_thinking_level"));
+  const manifest = JSON.parse(fs.readFileSync(path.join(replacement.cwd, "persona.json"), "utf8"));
+  assert.deepEqual(manifest.choice, { model: { provider: "mock", id: "mock-2" }, thinkingLevel: "high" });
+  await ctrl.waitUntil(() => {
+    const registry = fs.existsSync(path.join(homeDir, "sessions.jsonl")) ? fs.readFileSync(path.join(homeDir, "sessions.jsonl"), "utf8") : "";
+    return registry.includes(replacement.id) && registry.includes('"id":"mock-2"');
+  });
+
+  await ctrl.call("kill", { sessionId: replacement.id });
+  await ctrl.waitUntil(() => ctrl.sessions.get(replacement.id)?.loaded === false);
+  fs.writeFileSync(commandLog, "");
+  await ctrl.call("send", { sessionId: replacement.id, message: "echo:cold-choice" });
+  const coldRows = await ctrl.waitUntil(() => {
+    const rows = readCommandLog(commandLog).filter((row) => row.session === replacement.id);
+    return rows.some((row) => row.type === "prompt" && row.message?.includes("echo:cold-choice")) ? rows : undefined;
+  });
+  const promptIndex = coldRows.findIndex((row) => row.type === "prompt");
+  const beforePrompt = coldRows.slice(0, promptIndex).map((row) => row.type);
+  assert.ok(beforePrompt.indexOf("set_model") >= 0, JSON.stringify(coldRows));
+  assert.ok(beforePrompt.indexOf("set_thinking_level") > beforePrompt.indexOf("set_model"), JSON.stringify(coldRows));
+  assert.equal(coldRows[promptIndex].model.id, "mock-2");
+  assert.equal(coldRows[promptIndex].thinkingLevel, "high");
+
+  await ctrl.waitUntil(async () => (await ctrl.readMessages(replacement.id)).lastAnswer?.includes("cold-choice"));
+  const transcriptFile = await ctrl.waitUntil(() => ctrl.sessions.get(replacement.id)?.file);
+  fs.appendFileSync(
+    transcriptFile,
+    JSON.stringify({ type: "model_change", id: "manual-model", parentId: "mock-message-1", timestamp: new Date().toISOString(), provider: "mock", modelId: "mock-3" }) + "\n",
+  );
+  await ctrl.call("kill", { sessionId: replacement.id });
+  await ctrl.waitUntil(() => ctrl.sessions.get(replacement.id)?.loaded === false);
+  fs.writeFileSync(commandLog, "");
+  await ctrl.call("send", { sessionId: replacement.id, message: "echo:after-manual-model" });
+  const manualRows = await ctrl.waitUntil(() => {
+    const rows = readCommandLog(commandLog).filter((row) => row.session === replacement.id);
+    return rows.some((row) => row.type === "prompt" && row.message?.includes("echo:after-manual-model")) ? rows : undefined;
+  });
+  const manualPromptIndex = manualRows.findIndex((row) => row.type === "prompt");
+  assert.equal(manualRows.slice(0, manualPromptIndex).some((row) => row.type === "set_model"), false, JSON.stringify(manualRows));
+  assert.equal(manualRows[manualPromptIndex].model.id, "mock-3");
+});
+
+test("set_session_choices updates the persona manifest and survives a cold wake before the first prompt", async (t) => {
+  const tmp = tempDir("pipi-persona-set-choice-coldwake-");
+  const homeDir = path.join(tmp, "home");
+  const commandLog = path.join(tmp, "pi-commands.jsonl");
+  const mockBin = writeMockAgent(tmp, { commandLog, piStyleEntries: true });
+  const ctrl = await openControl(homeDir, { HOME: tmp, PIPI_DAEMON_POOL: "0" });
+  t.after(() => {
+    ctrl.client.close();
+    try {
+      process.kill(JSON.parse(fs.readFileSync(path.join(homeDir, "daemon.json"), "utf8")).pid, "SIGTERM");
+    } catch {}
+  });
+  await configureMockAgents(ctrl, mockBin);
+
+  const persona = (await ctrl.call("start_session", { input: { persona: true, personaId: "engine", agentId: "pi" } })).session;
+  await ctrl.waitUntil(() => ctrl.sessions.get(persona.id)?.loaded === true);
+  const updated = (
+    await ctrl.call("set_session_choices", {
+      sessionId: persona.id,
+      input: { model: "mock/mock-2", thinking: "high", modelConfigs: { speed: "fast" } },
+    })
+  ).session;
+  assert.deepEqual(updated.choice, { model: { provider: "mock", id: "mock-2" }, thinkingLevel: "high", modelConfigs: { speed: "fast" } });
+  const manifest = JSON.parse(fs.readFileSync(path.join(persona.cwd, "persona.json"), "utf8"));
+  assert.deepEqual(manifest.choice, { model: { provider: "mock", id: "mock-2" }, thinkingLevel: "high", modelConfigs: { speed: "fast" } });
+
+  await ctrl.call("kill", { sessionId: persona.id });
+  await ctrl.waitUntil(() => ctrl.sessions.get(persona.id)?.loaded === false);
+  fs.writeFileSync(commandLog, "");
+  await ctrl.call("send", { sessionId: persona.id, message: "echo:updated-choice" });
+  const rows = await ctrl.waitUntil(() => {
+    const found = readCommandLog(commandLog).filter((row) => row.session === persona.id);
+    return found.some((row) => row.type === "prompt" && row.message?.includes("echo:updated-choice")) ? found : undefined;
+  });
+  const promptIndex = rows.findIndex((row) => row.type === "prompt");
+  const beforePrompt = rows.slice(0, promptIndex).map((row) => row.type);
+  assert.ok(beforePrompt.indexOf("set_model") >= 0, JSON.stringify(rows));
+  assert.ok(beforePrompt.includes("set_model_config"), JSON.stringify(rows));
+  assert.ok(beforePrompt.indexOf("set_thinking_level") > beforePrompt.indexOf("set_model"), JSON.stringify(rows));
+  assert.equal(rows[promptIndex].model.id, "mock-2");
+  assert.equal(rows[promptIndex].thinkingLevel, "high");
+});
+
 test("Pip switches engines as a singleton and launch choices reach Devin before the first prompt", async (t) => {
   const tmp = tempDir("pipi-persona-engine-");
   const home = path.join(tmp, "home");
@@ -4487,6 +4687,101 @@ test("Pip switches engines as a singleton and launch choices reach Devin before 
   await ctrl.waitUntil(() => ctrl.sessions.get(bad.id)?.status === "failed");
   assert.match(ctrl.sessions.get(bad.id).error, /Model not found/);
   assert.equal((await ctrl.readMessages(bad.id)).lastAnswer, "");
+});
+
+test("switching a Super Agent rehomes hundreds of children as one batch frame", async (t) => {
+  const tmp = tempDir("pipi-persona-batch-");
+  const home = path.join(tmp, "home");
+  const personaDir = path.join(home, "persona");
+  fs.mkdirSync(personaDir, { recursive: true });
+  const mock = writeMockAgent(tmp);
+  const oldPersonaId = "s_old_persona";
+  const childIds = Array.from({ length: 220 }, (_, index) => `s_child_${index}`);
+  const nowMs = Date.now();
+  const launch = { binaryPath: mock };
+  const registry = [
+    {
+      type: "session",
+      info: {
+        id: oldPersonaId,
+        title: "Pip",
+        titleLocked: true,
+        persona: true,
+        personaId: "default",
+        presetId: "wechat-companion",
+        rosterCapability: "WeChat companion routing",
+        cwd: personaDir,
+        agentId: "pi",
+        agentName: "Pi",
+        driver: "pi",
+        initiator: "user",
+        upstreamInitiator: "user",
+        runtimeMode: "full-access",
+        status: "idle",
+        loaded: false,
+        depth: 0,
+        createdAt: nowMs,
+        lastActive: nowMs,
+      },
+      launch,
+    },
+    ...childIds.map((id, index) => ({
+      type: "session",
+      info: {
+        id,
+        title: `Pip child ${index}`,
+        cwd: tmp,
+        agentId: "pi",
+        agentName: "Pi",
+        driver: "pi",
+        parentId: oldPersonaId,
+        initiator: oldPersonaId,
+        upstreamInitiator: oldPersonaId,
+        runtimeMode: "full-access",
+        status: "idle",
+        loaded: false,
+        depth: 1,
+        createdAt: nowMs + index,
+        lastActive: nowMs + index,
+      },
+      launch,
+    })),
+  ];
+  fs.writeFileSync(path.join(home, "sessions.jsonl"), `${registry.map((record) => JSON.stringify(record)).join("\n")}\n`, { mode: 0o600 });
+
+  const ctrl = await openControl(home, { HOME: tmp, PIPI_DAEMON_POOL: "0" });
+  t.after(() => {
+    ctrl.client.close();
+    try { process.kill(JSON.parse(fs.readFileSync(path.join(home, "daemon.json"), "utf8")).pid, "SIGTERM"); } catch {}
+  });
+  await configureMockAgents(ctrl, mock);
+  ctrl.client.send({ type: "capabilities", sessionsBatch: true });
+  ctrl.events.length = 0;
+
+  const { session: pip } = await ctrl.call("start_session", {
+    input: { persona: true, replacePersona: oldPersonaId, agentId: "pi" },
+  });
+  assert.deepEqual(
+    { presetId: pip.presetId, rosterCapability: pip.rosterCapability },
+    { presetId: "wechat-companion", rosterCapability: "WeChat companion routing" },
+  );
+
+  const batchFrames = ctrl.events.filter((event) => event.type === "sessions_updated" && !event.id);
+  assert.equal(batchFrames.length, 1, "the rehoming storm must collapse into one registry frame");
+  const batch = batchFrames[0];
+  assert.equal(batch.sessions.length, childIds.length);
+  assert.equal(new Set(batch.sessions.map((session) => session.id)).size, childIds.length);
+  assert.ok(batch.sessions.every((session) => session.parentId === pip.id && session.initiator === pip.id && session.upstreamInitiator === pip.id));
+  const pushedChildIds = new Set(
+    ctrl.events
+      .filter((event) => (event.type === "session" || event.type === "attach_start") && event.session && !event.id)
+      .map((event) => event.session.id),
+  );
+  assert.equal(childIds.filter((id) => pushedChildIds.has(id)).length, 0, "children must not arrive as 220 singleton session frames");
+  assert.equal(ctrl.events.filter((event) => event.type === "session_removed" && event.sessionId === oldPersonaId).length, 1);
+  await ctrl.waitUntil(() => childIds.every((id) => ctrl.sessions.get(id)?.parentId === pip.id));
+  const list = (await ctrl.call("list")).sessions;
+  assert.equal(list.filter((session) => session.parentId === pip.id).length, childIds.length);
 });
 
 test("session_start resolves Devin model aliases through the daemon, with explicit thinking authoritative", async (t) => {
@@ -6343,4 +6638,197 @@ test("INV-23: the out_batch capability is granted to full-control clients only",
     /conn\.outBatch = clientScope === CLIENT_SCOPE_FULL_CONTROL && msg\.outBatch === true;/,
     "the hello/auth handshake no longer fails closed for a read-only client",
   );
+});
+
+
+test("trigger targets report busy or gone honestly, and a crashed event turn feeds the circuit breaker", async (t) => {
+  const tmp = tempDir("pipi-daemon-trigger-routing-");
+  const homeDir = path.join(tmp, "home");
+  const workDir = path.join(tmp, "work");
+  fs.mkdirSync(workDir, { recursive: true });
+  const mockBin = writeMockAgent(tmp);
+  const ctrl = await openControl(homeDir, { HOME: tmp, PIPI_DAEMON_POOL: "0" });
+  t.after(() => {
+    ctrl.client.close();
+    try {
+      process.kill(JSON.parse(fs.readFileSync(path.join(homeDir, "daemon.json"), "utf8")).pid, "SIGTERM");
+    } catch {}
+  });
+  await configureMockAgents(ctrl, mockBin);
+  const storedTrigger = (id) => JSON.parse(fs.readFileSync(path.join(homeDir, "triggers.json"), "utf8")).triggers.find((trigger) => trigger.id === id);
+  const ledger = async (trigger) => (await ctrl.call("recent_events", { trigger, limit: 10 })).events;
+  const createTrigger = async (trigger) => (await ctrl.call("create_trigger", { trigger })).trigger;
+
+  const idle = (await ctrl.call("start_session", { input: { title: "Idle target", agentId: "pi", cwd: workDir, message: "hello" } })).session;
+  await ctrl.waitUntil(async () => (await ctrl.readMessages(idle.id)).lastAnswer?.includes("hello"));
+  const blocked = (await ctrl.call("start_session", { input: { title: "Blocked target", agentId: "pi", cwd: workDir, message: "block:approval" } })).session;
+  await ctrl.waitUntil(() => ctrl.sessions.get(blocked.id)?.status === "blocked");
+
+  const busy = await createTrigger({
+    name: "Busy target watch",
+    source: { type: "topic", topic: "target.busy" },
+    target: { type: "session", sessionId: blocked.id },
+    prompt: "busy probe",
+    skipIfBusy: true,
+  });
+  await ctrl.call("emit_event", { topic: "target.busy", text: "try later" });
+  await ctrl.waitUntil(async () => (await ledger(busy.id))[0]?.outcome === "skipped_busy");
+  assert.match((await ledger(busy.id))[0].reason, /blocked/);
+  assert.equal(storedTrigger(busy.id).state.errorStreak ?? 0, 0, "busy skips are not delivery failures");
+
+  const gone = await createTrigger({
+    name: "Gone persona watch",
+    source: { type: "topic", topic: "target.gone" },
+    target: { type: "persona", personaId: "missing-persona" },
+    prompt: "gone probe",
+  });
+  await ctrl.call("emit_event", { topic: "target.gone", text: "nobody home" });
+  await ctrl.waitUntil(() => storedTrigger(gone.id)?.enabled === false);
+  assert.equal(storedTrigger(gone.id).state.disabledReason, 'there is no Super Agent "missing-persona"');
+  assert.equal(storedTrigger(gone.id).state.errorStreak ?? 0, 0, "a permanently gone target is permanent, not a streak");
+
+  const crashing = await createTrigger({
+    name: "Crash outcome watch",
+    source: { type: "topic", topic: "target.crash" },
+    target: { type: "session", sessionId: idle.id },
+    prompt: "die:50",
+  });
+  await ctrl.call("emit_event", { topic: "target.crash", text: "crash now" });
+  await ctrl.waitUntil(() => ctrl.sessions.get(idle.id)?.status === "failed", 10_000);
+  await ctrl.waitUntil(() => storedTrigger(crashing.id)?.state?.errorStreak === 1, 10_000);
+});
+
+
+test("queued deliveries cannot jump ahead while switch_session startup is still in flight", async (t) => {
+  const tmp = tempDir("pipi-daemon-start-race-");
+  const homeDir = path.join(tmp, "home");
+  const workDir = path.join(tmp, "work");
+  fs.mkdirSync(workDir, { recursive: true });
+  const mockBin = writeMockAgent(tmp);
+  const ctrl = await openControl(homeDir, { HOME: tmp, PIPI_DAEMON_POOL: "0", PIPI_MOCK_SWITCH_DELAY_MS: "350" });
+  t.after(() => {
+    ctrl.client.close();
+    try {
+      process.kill(JSON.parse(fs.readFileSync(path.join(homeDir, "daemon.json"), "utf8")).pid, "SIGTERM");
+    } catch {}
+  });
+  await configureMockAgents(ctrl, mockBin);
+
+  const started = await ctrl.call("start_session", { input: { title: "Restart ordering", agentId: "pi", cwd: workDir, message: "echo:warm" } });
+  const session = started.session;
+  await ctrl.waitUntil(async () => (await ctrl.readMessages(session.id)).lastAnswer?.includes("echo:warm"));
+  await ctrl.call("kill", { sessionId: session.id });
+  await ctrl.waitUntil(() => ctrl.sessions.get(session.id)?.loaded === false);
+
+  const first = await ctrl.call("send", { sessionId: session.id, message: "first-queued" });
+  assert.equal(first.delivery, "reviving");
+  await ctrl.waitUntil(() => ctrl.sessions.get(session.id)?.starting || ctrl.sessions.get(session.id)?.loaded === true, 3000);
+  const second = await ctrl.call("send", { sessionId: session.id, message: "second-queued" });
+  assert.equal(second.queued, true, "the concurrent message must join the queue during the switch handshake");
+  await ctrl.waitUntil(async () => (await ctrl.readMessages(session.id)).lastAnswer?.includes("second-queued"), 10_000);
+  const read = await ctrl.readMessages(session.id);
+  const wire = JSON.stringify(read.messages ?? []);
+  assert.ok(wire.indexOf("first-queued") >= 0 && wire.indexOf("second-queued") > wire.indexOf("first-queued"), `queued order inverted: ${wire}`);
+});
+
+test("Super Agent capabilitiesVersion triggers one-time <pipi-capabilities-update> on upgrade, zero injection when unchanged, and live pipi://docs/capabilities reflects runtime engines & mesh", async (t) => {
+  const tmp = tempDir("pipi-capabilities-dynamic-");
+  const homeDir = path.join(tmp, "home");
+  const mockBin = writeMockAgent(tmp);
+  let ctrl = await openControl(homeDir, { HOME: tmp, PIPI_DAEMON_POOL: "0", PIPI_MOBILE_BETA: "0" });
+  const stopCurrentDaemon = async () => {
+    try {
+      await ctrl.call("shutdown_now", {});
+      await ctrl.waitUntil(() => !fs.existsSync(path.join(homeDir, "daemon.json")), 5000);
+    } catch {}
+    ctrl.client.close();
+  };
+  t.after(async () => {
+    ctrl?.client?.close();
+    try {
+      process.kill(JSON.parse(fs.readFileSync(path.join(homeDir, "daemon.json"), "utf8")).pid, "SIGTERM");
+    } catch {}
+    await removeTmp(tmp);
+  });
+
+  await configureMockAgents(ctrl, mockBin);
+  const started = await ctrl.call("start_session", { input: { persona: true, agentId: "pi", message: "echo:turn-1" } });
+  const id = started.session.id;
+  await ctrl.waitUntil(async () => (await ctrl.readMessages(id)).lastAnswer?.includes("echo:turn-1"));
+  const turn1 = (await ctrl.readMessages(id)).lastAnswer;
+  assert.ok(turn1.includes("<pipi-persona"), "first turn opens with <pipi-persona>");
+  assert.ok(turn1.includes("Never expose internal tool names"), "first turn carries Layer 3 self-description rule");
+  assert.equal(turn1.includes("<pipi-capabilities-update"), false, "fresh session does not also inject an upgrade block on turn 1");
+  assert.equal(turn1.includes("⌘⇧I"), false, "no obsolete ⌘⇧I shortcut in persona opening");
+  assert.equal(turn1.includes("MEMORY.md"), false, "no obsolete MEMORY.md in persona opening");
+
+  // Persisted session registry records CAPABILITIES_VERSION.
+  await ctrl.waitUntil(() => fs.readFileSync(path.join(homeDir, "sessions.jsonl"), "utf8").includes(CAPABILITIES_VERSION));
+
+  // Turn 2 on the same version injects zero extra capability tokens.
+  await ctrl.call("send", { sessionId: id, message: "echo:turn-2" });
+  await ctrl.waitUntil(async () => (await ctrl.readMessages(id)).lastAnswer === "echo:echo:turn-2");
+  const turn2 = (await ctrl.readMessages(id)).lastAnswer;
+  assert.equal(turn2.includes("<pipi-capabilities-update"), false, "same version injects zero extra tokens");
+
+  // Live MCP resource `pipi://docs/capabilities` reflects real-time engines & mesh toggle dynamically.
+  const extMcp = await ctrl.call("external_token", {});
+  const readCapsDoc = async () => {
+    const res = await fetch(extMcp.url, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${extMcp.token}` },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "resources/read", params: { uri: "pipi://docs/capabilities" } }),
+    });
+    const body = await res.json();
+    return body.result.contents[0].text;
+  };
+  const liveDoc1 = await readCapsDoc();
+  assert.ok(liveDoc1.includes(CAPABILITIES_VERSION), "live capabilities doc reports current CAPABILITIES_VERSION");
+  assert.ok(liveDoc1.includes("Pi (`pi`, can orchestrate)"), "live capabilities doc lists currently ready engines");
+  assert.ok(liveDoc1.includes("Multi-device mesh**: disabled on this computer"), "live capabilities doc reflects mesh disabled");
+  assert.ok(liveDoc1.includes("Sidebar → Automations"), "live capabilities doc names v0.3.0 Automations entry");
+  assert.equal(liveDoc1.includes("⌘⇧I"), false, "live capabilities doc contains no obsolete ⌘⇧I");
+  assert.equal(liveDoc1.includes("MEMORY.md"), false, "live capabilities doc contains no obsolete MEMORY.md");
+
+  // Changing available engines at runtime updates `pipi://docs/capabilities` immediately on next read.
+  await ctrl.call("config", {
+    agents: [
+      { id: "pi", name: "Pi", driver: "pi", available: true, enabled: true, binaryPath: mockBin },
+      { id: "codex", name: "Codex", driver: "codex", available: true, enabled: true, binaryPath: mockBin },
+      { id: "claude", name: "Claude Code", driver: "claude", available: false, enabled: true },
+    ],
+  });
+  const liveDoc2 = await readCapsDoc();
+  assert.ok(liveDoc2.includes("Codex (`codex`, can orchestrate)"), "newly available engine appears immediately in live capabilities doc");
+  assert.ok(liveDoc2.includes("Unavailable / disabled engines**: Claude Code"), "unavailable engine is reported accurately");
+
+  // Simulate an upgrade: stop daemon, rewind persisted capabilitiesVersion in sessions.jsonl, restart daemon.
+  await stopCurrentDaemon();
+  const registryPath = path.join(homeDir, "sessions.jsonl");
+  const oldVersion = "cap_000000000000";
+  const rewritten = fs.readFileSync(registryPath, "utf8").replaceAll(CAPABILITIES_VERSION, oldVersion);
+  assert.ok(rewritten.includes(oldVersion), "test fixture rewound persisted capabilitiesVersion");
+  fs.writeFileSync(registryPath, rewritten, { mode: 0o600 });
+
+  ctrl = await openControl(homeDir, { HOME: tmp, PIPI_DAEMON_POOL: "0", PIPI_MOBILE_BETA: "0" });
+  await configureMockAgents(ctrl, mockBin);
+  assert.equal(ctrl.sessions.get(id)?.capabilitiesVersion, oldVersion, "replayed Super Agent remembers previous capabilitiesVersion");
+
+  // Next wake after upgrade injects lightweight <pipi-capabilities-update> once and updates persisted version.
+  await ctrl.call("send", { sessionId: id, message: "echo:after-upgrade-1" });
+  await ctrl.waitUntil(async () => (await ctrl.readMessages(id)).lastAnswer?.includes("echo:after-upgrade-1"));
+  const upgradedTurn = (await ctrl.readMessages(id)).lastAnswer;
+  assert.ok(
+    upgradedTurn.includes(`<pipi-capabilities-update from="${oldVersion}" to="${CAPABILITIES_VERSION}">`),
+    `upgraded Super Agent receives one-time <pipi-capabilities-update>, got: ${upgradedTurn}`,
+  );
+  assert.ok(upgradedTurn.includes("Sidebar → Automations") && upgradedTurn.includes("Settings → Memory"));
+  assert.equal(upgradedTurn.includes("⌘⇧I"), false);
+  assert.equal(upgradedTurn.includes("MEMORY.md"), false);
+  await ctrl.waitUntil(() => fs.readFileSync(registryPath, "utf8").includes(CAPABILITIES_VERSION));
+
+  // Subsequent turn after refresh injects zero extra tokens again.
+  await ctrl.call("send", { sessionId: id, message: "echo:after-upgrade-2" });
+  await ctrl.waitUntil(async () => (await ctrl.readMessages(id)).lastAnswer === "echo:echo:after-upgrade-2");
+  assert.equal((await ctrl.readMessages(id)).lastAnswer.includes("<pipi-capabilities-update"), false, "no repeated upgrade injection");
 });

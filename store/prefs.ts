@@ -1,4 +1,5 @@
 import { computed, effect, lifecycle, setColorScheme, setTheme, signal, Storage, untracked } from "nsh";
+import type { Theme } from "nsh";
 import { compactLayout } from "../lib/layout";
 import type { AgentOverride, CustomAgentConfig, RuntimeMode } from "../agents/types";
 import type { ThinkingLevel } from "../pi/protocol";
@@ -26,6 +27,13 @@ import {
 import { isPipiWorktreePath, projectListPath } from "../lib/worktree-path";
 import { isEphemeralWorkspacePath } from "../lib/workspace-path";
 import { isLanguage, type Language } from "../lib/language";
+import {
+  isAccentChoice,
+  isThemePreset,
+  resolveActiveTheme,
+  type AccentChoice,
+  type ThemePreset,
+} from "../lib/theme-presets";
 
 /** What pipi remembers between launches, kept in the app's own storage. */
 export type Appearance = "system" | "light" | "dark";
@@ -122,6 +130,10 @@ interface Prefs {
   /** The last active project folder. */
   activeWorkspace?: string;
   appearance: Appearance;
+  /** Studio surface palette applied over the built-in theme. */
+  themePreset: ThemePreset;
+  /** Accent color choice; `"auto"` follows the active surface palette. */
+  accentColor: AccentChoice;
   fontSizes: Record<FontRole, number>;
   /** Which coat Pip wears: the same mascot in a different coat (`mascot/geometry.ts` → `COATS`). */
   pipCoat: CoatId;
@@ -135,8 +147,6 @@ interface Prefs {
   sidebarRail: boolean;
   /** The sidebar's width in points, kept between launches. */
   sidebarWidth: number;
-  /** The Super Agent drawer's width in points, kept between launches. */
-  personaDrawerWidth: number;
   /** Automatic retry, once the user chose: Pi reports no current value, so the app re-applies the choice at start. */
   autoRetry?: boolean;
   /** Default coding agent harness id (`"pi"`, `"claude"`, `"codex"`, `"opencode"`, `"cursor"`, or custom ACP id). */
@@ -206,9 +216,6 @@ export const SIDEBAR_MIN_WIDTH = 236;
 export const SIDEBAR_MAX_WIDTH = 480;
 export const SIDEBAR_DEFAULT_WIDTH = 264;
 /** The Super Agent drawer's own width floor, resting width and ceiling, in points. */
-export const PERSONA_DRAWER_MIN_WIDTH = 240;
-export const PERSONA_DRAWER_DEFAULT_WIDTH = 288;
-export const PERSONA_DRAWER_MAX_WIDTH = 480;
 const DEFAULTS: Prefs = {
   workspaces: [],
   collapsedWorkspaces: [],
@@ -220,6 +227,8 @@ const DEFAULTS: Prefs = {
   autoArchiveDays: 0,
   openTabs: [],
   appearance: "system",
+  themePreset: "default",
+  accentColor: "auto",
   fontSizes: { ui: FONT_SIZES.ui.default, reading: FONT_SIZES.reading.default, code: FONT_SIZES.code.default },
   pipCoat: "ghost",
   pipListeningCompanion: true,
@@ -228,7 +237,6 @@ const DEFAULTS: Prefs = {
   sidebarOpen: true,
   sidebarRail: false,
   sidebarWidth: SIDEBAR_DEFAULT_WIDTH,
-  personaDrawerWidth: PERSONA_DRAWER_DEFAULT_WIDTH,
   defaultAgentId: "pi",
   runtimeMode: "full-access",
   worktreeIsolationDefault: true,
@@ -264,13 +272,6 @@ const clampSidebarWidth = (width: number) => Math.round(Math.min(SIDEBAR_MAX_WID
  * comes down so the drawer can never squeeze the conversation past 55% of the
  * pane (`Math.floor(primaryWidth * 0.55)`, never below the drawer's own floor).
  */
-export function clampPersonaDrawerWidth(width: number, primaryWidth?: number) {
-  const ceiling =
-    primaryWidth === undefined
-      ? PERSONA_DRAWER_MAX_WIDTH
-      : Math.min(PERSONA_DRAWER_MAX_WIDTH, Math.max(PERSONA_DRAWER_MIN_WIDTH, Math.floor(primaryWidth * 0.55)));
-  return Math.round(Math.min(ceiling, Math.max(PERSONA_DRAWER_MIN_WIDTH, width)));
-}
 
 function normalizeArchivedSessions(raw: unknown): Record<string, ArchivedSessionMeta> {
   if (Array.isArray(raw)) {
@@ -604,6 +605,8 @@ export async function loadPrefs() {
         archivedSessions: normalizeArchivedSessions(parsed.archivedSessions),
         openTabs: normalizeOpenTabs(parsed.openTabs),
         language: isLanguage(parsed.language) ? parsed.language : "system",
+        themePreset: isThemePreset(parsed.themePreset) ? parsed.themePreset : "default",
+        accentColor: isAccentChoice(parsed.accentColor) ? parsed.accentColor : "auto",
         pipListeningCompanion: typeof parsed.pipListeningCompanion === "boolean" ? parsed.pipListeningCompanion : true,
         // Existing installs predate the guide: absence in a stored prefs object
         // means "already at home", while a truly fresh install has no object at all.
@@ -613,10 +616,6 @@ export async function loadPrefs() {
           : 0,
         sidebarRail: typeof parsed.sidebarRail === "boolean" ? parsed.sidebarRail : false,
         sidebarWidth: typeof parsed.sidebarWidth === "number" ? clampSidebarWidth(parsed.sidebarWidth) : SIDEBAR_DEFAULT_WIDTH,
-        personaDrawerWidth:
-          typeof parsed.personaDrawerWidth === "number" && Number.isFinite(parsed.personaDrawerWidth)
-            ? clampPersonaDrawerWidth(parsed.personaDrawerWidth)
-            : PERSONA_DRAWER_DEFAULT_WIDTH,
         sendMode: SEND_MODES.includes(parsed.sendMode as SendMode) ? (parsed.sendMode as SendMode) : "steer",
         wallpaper: normalizedWallpaper,
         // Stored choices the feature gate does not currently offer stay stored —
@@ -660,7 +659,7 @@ export async function loadPrefs() {
     // Unreadable preferences are replaced by the defaults at the next change.
   }
   applyAppearance(prefs().appearance);
-  applyWallpaperTheme();
+  applyActiveTheme();
   loaded.set(true);
 }
 
@@ -683,17 +682,26 @@ function applyAppearance(appearance: Appearance) {
   setColorScheme(appearance);
 }
 
-function applyWallpaperTheme() {
+export const themeApplyMetrics = { setThemeCalls: 0, skippedDefaultResets: 0 };
+let lastAppliedTheme: Theme | null | undefined;
+
+/**
+ * Applies the one active theme source: wallpaper tinting while it is enabled
+ * and has a dominant color, otherwise the user's studio palette plus accent.
+ * The built-in `default`/`auto` pair resolves to `undefined`, which becomes
+ * `null` here — nsh's explicit "restore the theme the app was built with".
+ */
+export function applyActiveTheme() {
   const wp = wallpaper();
-  const enabled = prefs().wallpaperThemeColors;
-  if (enabled && wp?.dominantColor) {
-    const tinted = buildWallpaperTintedTheme(wp.dominantColor);
-    if (tinted) {
-      setTheme(tinted);
-      return;
-    }
+  const tinted = prefs().wallpaperThemeColors && wp?.dominantColor ? buildWallpaperTintedTheme(wp.dominantColor) : null;
+  const next = resolveActiveTheme(prefs().themePreset, prefs().accentColor, tinted) ?? null;
+  if (next === null && lastAppliedTheme === null) {
+    themeApplyMetrics.skippedDefaultResets++;
+    return;
   }
-  setTheme(null);
+  setTheme(next);
+  lastAppliedTheme = next;
+  themeApplyMetrics.setThemeCalls++;
 }
 
 export const recentWorkspaces = computed(() => prefs().workspaces);
@@ -764,6 +772,8 @@ export function resetFontSizes() {
 }
 
 export const appearance = computed(() => prefs().appearance);
+export const themePreset = computed(() => prefs().themePreset);
+export const accentColor = computed(() => prefs().accentColor);
 export const pipCoat = computed<CoatId>(() => (isCoat(prefs().pipCoat) ? prefs().pipCoat : "ghost"));
 export const pipListeningCompanion = computed(() => prefs().pipListeningCompanion);
 export const language = computed(() => prefs().language);
@@ -775,7 +785,6 @@ export const sidebarMode = computed<SidebarMode>(() =>
   !prefs().sidebarOpen ? "hidden" : prefs().sidebarRail ? "rail" : "full",
 );
 export const sidebarWidth = computed(() => prefs().sidebarWidth);
-export const personaDrawerWidth = computed(() => prefs().personaDrawerWidth);
 /**
  * Where the layout is phone-narrow the sidebar floats over the pane as a
  * drawer (`compactLayout`); its open state is the app's, not a pref, and it
@@ -879,6 +888,31 @@ export function setAppearance(next: Appearance) {
   if (prefs().appearance === next) return;
   change({ appearance: next });
   applyAppearance(next);
+  applyActiveTheme();
+}
+
+/** Picks a studio surface palette; picking one manually always wins over wallpaper tinting. */
+export function setThemePreset(next: ThemePreset) {
+  if (!isThemePreset(next)) return;
+  const disableWallpaperColors = prefs().wallpaperThemeColors;
+  if (prefs().themePreset === next && !disableWallpaperColors) return;
+  change({
+    themePreset: next,
+    ...(disableWallpaperColors ? { wallpaperThemeColors: false } : {}),
+  });
+  applyActiveTheme();
+}
+
+/** Picks an accent color (`"auto"` follows the palette); picking one manually always wins over wallpaper tinting. */
+export function setAccentColor(next: AccentChoice) {
+  if (!isAccentChoice(next)) return;
+  const disableWallpaperColors = prefs().wallpaperThemeColors;
+  if (prefs().accentColor === next && !disableWallpaperColors) return;
+  change({
+    accentColor: next,
+    ...(disableWallpaperColors ? { wallpaperThemeColors: false } : {}),
+  });
+  applyActiveTheme();
 }
 
 export function setPipCoat(next: CoatId) {
@@ -962,12 +996,6 @@ export function setSidebarWidth(width: number) {
   change({ sidebarWidth: next });
 }
 
-/** Remembers the Super Agent drawer's width; identical writes are no-ops. */
-export function setPersonaDrawerWidth(width: number) {
-  const next = clampPersonaDrawerWidth(width);
-  if (prefs().personaDrawerWidth === next) return;
-  change({ personaDrawerWidth: next });
-}
 
 export function rememberAutoRetry(enabled: boolean) {
   if (prefs().autoRetry === enabled) return;
@@ -1333,7 +1361,7 @@ export function setWallpaperPref(
     // one reads as "the switch did nothing" (a frozen live wallpaper).
     wallpaperPaused: false,
   });
-  applyWallpaperTheme();
+  applyActiveTheme();
 }
 
 export function setWallpaperAdjustmentPref(adjustment: WallpaperAdjustment) {
@@ -1372,7 +1400,7 @@ export function setWallpaperFolderPref(folder: string | undefined) {
 export function setWallpaperThemeColorsPref(enabled: boolean) {
   if (prefs().wallpaperThemeColors === enabled) return;
   change({ wallpaperThemeColors: enabled });
-  applyWallpaperTheme();
+  applyActiveTheme();
 }
 
 export function setWallpaperDimensionsPref(path: string, width: number, height: number) {

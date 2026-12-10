@@ -271,7 +271,7 @@ export const PAGE_GLASS: ViewStyle = {
 };
 
 /** A row in a list or menu: hover and keyboard highlight share one look. */
-export const ROW = `h-8 flex-row items-center gap-2 rounded-md corner-squircle px-2 ${PRESS} hover:bg-accent focus:bg-accent active:bg-accent`;
+export const ROW = `h-8 flex-row items-center gap-2 rounded-md corner-squircle px-2 ${PRESS} hover:bg-accent focus-visible:bg-accent active:bg-accent`;
 
 /** Text roles. */
 export const LABEL = "text-base text-foreground";

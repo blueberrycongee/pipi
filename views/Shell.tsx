@@ -19,7 +19,7 @@ import {
   isCurrentSessionArchived,
   isCompareOpen,
   isPaletteOpen,
-  isPersonaMemoryOpen,
+  isStageView,
   isRenaming,
   canStop,
   isStopping,
@@ -37,7 +37,6 @@ import {
 } from "../store/app";
 import { isOnboardingOpen } from "../store/onboarding";
 import { appUpdateVisible } from "../store/update";
-import { isAutomationModalOpen, setPersonaDrawerOpen } from "../store/triggers";
 import { pipLongPressTarget, pipMessageMenu, pipReplyTarget } from "../store/pip-interactions";
 import {
   cycleSidebar,
@@ -76,9 +75,8 @@ import {
 import { LazyMount } from "../ui/motion";
 import { isZoomOpen, ZoomLayer } from "../ui/Zoom";
 import { CompareDialog } from "./AgentPicker";
-import { AutomationModal } from "./AutomationModal";
-import { PersonaMemoryModal } from "./PersonaMemoryModal";
-import { isPersonaPanelOpen, PersonaSettingsModal } from "./PersonaSettingsModal";
+import { AgentSpace, toggleAgentSpaceHere } from "./AgentSpace";
+import { AutomationsStage } from "./AutomationsStage";
 import { Onboarding } from "./Onboarding";
 import { Chat } from "./Chat";
 import { mobileBetaEnabled } from "../store/mobile-beta";
@@ -89,7 +87,6 @@ import { ExtensionDialog, hasInlinePrompt } from "./ExtensionDialog";
 import { PersonaBirthLayer } from "./PersonaBirthLayer";
 import { CreateSheet } from "./CreateSheet";
 import { createSheetOpen } from "./create-sheet";
-import { isPersonaDrawerOverlaid, PersonaInfoDrawer, personaDrawerVisible, togglePersonaDrawerHere } from "./PersonaInfoDrawer";
 import { Palette } from "./Palette";
 import { closeAnyEditHistory, setEditHistoryEscapeBlocker } from "./pip-edit-history";
 import { Settings } from "./Settings";
@@ -120,23 +117,30 @@ export { sidebarGlassProbe };
 const toggleSettings = () => (currentView().name === "settings" ? leaveSettings() : showSettings());
 
 setEditHistoryEscapeBlocker(() => Boolean(
-  splitDrag() || appUpdateVisible() || isOnboardingOpen() || isPaletteOpen() || isCompareOpen() || isZoomOpen() || isWallpaperAdjustOpen() || isAutomationModalOpen() || isPersonaPanelOpen() || isPersonaMemoryOpen() || pendingDialog() || isRenaming() || currentView().name === "settings" || pipMessageMenu() || pipReplyTarget() || pipLongPressTarget(),
+  splitDrag() || appUpdateVisible() || isOnboardingOpen() || isPaletteOpen() || isCompareOpen() || isZoomOpen() || isWallpaperAdjustOpen() || pendingDialog() || isRenaming() || isStageView() || pipMessageMenu() || pipReplyTarget() || pipLongPressTarget(),
 ));
 
 /** Escape leaves what is on top: a dialog or inline prompt closes itself; then settings or sub-agent inspection; then the run stops. */
 function escape() {
   if (appUpdateVisible() || isOnboardingOpen()) return;
   if (splitDrag()) return cancelSplitDrag();
-  if (isPaletteOpen() || isCompareOpen() || isZoomOpen() || isWallpaperAdjustOpen() || isAutomationModalOpen() || isPersonaPanelOpen() || isPersonaMemoryOpen()) return;
+  if (isPaletteOpen() || isCompareOpen() || isZoomOpen() || isWallpaperAdjustOpen()) return;
   if (pendingDialog()) {
     if (hasInlinePrompt()) cancelPendingDialog();
     return;
   }
   if (isRenaming()) return cancelRenaming();
   if (currentView().name === "settings") return leaveSettings();
+  if (
+    currentView().name === "agent-space" ||
+    currentView().name === "automations" ||
+    currentView().name === "create" ||
+    currentView().name === "compare"
+  ) {
+    return;
+  }
   if (pipMessageMenu() || pipReplyTarget() || pipLongPressTarget()) return;
   if (closeAnyEditHistory()) return;
-  if (isPersonaDrawerOverlaid()) return setPersonaDrawerOpen(false);
   if (currentView().name === "chat" && canStop()) void stop();
 }
 
@@ -402,7 +406,7 @@ function applicationMenu() {
           shortcut: "mod+\\",
           onSelect: () => toggleSplitView("right"),
         },
-        { label: tr("Super Agent Panel", "Super Agent 面板"), shortcut: "mod+shift+i", onSelect: togglePersonaDrawerHere },
+        { label: tr("Super Agent Details", "Super Agent 详情"), shortcut: "mod+shift+i", onSelect: toggleAgentSpaceHere },
         { label: tr("Random Wallpaper", "随机壁纸"), shortcut: "mod+u", onSelect: () => void randomWallpaper() },
         { type: "separator" },
         { label: tr("Next Tab", "下一个标签页"), shortcut: "mod+shift+]", disabled: openTabs().length < 2, onSelect: () => cycleTab(1) },
@@ -475,9 +479,6 @@ const applicationMenuSignature = computed(() =>
     canArchiveCurrentSession(),
   ]),
 );
-
-/** The primary pane's measured width: the Super Agent drawer docks beside the chat from 820pt, without a split. */
-const primaryPaneWidth = signal(0);
 
 /** The window: sidebar, title bar, and the pane the view names; overlays above them all. */
 export function Shell() {
@@ -565,7 +566,7 @@ export function Shell() {
       "mod+,": toggleSettings,
       "mod+k": () => setPaletteOpen(!isPaletteOpen()),
       "mod+shift+o": () => setCompareOpen(!isCompareOpen()),
-      "mod+shift+i": togglePersonaDrawerHere,
+      "mod+shift+i": toggleAgentSpaceHere,
       "mod+b": cycleSidebar,
       "mod+shift+b": toggleSidebarHidden,
       "mod+\\": () => toggleSplitView("right"),
@@ -643,8 +644,7 @@ export function Shell() {
           !isCompareOpen() &&
           !pendingDialog() &&
           !isWallpaperAdjustOpen() &&
-          !isAutomationModalOpen() &&
-          !isPersonaPanelOpen() &&
+          !isStageView() &&
           !isOnboardingOpen()
         ) {
           notifyWallpaperClick(e.pagePosition.x, e.pagePosition.y);
@@ -658,7 +658,6 @@ export function Shell() {
         </If>
         <View
           class="relative min-w-0 flex-1 flex-row"
-          onLayout={(e) => primaryPaneWidth.set(Math.round(e.bounds.size.width))}
           onPressDown={() => {
             if (isSplitOpen()) focusPane("primary");
           }}
@@ -668,14 +667,23 @@ export function Shell() {
             <DocDeck />
             <GroupDeck />
           </View>
-          <LazyMount when={personaDrawerVisible()}>
-            <PersonaInfoDrawer primaryWidth={primaryPaneWidth} />
-          </LazyMount>
         </View>
         <If when={isSplitOpen() && splitSide() === "right"}>
           <SplitResizeSash />
           <SplitPane />
         </If>
+        <LazyMount when={currentView().name === "agent-space"}>
+          <AgentSpace />
+        </LazyMount>
+        <LazyMount when={currentView().name === "automations"}>
+          <AutomationsStage />
+        </LazyMount>
+        <LazyMount when={createSheetOpen() || currentView().name === "create"}>
+          <CreateSheet />
+        </LazyMount>
+        <LazyMount when={isCompareOpen()}>
+          <CompareDialog />
+        </LazyMount>
         <CompactMobileChrome />
         <SplitDropOverlay />
       </SidebarSplit>
@@ -683,23 +691,8 @@ export function Shell() {
       <LazyMount when={isPaletteOpen()}>
         <Palette />
       </LazyMount>
-      <LazyMount when={isCompareOpen()}>
-        <CompareDialog />
-      </LazyMount>
       <LazyMount when={currentView().name === "settings"}>
         <Settings />
-      </LazyMount>
-      <LazyMount when={createSheetOpen()}>
-        <CreateSheet />
-      </LazyMount>
-      <LazyMount when={isAutomationModalOpen()}>
-        <AutomationModal />
-      </LazyMount>
-      <LazyMount when={isPersonaPanelOpen()}>
-        <PersonaSettingsModal />
-      </LazyMount>
-      <LazyMount when={isPersonaMemoryOpen()}>
-        <PersonaMemoryModal />
       </LazyMount>
       <LazyMount when={isWallpaperAdjustOpen()}>
         <WallpaperAdjustDialog />

@@ -962,12 +962,12 @@ export function forgetMemory(db, id, { hard = false } = {}) {
   if (!existing) return { id: clean, hard: Boolean(hard), forgotten: false };
   if (hard) {
     prepareCached(db, "deleteMemory", "DELETE FROM memories WHERE id = ?").run(clean);
-    return { id: clean, hard: true, forgotten: true };
+    return { id: clean, hard: true, forgotten: true, personaId: existing.persona_id };
   }
   if (!existing.archived_at) {
     prepareCached(db, "archiveMemory", "UPDATE memories SET archived_at = ?, updated_at = ? WHERE id = ?").run(nowMs(), nowMs(), clean);
   }
-  return { id: clean, hard: false, forgotten: true, archivedAt: memoryById(db, clean)?.archived_at ?? undefined };
+  return { id: clean, hard: false, forgotten: true, archivedAt: memoryById(db, clean)?.archived_at ?? undefined, personaId: existing.persona_id };
 }
 
 function optionalMemoryEnum(value, allowed, name) {
@@ -975,7 +975,8 @@ function optionalMemoryEnum(value, allowed, name) {
   return cleanEnum(value, allowed, name);
 }
 
-function memoryListVisibility(personaId) {
+function memoryListVisibility(personaId, allPersonas = false) {
+  if (allPersonas) return { sql: "1 = 1", params: [] };
   const pid = cleanOptionalText(personaId) || "default";
   return {
     sql: "(m.scope = 'global' OR m.persona_id = 'global' OR m.persona_id = ?)",
@@ -984,15 +985,17 @@ function memoryListVisibility(personaId) {
 }
 
 /**
- * Lists structured memories visible to one Super Agent, plus the small set of
- * aggregate counts the memory UI needs. Visibility matches search and pinned
+ * Lists structured memories visible to one Super Agent — or across every Super
+ * Agent when the desktop control plane asks with `allPersonas: true` — plus
+ * aggregate counts. Visibility for a single persona matches search and pinned
  * injection exactly: global rows, rows written by the shared global persona,
  * and rows owned by this persona. `total` honors the caller's filters; `stats`
- * deliberately describe the persona-visible memory range as a whole, while the
- * index counters always show the database-wide indexing footprint.
+ * deliberately describe the visible memory range as a whole, while the index
+ * counters always show the database-wide indexing footprint.
  */
 export function listMemories(db, {
   personaId = "default",
+  allPersonas = false,
   query,
   kind,
   scope,
@@ -1005,7 +1008,7 @@ export function listMemories(db, {
   const rowOffset = offset === undefined || offset === null ? 0 : clampNonnegativeInteger(offset, 0, 100_000_000);
   const kindFilter = optionalMemoryEnum(kind, MEMORY_KINDS, "kind");
   const scopeFilter = optionalMemoryEnum(scope, MEMORY_SCOPES, "scope");
-  const visibility = memoryListVisibility(personaId);
+  const visibility = memoryListVisibility(personaId, allPersonas === true);
   const where = [visibility.sql];
   const params = [...visibility.params];
   if (scopeFilter) {
@@ -1049,7 +1052,7 @@ export function listMemories(db, {
   ).get(...visibility.params);
   const indexedSessions = Number(prepareCached(db, "countIndexedSessionsForMemoryList", "SELECT COUNT(*) AS count FROM indexed_sessions").get()?.count) || 0;
   const indexedMessages = Number(prepareCached(db, "countIndexedMessagesForMemoryList", "SELECT COUNT(*) AS count FROM indexed_messages").get()?.count) || 0;
-  const pinnedInjection = listPinnedMemories(db, personaId, { maxBytes: DEFAULT_PINNED_BYTES });
+  const pinnedInjection = allPersonas === true ? { bytes: 0 } : listPinnedMemories(db, personaId, { maxBytes: DEFAULT_PINNED_BYTES });
   return {
     memories: rows,
     total,
@@ -1569,15 +1572,16 @@ function messageLikeCandidates(db, terms, filters, limit) {
   const where = messageWhere(filters);
   const params = [];
   const condition = likeCondition(["im.text"], terms, "or", params);
-  const sql = `SELECT im.indexed_rowid AS message_rowid, im.*, s.title AS session_title, s.persona_id, s.agent_id, s.cwd,
-              0.0 AS rank, NULL AS fts_snippet
+  const sql = `SELECT im.indexed_rowid AS message_rowid, im.*, 0.0 AS rank, NULL AS fts_snippet
        FROM (
-         SELECT rowid AS indexed_rowid, * FROM indexed_messages
-         ORDER BY at DESC
+         SELECT im.rowid AS indexed_rowid, im.*, s.title AS session_title, s.persona_id, s.agent_id, s.cwd
+         FROM indexed_messages im
+         LEFT JOIN indexed_sessions s ON s.session_id = im.session_id
+         WHERE ${where.sql}
+         ORDER BY im.at DESC
          LIMIT ${MESSAGE_LIKE_SCAN_LIMIT}
        ) im
-       LEFT JOIN indexed_sessions s ON s.session_id = im.session_id
-       WHERE ${where.sql} AND (${condition})
+       WHERE ${condition}
        ORDER BY im.at DESC
        LIMIT ?`;
   return prepareCached(db, sql)
@@ -1796,6 +1800,7 @@ function withoutImageNotes(text) {
 }
 
 const PERSONA_WRAPPER = /^<pipi-persona\b[^>]*>[\s\S]*?<\/pipi-persona>\s*/;
+const CAPABILITIES_UPDATE_WRAPPER = /^<pipi-capabilities-update\b[^>]*>[\s\S]*?<\/pipi-capabilities-update>\s*/;
 const GROUP_WRAPPER = /^<pipi-group\b[^>]*>([\s\S]*?)<\/pipi-group>\s*/;
 const PIPI_MESSAGE_WRAPPER = /<pipi-message\b[^>]*>([\s\S]*?)<\/pipi-message>/g;
 const PIPI_EVENT_WRAPPER = /<pipi-event\b[^>]*>([\s\S]*?)<\/pipi-event>/g;
@@ -1816,6 +1821,7 @@ function stripProtocolShells(text) {
   for (let round = 0; round < 4; round++) {
     const before = out;
     out = out.replace(PERSONA_WRAPPER, "");
+    out = out.replace(CAPABILITIES_UPDATE_WRAPPER, "");
     out = out.replace(GROUP_WRAPPER, (_tag, body) => `${groupEnvelopeBody(body).trim()}\n`);
     out = out.replace(PIPI_MESSAGE_WRAPPER, (_tag, body) => body.trim());
     out = out.replace(PIPI_EVENT_WRAPPER, (_tag, body) => body.trim());

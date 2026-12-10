@@ -5,7 +5,7 @@
 import { expect, open, test } from "nsh/test";
 import { composerUsesNativeCaret } from "./views/Composer";
 
-test("the phone composer queues and steers without a keyboard", async () => {
+test("a narrow desktop composer shows Stop+Send side by side while running, and queues via mod+enter", async () => {
   const app = await open("./Harness.tsx", {
     width: 390,
     height: 844,
@@ -18,12 +18,14 @@ test("the phone composer queues and steers without a keyboard", async () => {
   await app.submit("label:Message");
   await app.waitFor("text:Part 3 of the plan", { timeout: 60000 });
 
-  // Send while it runs = a follow-up behind the run; the steer button beside it goes in at the next step.
+  // While running with a draft: side-by-side `[⏹]` + `[↑]`; ⌘Enter queues, Send interrupts at the next step.
   await app.type("label:Message", "also update the readme");
-  await app.press("label:Queue");
+  await app.waitFor("id:composer-stop");
+  await app.waitFor("id:composer-send");
+  await app.keyboard.press("mod+enter");
   await app.waitFor("text:also update the readme");
   await app.type("label:Message", "then run the tests");
-  await app.press("label:Interrupt at the next step");
+  await app.press("label:Interrupt & send");
   await app.waitFor("text:then run the tests");
   // The screenshot draws on a real platform only (`--target macos`).
   try {

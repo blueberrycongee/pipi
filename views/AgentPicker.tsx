@@ -1,9 +1,10 @@
-import { computed, Keyboard, platform, Scroll, signal, Text, View } from "nsh";
+import { cleanup, computed, effect, Keyboard, keymap, Overlay, platform, Scroll, signal, Text, View } from "nsh";
 import { Button as BaseButton, Input, Popover } from "nsh/base";
 import { runtimeModeRank } from "../agents/catalog";
 import type { RuntimeMode, WorkspaceIsolation } from "../agents/types";
 import { formatAgentMeta, runtimeModeIcon, runtimeModeText, tr, tf } from "../lib/i18n";
-import { compactLayout, hapticSelection } from "../lib/layout";
+import { compactLayout, hapticSelection, paneTopInset, titleBarArea } from "../lib/layout";
+import { glassDuringResize } from "../lib/resize";
 import {
   activeAgent,
   activeAgentId,
@@ -19,27 +20,34 @@ import {
   setCompareOpen,
   setDraft,
   switchAgentHarness,
+  wallpaper,
 } from "../store/app";
 import { backend } from "../store/backend";
-import { worktreeIsolationDefault } from "../store/prefs";
+import { sidebarOpen, worktreeIsolationDefault } from "../store/prefs";
 import { AgentLogo } from "../ui/AgentLogo";
-import { Button, Chip, IconButton } from "../ui/Button";
+import { Button, Chip } from "../ui/Button";
 import { Switch } from "../ui/Controls";
 import { Icon } from "../ui/Icon";
 import { MobileSheet } from "../ui/MobileSheet";
-import { FloatingLayer, popupHiddenStyle, popupLeavingStyle, popupStyle } from "../ui/motion";
-import { FIELD_SURFACE, POPUP, PRESS } from "../ui/styles";
+import { LayerActive, popupHiddenStyle, popupLeavingStyle, popupStyle } from "../ui/motion";
+import { stageCanvasClass, stageCanvasStyle } from "../ui/StageSurface";
+import { FIELD_SURFACE, FOCUS_RING, POPUP, PRESS, WALLPAPER_FROST } from "../ui/styles";
 import { uiHeight, uiMinHeight, uiType } from "../ui/typography";
 
 const RUNTIME_MODES: readonly RuntimeMode[] = ["approval-required", "auto-accept-edits", "full-access"];
+const COMPARE_STAGE_FROST = { backdropFilter: "blur(36px) saturate(160%)" } as const;
 
 /**
  * The composer's Agent Harness chip (`Pi`, `Claude Code`, `Codex`, `OpenCode`, `Cursor`, or custom ACP).
  * Opens a popover on desktop and a native swipeable bottom sheet on phones.
  */
-export function AgentPicker(props: { onOpen?: () => void; iconOnly?: boolean; sheetContent?: () => void }) {
+export function AgentPicker(props: { onOpen?: () => void; iconOnly?: boolean; holdPresentation?: () => boolean; sheetContent?: () => void }) {
   const open = signal(false);
-  const current = () => activeAgent();
+  let heldAgent = activeAgent();
+  const current = () => {
+    if (props.holdPresentation?.()) return heldAgent;
+    return (heldAgent = activeAgent());
+  };
   const pickerAgents = computed(() => {
     const all = availableAgents();
     const activeId = activeAgentId();
@@ -66,7 +74,7 @@ export function AgentPicker(props: { onOpen?: () => void; iconOnly?: boolean; sh
               }}
               class={`${
                 touch ? "min-h-14 gap-3 rounded-xl px-3 py-2.5" : `${uiMinHeight(36)} gap-2.5 rounded-md px-2 py-1`
-              } flex-row items-center corner-squircle ${PRESS} hover:bg-accent focus:bg-accent active:bg-accent selected:bg-accent/60`}
+              } flex-row items-center corner-squircle ${PRESS} hover:bg-accent focus-visible:bg-accent active:bg-accent selected:bg-accent/60`}
             >
               <AgentLogo
                 id={agent().id}
@@ -158,6 +166,7 @@ export function PermissionPicker(props: { onOpen?: () => void; testID?: string; 
             runtimeModeRank(option()) <= runtimeModeRank(ceiling());
           return (
             <BaseButton
+              testID={`permission-option-${option()}`}
               disabled={!allowed()}
               selected={option() === mode()}
               onPress={() => {
@@ -169,7 +178,7 @@ export function PermissionPicker(props: { onOpen?: () => void; testID?: string; 
               }}
               class={`${
                 touch ? "min-h-14 gap-3 rounded-xl px-3 py-2.5" : `${uiMinHeight(36)} gap-2 rounded-md px-2 py-1`
-              } flex-row items-center corner-squircle ${PRESS} hover:bg-accent focus:bg-accent active:bg-accent selected:bg-accent/60 disabled:opacity-45`}
+              } flex-row items-center corner-squircle ${PRESS} hover:bg-accent focus-visible:bg-accent active:bg-accent selected:bg-accent/60 disabled:opacity-45`}
             >
               <Icon name={runtimeModeIcon(option())} size={touch ? 19 : 15} tone={option() === mode() ? "foreground" : "muted-foreground"} />
               <View class="min-w-0 flex-1 gap-0.5">
@@ -195,7 +204,7 @@ export function PermissionPicker(props: { onOpen?: () => void; testID?: string; 
   if (props.sheetContent) return optionsList(true);
   return (
     <If
-      when={compactLayout()}
+      when={compactLayout() && !platform.desktop}
       else={
         <Popover
           open={open()}
@@ -217,6 +226,7 @@ export function PermissionPicker(props: { onOpen?: () => void; testID?: string; 
               icon={runtimeModeIcon(mode())}
               iconTone={open() ? "foreground" : "subtle"}
               iconOnly
+              class={platform.desktop ? "size-6 justify-center rounded-full px-0" : undefined}
               label={triggerLabel()}
               tipText={open() ? undefined : triggerLabel()}
               tipPlacement="top"
@@ -231,6 +241,7 @@ export function PermissionPicker(props: { onOpen?: () => void; testID?: string; 
       }
     >
       <Chip
+        testID={props.testID}
         icon={runtimeModeIcon(mode())}
         iconTone={open() ? "foreground" : "subtle"}
         iconOnly
@@ -347,62 +358,177 @@ export function CompareDialog() {
     </View>
   );
 
-  return (
-    <If
-      when={compactLayout()}
-      else={
-        <FloatingLayer
-          open={isCompareOpen()}
-          onClose={close}
-          closeLabel={tr("Close", "关闭")}
-          frameClass="items-center px-4 pb-6 pt-20"
-          panelClass="w-full max-w-150"
-        >
-          <View class="gap-4 p-5">
-            <View class="flex-row items-start justify-between gap-3">
-              <View class="min-w-0 flex-1 gap-0.5">
-                <Text class={`${uiType("lg")} font-semibold text-foreground`} role="header">
-                  {tr("Compare Agents", "智能体并行对比")}
-                </Text>
-                <Text class={`${uiType("sm")} text-muted-foreground`}>
-                  {tr(
-                    "Run the same task in several sessions at once — each its own agent — then compare the answers side by side.",
-                    "把同一个任务交给多个智能体分别开新会话并行处理，再对比各自的回答。",
-                  )}
-                </Text>
-              </View>
-              <IconButton icon="x" label={tr("Close", "关闭")} tooltip={false} onPress={close} />
-            </View>
-            {body(false)}
-            <View class="flex-row items-center justify-end gap-2 pt-1">
-              <Button label={tr("Cancel", "取消")} variant="ghost" size="lg" onPress={close} />
-              <Button label={tr("Launch Comparison", "开始并行对比")} variant="primary" size="lg" icon="agents" disabled={!effectiveTask()} onPress={() => void run()} />
-            </View>
+  effect(() => {
+    if (!isCompareOpen()) return;
+    cleanup(keymap.bind("mod+enter", () => void run(), { when: "always" }));
+  });
+
+  const stageLeftInset = () => {
+    if (!sidebarOpen() || compactLayout()) {
+      const lights = titleBarArea().left;
+      return lights ? lights + 12 : 12;
+    }
+    return 12;
+  };
+  const stageSurfaceClass = stageCanvasClass;
+  const stageFrostStyle = stageCanvasStyle;
+  const layerActive = () => isCompareOpen();
+
+  const stageBody = () => (
+    <>
+      <Text class={`${uiType("sm")} leading-relaxed text-muted-foreground`}>
+        {tr(
+          "Run the same task in several sessions at once — each its own agent — then compare the answers side by side.",
+          "把同一个任务交给多个智能体分别开新会话并行处理，再对比各自的回答。",
+        )}
+      </Text>
+
+      <View class="relative">
+        <Input
+          multiline
+          autoFocus
+          scrollbar={false}
+          value={taskPrompt()}
+          onChange={({ value }) => taskPrompt.set(value)}
+          onCompositionChange={({ composing: now }) => composing.set(now)}
+          accessibilityLabel={tr("Comparison task", "对比任务描述")}
+          class={`min-h-[140px] p-3.5 ${uiType("base")} rounded-xl corner-squircle text-foreground caret-brand ${FIELD_SURFACE}`}
+        />
+        <If when={taskPrompt().length === 0 && !composing()}>
+          <View class="pointer-events-none absolute left-3.5 right-3.5 top-3.5">
+            <Text class={`${uiType("base")} text-subtle`}>
+              {composerDraft().trim()
+                ? tf("Using composer draft: \"{trim}…\"", "将使用输入框草稿：「{trim}…」", {"trim": composerDraft().trim().slice(0, 56)})
+                : tr("Describe the task, files, and goal…", "描述要交给智能体执行的任务、目标与约束…")}
+            </Text>
           </View>
-        </FloatingLayer>
+        </If>
+      </View>
+
+      <View class="gap-2.5">
+        <Text class={`${uiType("xs")} font-medium text-subtle`}>{tr("Agents to run side by side", "并行运行的编码智能体")}</Text>
+        <View class="flex-row flex-wrap gap-2">
+          <Each of={installed()} key={(a) => a.id}>
+            {(agent) => {
+              const on = () => !!parallelSelected()[agent().id];
+              return (
+                <BaseButton
+                  testID={`compare-agent-${agent().id}`}
+                  role="checkbox"
+                  selected={on()}
+                  accessibilityLabel={agent().name}
+                  onPress={() => toggleParallel(agent().id)}
+                  class={`min-w-[176px] flex-1 flex-row items-center gap-2.5 rounded-xl corner-squircle border px-3 py-2.5 ${PRESS} ${
+                    on() ? "border-hairline-hover bg-accent" : "border-border bg-card hover:bg-accent/50"
+                  }`}
+                >
+                  <AgentLogo
+                    id={agent().id}
+                    size={16}
+                    tone={agent().available ? "foreground" : "muted-foreground"}
+                    status={agent().available ? "ready" : "off"}
+                  />
+                  <Text class={`min-w-0 flex-1 truncate ${uiType("sm")} font-medium text-foreground`}>{agent().name}</Text>
+                  <View class={`size-4 shrink-0 items-center justify-center rounded-full border ${on() ? "border-brand bg-brand-soft" : "border-border bg-card"}`}>
+                    {on() ? <Icon name="check" size={10} tone="brand-text" /> : null}
+                  </View>
+                </BaseButton>
+              );
+            }}
+          </Each>
+        </View>
+      </View>
+
+      <If when={gitWorkspaceInfo().isGitRepo}>
+        <View class="flex-row items-center justify-between gap-3 rounded-xl corner-squircle border border-border bg-card px-3.5 py-2.5">
+          <View class="min-w-0 flex-1 gap-0.5">
+            <Text class={`${uiType("sm")} font-medium text-foreground`}>{tr("Isolate in Git worktrees", "Git 工作树分支隔离")}</Text>
+            <Text class={`${uiType("xs")} text-subtle`}>
+              {tr("Each agent works on its own pipi/* branch without touching your working tree.", "每个智能体在独立的 pipi/* 分支工作树上修改，互不干扰当前工作区。")}
+            </Text>
+          </View>
+          <Switch label={tr("Isolate in Git worktrees", "Git 工作树隔离")} checked={useWorktree()} onChange={(on) => useWorktree.set(on)} />
+        </View>
+      </If>
+
+      <View class="flex-row items-center justify-end gap-2 pt-1">
+        <Button label={tr("Cancel", "取消")} variant="ghost" size="lg" onPress={close} />
+        <Button label={tr("Launch Comparison", "开始并行对比")} variant="primary" size="lg" icon="agents" disabled={!effectiveTask()} onPress={() => void run()} />
+      </View>
+    </>
+  );
+
+  const desktopStage = (
+    <LayerActive.Provider value={layerActive}>
+      <View
+        testID="compare-stage"
+        class={`absolute inset-0 z-20 flex-col ${stageSurfaceClass()}`}
+        style={{
+          ...(stageFrostStyle() ?? {}),
+          ...(isCompareOpen() ? {} : { display: "none" as const }),
+        }}
+      >
+        <If when={isCompareOpen()}>
+          <Overlay onCancel={close} class="pointer-events-none" />
+        </If>
+        <View
+          testID="compare-stage-header"
+          desktop={{ windowDrag: true }}
+          class="h-[52px] shrink-0 flex-row items-center gap-2 border-b-[0.5px] border-hairline pr-3"
+          style={{ paddingTop: paneTopInset(), paddingLeft: stageLeftInset() }}
+        >
+          <View desktop={{ windowDrag: false }} class="shrink-0">
+            <BaseButton
+              testID="compare-back"
+              onPress={close}
+              accessibilityLabel={tr("Back", "返回")}
+              class={`${uiHeight(30)} flex-row items-center gap-1.5 rounded-full px-2.5 ${PRESS} ${FOCUS_RING} hover:bg-accent`}
+            >
+              <Icon name="arrowLeft" size={13} tone="muted-foreground" />
+              <Text class={`${uiType("sm")} font-medium text-foreground`}>{tr("Back", "返回")}</Text>
+            </BaseButton>
+          </View>
+          <View class="min-w-0 flex-1">
+            <Text role="header" class={`truncate ${uiType("lg")} font-semibold text-foreground`}>
+              {tr("Compare Agents", "智能体并行对比")}
+            </Text>
+          </View>
+        </View>
+
+        <View testID="compare-stage-body" class="max-w-[640px] w-full flex-1 min-h-0 mx-auto px-8 py-8 gap-6">
+          {stageBody()}
+        </View>
+      </View>
+    </LayerActive.Provider>
+  );
+
+  const mobileSheet = (
+    <MobileSheet
+      open={isCompareOpen()}
+      onClose={close}
+      title={tr("Compare Agents", "智能体并行对比")}
+      subtitle={tr("Run the same task in several sessions at once", "把同一任务交给多个智能体并行处理")}
+      footer={
+        <Button
+          label={tr("Launch Comparison", "开始并行对比")}
+          variant="primary"
+          size="lg"
+          icon="agents"
+          disabled={!effectiveTask()}
+          onPress={() => void run()}
+          class="w-full"
+        />
       }
     >
-      <MobileSheet
-        open={isCompareOpen()}
-        onClose={close}
-        title={tr("Compare Agents", "智能体并行对比")}
-        subtitle={tr("Run the same task in several sessions at once", "把同一任务交给多个智能体并行处理")}
-        footer={
-          <Button
-            label={tr("Launch Comparison", "开始并行对比")}
-            variant="primary"
-            size="lg"
-            icon="agents"
-            disabled={!effectiveTask()}
-            onPress={() => void run()}
-            class="w-full"
-          />
-        }
-      >
-        <Scroll class="max-h-112" contentClass="px-4 pb-4 pt-1" keyboardDismissMode="on-drag" keyboardShouldPersistTaps="handled">
-          {body(true)}
-        </Scroll>
-      </MobileSheet>
+      <Scroll class="max-h-112" contentClass="px-4 pb-4 pt-1" keyboardDismissMode="on-drag" keyboardShouldPersistTaps="handled">
+        {body(true)}
+      </Scroll>
+    </MobileSheet>
+  );
+
+  return (
+    <If when={platform.desktop && !compactLayout()} else={mobileSheet}>
+      {desktopStage}
     </If>
   );
 }

@@ -18,6 +18,7 @@ import {
   answerDialog,
   attachLocalPath,
   type Attachment,
+  availableAgents,
   composerAttachments,
   composerDocs,
   composerDraft,
@@ -59,27 +60,39 @@ import {
 import { backend } from "../store/backend";
 import { docAt } from "../store/docs";
 import { clearPipReply, pipReplyTarget, type PipReplyTarget } from "../store/pip-interactions";
-import { readingSize, FONT_SIZES, SEND_MODES, sendMode, setSendMode, type SendMode } from "../store/prefs";
+import { readingSize, FONT_SIZES, sendMode } from "../store/prefs";
 import { focusedPane, focusPane, isSplitOpen } from "../store/split";
 import { attachDocToCurrentComposer, draftToDoc, mentionableDocs, openDocTab } from "../store/tabs";
+import { AgentLogo } from "../ui/AgentLogo";
 import { IconButton } from "../ui/Button";
 import { Icon, type IconName } from "../ui/Icon";
 import { appForeground, EASING, enter, keepLast, LayerActive, popupHiddenStyle, popupLeavingStyle, popupStyle, Presence, Reveal, SPRING } from "../ui/motion";
 import { captureSmsComposerSendSnapshot, isSmsThrowLaunching, noteSmsComposerInputMetrics, notifyThrowComposerLayout, primarySmsThrowSurface, registerThrowComposerInput, type SmsThrowSurface } from "../ui/pip-throw";
 import { COMPOSER_SURFACE, COMPOSER_TRAY_SURFACE, FOCUS_RING, GLASS_ISLAND_INTERACTIVE, GLASS_ISLAND_STYLE, GLASS_ISLAND_SURFACE, GLASS_REGULAR, HOVER_REVEAL, isMacos26OrNewer, LIQUID_GLASS_ANDROID, LIQUID_GLASS_IOS, LIQUID_GLASS_STYLE, LIQUID_GLASS_SURFACE, POPUP, PRESS, PRESS_SCALE } from "../ui/styles";
 import { tip } from "../ui/Tip";
-import { bubbleLeading, bubbleLineHeight, readingType, readingTypeLineHeight, uiHeight, uiMinHeight, uiType } from "../ui/typography";
+import { bubbleLeading, bubbleLineHeight, readingType, readingTypeLineHeight, uiHeight, uiType } from "../ui/typography";
 import { AgentPicker, PermissionPicker } from "./AgentPicker";
 import { openMediaZoom } from "./Media";
 import { ExtensionPrompt } from "./ExtensionDialog";
 import { ModelConfigPickers, ModelPicker, ThinkingPicker } from "./ModelPicker";
 import { MobileComposerOptions, type ComposerOptionsPage } from "./MobileComposerOptions";
+import {
+  compactModelLabel,
+  defaultPersonaEngineAdapter,
+  personaAdapterRunSummary,
+  PersonaRunPanel,
+  type PersonaEngineAdapter,
+} from "./PersonaEnginePanel";
 import { QuestionForm } from "./QuestionForm";
 
 const MIN_HEIGHT = 32;
-const MAX_HEIGHT = 220;
+/** Multiline desktop capsule ceiling (~5–6 lines); drafts past this scroll internally. */
+const MAX_HEIGHT = 144;
 const MESSAGE_BAR_ISLAND_HEIGHT = 36;
 const MESSAGE_BAR_CAPSULE_RADIUS = 18;
+/** Per-column breakpoints for progressive trailing-control collapse in the unified desktop bar. */
+const ENGINE_LABEL_MIN_WIDTH = 520;
+const CONTEXT_METER_MIN_WIDTH = 400;
 export const usesMobileComposerRow = () => platform.os === "ios" && !platform.desktop;
 /** Symmetric vertical breathing room (pt) for the iOS multiline capsule so text never jams into the rounded edge. */
 export const MOBILE_COMPOSER_MIN_INSET = 10;
@@ -122,13 +135,25 @@ export const COMPOSER_CARET_BLINK = {
   frameRate: 2,
 };
 /** The composer's glass as last evaluated, exported for headless resize tests. */
-export const composerGlassProbe = { glassEffect: "", backdropFilter: "" };
+export const composerGlassProbe = {
+  glassEffect: "",
+  backdropFilter: "",
+  islands: {
+    add: { glassEffect: "", backdropFilter: "" },
+    capsule: { glassEffect: "", backdropFilter: "" },
+    trailing: { glassEffect: "", backdropFilter: "" },
+  },
+};
 
-function composerSurfaceGlass(island = true) {
+function composerSurfaceGlass(island = true, islandProbe?: keyof typeof composerGlassProbe.islands) {
   const base = island && isMacos26OrNewer() ? GLASS_REGULAR : island ? GLASS_ISLAND_STYLE : GLASS_REGULAR;
   const style = glassDuringResize(base);
   composerGlassProbe.glassEffect = style?.glassEffect ?? "";
   composerGlassProbe.backdropFilter = style?.backdropFilter ?? "";
+  if (islandProbe) {
+    composerGlassProbe.islands[islandProbe].glassEffect = style?.glassEffect ?? "";
+    composerGlassProbe.islands[islandProbe].backdropFilter = style?.backdropFilter ?? "";
+  }
   return style;
 }
 
@@ -237,6 +262,10 @@ export interface ComposerStore {
   contextUsage?: () => { stats: SessionStats | undefined; hasRows: boolean };
   send: (mode?: "steer" | "followUp") => Promise<unknown>;
   stop: () => Promise<unknown>;
+  /** Engine/model/thinking adapter for the unified capsule-trailing picker (`PersonaRunPanel`). Omit/null for multi-agent group chats. */
+  engineAdapter?: () => PersonaEngineAdapter | null;
+  engineTriggerTestID?: string;
+  engineTestIDPrefix?: string;
   renderLeftPickers?: (dismissMenus: () => void) => JSX.Element;
   renderPermissionPicker?: (dismissMenus: () => void) => JSX.Element | null;
   renderExtensionPrompt?: () => JSX.Element;
@@ -300,6 +329,9 @@ const primaryComposerStore: ComposerStore = {
   contextUsage: () => ({ stats: sessionStats(), hasRows: transcriptRows().length > 0 }),
   send,
   stop,
+  engineAdapter: () => defaultPersonaEngineAdapter(),
+  engineTriggerTestID: "composer-engine",
+  engineTestIDPrefix: "composer-run",
   replyTarget: pipReplyTarget,
   clearReplyTarget: clearPipReply,
   autoFocus: true,
@@ -956,76 +988,159 @@ function ExtensionLines(props: { store: ComposerStore; below: boolean }) {
   );
 }
 
+function contextUsageInfo(store: ComposerStore) {
+  const info = store.contextUsage?.() ?? { stats: undefined, hasRows: false };
+  const stats = info.stats;
+  const context = stats?.contextUsage;
+  const percent = context?.percent ?? null;
+  const hasData = Boolean(context && info.hasRows && (percent === null ? (context.tokens ?? 0) > 0 : percent > 0));
+  const ringVisible = Boolean(context && info.hasRows && (percent === null ? (context.tokens ?? 0) > 0 : percent >= 50));
+  let detail = tr("Context", "上下文");
+  if (stats && context) {
+    const used = context.tokens === null ? "—" : compactNumber(context.tokens);
+    const tokens =
+      context.contextWindow === null
+        ? tf("{used} tokens in context", "上下文已用 {used} tokens", { used })
+        : tf("{used} of {contextWindow} tokens in context", "上下文已用 {used} / {contextWindow} tokens", {
+            used,
+            contextWindow: compactNumber(context.contextWindow),
+          });
+    // An engine that names no cost gets none: the tokens it did report, instead.
+    if (stats.costReported === false) {
+      const spent = compactNumber(stats.tokens.total);
+      detail = `${tokens} · ${tf("{spent} tokens this session", "本会话 {spent} tokens", { spent })}`;
+    } else {
+      detail = `${tokens} · ${tf("{cost} this session", "本会话 {cost}", { cost: money(stats.cost) })}`;
+    }
+  }
+  return { percent, hasData, ringVisible, detail };
+}
+
+function ContextRingCanvas(props: { percent: () => number | null }) {
+  return (
+    <Canvas
+      style={{ width: 14, height: 14 }}
+      draw={(cx, { width }) => {
+        const middle = width / 2;
+        const share = Math.min(1, (props.percent() ?? 0) / 100);
+        cx.lineWidth = 2;
+        cx.lineCap = "round";
+        cx.strokeStyle = token("input");
+        cx.beginPath();
+        cx.arc(middle, middle, middle - 1.5, 0, Math.PI * 2);
+        cx.stroke();
+        if (share > 0) {
+          cx.strokeStyle = token(share > 0.85 ? "warning" : "muted-foreground");
+          cx.beginPath();
+          cx.arc(middle, middle, middle - 1.5, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * share);
+          cx.stroke();
+        }
+      }}
+    />
+  );
+}
+
 /** How full the model's context window is: a ring and a percentage. An engine
  * that reports no window still gets its used count in the tooltip, with the
  * ring left unfilled rather than a made-up share. */
 function ContextMeter(props: { store: ComposerStore }) {
-  const info = () => props.store.contextUsage?.() ?? { stats: undefined, hasRows: false };
-  const usage = () => info().stats?.contextUsage;
-  const percent = () => usage()?.percent ?? null;
-  const visible = () => {
-    const context = usage();
-    if (!context || !info().hasRows) return false;
-    const share = percent();
-    return share === null ? (context.tokens ?? 0) > 0 : share >= 50;
-  };
-  const detail = () => {
-    const stats = info().stats;
-    const context = usage();
-    if (!stats || !context) return tr("Context", "上下文");
-    const used = context.tokens === null ? "—" : compactNumber(context.tokens);
-    const tokens =
-      context.contextWindow === null
-        ? tf("{used} tokens in context", "上下文已用 {used} tokens", {"used": used})
-        : tf("{used} of {contextWindow} tokens in context", "上下文已用 {used} / {contextWindow} tokens", {"used": used, "contextWindow": compactNumber(context.contextWindow)});
-    // An engine that names no cost gets none: the tokens it did report, instead.
-    if (stats.costReported === false) {
-      const spent = compactNumber(stats.tokens.total);
-      return `${tokens} · ${tf("{spent} tokens this session", "本会话 {spent} tokens", {"spent": spent})}`;
-    }
-    return `${tokens} · ${tf("{cost} this session", "本会话 {cost}", {"cost": money(stats.cost)})}`;
-  };
+  const usage = () => contextUsageInfo(props.store);
   return (
-    <Presence show={visible()} scaleFrom={0.85}>
-      <View class="h-6 flex-row items-center gap-1.5 rounded-md corner-squircle px-1.5" tooltip={tip(detail(), undefined, "top")} accessibilityLabel={detail()}>
-        <Canvas
-          style={{ width: 14, height: 14 }}
-          draw={(cx, { width }) => {
-            const middle = width / 2;
-            const share = Math.min(1, (percent() ?? 0) / 100);
-            cx.lineWidth = 2;
-            cx.lineCap = "round";
-            cx.strokeStyle = token("input");
-            cx.beginPath();
-            cx.arc(middle, middle, middle - 1.5, 0, Math.PI * 2);
-            cx.stroke();
-            if (share > 0) {
-              cx.strokeStyle = token(share > 0.85 ? "warning" : "muted-foreground");
-              cx.beginPath();
-              cx.arc(middle, middle, middle - 1.5, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * share);
-              cx.stroke();
-            }
-          }}
-        />
+    <Presence show={usage().ringVisible} scaleFrom={0.85}>
+      <View
+        testID="composer-context"
+        class="h-6 flex-row items-center gap-1.5 rounded-md corner-squircle px-1.5"
+        tooltip={tip(usage().detail, undefined, "top")}
+        accessibilityLabel={usage().detail}
+      >
+        <ContextRingCanvas percent={() => usage().percent} />
       </View>
     </Presence>
   );
 }
 
 /**
- * What a send press does while a run is on, picked from the send button's
- * chevron menu. The choice is remembered (a preference), and holds for the
- * button and Enter alike until changed again:
- * - `steer`: the default — the message goes into the run at its next step.
- * - `queue`: the message waits for the run to finish, as the follow-up shortcut sends it.
+ * Capsule-trailing engine/model/thinking trigger opening the unified left-rail
+ * `PersonaRunPanel`. Wide & idle (`≥ 520px`, empty draft) displays `[icon] shortModel`
+ * (capped at 120px); the first character typed or narrower columns immediately collapse
+ * to a compact 24×24 icon circle so line wrapping never oscillates.
  */
-const sendModeText = (mode: SendMode): { icon: IconName; label: string; hint: string } => {
-  const keys = keymap.label("mod+enter");
-  if (mode === "queue") {
-    return { icon: "queue", label: tr("Queue", "排队发送"), hint: tf("{keys} — send after the run finishes", "{keys} — 本轮结束后再发送", {"keys": keys}) };
-  }
-  return { icon: "steer", label: tr("Interrupt & send", "打断发送"), hint: tr("Sent at the run's next step", "在本轮的下一步发送") };
-};
+function ComposerEngineTrigger(props: {
+  adapter: PersonaEngineAdapter;
+  open: () => boolean;
+  onOpenChange: (open: boolean) => void;
+  showLabel: () => boolean;
+  holdPresentation?: () => boolean;
+  onClose: () => void;
+  triggerTestID: string;
+  panelTestIDPrefix: string;
+}) {
+  let heldAgentId = untracked(props.adapter.activeAgentId);
+  let heldShortModel = "";
+  let heldSummary = "";
+  const displayedAgentId = () => {
+    if (props.holdPresentation?.()) return heldAgentId;
+    return (heldAgentId = props.adapter.activeAgentId());
+  };
+  const agentName = () => availableAgents().find((a) => a.id === displayedAgentId())?.name ?? displayedAgentId();
+  const shortModel = () => {
+    if (props.holdPresentation?.() && heldShortModel) return heldShortModel;
+    const model = props.adapter.currentModel?.();
+    if (!model && heldShortModel && sidecarPhase().name === "starting") return heldShortModel;
+    const raw = model && model.provider !== "unknown" ? model.name || model.id : tr("No model", "无模型");
+    return (heldShortModel = compactModelLabel(raw, agentName()));
+  };
+  const fullSummary = () => {
+    if (props.holdPresentation?.() && heldSummary) return heldSummary;
+    const summary = personaAdapterRunSummary(props.adapter);
+    if (summary) heldSummary = summary;
+    return summary || agentName();
+  };
+
+  return (
+    <Popover
+      open={props.open()}
+      onOpenChange={(e) => props.onOpenChange(e.open)}
+      placement="top"
+      align="end"
+      offset={8}
+      margin={12}
+      closeOnEscape
+      closeOnPressOutside
+      popupClass={`overflow-hidden ${POPUP}`}
+      popupStyle={popupStyle("top", "end")}
+      popupStartingStyle={popupHiddenStyle("top", "end")}
+      popupEndingStyle={popupLeavingStyle("top", "end")}
+      trigger={
+        <BaseButton
+          testID={props.triggerTestID}
+          accessibilityLabel={fullSummary()}
+          tooltip={props.open() ? undefined : tip(fullSummary(), undefined, "top")}
+          class={`shrink-0 flex-row items-center justify-center rounded-full ${PRESS} ${PRESS_SCALE} ${FOCUS_RING} ${
+            props.showLabel() ? "h-6 gap-1.5 px-2" : "size-6"
+          } ${props.open() ? "bg-accent" : "hover:bg-accent active:bg-accent"}`}
+        >
+          <AgentLogo id={displayedAgentId()} size={14} />
+          <If when={props.showLabel()}>
+            <Text
+              testID={`${props.triggerTestID}-label`}
+              class={`max-w-[120px] truncate ${uiType("xs")} font-medium text-muted-foreground`}
+            >
+              {shortModel()}
+            </Text>
+          </If>
+        </BaseButton>
+      }
+    >
+      <PersonaRunPanel
+        testIDPrefix={props.panelTestIDPrefix}
+        adapter={props.adapter}
+        active={props.open}
+        onClose={props.onClose}
+      />
+    </Popover>
+  );
+}
 
 /** Where the user writes to the active agent: shared across the primary chat and every split pane. */
 /** `edgePadding`: the pane's stage margin — 24pt (`px-6`), or a split pane's 20 (`px-5`) — so the composer's edges are the transcript's. */
@@ -1033,6 +1148,7 @@ export function Composer(props?: {
   store?: ComposerStore;
   personaName?: () => string | undefined;
   working?: () => boolean;
+  holdPresentation?: () => boolean;
   edgePadding?: "px-6" | "px-5";
   onAttachImage?: () => void;
   onAttachFile?: () => void;
@@ -1040,22 +1156,23 @@ export function Composer(props?: {
   voiceActive?: () => boolean;
 }) {
   const s = props?.store ?? primaryComposerStore;
+  const isPrimary = s === primaryComposerStore;
   const throwSurface = s.throwSurface ?? primarySmsThrowSurface;
   const personaName = () => (props?.personaName ? props.personaName() : s.personaName?.());
+  let heldAgentName = untracked(s.agentName);
+  const displayedAgentName = () => {
+    if (props?.holdPresentation?.()) return heldAgentName;
+    return (heldAgentName = s.agentName());
+  };
   const mobileRow = usesMobileComposerRow();
-  /**
-   * A personal agent's composer is a message bar, as a phone's is: one capsule
-   * with a round `+` at its left and the send at its right, its words between
-   * them. Nothing else rides in it — the engine, the model and how far it
-   * thinks are the identity's (`PersonaHeader`), chosen on the avatar over the
-   * conversation, and attachments already stand on the capsule as a tray.
-   */
-  const messageBar = () => Boolean(personaName());
-  const desktopIsland = () => platform.desktop && !mobileRow;
-  const desktopMessageBar = () => desktopIsland() && messageBar();
-  const desktopCoding = () => desktopIsland() && !messageBar();
-  const composerInputLineHeight = () => inputLineHeight(desktopMessageBar());
-  const composerInputType = () => (desktopMessageBar() ? `${readingType()} ${bubbleLeading()}` : readingType());
+  /** Personal-agent (Super Agent / group) session flag: governs SMS throw, stage measure and always-steer semantics. */
+  const isPersonaBar = () => Boolean(personaName());
+  /** All desktop sessions — Super Agent, coding, group chat, split panes, welcome Hero — share one unified three-island bar. */
+  const desktopUnified = () => platform.desktop && !mobileRow;
+  /** True whenever the composer uses the single-row capsule bar (all desktop sessions, plus non-desktop persona bars). */
+  const messageBar = () => desktopUnified() || isPersonaBar();
+  const composerInputLineHeight = () => inputLineHeight(desktopUnified());
+  const composerInputType = () => (desktopUnified() ? `${readingType()} ${bubbleLeading()}` : readingType());
   let input: InputRef | undefined;
   let selection = { start: 0, end: 0 };
   const caretPos = signal(0);
@@ -1067,6 +1184,8 @@ export function Composer(props?: {
   const inputWidth = signal(0);
   /** An input method's marked text shows in the field while `draft` is still empty; the hint stays away for it. */
   const composing = signal(false);
+  const attachMenuOpen = signal(false);
+  const engineOpen = signal(false);
   /** Confirming a menu row fills it into the draft with the caret at the end so arguments or a second Enter can follow. */
   const completeSlash = (row: SlashRow) => {
     const next = row.completion;
@@ -1095,13 +1214,21 @@ export function Composer(props?: {
   const dismissMenus = () => {
     slash.dismiss();
     docMention.dismiss();
+    attachMenuOpen.set(false);
+    engineOpen.set(false);
   };
   /** The composer's column, which the slash menu stands on and whose width it takes. */
   const column = signal<ViewRef | undefined>(undefined);
   const columnWidth = signal(0);
+  const effectiveColumnWidth = () => (columnWidth() > 0 ? columnWidth() : compactLayout() ? 360 : 600);
+  const isTyping = () => s.draft().length > 0 || composing();
+  const showEngineLabel = () => effectiveColumnWidth() >= ENGINE_LABEL_MIN_WIDTH && !isTyping();
+  const showContextMeter = () => effectiveColumnWidth() >= CONTEXT_METER_MIN_WIDTH;
+  const engineAdapter = () => s.engineAdapter?.() ?? null;
   const ready = () => s.ready();
   const canSend = () => s.canSend();
   const working = () => (props?.working ? props.working() : s.working());
+  const displayedRunning = () => (props?.holdPresentation?.() && props?.working ? working() : s.running());
   const hasText = () => s.draft().trim().length > 0 || s.attachments().length > 0 || s.docs().length > 0 || s.files().length > 0;
   const showPlaceholder = computed(
     () => s.draft().length === 0 && !composing() && !isSmsThrowLaunching(throwSurface),
@@ -1111,14 +1238,12 @@ export function Composer(props?: {
   const showStop = () => working() && (!hasText() || s.stopping?.() === true);
   const mobileEmbeddedAction = () => mobileRow && (showStop() || hasText());
   const inputRestHeight = () =>
-    desktopMessageBar()
+    desktopUnified()
       ? Math.max(MESSAGE_BAR_ISLAND_HEIGHT, composerInputLineHeight() + 14)
       : Math.max(MIN_HEIGHT, Math.ceil((MIN_HEIGHT * readingSize()) / FONT_SIZES.reading.default));
-  const messageBarRadius = () => (desktopMessageBar() ? MESSAGE_BAR_CAPSULE_RADIUS : Math.round(inputRestHeight() / 2 + 8));
+  const messageBarRadius = () => (desktopUnified() ? MESSAGE_BAR_CAPSULE_RADIUS : Math.round(inputRestHeight() / 2 + 8));
   const messageBarActionInset = () => inputRestHeight() / 2 - 6;
   const inputVerticalPadding = () => (messageBar() ? Math.max(0, (inputRestHeight() - composerInputLineHeight()) / 2) : 0);
-  const attachMenuOpen = signal(false);
-  const hasAttachMenu = () => Boolean(props?.onAttachImage && props?.onAttachFile);
   const inputOptions = signal<ComposerOptionsPage | undefined>(undefined);
   const openInputOptions = (page: ComposerOptionsPage) => {
     dismissMenus();
@@ -1130,6 +1255,20 @@ export function Composer(props?: {
     effect(() => {
       modelPickerTick();
       if (asked) untracked(() => openInputOptions("model"));
+      asked = true;
+    });
+  } else if (desktopUnified() && isPrimary) {
+    let asked = false;
+    effect(() => {
+      modelPickerTick();
+      if (asked) {
+        untracked(() => {
+          slash.dismiss();
+          docMention.dismiss();
+          attachMenuOpen.set(false);
+          if (engineAdapter()) engineOpen.set(true);
+        });
+      }
       asked = true;
     });
   }
@@ -1295,20 +1434,14 @@ export function Composer(props?: {
     }
   });
 
-  /** When the user temporarily steps out of a question card to queue a chat message. */
-  const composeDuringForm = signal<string | undefined>(undefined);
   const formDialog = () => {
     const dialog = s.pendingDialog();
     return dialog?.method === "form" && s.isActive() ? dialog : undefined;
   };
   const formInStream = () => Boolean(formDialog()) && (s.formInStream?.() ?? false);
-  const showFormTakeover = () => Boolean(formDialog()) && !formInStream() && composeDuringForm() !== formDialog()?.id;
-  const showFormResume = () => Boolean(formDialog()) && !formInStream() && composeDuringForm() === formDialog()?.id;
-
-  effect(() => {
-    const id = formDialog()?.id;
-    if (!id && untracked(composeDuringForm)) composeDuringForm.set(undefined);
-  });
+  /** Coding sessions present `QuestionForm` as a floating card above the intact three-island bar instead of eating it. */
+  const showFloatingForm = () => Boolean(formDialog()) && !formInStream();
+  const shownFloatingForm = keepLast(() => (showFloatingForm() ? formDialog() : undefined));
 
   const replyTarget = () => s.replyTarget?.();
 
@@ -1322,29 +1455,15 @@ export function Composer(props?: {
 
   effect(() => {
     s.focusTick();
-    // The keyboard is the composer's only while this surface is active & focused
-    // and no question card currently owns the surface.
-    if (s.isActive() && s.isFocused() && !showFormTakeover()) input?.focus();
+    if (s.isActive() && s.isFocused()) input?.focus();
     else if (!s.isActive()) input?.blur();
   });
 
-  // Escape while temporarily drafting a queued message returns to the waiting question card.
-  effect(() => {
-    if (!showFormResume() || !s.isFocused()) return;
-    cleanup(keymap.bind("escape", () => composeDuringForm.set(undefined), { when: "always" }));
-  });
-
-  const sendMenuOpen = signal(false);
-  effect(() => {
-    if (messageBar()) sendMenuOpen.set(false);
-  });
-  /** When a press closed the menu as an outside press, so the button it landed on doesn't reopen it on release. */
-  let sendMenuClosedAt = 0;
   const questionOpen = () => s.pendingDialog()?.method === "form";
-  const wireMode = (): "steer" | "followUp" => (questionOpen() ? "followUp" : messageBar() || sendMode() !== "queue" ? "steer" : "followUp");
-  /** A send press: an explicit mode wins; otherwise the menu's choice decides. */
+  const wireMode = (): "steer" | "followUp" => (questionOpen() ? "followUp" : isPersonaBar() || sendMode() !== "queue" ? "steer" : "followUp");
+  /** A send press: an explicit mode wins; otherwise the global Settings preference decides. */
   const fireSend = (mode?: "steer" | "followUp") => {
-    if (messageBar()) captureSmsComposerSendSnapshot(inputFrameHeight(), inputRestHeight(), throwSurface);
+    if (isPersonaBar()) captureSmsComposerSendSnapshot(inputFrameHeight(), inputRestHeight(), throwSurface);
     void s.send(mode ?? wireMode());
   };
   const chooseDocMention = (row: DocMentionRow) => {
@@ -1364,36 +1483,28 @@ export function Composer(props?: {
     keymap.bind(
       "mod+enter",
       () => {
-        if (s.isActive() && s.isFocused()) submit(messageBar() ? undefined : "followUp");
+        if (s.isActive() && s.isFocused()) submit(isPersonaBar() ? undefined : "followUp");
       },
       { when: "always" },
     ),
   );
 
-  /** A menu choice is the send button's new behavior — and fires it at once when a draft waits. */
-  const pickSendMode = (mode: SendMode) => {
-    sendMenuOpen.set(false);
-    setSendMode(mode);
-    s.requestFocus();
-    if (canSend() && hasText()) submit();
-  };
-
   const sendLabel = () =>
     wireMode() === "followUp"
       ? tr("Queue", "排队发送")
-      : s.running()
+      : displayedRunning()
         ? tr("Interrupt & send", "打断发送")
         : tr("Send", "发送");
   const sendTipText = () =>
     wireMode() === "followUp"
       ? tr("Queue — sends after the run finishes", "排队发送 — 本轮结束后发送")
-      : s.running()
+      : displayedRunning()
         ? tr("Interrupt & send — sent at the run's next step", "打断发送 — 在本轮的下一步发送")
-        : messageBar()
+        : isPersonaBar()
           ? tr("Send", "发送")
           : tf("Send — {enter} queues a follow-up", "发送 — {enter} 排队追问", {"enter": keymap.label("mod+enter")});
   /** A keyboardless compact layout exposes the run-time choice as two explicit buttons. */
-  const compactSendLabel = () => (s.running() ? tr("Queue", "排队发送") : tr("Send", "发送"));
+  const compactSendLabel = () => (displayedRunning() ? tr("Queue", "排队发送") : tr("Send", "发送"));
   const compactSteerLabel = () => tr("Interrupt at the next step", "在下一步打断并发送");
 
   const paste = ({ text, files = [], uris = [] }: PasteEvent) => {
@@ -1491,7 +1602,7 @@ export function Composer(props?: {
   };
 
   const placeholder = () => {
-    const name = s.agentName();
+    const name = displayedAgentName();
     // While the agent starts (a session switch), the field keeps its usual words rather than passing through others.
     if (s.failed()) {
       if (s.notInstalled?.()) {
@@ -1509,11 +1620,10 @@ export function Composer(props?: {
     if (s.placeholder) return s.placeholder();
     const persona = personaName();
     if (persona) return tf("Message {persona}…", "给 {persona} 发消息…", {"persona": persona});
-    if (s.running()) return tf("Steer {name}…", "引导 {name}…", {"name": name});
+    if (displayedRunning()) return tf("Steer {name}…", "引导 {name}…", {"name": name});
     return tf("Ask {name}…", "问问 {name}…", {"name": name});
   };
 
-  const isPrimary = s === primaryComposerStore;
   effect(() => {
     noteSmsComposerInputMetrics(inputFrameHeight(), inputRestHeight(), throwSurface);
   });
@@ -1529,11 +1639,49 @@ export function Composer(props?: {
     registerThrowComposerInput(undefined, throwSurface);
   });
 
+  const pickImageFile = async () => {
+    if (props?.onAttachImage) {
+      props.onAttachImage();
+      return;
+    }
+    const pick = backend().pickFile;
+    if (!pick) return;
+    try {
+      const picked = await pick(tr("Add photo", "添加照片"), ["png", "jpg", "jpeg", "webp", "gif"]);
+      if (picked) await s.attachLocalPath(picked);
+    } catch {}
+  };
+
+  const triggerDocMention = () => {
+    const docs = mentionableDocs();
+    if (docs.length === 0) {
+      toast(
+        "info",
+        tf("No documents yet — press {keys} or create one in the sidebar.", "还没有文档，可按 {keys} 或在侧边栏新建。", {
+          keys: keymap.label("mod+e"),
+        }),
+      );
+      return;
+    }
+    const current = s.draft();
+    const pos = Math.max(0, Math.min(selection.end, current.length));
+    const before = current.slice(0, pos);
+    const needSpace = before.length > 0 && !/\s$/.test(before);
+    const inserted = needSpace ? " @" : "@";
+    const next = `${before}${inserted}${current.slice(pos)}`;
+    const nextCaret = before.length + inserted.length;
+    trackedDraft = next;
+    selection = { start: nextCaret, end: nextCaret };
+    selectionCollapsed.set(true);
+    caretPos.set(nextCaret);
+    s.setDraft(next);
+    input?.setSelection(nextCaret, nextCaret);
+    s.requestFocus();
+  };
+
   /**
-   * What stands to the right of the words: how much of the window is used, the
-   * permission the run carries, and the send itself. The message bar keeps all
-   * three on its one line; the full composer keeps them on its toolbar row,
-   * where the paperclip still has its own door to the file picker.
+   * Non-desktop fallback actions (tablet / Android when not using `MobileComposer`).
+   * Desktop always uses the unified three-island bar (`renderDesktopTrailing`).
    */
   const fieldActions = (paperclip: boolean) => (
     <View class="shrink-0 flex-row items-center gap-1.5">
@@ -1560,17 +1708,15 @@ export function Composer(props?: {
                 testID={s.sendTestID ?? "composer-send"}
                 onPress={() => {
                   hapticLight();
-                  sendMenuOpen.set(false);
                   submit();
                 }}
                 disabled={!canSend() || !hasText()}
                 accessibilityLabel={sendLabel()}
-                tooltip={platform.desktop && canSend() && hasText() ? tip(sendTipText(), "enter", "top") : undefined}
                 class={`size-7 shrink-0 items-center justify-center rounded-full ${PRESS} ${FOCUS_RING} active:scale-92 motion-reduce:active:scale-100 ${canSend() && hasText() ? "bg-primary shadow-sm hover:bg-primary/90" : "bg-muted shadow-none"}`}
               >
                 <Icon name="arrowUp" tone={canSend() && hasText() ? "brand-foreground" : "subtle"} />
               </BaseButton>
-            ) : compactLayout() ? (
+            ) : (
               <View class="shrink-0 flex-row items-center gap-1.5">
                 <If when={s.running() && hasText() && !questionOpen()}>
                   <BaseButton
@@ -1578,12 +1724,10 @@ export function Composer(props?: {
                     hitSlop={4}
                     onPress={() => {
                       hapticLight();
-                      sendMenuOpen.set(false);
                       submit("steer");
                     }}
                     disabled={!canSend() || !hasText()}
                     accessibilityLabel={compactSteerLabel()}
-                    tooltip={platform.desktop && canSend() && hasText() ? tip(compactSteerLabel(), undefined, "top") : undefined}
                     class={`size-10 shrink-0 items-center justify-center rounded-full ${PRESS} ${FOCUS_RING} active:scale-92 motion-reduce:active:scale-100 ${canSend() && hasText() ? "bg-accent shadow-sm hover:bg-accent/80" : "bg-muted shadow-none"}`}
                   >
                     <Icon name="steer" tone={canSend() && hasText() ? "foreground" : "subtle"} />
@@ -1594,63 +1738,26 @@ export function Composer(props?: {
                   hitSlop={4}
                   onPress={() => {
                     hapticLight();
-                    sendMenuOpen.set(false);
                     submit(s.running() ? "followUp" : undefined);
                   }}
                   disabled={!canSend() || !hasText()}
                   accessibilityLabel={compactSendLabel()}
-                  tooltip={platform.desktop && canSend() && hasText() ? tip(compactSendLabel(), "enter", "top") : undefined}
-                  class={`size-10 shrink-0 items-center justify-center rounded-full ${PRESS} ${FOCUS_RING} active:scale-92 motion-reduce:active:scale-100 ${canSend() && hasText() ? "bg-primary shadow-sm hover:bg-primary/90" : desktopIsland() ? "bg-foreground/8 shadow-none" : "bg-muted shadow-none"}`}
+                  class={`size-10 shrink-0 items-center justify-center rounded-full ${PRESS} ${FOCUS_RING} active:scale-92 motion-reduce:active:scale-100 ${canSend() && hasText() ? "bg-primary shadow-sm hover:bg-primary/90" : "bg-muted shadow-none"}`}
                 >
                   <Icon name="arrowUp" tone={canSend() && hasText() ? "brand-foreground" : "subtle"} />
-                </BaseButton>
-              </View>
-            ) : (
-              <View testID={s.sendTestID ? `${s.sendTestID}-capsule` : "composer-send-capsule"} class={`h-7 shrink-0 flex-row items-stretch rounded-full ${canSend() && hasText() ? "bg-primary shadow-sm" : desktopIsland() ? "bg-foreground/8 shadow-none" : "bg-muted shadow-none"}`}>
-                <BaseButton
-                  testID={s.sendTestID ?? "composer-send"}
-                  onPress={() => {
-                    sendMenuOpen.set(false);
-                    submit();
-                  }}
-                  disabled={!canSend() || !hasText()}
-                  accessibilityLabel={sendLabel()}
-                  tooltip={!canSend() || !hasText() ? undefined : tip(sendTipText(), "enter", "top")}
-                  class={`w-8 items-center justify-center rounded-l-full ${PRESS} ${FOCUS_RING} hover:bg-primary/90 active:scale-92 motion-reduce:active:scale-100 disabled:hover:bg-transparent`}
-                >
-                  <Icon name="arrowUp" tone={canSend() && hasText() ? "brand-foreground" : "subtle"} />
-                </BaseButton>
-                <View class={`my-1.5 w-px ${canSend() && hasText() ? "bg-brand-foreground/25" : "bg-foreground/10"}`} />
-                <BaseButton
-                  onPress={() => {
-                    if (Date.now() - sendMenuClosedAt < 400) {
-                      sendMenuClosedAt = 0;
-                      return;
-                    }
-                    // The menu is the send's: the slash or mention menu behind it would take the press's send.
-                    dismissMenus();
-                    sendMenuOpen.update((v) => !v);
-                  }}
-                  disabled={!canSend()}
-                  accessibilityLabel={tr("Send options", "发送选项")}
-                  tooltip={sendMenuOpen() ? undefined : tip(tr("Send options", "发送选项"), undefined, "top")}
-                  class={`w-6 items-center justify-center rounded-r-full ${PRESS} ${FOCUS_RING} hover:bg-primary/90 active:scale-92 motion-reduce:active:scale-100 disabled:hover:bg-transparent`}
-                >
-                  <Icon name="chevronDown" size={12} tone={canSend() && hasText() ? "brand-foreground" : "subtle"} />
                 </BaseButton>
               </View>
             )
           }
         >
           <BaseButton
-            testID={s.stopTestID ?? (messageBar() ? "composer-stop" : undefined)}
+            testID={s.stopTestID ?? "composer-stop"}
             hitSlop={compactLayout() ? 4 : undefined}
             onPress={() => {
               hapticLight();
               void s.stop();
             }}
             accessibilityLabel={s.stopping?.() ? tr("Force stop", "强制终止") : tr("Stop", "停止")}
-            tooltip={s.stopping?.() ? tip(tr("Force stop", "再次点击强制终止"), "escape", "top") : tip(tr("Stop", "停止"), "escape", "top")}
             class={`${!messageBar() && compactLayout() ? "size-10" : "size-7"} shrink-0 items-center justify-center rounded-full transition-colors duration-150 ease-out-quint motion-reduce:transition-none ${
               s.stopping?.() ? "bg-destructive hover:bg-destructive/85" : "bg-foreground hover:bg-foreground/85"
             } ${PRESS} ${FOCUS_RING} active:scale-92 motion-reduce:active:scale-100`}
@@ -1662,138 +1769,161 @@ export function Composer(props?: {
     </View>
   );
 
-  const renderDesktopAttachTrigger = (island: boolean, directPress: boolean) =>
-    island ? (
-      <BaseButton
-        testID="composer-add"
-        onPress={directPress ? () => (props?.onAttachFile ? props.onAttachFile() : void s.pickFile()) : undefined}
-        accessibilityLabel={tr("Attach file", "添加文件")}
-        tooltip={attachMenuOpen() ? undefined : tip(tr("Attach file", "添加文件"), undefined, "top")}
-        class={`size-9 shrink-0 items-center justify-center rounded-full ${GLASS_ISLAND_SURFACE} ${GLASS_ISLAND_INTERACTIVE} ${PRESS} ${FOCUS_RING} active:scale-92 motion-reduce:active:scale-100`}
-        style={glassDuringResize(GLASS_ISLAND_STYLE)}
-      >
-        <Icon name="plus" size={16} tone="foreground" />
-      </BaseButton>
-    ) : (
-      <IconButton
-        testID="composer-attach"
-        icon="plus"
-        size="sm"
-        tone="subtle"
-        label={tr("Attach file", "添加文件")}
-        tipPlacement="top"
-        tooltip={!attachMenuOpen()}
-        class={GLASS_ISLAND_INTERACTIVE}
-        onPress={directPress ? () => (props?.onAttachFile ? props.onAttachFile() : void s.pickFile()) : undefined}
-      />
-    );
-
-  const renderDesktopAttach = (island: boolean) => (
-    <If when={hasAttachMenu()} else={renderDesktopAttachTrigger(island, true)}>
+  /** Unified left circular `+` island opening a lightweight attachment & context menu. */
+  const renderDesktopAttach = () => {
+    const contextInfo = () => contextUsageInfo(s);
+    return (
       <Popover
         open={attachMenuOpen()}
         onOpenChange={(e) => {
-          if (e.open) dismissMenus();
+          if (e.open) {
+            slash.dismiss();
+            docMention.dismiss();
+            engineOpen.set(false);
+            s.onFocusPane?.();
+          }
           attachMenuOpen.set(e.open);
         }}
         placement="top"
         align="start"
         offset={8}
         margin={12}
-        popupClass={`w-48 p-1 ${POPUP}`}
+        closeOnEscape
+        closeOnPressOutside
+        popupClass={`w-52 p-1 ${POPUP}`}
         popupStyle={popupStyle("top", "start")}
         popupStartingStyle={popupHiddenStyle("top", "start")}
         popupEndingStyle={popupLeavingStyle("top", "start")}
-        trigger={renderDesktopAttachTrigger(island, false)}
+        trigger={
+          <BaseButton
+            testID="composer-add"
+            accessibilityLabel={tr("Attach file", "添加文件")}
+            tooltip={attachMenuOpen() ? undefined : tip(tr("Attach file", "添加文件"), undefined, "top")}
+            class={`size-9 shrink-0 items-center justify-center rounded-full ${GLASS_ISLAND_SURFACE} ${GLASS_ISLAND_INTERACTIVE} ${PRESS} ${FOCUS_RING} active:scale-92 motion-reduce:active:scale-100`}
+            style={composerSurfaceGlass(true, "add")}
+          >
+            <Icon name="plus" size={16} tone="foreground" />
+          </BaseButton>
+        }
       >
-        <BaseButton
-          testID="attach-image"
-          onPress={() => {
-            attachMenuOpen.set(false);
-            props?.onAttachImage?.();
-          }}
-          class={`${uiHeight(32)} flex-row items-center gap-2 rounded-md corner-squircle px-2 ${PRESS} hover:bg-accent focus:bg-accent active:bg-accent`}
-        >
-          <Icon name="image" size={14} tone="muted-foreground" />
-          <Text class={`${uiType("sm")} text-foreground`}>{tr("Add photo", "添加照片")}</Text>
-        </BaseButton>
         <BaseButton
           testID="attach-file"
           onPress={() => {
             attachMenuOpen.set(false);
-            props?.onAttachFile?.();
+            if (props?.onAttachFile) props.onAttachFile();
+            else void s.pickFile();
           }}
-          class={`${uiHeight(32)} flex-row items-center gap-2 rounded-md corner-squircle px-2 ${PRESS} hover:bg-accent focus:bg-accent active:bg-accent`}
+          class={`${uiHeight(32)} flex-row items-center gap-2 rounded-md corner-squircle px-2 ${PRESS} hover:bg-accent focus-visible:bg-accent active:bg-accent`}
         >
           <Icon name="paperclip" size={14} tone="muted-foreground" />
           <Text class={`${uiType("sm")} text-foreground`}>{tr("Add file", "添加文件")}</Text>
         </BaseButton>
-      </Popover>
-    </If>
-  );
-
-  const renderDesktopMessageTrailing = () => (
-    <View class="shrink-0" style={{ opacity: actionOpacity, transform: [{ scale: actionScale }] }}>
-      <If
-        when={showStop()}
-        else={
-          <If
-            when={!hasText() && Boolean(props?.onVoice)}
-            else={
-              <BaseButton
-                testID={s.sendTestID ?? "composer-send"}
-                onPress={() => {
-                  hapticLight();
-                  sendMenuOpen.set(false);
-                  submit();
-                }}
-                disabled={!canSend() || !hasText()}
-                accessibilityLabel={sendLabel()}
-                tooltip={canSend() && hasText() ? tip(sendTipText(), "enter", "top") : undefined}
-                class={`size-9 shrink-0 items-center justify-center rounded-full ${PRESS} ${FOCUS_RING} active:scale-92 motion-reduce:active:scale-100 ${
-                  canSend() && hasText()
-                    ? "bg-primary shadow-glass hover:bg-primary/90 dark:shadow-glass-dark"
-                    : GLASS_ISLAND_SURFACE
-                }`}
-                style={canSend() && hasText() ? undefined : glassDuringResize(GLASS_ISLAND_STYLE)}
-              >
-                <Icon name="arrowUp" size={16} tone={canSend() && hasText() ? "brand-foreground" : "subtle"} />
-              </BaseButton>
-            }
+        <BaseButton
+          testID="attach-image"
+          onPress={() => {
+            attachMenuOpen.set(false);
+            void pickImageFile();
+          }}
+          class={`${uiHeight(32)} flex-row items-center gap-2 rounded-md corner-squircle px-2 ${PRESS} hover:bg-accent focus-visible:bg-accent active:bg-accent`}
+        >
+          <Icon name="image" size={14} tone="muted-foreground" />
+          <Text class={`${uiType("sm")} text-foreground`}>{tr("Add photo", "添加照片")}</Text>
+        </BaseButton>
+        <If when={!s.disableDocMention}>
+          <BaseButton
+            testID="attach-doc"
+            onPress={() => {
+              attachMenuOpen.set(false);
+              triggerDocMention();
+            }}
+            class={`${uiHeight(32)} flex-row items-center gap-2 rounded-md corner-squircle px-2 ${PRESS} hover:bg-accent focus-visible:bg-accent active:bg-accent`}
           >
+            <Icon name="file" size={14} tone="muted-foreground" />
+            <Text class={`${uiType("sm")} text-foreground`}>{tr("Attach a document", "引用文档")}</Text>
+          </BaseButton>
+        </If>
+        <If when={Boolean(props?.onVoice)}>
+          <BaseButton
+            testID="voice-dictation"
+            onPress={() => {
+              attachMenuOpen.set(false);
+              props?.onVoice?.();
+            }}
+            class={`${uiHeight(32)} flex-row items-center gap-2 rounded-md corner-squircle px-2 ${PRESS} hover:bg-accent focus-visible:bg-accent active:bg-accent`}
+          >
+            <Icon name="mic" size={14} tone={props?.voiceActive?.() ? "brand-text" : "muted-foreground"} />
+            <Text class={`${uiType("sm")} text-foreground`}>
+              {props?.voiceActive?.() ? tr("Stop voice input", "停止语音输入") : tr("Start voice input", "开始语音输入")}
+            </Text>
+          </BaseButton>
+        </If>
+        <If when={ready() && !showContextMeter() && contextInfo().hasData}>
+          <View class="my-1 h-[0.5px] bg-border/80" />
+          <View testID="composer-attach-context" class="flex-row items-center gap-2 px-2 py-1.5">
+            <ContextRingCanvas percent={() => contextInfo().percent} />
+            <Text class={`min-w-0 flex-1 ${uiType("xs")} text-subtle`}>{contextInfo().detail}</Text>
+          </View>
+        </If>
+      </Popover>
+    );
+  };
+
+  /**
+   * Unified right circular action zone (4 explicit states):
+   * 1. Idle + empty: disabled glass `↑`
+   * 2. Idle + draft/attachments: brand-highlighted `↑`
+   * 3. Working + empty: dark `⏹` (second click turns red for Force Stop)
+   * 4. Working + draft/attachments: side-by-side `[⏹]` + 6px gap + `[↑]`
+   */
+  const renderDesktopTrailing = () => {
+    const showStopCircle = () => working();
+    const showSendCircle = () => !working() || hasText();
+    const sendActive = () => canSend() && hasText() && !s.stopping?.();
+    return (
+      <View testID="composer-trailing-actions" class="shrink-0 flex-row items-center gap-[6px]">
+        <If when={showStopCircle()}>
+          <View style={hasText() ? enter("zoomIn") : { opacity: actionOpacity, transform: [{ scale: actionScale }] }}>
             <BaseButton
-              testID="voice-dictation"
+              testID={s.stopTestID ?? "composer-stop"}
               onPress={() => {
                 hapticLight();
-                props?.onVoice?.();
+                void s.stop();
               }}
-              accessibilityLabel={props?.voiceActive?.() ? tr("Stop voice input", "停止语音输入") : tr("Start voice input", "开始语音输入")}
-              tooltip={tip(props?.voiceActive?.() ? tr("Stop voice input", "停止语音输入") : tr("Start voice input", "开始语音输入"), undefined, "top")}
-              class={`size-9 shrink-0 items-center justify-center rounded-full ${GLASS_ISLAND_SURFACE} ${GLASS_ISLAND_INTERACTIVE} ${PRESS} ${FOCUS_RING} active:scale-92 motion-reduce:active:scale-100`}
-              style={glassDuringResize(GLASS_ISLAND_STYLE)}
+              accessibilityLabel={s.stopping?.() ? tr("Force stop", "强制终止") : tr("Stop", "停止")}
+              tooltip={s.stopping?.() ? tip(tr("Force stop", "再次点击强制终止"), "escape", "top") : tip(tr("Stop", "停止"), "escape", "top")}
+              class={`size-9 shrink-0 items-center justify-center rounded-full shadow-glass transition-colors duration-150 ease-out-quint motion-reduce:transition-none dark:shadow-glass-dark ${
+                s.stopping?.() ? "bg-destructive hover:bg-destructive/85" : "bg-foreground hover:bg-foreground/85"
+              } ${PRESS} ${FOCUS_RING} active:scale-92 motion-reduce:active:scale-100`}
             >
-              <Icon name="mic" size={16} tone={props?.voiceActive?.() ? "brand-text" : "foreground"} />
+              <View class={`size-[10px] rounded-[2.5px] ${s.stopping?.() ? "bg-destructive-foreground" : "bg-background"}`} />
             </BaseButton>
-          </If>
-        }
-      >
-        <BaseButton
-          testID={s.stopTestID ?? "composer-stop"}
-          onPress={() => {
-            hapticLight();
-            void s.stop();
-          }}
-          accessibilityLabel={s.stopping?.() ? tr("Force stop", "强制终止") : tr("Stop", "停止")}
-          tooltip={s.stopping?.() ? tip(tr("Force stop", "再次点击强制终止"), "escape", "top") : tip(tr("Stop", "停止"), "escape", "top")}
-          class={`size-9 shrink-0 items-center justify-center rounded-full shadow-glass transition-colors duration-150 ease-out-quint motion-reduce:transition-none dark:shadow-glass-dark ${
-            s.stopping?.() ? "bg-destructive hover:bg-destructive/85" : "bg-foreground hover:bg-foreground/85"
-          } ${PRESS} ${FOCUS_RING} active:scale-92 motion-reduce:active:scale-100`}
-        >
-          <View class={`size-[10px] rounded-[2.5px] ${s.stopping?.() ? "bg-destructive-foreground" : "bg-background"}`} />
-        </BaseButton>
-      </If>
-    </View>
-  );
+          </View>
+        </If>
+        <If when={showSendCircle()}>
+          <View style={working() ? enter("zoomIn") : { opacity: actionOpacity, transform: [{ scale: actionScale }] }}>
+            <BaseButton
+              testID={s.sendTestID ?? "composer-send"}
+              onPress={() => {
+                hapticLight();
+                submit();
+              }}
+              disabled={!sendActive()}
+              accessibilityLabel={sendLabel()}
+              tooltip={sendActive() ? tip(sendTipText(), "enter", "top") : undefined}
+              class={`size-9 shrink-0 items-center justify-center rounded-full ${PRESS} ${FOCUS_RING} active:scale-92 motion-reduce:active:scale-100 ${
+                sendActive()
+                  ? "bg-primary shadow-glass hover:bg-primary/90 dark:shadow-glass-dark"
+                  : GLASS_ISLAND_SURFACE
+              }`}
+              style={sendActive() ? undefined : composerSurfaceGlass(true, "trailing")}
+            >
+              <Icon name="arrowUp" size={16} tone={sendActive() ? "brand-foreground" : "subtle"} />
+            </BaseButton>
+          </View>
+        </If>
+      </View>
+    );
+  };
 
   const renderInputLane = () => (
     <View
@@ -1808,9 +1938,9 @@ export function Composer(props?: {
         ref={(node) => {
           input = node;
           registerThrowComposerInput(node, throwSurface);
-          if (node && platform.desktop && (s.autoFocus ?? true) && untracked(s.isActive) && untracked(s.isFocused) && !untracked(showFormTakeover)) {
+          if (node && platform.desktop && (s.autoFocus ?? true) && untracked(s.isActive) && untracked(s.isFocused)) {
             queueMicrotask(() => {
-              if (input === node && untracked(s.isActive) && untracked(s.isFocused) && !untracked(showFormTakeover)) node.focus();
+              if (input === node && untracked(s.isActive) && untracked(s.isFocused)) node.focus();
             });
           }
         }}
@@ -1869,34 +1999,17 @@ export function Composer(props?: {
         autoCorrect={!platform.desktop && !commandLike()}
         disabled={s.failed()}
         accessibilityLabel={s.inputLabel ?? tr("Message", "消息")}
-        caret={composerUsesNativeCaret(platform.desktop, messageBar(), caretBounds() !== undefined)}
-        class={`${mobileRow ? "ml-3.5 mr-11" : messageBar() ? "mr-8 pl-0.5" : compactLayout() ? "mx-3.5 mt-3" : "ml-4 mr-9 mt-4"} ${composerInputType()} text-foreground caret-brand`}
-        style={{ height: inputFrameHeight(), ...(messageBar() && platform.desktop ? { paddingTop: inputVerticalPadding(), paddingBottom: inputVerticalPadding() } : {}) }}
+        caret={composerUsesNativeCaret(platform.desktop, desktopUnified(), caretBounds() !== undefined)}
+        class={`${mobileRow ? "ml-3.5 mr-11" : desktopUnified() ? "pl-0.5 pr-1" : messageBar() ? "mr-8 pl-0.5" : compactLayout() ? "mx-3.5 mt-3" : "ml-4 mr-9 mt-4"} ${composerInputType()} text-foreground caret-brand`}
+        style={{ height: inputFrameHeight(), ...(desktopUnified() ? { paddingTop: inputVerticalPadding(), paddingBottom: inputVerticalPadding() } : {}) }}
       />
       {/* The host's insertion-point rect is already in the scrolled input's space;
           center a glyph-height caret in it and clip the result to the input frame. */}
       <If when={messageCaretRect()}>{(rect) => <View testID="composer-caret" class="pointer-events-none absolute rounded-full bg-brand" style={{ ...rect(), opacity: caretOpacity }} />}</If>
-      {/* A draft past its second line is offered room: it goes on as a document, where Return is
-          a new line and every word is kept. The field's right margin is the button's seat always,
-          so its arrival never re-wraps what is written. */}
-      <If when={platform.desktop && Boolean(s.draftToDoc)}>
-        <Presence show={height() >= Math.round(LONG_DRAFT_HEIGHT * readingSize() / FONT_SIZES.reading.default)} scaleFrom={0.85} class={desktopMessageBar() ? "absolute right-0.5 top-2" : "absolute right-2 top-2.5"}>
-          <IconButton
-            testID="composer-to-doc"
-            icon="expand"
-            size="sm"
-            tone="subtle"
-            label={tr("Continue in a document", "在文档中继续写")}
-            shortcut="mod+e"
-            tipPlacement="top"
-            onPress={() => void s.draftToDoc?.()}
-          />
-        </Presence>
-      </If>
       {/* The hint is app-drawn, not the host's placeholder: host text re-rasterizes at
           integer offsets under the dock's transform and visibly steps a frame late. */}
       <If when={showPlaceholder()}>
-        <View class={`pointer-events-none absolute ${mobileRow ? (mobileEmbeddedAction() ? "right-11" : "right-3.5") : "right-9"} ${placeholderClass()}`}>
+        <View class={`pointer-events-none absolute ${mobileRow ? (mobileEmbeddedAction() ? "right-11" : "right-3.5") : desktopUnified() ? "right-1" : "right-9"} ${placeholderClass()}`}>
           <Text testID={messageBar() ? "composer-placeholder" : undefined} class={`truncate ${composerInputType()} text-muted-foreground/80`}>{placeholder()}</Text>
         </View>
       </If>
@@ -1912,10 +2025,9 @@ export function Composer(props?: {
                 testID={s.sendTestID ?? "composer-send"}
                 hitSlop={6}
                 disabled={!canSend()}
-                accessibilityLabel={messageBar() ? tr("Send", "发送") : sendLabel()}
+                accessibilityLabel={isPersonaBar() ? tr("Send", "发送") : sendLabel()}
                 onPress={() => {
                   hapticLight();
-                  sendMenuOpen.set(false);
                   submit();
                 }}
                 class={`size-8 items-center justify-center rounded-full ${PRESS} ${FOCUS_RING} active:scale-90 motion-reduce:active:scale-100 ${
@@ -1956,9 +2068,9 @@ export function Composer(props?: {
 
   const outerPadClass = () => {
     if (!platform.desktop) return "px-2 pt-2";
-    if (desktopMessageBar()) return `${props?.edgePadding ?? chatStagePadding(true)} pb-3 pt-2`;
-    if (props?.edgePadding) return `${props.edgePadding} pb-5 pt-3`;
-    return compactLayout() ? "px-3 pb-3 pt-2" : `${chatStagePadding(false)} pb-5 pt-3`;
+    if (props?.edgePadding) return `${props.edgePadding} pb-3 pt-2`;
+    if (isPersonaBar()) return `${chatStagePadding(true)} pb-3 pt-2`;
+    return `${compactLayout() ? "px-3" : chatStagePadding(false)} pb-3 pt-2`;
   };
 
   return (
@@ -1975,294 +2087,218 @@ export function Composer(props?: {
           notifyThrowComposerLayout(throwSurface);
         }}
         testID="composer-column"
-        class={`pointer-events-auto relative ${chatStage(desktopMessageBar())}`}
+        class={`pointer-events-auto relative ${chatStage(isPersonaBar())}`}
       >
         {s.renderExtensionPrompt ? s.renderExtensionPrompt() : <ExtensionPrompt />}
-        <Reveal open={showFormResume()} offset={6}>
-          <If when={formDialog()}>
+        <Reveal open={showFloatingForm()} offset={6}>
+          <If when={shownFloatingForm()}>
             {(dialog) => (
               <View
-                testID="composer-form-resume"
-                class={
-                  desktopIsland()
-                    ? `mb-2 flex-row items-center justify-between gap-2 overflow-hidden rounded-[18px] ${GLASS_ISLAND_SURFACE} px-3.5 py-2`
-                    : `mx-4 -mb-2 flex-row items-center justify-between gap-2 overflow-hidden rounded-t-2xl corner-squircle ${COMPOSER_TRAY_SURFACE} px-3.5 py-2`
-                }
-                style={desktopIsland() ? composerSurfaceGlass(true) : glassDuringResize(GLASS_REGULAR)}
+                testID="composer-question-card"
+                class="mb-2 overflow-hidden rounded-[20px] corner-squircle border-[0.5px] border-hairline bg-card/96 px-4 pb-3 pt-3.5 shadow-popover dark:bg-popover/92"
+                style={platform.os === "linux" ? undefined : glassDuringResize(GLASS_REGULAR)}
               >
-                <View class="min-w-0 flex-1 flex-row items-center gap-2">
-                  <Icon name="message" size={14} tone="brand-text" />
-                  <Text class={`truncate ${uiType("sm")} text-muted-foreground`}>
-                    {dialog().fields.length > 1
-                      ? tf("{agent} is waiting on {fields} questions", "{agent} 正在等待回答 {fields} 个问题", {"agent": dialog().agent, "fields": dialog().fields.length})
-                      : tf("{agent} is waiting for your answer", "{agent} 正在等待你的回答", {"agent": dialog().agent})}
-                  </Text>
-                </View>
-                <BaseButton
-                  testID="question-resume"
-                  onPress={() => composeDuringForm.set(undefined)}
-                  class={`${uiHeight(24)} shrink-0 flex-row items-center gap-1 rounded-md corner-squircle bg-brand-soft px-2 ${uiType("xs")} font-medium text-brand-text ${PRESS} ${FOCUS_RING} hover:bg-brand/15`}
-                >
-                  <Text>{tr("Answer", "返回回答")}</Text>
-                </BaseButton>
+                <QuestionForm
+                  request={dialog()}
+                  onAnswer={s.answerDialog}
+                  shortcuts={s.isFocused()}
+                />
               </View>
             )}
           </If>
         </Reveal>
         <SlashMenu menu={slash} agentName={s.agentName} onChoose={completeSlash} anchor={column()} width={columnWidth()} />
         <DocMentionMenu menu={docMention} onChoose={chooseDocMention} anchor={column()} width={columnWidth()} />
-        <If when={!showFormTakeover()}>
-          <AttachmentTray store={s} />
-        </If>
+        <AttachmentTray store={s} />
         <View>
-          <If when={!showFormTakeover()}>
-            <ExtensionLines store={s} below={false} />
-          </If>
+          <ExtensionLines store={s} below={false} />
           <View
-            testID={desktopMessageBar() && !showFormTakeover() ? "composer-message-bar-islands" : undefined}
-            class={desktopMessageBar() && !showFormTakeover() ? "flex-row items-end gap-2" : undefined}
+            testID={desktopUnified() ? "composer-message-bar-islands" : undefined}
+            class={desktopUnified() ? "flex-row items-end gap-2" : undefined}
           >
-            <If when={desktopMessageBar() && !showFormTakeover()}>
-              {renderDesktopAttach(true)}
+            <If when={desktopUnified()}>
+              {renderDesktopAttach()}
             </If>
             <View
               testID={messageBar() ? "composer-message-bar" : undefined}
               class={`relative ${
-                desktopMessageBar() && !showFormTakeover()
+                desktopUnified()
                   ? `min-h-9 min-w-0 flex-1 ${GLASS_ISLAND_SURFACE}`
-                  : mobileRow && !showFormTakeover()
+                  : mobileRow
                     ? ""
-                    : desktopIsland()
-                      ? `w-full rounded-[20px] ${GLASS_ISLAND_SURFACE}`
-                      : `${messageBar() ? "" : "rounded-[22px] corner-squircle"} ${COMPOSER_SURFACE}`
+                    : `${messageBar() ? "" : "rounded-[22px] corner-squircle"} ${COMPOSER_SURFACE}`
               }`}
               style={
-                desktopMessageBar() && !showFormTakeover()
-                  ? { ...composerSurfaceGlass(true), borderRadius: MESSAGE_BAR_CAPSULE_RADIUS }
-                  : mobileRow && !showFormTakeover()
+                desktopUnified()
+                  ? { ...composerSurfaceGlass(true, "capsule"), borderRadius: MESSAGE_BAR_CAPSULE_RADIUS }
+                  : mobileRow
                     ? undefined
-                    : desktopIsland()
-                      ? composerSurfaceGlass(true)
-                      : messageBar()
-                        ? { ...composerSurfaceGlass(false), borderRadius: messageBarRadius() }
-                        : composerSurfaceGlass(false)
+                    : messageBar()
+                      ? { ...composerSurfaceGlass(false), borderRadius: messageBarRadius() }
+                      : composerSurfaceGlass(false)
               }
             >
-              <If
-                when={showFormTakeover() ? formDialog() : undefined}
-                else={
-                  <View>
-                    {/* The message bar's round `+` makes the tray: files, photos and documents all arrive through it. */}
+              <View class="relative">
+                {/* The message bar's round `+` makes the tray: files, photos and documents all arrive through it. */}
+                <View
+                  testID={mobileRow ? "mobile-composer-row" : undefined}
+                  class={
+                    mobileRow
+                      ? "flex-row items-end gap-2"
+                      : desktopUnified()
+                        ? "flex-row items-stretch gap-1 pl-3.5 pr-1.5"
+                        : messageBar()
+                          ? "flex-row items-stretch gap-1.5 py-2"
+                          : "relative"
+                  }
+                  style={!mobileRow && !desktopUnified() && messageBar() ? { paddingLeft: messageBarActionInset(), paddingRight: messageBarActionInset() } : undefined}
+                >
+                  <If when={mobileRow}>
                     <View
-                      testID={mobileRow ? "mobile-composer-row" : undefined}
-                      class={
-                        mobileRow
-                          ? "flex-row items-end gap-2"
-                          : desktopMessageBar()
-                            ? "flex-row items-stretch gap-1 pl-3.5 pr-1.5"
-                            : messageBar()
-                              ? "flex-row items-stretch gap-1.5 py-2"
-                              : "relative"
-                      }
-                      style={!mobileRow && !desktopMessageBar() && messageBar() ? { paddingLeft: messageBarActionInset(), paddingRight: messageBarActionInset() } : undefined}
+                      testID="composer-add"
+                      role="button"
+                      accessibilityLabel={tr("Composer options", "输入选项")}
+                      onPress={() => { hapticLight(); openInputOptions("options"); }}
+                      ios={LIQUID_GLASS_IOS}
+                      android={LIQUID_GLASS_ANDROID}
+                      class={`size-11 shrink-0 items-center justify-center overflow-hidden rounded-full ${LIQUID_GLASS_SURFACE} ${PRESS} ${FOCUS_RING} active:scale-[0.92] motion-reduce:active:scale-100`}
+                      style={glassDuringResize(LIQUID_GLASS_STYLE)}
                     >
-                      <If when={mobileRow}>
-                        <View
-                          testID="composer-add"
-                          role="button"
-                          accessibilityLabel={tr("Composer options", "输入选项")}
-                          onPress={() => { hapticLight(); openInputOptions("options"); }}
-                          ios={LIQUID_GLASS_IOS}
-                          android={LIQUID_GLASS_ANDROID}
-                          class={`size-11 shrink-0 items-center justify-center overflow-hidden rounded-full ${LIQUID_GLASS_SURFACE} ${PRESS} ${FOCUS_RING} active:scale-[0.92] motion-reduce:active:scale-100`}
-                          style={glassDuringResize(LIQUID_GLASS_STYLE)}
-                        >
-                          <Icon name="plus" size={21} tone="foreground" />
-                        </View>
-                      </If>
-                      <If when={!mobileRow && !desktopMessageBar() && messageBar()}>
-                        <View class="shrink-0 flex-col justify-end">
-                          <View class="flex-row items-center" style={{ height: inputRestHeight() }}>
-                            <BaseButton
-                              testID="composer-add"
-                              onPress={() => (props?.onAttachFile ? props.onAttachFile() : void s.pickFile())}
-                              accessibilityLabel={tr("Attach file", "添加文件")}
-                              tooltip={tip(tr("Attach file", "添加文件"), undefined, "top")}
-                              class={`size-7 shrink-0 items-center justify-center rounded-full text-muted-foreground ${PRESS} ${FOCUS_RING} hover:bg-accent hover:text-foreground active:bg-accent`}
-                            >
-                              <Icon name="plus" size={16} tone="muted-foreground" />
-                            </BaseButton>
-                          </View>
-                        </View>
-                      </If>
-                      {renderInputLane()}
-                      <If when={desktopMessageBar()}>
-                        <View class="shrink-0 flex-col justify-end">
-                          <View class="flex-row items-center gap-1" style={{ height: inputRestHeight() }}>
-                            <If when={ready()}>
-                              <ContextMeter store={s} />
-                            </If>
-                            {s.renderPermissionPicker ? s.renderPermissionPicker(dismissMenus) : <PermissionPicker testID="composer-permission" onOpen={dismissMenus} />}
-                          </View>
-                        </View>
-                      </If>
-                      <If when={!mobileRow && !desktopMessageBar() && messageBar()}>
-                        <View class="shrink-0 flex-col justify-end">
-                          <View class="flex-row items-center" style={{ height: inputRestHeight() }}>
-                            <If when={Boolean(props?.onVoice)}>
-                              <IconButton testID="voice-dictation" icon="mic" size="sm" tone={props?.voiceActive?.() ? "brand-text" : "subtle"} label={props?.voiceActive?.() ? tr("Stop voice input", "停止语音输入") : tr("Start voice input", "开始语音输入")} tipPlacement="top" onPress={() => props?.onVoice?.()} />
-                            </If>
-                            {fieldActions(false)}
-                          </View>
-                        </View>
-                      </If>
+                      <Icon name="plus" size={21} tone="foreground" />
                     </View>
-                    <If when={!mobileRow && !messageBar()}>
-                      <View class={`flex-row items-center justify-between gap-1.5 ${compactLayout() ? "pb-2 pl-2 pr-2 pt-1.5" : "items-end gap-2 pb-2 pl-2.5 pr-2 pt-2"}`}>
-                        <View class={`min-w-0 flex-1 flex-row items-center gap-0.5 overflow-hidden ${compactLayout() ? "flex-nowrap" : "gap-1"}`}>
-                          <If when={desktopCoding()}>
-                            {renderDesktopAttach(false)}
-                            <If when={Boolean(props?.onVoice)}>
-                              <IconButton testID="voice-dictation" icon="mic" size="sm" tone={props?.voiceActive?.() ? "brand-text" : "subtle"} label={props?.voiceActive?.() ? tr("Stop voice input", "停止语音输入") : tr("Start voice input", "开始语音输入")} tipPlacement="top" onPress={() => props?.onVoice?.()} />
-                            </If>
-                          </If>
-                          {s.renderLeftPickers ? (
-                            s.renderLeftPickers(dismissMenus)
-                          ) : desktopCoding() ? (
-                            <>
-                              <AgentPicker onOpen={dismissMenus} iconOnly={compactLayout() && s.running() && hasText()} />
-                              <ModelPicker agentName={s.agentName()} onOpen={dismissMenus} />
-                              <ModelConfigPickers onOpen={dismissMenus} />
-                              <If when={!compactLayout()}>
-                                <ThinkingPicker onOpen={dismissMenus} />
-                              </If>
-                            </>
-                          ) : (
-                            <>
-                              <If when={Boolean(props?.onAttachImage)}>
-                                <IconButton testID="attach-image" icon="image" size="sm" tone="subtle" label={tr("Add photo", "添加照片")} tipPlacement="top" onPress={() => props?.onAttachImage?.()} />
-                              </If>
-                              <If when={Boolean(props?.onAttachFile)}>
-                                <IconButton testID="attach-file" icon="paperclip" size="sm" tone="subtle" label={tr("Add file", "添加文件")} tipPlacement="top" onPress={() => props?.onAttachFile?.()} />
-                              </If>
-                              <If when={Boolean(props?.onVoice)}>
-                                <IconButton testID="voice-dictation" icon="mic" size="sm" tone={props?.voiceActive?.() ? "brand-text" : "subtle"} label={props?.voiceActive?.() ? tr("Stop voice input", "停止语音输入") : tr("Start voice input", "开始语音输入")} tipPlacement="top" onPress={() => props?.onVoice?.()} />
-                              </If>
-                              <AgentPicker onOpen={dismissMenus} iconOnly={compactLayout() && s.running() && hasText()} />
-                              <View class="mx-0.5 h-3 w-[0.5px] bg-hairline-hover" />
-                              <ModelPicker agentName={s.agentName()} onOpen={dismissMenus} />
-                              <ModelConfigPickers onOpen={dismissMenus} />
-                              <If when={!compactLayout()}>
-                                <ThinkingPicker onOpen={dismissMenus} />
-                              </If>
-                            </>
-                          )}
-                        </View>
-                        {fieldActions(!desktopCoding() && !props?.onAttachFile)}
-                      </View>
-                    </If>
-                  </View>
-                }
-              >
-                {(dialog) => (
-                  <View class="px-4 pb-3 pt-3.5">
-                    <QuestionForm
-                      request={dialog()}
-                      onAnswer={s.answerDialog}
-                      shortcuts={s.isFocused()}
-                      footerLeft={
+                  </If>
+                  <If when={!mobileRow && !desktopUnified() && messageBar()}>
+                    <View class="shrink-0 flex-col justify-end">
+                      <View class="flex-row items-center" style={{ height: inputRestHeight() }}>
                         <BaseButton
-                          testID="question-to-draft"
-                          onPress={() => {
-                            composeDuringForm.set(dialog().id);
-                            queueMicrotask(() => input?.focus());
-                          }}
-                          class={`-ml-2 ${uiHeight(24)} flex-row items-center gap-1.5 rounded-md corner-squircle px-2 text-subtle ${PRESS} ${FOCUS_RING} hover:bg-accent hover:text-foreground`}
+                          testID="composer-add"
+                          onPress={() => (props?.onAttachFile ? props.onAttachFile() : void s.pickFile())}
+                          accessibilityLabel={tr("Attach file", "添加文件")}
+                          tooltip={tip(tr("Attach file", "添加文件"), undefined, "top")}
+                          class={`size-7 shrink-0 items-center justify-center rounded-full text-muted-foreground ${PRESS} ${FOCUS_RING} hover:bg-accent hover:text-foreground active:bg-accent`}
                         >
-                          <Icon name="queue" size={12} tone="subtle" />
-                          <Text class={`${uiType("xs")}`}>
-                            {s.draft().trim() ? tr("Draft", "草稿") : tr("Queue message", "排队消息")}
-                          </Text>
-                          <If when={s.draft().trim()}>
-                            <View class="size-1.5 rounded-full bg-brand" />
-                          </If>
+                          <Icon name="plus" size={16} tone="muted-foreground" />
                         </BaseButton>
-                      }
-                    />
+                      </View>
+                    </View>
+                  </If>
+                  {renderInputLane()}
+                  <If when={desktopUnified()}>
+                    <View class="shrink-0 flex-col justify-end">
+                      <View class="flex-row items-center gap-1" style={{ height: inputRestHeight() }}>
+                        <If when={engineAdapter()}>
+                          {(adapter) => (
+                            <ComposerEngineTrigger
+                              adapter={adapter()}
+                              open={engineOpen}
+                              onOpenChange={(next) => {
+                                if (next) {
+                                  slash.dismiss();
+                                  docMention.dismiss();
+                                  attachMenuOpen.set(false);
+                                  s.onFocusPane?.();
+                                }
+                                engineOpen.set(next);
+                              }}
+                              showLabel={showEngineLabel}
+                              holdPresentation={props?.holdPresentation}
+                              onClose={() => {
+                                engineOpen.set(false);
+                                s.requestFocus();
+                              }}
+                              triggerTestID={s.engineTriggerTestID ?? "composer-engine"}
+                              panelTestIDPrefix={s.engineTestIDPrefix ?? "composer-run"}
+                            />
+                          )}
+                        </If>
+                        <If when={ready() && showContextMeter()}>
+                          <ContextMeter store={s} />
+                        </If>
+                        {s.renderPermissionPicker ? s.renderPermissionPicker(dismissMenus) : <PermissionPicker testID="composer-permission" onOpen={dismissMenus} />}
+                      </View>
+                    </View>
+                  </If>
+                  <If when={!mobileRow && !desktopUnified() && messageBar()}>
+                    <View class="shrink-0 flex-col justify-end">
+                      <View class="flex-row items-center" style={{ height: inputRestHeight() }}>
+                        <If when={Boolean(props?.onVoice)}>
+                          <IconButton testID="voice-dictation" icon="mic" size="sm" tone={props?.voiceActive?.() ? "brand-text" : "subtle"} label={props?.voiceActive?.() ? tr("Stop voice input", "停止语音输入") : tr("Start voice input", "开始语音输入")} tipPlacement="top" onPress={() => props?.onVoice?.()} />
+                        </If>
+                        {fieldActions(false)}
+                      </View>
+                    </View>
+                  </If>
+                </View>
+                <If when={!mobileRow && !messageBar()}>
+                  <View class={`flex-row items-center justify-between gap-1.5 ${compactLayout() ? "pb-2 pl-2 pr-2 pt-1.5" : "items-end gap-2 pb-2 pl-2.5 pr-2 pt-2"}`}>
+                    <View class={`min-w-0 flex-1 flex-row items-center gap-0.5 overflow-hidden ${compactLayout() ? "flex-nowrap" : "gap-1"}`}>
+                      {s.renderLeftPickers ? (
+                        s.renderLeftPickers(dismissMenus)
+                      ) : (
+                        <>
+                          <If when={Boolean(props?.onAttachImage)}>
+                            <IconButton testID="attach-image" icon="image" size="sm" tone="subtle" label={tr("Add photo", "添加照片")} tipPlacement="top" onPress={() => props?.onAttachImage?.()} />
+                          </If>
+                          <If when={Boolean(props?.onAttachFile)}>
+                            <IconButton testID="attach-file" icon="paperclip" size="sm" tone="subtle" label={tr("Add file", "添加文件")} tipPlacement="top" onPress={() => props?.onAttachFile?.()} />
+                          </If>
+                          <If when={Boolean(props?.onVoice)}>
+                            <IconButton testID="voice-dictation" icon="mic" size="sm" tone={props?.voiceActive?.() ? "brand-text" : "subtle"} label={props?.voiceActive?.() ? tr("Stop voice input", "停止语音输入") : tr("Start voice input", "开始语音输入")} tipPlacement="top" onPress={() => props?.onVoice?.()} />
+                          </If>
+                          <AgentPicker onOpen={dismissMenus} holdPresentation={props?.holdPresentation} iconOnly={compactLayout() && displayedRunning() && hasText()} />
+                          <View class="mx-0.5 h-3 w-[0.5px] bg-hairline-hover" />
+                          <ModelPicker agentName={displayedAgentName()} holdPresentation={props?.holdPresentation} onOpen={dismissMenus} />
+                          <ModelConfigPickers holdPresentation={props?.holdPresentation} onOpen={dismissMenus} />
+                          <If when={!compactLayout()}>
+                            <ThinkingPicker holdPresentation={props?.holdPresentation} onOpen={dismissMenus} />
+                          </If>
+                        </>
+                      )}
+                    </View>
+                    {fieldActions(!props?.onAttachFile)}
                   </View>
-                )}
-              </If>
+                </If>
+                {/* A multiline draft is offered a document to go on in, seated in the open top-right corner above the bottom-pinned controls. */}
+                <If when={desktopUnified() && Boolean(s.draftToDoc)}>
+                  <Presence
+                    show={height() >= Math.round((LONG_DRAFT_HEIGHT * readingSize()) / FONT_SIZES.reading.default)}
+                    scaleFrom={0.85}
+                    class="absolute right-1.5 top-1.5 z-10"
+                  >
+                    <IconButton
+                      testID="composer-to-doc"
+                      icon="expand"
+                      size="sm"
+                      tone="subtle"
+                      label={tr("Continue in a document", "在文档中继续写")}
+                      shortcut="mod+e"
+                      tipPlacement="top"
+                      onPress={() => void s.draftToDoc?.()}
+                    />
+                  </Presence>
+                </If>
+              </View>
             </View>
-            <If when={desktopMessageBar() && !showFormTakeover()}>
-              {renderDesktopMessageTrailing()}
+            <If when={desktopUnified()}>
+              {renderDesktopTrailing()}
             </If>
           </View>
-          <If when={!showFormTakeover()}>
-            <ExtensionLines store={s} below />
-          </If>
+          <ExtensionLines store={s} below />
         </View>
-        {/* The send menu's anchor: an invisible column at the composer's right edge,
-            so the menu stands on the box's top-right corner like the surfaces that
-            rise from behind its top edge, rather than straddling it off the pill.
-            It takes no presses — they reach the send controls below — so the chevron
-            press that closes it as an outside press must not reopen it on release
-            (`sendMenuClosedAt`). */}
         <If when={mobileRow}>
           <MobileComposerOptions
             page={inputOptions()}
             onPage={inputOptions.set}
-            persona={messageBar()}
+            persona={isPersonaBar()}
             onPhoto={props?.onAttachImage}
             onFile={props?.onAttachFile ?? (() => void s.pickFile())}
             onVoice={props?.onVoice}
             voiceActive={props?.voiceActive?.()}
           />
         </If>
-        <If when={!mobileRow && !messageBar()}>
-          <Popover
-            open={sendMenuOpen()}
-            onOpenChange={(e) => {
-              if (!e.open && e.reason === "pressOutside") sendMenuClosedAt = Date.now();
-              sendMenuOpen.set(e.open);
-            }}
-            placement="top"
-            align="end"
-            offset={8}
-            margin={12}
-            class="pointer-events-none absolute bottom-0 right-0 top-0 w-10"
-            popupClass={`w-64 p-1 ${POPUP}`}
-            popupStyle={popupStyle("top", "end")}
-            popupStartingStyle={popupHiddenStyle("top", "end")}
-            popupEndingStyle={popupLeavingStyle("top", "end")}
-            trigger={<View class="pointer-events-none absolute bottom-0 right-0 top-0 w-10" />}
-          >
-            <Text class={`px-2 pb-1 pt-1.5 ${uiType("xs")} font-medium text-subtle`} role="header">
-              {tr("Send", "发送")}
-            </Text>
-            <Each of={SEND_MODES}>
-              {(mode) => {
-                const meta = () => sendModeText(mode());
-                return (
-                  <BaseButton
-                    selected={mode() === sendMode()}
-                    onPress={() => pickSendMode(mode())}
-                    class={`${uiMinHeight(36)} flex-row items-center gap-2 rounded-md corner-squircle px-2 py-1 ${PRESS} hover:bg-accent focus:bg-accent active:bg-accent`}
-                  >
-                    <Icon name={meta().icon} size={15} tone={mode() === sendMode() ? "foreground" : "muted-foreground"} />
-                    <View class="min-w-0 flex-1">
-                      <Text class={`truncate ${uiType("base")} text-foreground`}>{meta().label}</Text>
-                      <Text class={`truncate ${uiType("xs")} text-subtle`}>{meta().hint}</Text>
-                    </View>
-                    <View class="w-4 shrink-0 items-center">{mode() === sendMode() ? <Icon name="check" size={14} tone="brand-text" /> : null}</View>
-                  </BaseButton>
-                );
-              }}
-            </Each>
-          </Popover>
-        </If>
       </View>
       <Reveal open={Boolean(statusLine())}>
-        <Text class={`${chatStage(desktopMessageBar())} truncate px-3 pt-2 text-center ${uiType("xs")} text-subtle`}>{shownStatus()}</Text>
+        <Text class={`${chatStage(isPersonaBar())} truncate px-3 pt-2 text-center ${uiType("xs")} text-subtle`}>{shownStatus()}</Text>
       </Reveal>
     </View>
   );

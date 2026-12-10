@@ -26,7 +26,7 @@ import {
   activePersonaId,
   copyMessage,
   currentActivity,
-  currentChildSessions,
+  currentChildSessionsForStatus,
   currentDaemonSession,
   conversationKey,
   draftModel,
@@ -47,7 +47,6 @@ import {
   sessionState,
   sidecarPhase,
   transcriptRows,
-  waitingCount,
 } from "../store/app";
 import { openPipMessageMenu, pipFocusCoveredId, pipMessageMenu } from "../store/pip-interactions";
 import { Icon } from "../ui/Icon";
@@ -388,7 +387,7 @@ export const pipLiveStatus = computed<PipLiveStatus>(() => {
     runStartedAt: runStart(),
     pendingDialog: dialog ? { method: dialog.method, title: dialog.title } : undefined,
     daemonSession: headingDaemonSession() ?? currentDaemonSession(),
-    childSessions: currentChildSessions(),
+    childSessions: currentChildSessionsForStatus(),
     sidecarFailed: sidecarPhase().name === "failed",
     engineLabel,
   });
@@ -948,7 +947,13 @@ export function PipWorkingFooter(props: { anchor?: (node: ViewRef | undefined) =
     }
     return false;
   };
-  const isChatActive = () => isSurfaceActive() && !quietBackgroundWake() && !(props.suppressed?.() ?? false) && (props.presence?.active?.() ?? (isRunning() || waitingCount() > 0 || isStopping()));
+  // The status model is the footer's single activity contract. Lifecycle-only daemon states
+  // (`starting`, stale store signals, engine handoffs) can never make an idle headline materialize.
+  const liveWorkActive = () => {
+    const live = liveStatus();
+    return live.active === true && live.phase !== "idle";
+  };
+  const isChatActive = () => isSurfaceActive() && !quietBackgroundWake() && !(props.suppressed?.() ?? false) && liveWorkActive();
   const leavingSurface = () => props.presence?.leaving?.() ?? isLeavingSession();
   const stoppingNow = () => (props.presence?.status ? props.presence.status().phase === "stopping" : isStopping());
   const alreadyWorking = untracked(() => isChatActive() && conversationHasRows());
@@ -1039,6 +1044,8 @@ export function PipWorkingFooter(props: { anchor?: (node: ViewRef | undefined) =
         else void opacity.timing(1, { duration: 160, easing: EASING.entrance });
       } else if (shown()) {
         cardOpen.set(false);
+        label.set("");
+        typing.set(false);
         if (!turning) return;
         opacityTarget = 0;
         if (reduced || returning) {
@@ -1066,6 +1073,9 @@ export function PipWorkingFooter(props: { anchor?: (node: ViewRef | undefined) =
     if (isChatActive() && !leavingSurface()) {
       label.set(status().headline);
       typing.set(composing());
+    } else if (!liveWorkActive()) {
+      label.set("");
+      typing.set(false);
     }
   });
 
@@ -1073,7 +1083,7 @@ export function PipWorkingFooter(props: { anchor?: (node: ViewRef | undefined) =
     <View ref={(node: ViewRef) => { footNode = node; props.anchor?.(node); }} testID="pip-working-footer" class={`${chatStage(true)} select-none`}>
       <View class="overflow-hidden" style={{ height: spaceOpen() ? 36 : 0 }}>
         <View class="h-9 w-full pt-2">
-          <If when={shown()}>
+          <If when={shown() && liveWorkActive()}>
             <View testID="pip-working-row" class="h-7 w-full flex-row items-center gap-3.5" style={{ opacity }}>
               <PipAvatarBadge active presence={props.presence} hideAvatar={isTouchLayout} externalOpen={cardOpen} onExternalOpenChange={(open) => cardOpen.set(open)}>
                 <View

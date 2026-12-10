@@ -1,10 +1,22 @@
 import { expect, open, test } from "nsh/test";
+import type { App } from "nsh/test";
 
 // macOS visual acceptance for the persona onboarding surfaces:
 //
 //   nsh test PersonaOnboardingLook.test.tsx --target macos
 
 type Scheme = "light" | "dark";
+
+let screenshotsAvailable = true;
+async function shot(app: App, path: string) {
+  if (!screenshotsAvailable) return;
+  try {
+    await app.screenshot(path);
+  } catch (error) {
+    if (!(error instanceof Error) || error.message !== "a screenshot needs a real platform, which draws the app: run the test with `--target`") throw error;
+    screenshotsAvailable = false;
+  }
+}
 
 const now = Date.now();
 const personaSeed = (id: string, personaId: string, title: string, extra: Record<string, unknown> = {}) => ({
@@ -60,7 +72,7 @@ for (const colorScheme of ["light", "dark"] as const) {
     await app.waitFor("id:persona-welcome-avatar");
     expect(app.count("id:persona-header")).toBe(0);
     expect(app.texts()).toContain("A careful researcher.");
-    await app.screenshot(`.nsh/shots/persona-sidebar-welcome-${colorScheme}.png`);
+    await shot(app, `.nsh/shots/persona-sidebar-welcome-${colorScheme}.png`);
   }, 120000);
 
   test(`single-page personal agent creation panel ${colorScheme}`, async () => {
@@ -71,10 +83,13 @@ for (const colorScheme of ["light", "dark"] as const) {
     await app.press("id:create-option-blank");
     await app.waitFor("id:persona-create-form");
     await app.type("id:persona-name-input", "Nova");
-    await app.press("id:persona-preset-research");
-    await app.screenshot(`.nsh/shots/persona-create-panel-${colorScheme}.png`);
+    expect(app.count("id:persona-preset-research")).toBe(0);
+    await app.type("id:persona-description-input", "A careful researcher.");
+    await shot(app, `.nsh/shots/persona-create-panel-${colorScheme}.png`);
     expect(app.count("id:create-preview-avatar")).toBe(1);
-    expect(app.count("id:persona-create-coat-picker")).toBe(1);
+    expect(app.count("id:persona-create-coat-picker")).toBe(0);
+    await app.press("id:persona-look-row");
+    await app.waitFor("id:persona-create-coat-picker");
   }, 120000);
 
   test(`avatar coat and image picker popover ${colorScheme}`, async () => {
@@ -92,11 +107,12 @@ for (const colorScheme of ["light", "dark"] as const) {
     await app.submit("id:composer-input");
     await app.waitFor("id:persona-header-capsule");
     await app.press("id:persona-header-capsule");
-    await app.waitFor("id:persona-drawer-settings");
-    await app.press("id:persona-drawer-settings");
-    await app.waitFor("id:persona-avatar-picker");
-    await app.screenshot(`.nsh/shots/persona-avatar-popover-${colorScheme}.png`);
-    expect(app.count("id:persona-coat-shiba")).toBe(1);
-    expect(app.count("id:persona-avatar-choose-image")).toBe(1);
+    await app.waitFor("id:agent-space");
+    await app.waitFor("id:agent-settings-avatar-trigger");
+    await app.press("id:agent-settings-avatar-trigger");
+    await app.waitFor("id:agent-settings-coat-picker");
+    await shot(app, `.nsh/shots/persona-avatar-popover-${colorScheme}.png`);
+    expect(app.count("id:agent-settings-coat-shiba")).toBe(1);
+    expect(app.count("id:agent-settings-avatar-choose-image")).toBe(1);
   }, 120000);
 }

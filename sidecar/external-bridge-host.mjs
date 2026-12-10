@@ -33,8 +33,8 @@ function write(record) {
   process.stdout.write(`${JSON.stringify(record)}\n`);
 }
 
-function writeOutFrame(sessionId, line) {
-  process.stdout.write(`{"type":"out","sessionId":${JSON.stringify(sessionId)},"line":${JSON.stringify(line)}}\n`);
+function writeOutFrame(sessionId, line, instanceId) {
+  process.stdout.write(`{"type":"out","sessionId":${JSON.stringify(sessionId)},"instanceId":${JSON.stringify(instanceId ?? null)},"line":${JSON.stringify(line)}}\n`);
 }
 
 function hostError(text) {
@@ -50,7 +50,7 @@ function errorText(error) {
 function sendExit(entry, code, signal) {
   if (!entry || entry.exitSent) return;
   entry.exitSent = true;
-  write({ type: "exit", sessionId: entry.id, code: code ?? null, signal: signal ?? null });
+  write({ type: "exit", sessionId: entry.id, instanceId: entry.instanceId, code: code ?? null, signal: signal ?? null });
 }
 
 function cancelIdleTimer() {
@@ -67,34 +67,36 @@ function armIdleTimer() {
   idleTimer.unref?.();
 }
 
-function closeSession(sessionId, { force = false, error } = {}) {
+function closeSession(sessionId, { force = false, error, instanceId } = {}) {
   const entry = sessions.get(sessionId);
   if (!entry) return false;
+  if (instanceId !== undefined && entry.instanceId !== instanceId) return false;
   sessions.delete(sessionId);
-  if (error) write({ type: "err", sessionId, text: errorText(error) });
+  if (error) write({ type: "err", sessionId, instanceId: entry.instanceId, text: errorText(error) });
   try {
     entry.session?.close({ force });
   } catch (closeError) {
-    write({ type: "err", sessionId, text: errorText(closeError) });
+    write({ type: "err", sessionId, instanceId: entry.instanceId, text: errorText(closeError) });
   }
   sendExit(entry, force ? null : 0, force ? "SIGKILL" : null);
   armIdleTimer();
   return true;
 }
 
-function openSession(sessionId, config) {
+function openSession(sessionId, config, instanceId) {
   if (!sessionId || shuttingDown) return;
-  if (sessions.has(sessionId)) closeSession(sessionId, { force: true });
-  const entry = { id: sessionId, session: undefined, exitSent: false };
+  const previous = sessions.get(sessionId);
+  if (previous) closeSession(sessionId, { force: true, instanceId: previous.instanceId });
+  const entry = { id: sessionId, instanceId, session: undefined, exitSent: false };
   sessions.set(sessionId, entry);
   try {
     sessionContext.run(sessionId, () => {
       entry.session = createExternalAgentSession(config && typeof config === "object" ? config : {}, {
         emit(record) {
-          writeOutFrame(sessionId, JSON.stringify(record));
+          writeOutFrame(sessionId, JSON.stringify(record), instanceId);
         },
         onStderr(text) {
-          write({ type: "err", sessionId, text: String(text) });
+          write({ type: "err", sessionId, instanceId, text: String(text) });
         },
         onExit(code, signal) {
           sendExit(entry, code, signal);
@@ -105,7 +107,7 @@ function openSession(sessionId, config) {
     closeSession(sessionId, { force: true, error });
     return;
   }
-  write({ type: "opened", sessionId });
+  write({ type: "opened", sessionId, instanceId });
   armIdleTimer();
 }
 
@@ -149,11 +151,12 @@ function handleRecordInFlight(record) {
   const sessionId = typeof record.sessionId === "string" ? record.sessionId : "";
   switch (record.op) {
     case "open":
-      openSession(sessionId, record.config);
+      openSession(sessionId, record.config, record.instanceId);
       return;
     case "in": {
       const entry = sessions.get(sessionId);
       if (!entry?.session || typeof record.line !== "string") return;
+      if (record.instanceId !== undefined && entry.instanceId !== record.instanceId) return;
       try {
         sessionContext.run(sessionId, () => entry.session.handleLine(record.line));
       } catch (error) {
@@ -162,7 +165,7 @@ function handleRecordInFlight(record) {
       return;
     }
     case "close":
-      closeSession(sessionId, { force: record.force === true });
+      closeSession(sessionId, { force: record.force === true, instanceId: record.instanceId });
       return;
     case "shutdown":
       shutdown(0);

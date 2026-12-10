@@ -53,6 +53,7 @@ import {
   isSessionRunning,
   isSessionUnread,
   leaveSettings,
+  leaveStage,
   openWorkspace,
   pendingSession,
   personaCoatOf,
@@ -71,6 +72,7 @@ import {
   sessionsReady,
   sessionState,
   showChat,
+  underlyingView,
   showSettings,
   sidecarPhase,
   startRenaming,
@@ -99,6 +101,7 @@ import {
   saveDocAs,
 } from "../store/tabs";
 import { openSplit, splitTarget, type SplitTarget } from "../store/split";
+import { activeAutomationCount, openAutomations } from "../store/triggers";
 import {
   archivedSessions,
   docRankOverrides,
@@ -215,9 +218,9 @@ const activeProjectPath = computed(() => {
   const cwd = openFolderPath();
   return isPersonaFolder(cwd) ? "" : cwd;
 });
-const activeViewName = computed(() => currentView().name);
+const activeViewName = computed(() => (currentView().name === "automations" ? "automations" : underlyingView().name));
 const activeDocId = computed(() => {
-  const v = currentView();
+  const v = underlyingView();
   return v.name === "doc" ? v.docId : undefined;
 });
 const ROW_PRESS = `${PRESS} ${FOCUS_RING} hover:bg-sidebar-accent group-hover:bg-sidebar-accent active:bg-sidebar-accent`;
@@ -2249,7 +2252,7 @@ function RunningCue(props: { personaDriven: boolean; persona?: () => DaemonSessi
   const persona = () => props.persona?.();
   return props.personaDriven ? (
     <View testID="sidebar-running-pip" class="items-center justify-center">
-      <If when={persona()} else={<Pip size={size} mood="work" />}>
+      <If when={persona()} else={<Pip size={size} mood="work" still />}>
         {(owner) => (
           <PersonaRunningAvatar
             avatar={() => owner().avatar}
@@ -3113,7 +3116,8 @@ export function Sidebar(props?: { inDrawer?: boolean; folders?: boolean; bottomI
     cleanup(() => footInset.set(0));
   });
   const touch = () => inDrawer() || isTouchLayout();
-  const settingsOpen = computed(() => activeViewName() === "settings");
+  const settingsOpen = computed(() => currentView().name === "settings");
+  const automationsOpen = computed(() => currentView().name === "automations");
   effect(() => {
     if (!sidebarOpen()) cancelSidebarDrag();
   });
@@ -3183,32 +3187,62 @@ export function Sidebar(props?: { inDrawer?: boolean; folders?: boolean; bottomI
         </View>
       </If>
       <If when={!folders()}>
-        <View class={`shrink-0 flex-row items-center gap-1 ${inDrawer() ? "px-3 pb-2 pt-3" : `pb-2 pl-2 ${leftControls() ? "pr-2" : "pr-2.5"}`}`}>
-          <View
-            role="button"
-            testID="sidebar-new-session"
-            onPress={(e: PressEvent) => {
+        <View class={`shrink-0 gap-0.5 ${inDrawer() ? "px-3 pb-2 pt-3" : `pb-2 pl-2 ${leftControls() ? "pr-2" : "pr-2.5"}`}`}>
+          <View class="flex-row items-center gap-1">
+            <View
+              role="button"
+              testID="sidebar-new-session"
+              onPress={(e: PressEvent) => {
+                hapticLight();
+                startNewSession(isModPress(e));
+              }}
+              onMouseUp={(e: MouseEvent) => {
+                if (e.button === "middle") startNewSession(true);
+              }}
+              accessibilityLabel={tr("New session", "新会话")}
+              class={`${
+                touch()
+                  ? "h-11 gap-2.5 rounded-xl bg-sidebar-accent/70 px-3.5 active:scale-[0.98] motion-reduce:active:scale-100"
+                  : `${uiHeight(32)} gap-1.5 rounded-md px-2.5`
+              } min-w-0 flex-1 flex-row items-center corner-squircle ${ROW_PRESS}`}
+            >
+              <View class={ICON_SLOT}>
+                <Icon name="pencil" size={touch() ? 17 : uiIconSize(14)} tone={touch() ? "foreground" : "muted-foreground"} />
+              </View>
+              <Text class={`${touch() ? "text-md font-medium" : uiType("base")} text-sidebar-foreground`}>{tr("New session", "新会话")}</Text>
+            </View>
+            <If when={!inDrawer() && !leftControls()}>
+              <IconButton icon="sidebar" label={tr("Hide sidebar", "隐藏侧边栏")} shortcut="mod+b" onPress={() => setSidebarOpen(false)} />
+            </If>
+          </View>
+          <BaseButton
+            testID="sidebar-automations"
+            selected={automationsOpen()}
+            accessibilityLabel={tr("Automations", "自动化")}
+            onPress={() => {
               hapticLight();
-              startNewSession(isModPress(e));
+              closeMobileDrawer();
+              if (automationsOpen()) leaveStage();
+              else openAutomations({ scope: "all" });
             }}
-            onMouseUp={(e: MouseEvent) => {
-              if (e.button === "middle") startNewSession(true);
-            }}
-            accessibilityLabel={tr("New session", "新会话")}
             class={`${
               touch()
-                ? "h-11 gap-2.5 rounded-xl bg-sidebar-accent/70 px-3.5 active:scale-[0.98] motion-reduce:active:scale-100"
-                : `${uiHeight(32)} gap-1.5 rounded-md px-2.5`
-            } min-w-0 flex-1 flex-row items-center corner-squircle ${ROW_PRESS}`}
+                ? "h-10 gap-2.5 rounded-xl px-3.5"
+                : `${uiHeight(30)} gap-1.5 rounded-md px-2.5`
+            } w-full flex-row items-center corner-squircle ${ROW_PRESS} ${automationsOpen() ? "bg-sidebar-accent" : ""}`}
           >
             <View class={ICON_SLOT}>
-              <Icon name="pencil" size={touch() ? 17 : uiIconSize(14)} tone={touch() ? "foreground" : "muted-foreground"} />
+              <Icon name="bolt" size={touch() ? 17 : uiIconSize(14)} tone={automationsOpen() ? "foreground" : "muted-foreground"} />
             </View>
-            <Text class={`${touch() ? "text-md font-medium" : uiType("base")} text-sidebar-foreground`}>{tr("New session", "新会话")}</Text>
-          </View>
-          <If when={!inDrawer() && !leftControls()}>
-            <IconButton icon="sidebar" label={tr("Hide sidebar", "隐藏侧边栏")} shortcut="mod+b" onPress={() => setSidebarOpen(false)} />
-          </If>
+            <Text class={`min-w-0 flex-1 truncate ${touch() ? "text-md" : uiType("base")} ${automationsOpen() ? "text-foreground" : "text-sidebar-foreground"}`}>
+              {tr("Automations", "自动化")}
+            </Text>
+            <If when={activeAutomationCount() > 0}>
+              <Text testID="sidebar-automations-badge" class={`shrink-0 pr-0.5 ${uiType("xs")} tabular-nums text-subtle`}>
+                {activeAutomationCount()}
+              </Text>
+            </If>
+          </BaseButton>
         </View>
       </If>
       <SidebarTree />

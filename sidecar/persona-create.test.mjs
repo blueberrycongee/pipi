@@ -21,9 +21,12 @@ fs.mkdirSync(sessionDir, { recursive: true });
 let sessionFile = path.join(sessionDir, "session-" + process.pid + ".jsonl");
 let messages = [];
 let streaming = false;
+let currentModel = { provider: "mock", id: "mock-1", name: "Mock 1", input: ["text"] };
+let thinkingLevel = "medium";
 const save = () => fs.writeFileSync(sessionFile, messages.map((message) => JSON.stringify({ type: "message", message })).join("\\n") + (messages.length ? "\\n" : ""));
 const emit = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
 const append = (obj) => fs.appendFileSync(LOG, JSON.stringify(obj) + "\\n");
+const recordCommand = (cmd) => append({ probeCommand: cmd.type, session: process.env.PIPI_SESSION_ID || "", pid: process.pid, provider: cmd.provider, modelId: cmd.modelId, level: cmd.level, configId: cmd.configId, promptCommand: cmd.type === "prompt" ? String(cmd.message || "") : undefined, promptModel: cmd.type === "prompt" ? { provider: currentModel.provider, id: currentModel.id } : undefined, promptThinkingLevel: cmd.type === "prompt" ? thinkingLevel : undefined });
 async function mcp(method, params) {
   const res = await fetch(process.env.PIPI_ORCHESTRATOR_URL, {
     method: "POST",
@@ -67,8 +70,15 @@ process.stdin.on("data", (chunk) => {
     const line = buf.slice(0, at); buf = buf.slice(at + 1);
     if (!line.trim()) continue;
     let cmd; try { cmd = JSON.parse(line); } catch { continue; }
-    if (cmd.type === "get_state") {
-      emit({ id: cmd.id, type: "response", command: cmd.type, success: true, data: { sessionId: path.basename(sessionFile, ".jsonl"), sessionFile, isStreaming: streaming, isCompacting: false, messageCount: messages.length, pendingMessageCount: 0, thinkingLevel: "medium", steeringMode: "one-at-a-time", followUpMode: "one-at-a-time", autoCompactionEnabled: true, model: { provider: "mock", id: "mock-1", name: "Mock 1", input: ["text"] } } });
+    recordCommand(cmd);
+    if (cmd.type === "set_model") {
+      currentModel = { ...currentModel, provider: cmd.provider || currentModel.provider, id: cmd.modelId || currentModel.id, name: cmd.modelId || currentModel.name };
+      emit({ id: cmd.id, type: "response", command: cmd.type, success: true, data: currentModel });
+    } else if (cmd.type === "set_thinking_level") {
+      thinkingLevel = String(cmd.level || thinkingLevel);
+      emit({ id: cmd.id, type: "response", command: cmd.type, success: true, data: {} });
+    } else if (cmd.type === "get_state") {
+      emit({ id: cmd.id, type: "response", command: cmd.type, success: true, data: { sessionId: path.basename(sessionFile, ".jsonl"), sessionFile, isStreaming: streaming, isCompacting: false, messageCount: messages.length, pendingMessageCount: 0, thinkingLevel, steeringMode: "one-at-a-time", followUpMode: "one-at-a-time", autoCompactionEnabled: true, model: currentModel } });
     } else if (cmd.type === "get_messages") {
       emit({ id: cmd.id, type: "response", command: cmd.type, success: true, data: { messages } });
     } else if (cmd.type === "switch_session") {
@@ -166,7 +176,7 @@ test("persona_create is persona-only, validates inputs, dedupes disk+memory ids,
         available: true,
         enabled: true,
         binaryPath: mockBin,
-        models: [{ id: "mock-1", name: "Mock 1", provider: "mock", input: ["text"] }],
+        models: [{ id: "mock-1", name: "Mock 1", provider: "mock", input: ["text"] }, { id: "mock-2", name: "Mock 2", provider: "mock", input: ["text"] }],
         supportedRuntimeModes: ["approval-required", "auto-accept-edits", "full-access"],
       },
     ],
@@ -198,7 +208,7 @@ test("persona_create is persona-only, validates inputs, dedupes disk+memory ids,
     name: "Nova",
     description: "Research companion",
     persona: "# Wrong Heading\n\nYou are Nova.",
-    model: "mock-1",
+    model: "mock-2",
     thinking: "high",
     modelConfigs: { speed: "fast", strict: true },
   };
@@ -215,7 +225,7 @@ test("persona_create is persona-only, validates inputs, dedupes disk+memory ids,
   assert.equal(createdProbe.tools.includes("persona_create"), true);
   assert.ok(createdProbe.create?.pipiPersona);
   assert.equal(createdProbe.create.personaId, "nova");
-  assert.deepEqual(createdProbe.create.model, { provider: "mock", id: "mock-1" });
+  assert.deepEqual(createdProbe.create.model, { provider: "mock", id: "mock-2" });
   assert.equal(createdProbe.create.thinkingLevel, "high");
   assert.deepEqual(createdProbe.create.modelConfigs, { speed: "fast", strict: true });
 
@@ -225,7 +235,7 @@ test("persona_create is persona-only, validates inputs, dedupes disk+memory ids,
   assert.equal(created.createdBy, pip.id);
   assert.equal(created.loaded, false);
   assert.equal(created.status, "idle");
-  assert.deepEqual(created.choice, { model: { provider: "mock", id: "mock-1" }, thinkingLevel: "high", modelConfigs: { speed: "fast", strict: true } });
+  assert.deepEqual(created.choice, { model: { provider: "mock", id: "mock-2" }, thinkingLevel: "high", modelConfigs: { speed: "fast", strict: true } });
   assert.ok(created.cwd.endsWith(path.join("personas", "nova")));
   assert.equal(fs.readFileSync(path.join(created.cwd, "PERSONA.md"), "utf8").startsWith("# Nova\n"), true);
   assert.equal(fs.existsSync(path.join(created.cwd, "MEMORY.md")), false, "new Super Agents do not get a MEMORY.md template");
@@ -244,7 +254,20 @@ test("persona_create is persona-only, validates inputs, dedupes disk+memory ids,
     return text.includes('"personaId":"nova"') && text.includes('"thinkingLevel":"high"') ? text : undefined;
   });
   assert.match(registry, /"personaId":"nova"/);
-  assert.match(registry, /"choice":\{"model":\{"provider":"mock","id":"mock-1"\},"thinkingLevel":"high","modelConfigs":\{"speed":"fast","strict":true\}\}/);
+  assert.match(registry, /"choice":\{"model":\{"provider":"mock","id":"mock-2"\},"thinkingLevel":"high","modelConfigs":\{"speed":"fast","strict":true\}\}/);
+
+  await ctrl.call("tool", { name: "session_send", args: { personaId: "nova", message: "first-nova" } });
+  const novaCommands = await ctrl.waitUntil(() => {
+    const rows = readLog(logFile).filter((row) => row.probeCommand && row.session === created.id);
+    return rows.some((row) => row.probeCommand === "prompt" && row.promptCommand?.includes("first-nova")) ? rows : undefined;
+  });
+  const promptIndex = novaCommands.findIndex((row) => row.probeCommand === "prompt");
+  const beforePrompt = novaCommands.slice(0, promptIndex).map((row) => row.probeCommand);
+  assert.ok(beforePrompt.includes("set_model"), JSON.stringify(novaCommands));
+  assert.ok(beforePrompt.includes("set_model_config"), JSON.stringify(novaCommands));
+  assert.ok(beforePrompt.includes("set_thinking_level"), JSON.stringify(novaCommands));
+  assert.equal(novaCommands[promptIndex].promptModel.id, "mock-2");
+  assert.equal(novaCommands[promptIndex].promptThinkingLevel, "high");
 });
 
 test("present_persona side-channel enters an external bridge turn as a created_persona media block", async (t) => {

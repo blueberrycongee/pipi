@@ -20,7 +20,7 @@ import { compactPath, tildePath } from "../lib/format";
 import { DOC_COLUMN, paneTopInset, topBarHeight, topVeilHeight, VEIL_HEIGHT_CODING } from "../lib/layout";
 import { edgeFade } from "../lib/scroll-mask";
 import { activeLanguage, getLangMeta, tr, tf, tp } from "../lib/i18n";
-import { currentView, showChat, wallpaper } from "../store/app";
+import { currentView, showChat, underlyingView, wallpaper } from "../store/app";
 import { backend } from "../store/backend";
 import { ensureDoc, isNote, revealDoc, SLASH_KEYS, syncDoc, type MarkdownDoc } from "../store/docs";
 import { ensureDocAssistant, type DocSelection } from "../store/doc-assistant";
@@ -361,6 +361,7 @@ function Editor(props: {
   pickedWords: Signal<number>;
   liveSelection: Signal<DocSelection | undefined>;
   drafting: () => boolean;
+  embedded?: boolean;
   onDraggingChange: (dragging: boolean) => void;
   bindPointer: (bridge: EditorPointerBridge) => () => void;
   bindSelectionReader: (reader: () => DocSelection | undefined) => () => void;
@@ -695,7 +696,7 @@ function Editor(props: {
           codeBlock: tr("Code", "代码"),
         }}
         classes={editorClasses()}
-        styles={{ content: { paddingTop: platform.desktop ? topVeilHeight(false) + 12 : topBarHeight() + 28, paddingBottom: 156 } }}
+        styles={{ content: { paddingTop: props.embedded ? 24 : platform.desktop ? topVeilHeight(false) + 12 : topBarHeight() + 28, paddingBottom: 156 } }}
         bubbleMenuPlacement={slash() ? "bottom" : "top"}
         bubbleMenuOffset={slash() ? 6 : 8}
         bubbleMenu={
@@ -914,7 +915,7 @@ function DocFoot(props: { doc: MarkdownDoc; picked: () => boolean; pickedWords: 
  * re-parses or re-mounts the kernel. The page is the writing and nothing
  * else; under it, one line says it is kept and takes it to a session.
  */
-export function DocEditor(props: { path: string; pane?: "primary" | "split" }) {
+export function DocEditor(props: { path: string; pane?: "primary" | "split"; embedded?: boolean }) {
   const doc = ensureDoc(props.path);
   const assistant = ensureDocAssistant(props.path);
   const layerActive = LayerActive();
@@ -998,6 +999,7 @@ export function DocEditor(props: { path: string; pane?: "primary" | "split" }) {
                 pickedWords={pickedWords}
                 liveSelection={liveSelection}
                 drafting={drafting}
+                embedded={props.embedded}
                 onDraggingChange={(dragging) => orbPointer.setDraggingSelection(dragging)}
                 bindPointer={(bridge) => {
                   editorPointer = bridge;
@@ -1026,7 +1028,7 @@ export function DocEditor(props: { path: string; pane?: "primary" | "split" }) {
           pointerBridge={orbPointer}
           onReturnFocus={() => doc.session()?.focus()}
         />
-        <If when={props.pane === "split" || layerActive()}>
+        <If when={!props.embedded && (props.pane === "split" || layerActive())}>
           <TopChrome pane={props.pane ?? "primary"} mode={() => "doc"} docPath={() => props.path} />
         </If>
       </View>
@@ -1048,9 +1050,8 @@ export function DocEditor(props: { path: string; pane?: "primary" | "split" }) {
 export function DocDeck() {
   let under = "";
   const active = computed(() => {
-    const v = currentView();
+    const v = underlyingView();
     if (v.name === "doc") return (under = v.docId);
-    if (v.name === "settings") return under;
     return (under = "");
   });
   /** The pane the deck shows: the last document through the layer's way out. */

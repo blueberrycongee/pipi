@@ -208,6 +208,7 @@ export function splitDocMessage(text: string): { said: string; docs: DocPart[] }
 // addressing/context for the agent, never the words a session is titled by.
 // The Node side keeps the same reading in `sidecar/session-index.mjs`.
 const PERSONA_PREFIX = /^<pipi-persona\b[^>]*>[\s\S]*?<\/pipi-persona>\s*/;
+const CAPABILITIES_UPDATE_PREFIX = /^<pipi-capabilities-update\b[^>]*>[\s\S]*?<\/pipi-capabilities-update>\s*/;
 const HANDOFF_PREFIX = /^<conversation_handoff\b[^>]*>[\s\S]*?<\/conversation_handoff>\s*(?:User message:\n)?/;
 const PIPI_MESSAGE = /<pipi-message\b[^>]*>([\s\S]*?)<\/pipi-message>/g;
 const PIPI_MESSAGE_OPEN = /^\s*<pipi-message\b[^>]*>\s*/;
@@ -226,6 +227,7 @@ function withoutProtocolShells(text: string): string {
   for (let round = 0; round < 4; round++) {
     const before = out;
     out = out.replace(PERSONA_PREFIX, "");
+    out = out.replace(CAPABILITIES_UPDATE_PREFIX, "");
     out = out.replace(HANDOFF_PREFIX, "");
     out = out.replace(REPLY_PREFIX, "");
     out = out.replace(PIPI_MESSAGE, (_tag, body: string) => body.trim());

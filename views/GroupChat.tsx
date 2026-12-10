@@ -6,7 +6,7 @@ import { activeLanguage, tf, tr } from "../lib/i18n";
 import { compactLayout, paneTopInset, pipBubbleCaps, SMS_USER_BUBBLE_CAPS, TITLE_BAR_HEIGHT, titleBarArea, titleBarRightPadding, topVeilHeight } from "../lib/layout";
 import { basename, conversationTime, isSameLocalDay, validTimestamp } from "../lib/format";
 import { resolveMediaTarget, type FileAttachment, type MediaItem } from "../lib/media";
-import { glassDuringResize } from "../lib/resize";
+import { glassDuringResize, resizeBurstActive } from "../lib/resize";
 import { transcriptMask } from "../lib/scroll-mask";
 import type { DaemonSession, GroupMessage, GroupRecord } from "../pi/daemon";
 import {
@@ -46,6 +46,13 @@ import { createSmsThrowSurface, launchSmsThrow, noteThrowFootEnd, noteThrowScrol
 
 const MENTION_RE = /@([^\s@]{1,48})/g;
 const GROUP_CLUSTER_MS = 5 * 60_000;
+
+export const groupDrawerOpen = signal(false);
+
+export function toggleGroupDrawerHere() {
+  if (currentView().name !== "group") return;
+  groupDrawerOpen.set(!untracked(groupDrawerOpen));
+}
 
 type PersonaLike = DaemonSession & { personaId: string };
 type GroupMemberLike = Pick<DaemonSession, "title" | "avatar" | "coat"> & { personaId: string };
@@ -536,9 +543,20 @@ export function GroupChat(props: { groupId: string; pane?: "primary" | "split"; 
     frozenMessages = live;
     return live;
   });
-  const drawerOpen = signal(false);
+  const splitDrawerOpen = signal(false);
+  const drawerOpen = splitPane ? splitDrawerOpen : groupDrawerOpen;
   const paneWidth = signal(0);
   const paneHeight = signal(0);
+  let layoutWidth = 0;
+  let layoutHeight = 0;
+  const syncPaneSize = () => {
+    const width = Math.round(layoutWidth);
+    if (untracked(paneWidth) !== width) paneWidth.set(width);
+    if (untracked(paneHeight) !== layoutHeight) paneHeight.set(layoutHeight);
+  };
+  effect(() => {
+    if (!resizeBurstActive()) syncPaneSize();
+  });
   const composerHeight = signal(0);
   const mentionIndex = signal(0);
   const error = signal("");
@@ -568,10 +586,19 @@ export function GroupChat(props: { groupId: string; pane?: "primary" | "split"; 
     return error();
   });
   const responding = computed(() => Boolean(group()?.respondingPersonaId));
-  const contentWidth = computed(() => Math.max(0, paneWidth() - 48));
   const docked = computed(() => drawerOpen() && !splitPane && paneWidth() >= 820);
   const foot = computed(() => footOf(composerHeight(), true), { equals: (a, b) => a.end === b.end && a.edge === b.edge });
-  const transcriptMaskImage = computed(() => transcriptMask(paneHeight(), topVeilHeight(true), foot().edge, !HEADER_BAND));
+  let settledHeight = 0;
+  const settledPaneHeight = computed(
+    () => {
+      const height = paneHeight();
+      if (height <= 0) return settledHeight;
+      if (!resizeBurstActive() || settledHeight <= 0) settledHeight = height;
+      return settledHeight;
+    },
+    { equals: (a, b) => a === b },
+  );
+  const transcriptMaskImage = computed(() => transcriptMask(settledPaneHeight(), topVeilHeight(true), foot().edge, !HEADER_BAND));
 
   effect(() => {
     setThrowPaneSize(paneWidth(), paneHeight(), throwSurface, 24);
@@ -726,7 +753,10 @@ export function GroupChat(props: { groupId: string; pane?: "primary" | "split"; 
     cleanup(keymap.bind("escape", () => composerStore.requestFocus(), { when: "always" }));
   });
 
-  const toggleDrawer = () => drawerOpen.set(!untracked(drawerOpen));
+  const toggleDrawer = () => {
+    if (splitPane) drawerOpen.set(!untracked(drawerOpen));
+    else toggleGroupDrawerHere();
+  };
   effect(() => {
     cleanup(keymap.bind("mod+shift+i", toggleDrawer));
   });
@@ -734,7 +764,10 @@ export function GroupChat(props: { groupId: string; pane?: "primary" | "split"; 
     if (!drawerOpen() || docked()) return;
     cleanup(keymap.bind("escape", () => drawerOpen.set(false), { when: "always" }));
   });
-  cleanup(() => composerText.set(""));
+  cleanup(() => {
+    composerText.set("");
+    if (!splitPane) groupDrawerOpen.set(false);
+  });
 
   const openMenu = (position: { x: number; y: number }) => {
     const current = untracked(group);
@@ -941,11 +974,11 @@ export function GroupChat(props: { groupId: string; pane?: "primary" | "split"; 
 
   const composerLayer = (
     <View class="pointer-events-none absolute inset-x-0 bottom-0 z-30">
-      <View class="relative px-0 pb-3">
+      <View class="relative px-0">
         {mentionPopup}
         <View
           class="pointer-events-auto relative"
-          onLayout={(e) => composerHeight.set(e.bounds.size.height + 12)}
+          onLayout={(e) => composerHeight.set(e.bounds.size.height)}
           onKeyDown={(e) => {
             if (!mentionOpen()) return;
             const count = untracked(mentionCandidates).length;
@@ -997,8 +1030,9 @@ export function GroupChat(props: { groupId: string; pane?: "primary" | "split"; 
           testID="group-chat"
           class={`flex-1 flex-row ${wallpaper() && WALLPAPER_FROST ? "bg-background/88 dark:bg-background/82" : "bg-background"}`}
           onLayout={(e) => {
-            paneWidth.set(e.bounds.size.width);
-            paneHeight.set(e.bounds.size.height);
+            layoutWidth = e.bounds.size.width;
+            layoutHeight = e.bounds.size.height;
+            if (!resizeBurstActive()) syncPaneSize();
           }}
           onContextMenu={(e) => openMenu(e.pagePosition)}
         >

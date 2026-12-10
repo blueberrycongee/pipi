@@ -1798,7 +1798,10 @@ async function loadExternalSession(targetPath) {
 
 // ── Orchestration Guidance for External Coordinator Agents ──────────────────
 
-const EXTERNAL_ORCHESTRATION_PROMPT = buildExternalOrchestrationPrompt();
+const EXTERNAL_ORCHESTRATION_PROMPT = buildExternalOrchestrationPrompt({
+  persona: config.persona === true,
+  mobileBeta: config.mobileBeta === true,
+});
 
 // ── Streaming Turn Execution per Driver ─────────────────────────────────────
 
@@ -3376,6 +3379,7 @@ async function ensureCodexAppServer(bin) {
   if (codexClientPromise) return codexClientPromise;
 
   const starting = (async () => {
+    if (closed) return undefined;
     const mcp = codexMcpConfig();
     const extraArgs = Array.isArray(config.extraArgs) ? config.extraArgs : [];
     const client = createCodexAppServerClient({
@@ -3391,6 +3395,10 @@ async function ensureCodexAppServer(bin) {
     });
     try {
       await client.initialize();
+      if (closed) {
+        client.close("codex app-server closed during initialize", "SIGKILL");
+        return undefined;
+      }
       codexClient = client;
       codexAppServerFailedUntil = 0;
       return client;
@@ -5441,9 +5449,9 @@ async function runAcpWakeTurn(epoch) {
   emitTurn({ type: "agent_end", willRetry: false });
   syncBackgroundWatch();
   if (sessionEpoch === epoch) await saveExternalSession().catch(() => undefined);
-  await pushAcpModel();
-  await pushAcpMode();
-  await pushAcpEffort();
+  await pushAcpModel().catch(() => undefined);
+  await pushAcpMode().catch(() => undefined);
+  await pushAcpEffort().catch(() => undefined);
 
   // Queued steering/follow-ups drain next — `agent_settled` means nothing waits.
   const mayDrain = !abortRequested || wasSteer;
@@ -6466,7 +6474,9 @@ async function ensureAcpSession(bin) {
   // round in flight is left stale and negotiation runs again for the session
   // now open — a stale round's failure (its peer dropped) is not the caller's.
   for (;;) {
+    if (closed) return undefined;
     while (sessionChange) await sessionChange;
+    if (closed) return undefined;
     const epoch = sessionEpoch;
     acpRoundEpoch = epoch;
     try {
@@ -6539,6 +6549,25 @@ function ensureAcpInitialized(bin) {
   return acpInitPromise;
 }
 
+/** AUTH_REQUIRED is a temporary negotiation state, not a missing session: authenticate once and retry the same RPC. */
+async function acpRequestWithAuthRetry(method, params, timeoutMs) {
+  try {
+    return await acpRequest(method, params, timeoutMs);
+  } catch (err) {
+    if (!acpAuthMethods.length || !(err?.acpCode === -32000 || /auth/i.test(String(err?.message || "")))) throw err;
+    const authParams = { methodId: acpAuthMethods[0].id };
+    // Devin intentionally ignores its CLI credentials in ACP mode; a key the
+    // user saved in pipi must be offered on the authenticate call itself.
+    if (isDevinAcp()) {
+      const envVar = config.customAgent?.envVar || BUILTIN_ENV_VARS[agentId];
+      const key = envVar ? resolveAgentApiKey(agentId, envVar)?.key : undefined;
+      if (key) authParams._meta = { api_key: key };
+    }
+    await acpRequest("authenticate", authParams, 60_000);
+    return acpRequest(method, params, timeoutMs);
+  }
+}
+
 /** One handshake for the session open at `epoch`; `undefined` when a session change made it stale. */
 async function negotiateAcpRound(bin, epoch) {
   if (!acpChild) {
@@ -6580,12 +6609,12 @@ async function negotiateAcpRound(bin, epoch) {
         acpLoadingSessionId = nativeThreadId;
         try {
           if (Boolean(acpSessionCaps?.resume)) {
-            sess = await acpRequest("session/resume", { sessionId: nativeThreadId, cwd, mcpServers }, 30_000).catch(() => undefined);
+            sess = await acpRequestWithAuthRetry("session/resume", { sessionId: nativeThreadId, cwd, mcpServers }, 30_000).catch(() => undefined);
           }
           // Several Pydantic ACP servers advertise `resume: null` but implement
           // the older load draft; a failed resume must degrade there, never to a blank session/new.
           if (!sess && acpLoadSession) {
-            sess = await acpRequest("session/load", { sessionId: nativeThreadId, cwd, mcpServers }, 30_000).catch(() => undefined);
+            sess = await acpRequestWithAuthRetry("session/load", { sessionId: nativeThreadId, cwd, mcpServers }, 30_000).catch(() => undefined);
           }
         } finally {
           acpAttaching = false;
@@ -6600,20 +6629,7 @@ async function negotiateAcpRound(bin, epoch) {
         if (/antigravity/i.test(String(acpAgentInfo?.name || "")) && agyWritesRunWorkflowSkill(acpAgentInfo?.version)) {
           newParams._meta = { antigravity: { disabledTools: ["run_workflow"] } };
         }
-        sess = await acpRequest("session/new", newParams, 30_000).catch(async (err) => {
-          // AUTH_REQUIRED (-32000) or a text match: authenticate once, then retry.
-          if (!acpAuthMethods.length || !(err?.acpCode === -32000 || /auth/i.test(String(err?.message || "")))) throw err;
-          const authParams = { methodId: acpAuthMethods[0].id };
-          // Devin intentionally ignores its CLI credentials in ACP mode; a key the
-          // user saved in pipi must be offered on the authenticate call itself.
-          if (isDevinAcp()) {
-            const envVar = config.customAgent?.envVar || BUILTIN_ENV_VARS[agentId];
-            const key = envVar ? resolveAgentApiKey(agentId, envVar)?.key : undefined;
-            if (key) authParams._meta = { api_key: key };
-          }
-          await acpRequest("authenticate", authParams, 60_000);
-          return acpRequest("session/new", newParams, 30_000);
-        });
+        sess = await acpRequestWithAuthRetry("session/new", newParams, 30_000);
         begun = true;
       }
       if (stale()) {
@@ -6713,7 +6729,11 @@ async function acpPromptWatched(acpId, params, isSuperseded = () => false) {
     ]);
     if (timer) clearTimeout(timer);
     if (outcome === "done" || abortRequested || isSuperseded()) return prompt;
-    if (pendingUiRequests.size > 0 || Date.now() - acpLastOutAt < ACP_TURN_SILENCE_MS) continue;
+    if (pendingUiRequests.size > 0) {
+      quietSince = Date.now();
+      continue;
+    }
+    if (Date.now() - acpLastOutAt < ACP_TURN_SILENCE_MS) continue;
     if (!(await acpProbeAlive())) {
       dropAcpPeer("ACP agent stopped responding mid-turn");
       return prompt;
@@ -7054,7 +7074,8 @@ async function logicalMessagesSnapshot() {
 
 async function handleCommand(cmd) {
   switch (cmd.type) {
-    case "get_state":
+    case "get_state": {
+      if (sessionChange) await sessionChange.catch(() => undefined);
       return {
         model: currentModel,
         thinkingLevel,
@@ -7071,6 +7092,7 @@ async function handleCommand(cmd) {
         modelConfigs: sessionModelConfigs,
         ...(driver === "acp" ? { promptCapabilities: { image: acpPromptImage === true } } : {}),
       };
+    }
     case "flush":
       // The daemon/UI is about to read the transcript: land the coalesced tail now.
       await saveExternalSession().catch(() => undefined);
@@ -7141,6 +7163,7 @@ async function handleCommand(cmd) {
       return { ready: true, modelsCount: availableModels.length };
     }
     case "get_messages": {
+      if (sessionChange) await sessionChange.catch(() => undefined);
       const tail = liveTurnStream?.snapshotMessages() ?? messages;
       if (cmd.tailTurns !== undefined) {
         if (!droppedHeadCount) return tailMessagesByTurns(tail, cmd.tailTurns);
@@ -7164,6 +7187,7 @@ async function handleCommand(cmd) {
     case "get_commands":
       return { commands: agentCommands };
     case "get_session_stats": {
+      if (sessionChange) await sessionChange.catch(() => undefined);
       // What is in context is what the engine said the last request held — never
       // the session's running total, which only grows. An engine that says
       // neither (Codex) gets no figure rather than a wrong one.

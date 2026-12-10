@@ -32,7 +32,7 @@ test("INV-11 · FloatingLayer's clocks are bounded, so a sheet never leaves nsh 
 
 test("INV-12 · Settings carries general sections only — no Automations page, no engine page", () => {
   const ids = SETTINGS_SECTIONS.map((section) => section.id);
-  expect(ids).toEqual(["general", "agents", "sessions", "archive", "usage", "shortcuts", "about"]);
+  expect(ids).toEqual(["general", "agents", "sessions", "memory", "archive", "usage", "shortcuts", "about"]);
   expect(ids.some((id) => /automation|trigger|event/.test(id))).toBe(false);
   const engines = new Set(BUILTIN_AGENTS.map((agent) => agent.id));
   expect(ids.filter((id) => engines.has(id))).toEqual([]);

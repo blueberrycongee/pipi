@@ -1,7 +1,7 @@
 import type { Row } from "../pi/transcript";
 
-/** At most this many parked transcripts stay resident for instantaneous session switches. */
-export const VISITED_TRANSCRIPT_LIMIT = 5;
+/** At most this many parked transcripts stay resident for instantaneous session switches (matches 6 personas + 4 coding hot surfaces). */
+export const VISITED_TRANSCRIPT_LIMIT = 10;
 /** Approximate row/text bytes all parked transcripts may hold together. */
 export const VISITED_TRANSCRIPT_BYTES_BUDGET = 8 * 1024 * 1024;
 /** Fixed overhead carried for each parked transcript object and its indexes. */

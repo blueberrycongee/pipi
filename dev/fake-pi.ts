@@ -1,4 +1,5 @@
 import * as fs from "fs/promises";
+import { Storage } from "nsh";
 import { acpDefaultModel, builtinAgentSpec, defaultAgentStatuses } from "../agents/catalog";
 import type { AcpRegistryResult, AgentHarnessStatus, CustomAgentConfig, RuntimeMode, WorktreeInfo } from "../agents/types";
 import { splitDocMessage, titleWords } from "../lib/doc-wire";
@@ -1802,15 +1803,15 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
     }
     return bytes;
   };
-  const memoryStatsFor = (personaId: string) => {
-    const visible = memoryRows.filter((row) => memoryVisible(row, personaId));
+  const memoryStatsFor = (personaId: string, allPersonas = false) => {
+    const visible = allPersonas ? memoryRows : memoryRows.filter((row) => memoryVisible(row, personaId));
     const active = visible.filter(memoryActive);
     const pinnedRows = active.filter(memoryPinned);
     return {
       active: active.length,
       pinned: pinnedRows.length,
       archived: visible.length - active.length,
-      pinnedBytes: memoryPinnedBytes(pinnedRows),
+      pinnedBytes: allPersonas ? 0 : memoryPinnedBytes(pinnedRows),
       pinnedBudgetBytes: 4096,
     };
   };
@@ -1819,9 +1820,10 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
     daemonCallbacks?.onMemoryChanged?.({ personaId, revision: memoryRevision, reason });
   };
   const listFakeMemories = (input: MemoryListInput): MemoryListResult => {
-    const personaId = normalizeMemoryPersona(input.personaId);
+    const allPersonas = input.allPersonas === true;
+    const personaId = allPersonas ? "*" : normalizeMemoryPersona(input.personaId);
     const query = input.query?.trim().toLowerCase() ?? "";
-    let rows = memoryRows.filter((row) => memoryVisible(row, personaId) && memoryActive(row));
+    let rows = memoryRows.filter((row) => (allPersonas || memoryVisible(row, personaId)) && memoryActive(row));
     if (input.scope) rows = rows.filter((row) => row.scope === input.scope);
     if (input.pinnedOnly) rows = rows.filter(memoryPinned);
     if (query) rows = rows.filter((row) => `${row.title}\n${row.content}\n${row.tags ?? ""}`.toLowerCase().includes(query));
@@ -1832,7 +1834,7 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
     return {
       memories: rows.slice(offset, offset + limit).map(cloneMemory),
       total,
-      stats: memoryStatsFor(personaId),
+      stats: memoryStatsFor(personaId, allPersonas),
       personaId,
     };
   };
@@ -1877,7 +1879,7 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
   };
   const forgetFakeMemory = (id: string, personaInput?: string): MemoryForgetResult => {
     const row = memoryRows.find((candidate) => candidate.id === id);
-    const personaId = normalizeMemoryPersona(personaInput ?? row?.persona_id);
+    const personaId = normalizeMemoryPersona(row?.persona_id ?? personaInput);
     if (!row || row.archived_at) return { id, hard: false, forgotten: false, personaId };
     const at = Date.now();
     row.archived_at = at;
@@ -2280,10 +2282,21 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
     async connectDaemon(callbacks: DaemonCallbacks): Promise<DaemonClient> {
       daemonCallbacks = callbacks;
       const legacy = legacyPersonaDaemon;
-      let fakeWechat = { status: "unlinked" as "unlinked" | "connected" | "expired", pairingCode: undefined as string | undefined, pairedCount: 0, boundPersonaId: undefined as string | undefined };
+      let fakeWechat = { status: "unlinked" as "unlinked" | "connected" | "expired", pairingCode: undefined as string | undefined, pairedCount: 0, boundPersonaId: undefined as string | undefined, accountId: undefined as string | undefined };
+      const fakeWechatBindCalls: string[] = [];
       let fakeWechatQrActive = false;
       let fakeWechatQrPolls = 0;
-      const pushWechat = () => callbacks.onWechatStatus?.({ ...fakeWechat });
+      try {
+        const seeded = JSON.parse((await Storage.getItem("harness.wechat")) ?? "null") as Partial<typeof fakeWechat> | null;
+        if (seeded && typeof seeded === "object") fakeWechat = { ...fakeWechat, ...seeded };
+      } catch {}
+      const mirrorWechatProbe = () => {
+        void Storage.setItem("harness.wechatProbe", JSON.stringify({ status: { ...fakeWechat }, bindCalls: [...fakeWechatBindCalls] }));
+      };
+      const pushWechat = () => {
+        mirrorWechatProbe();
+        callbacks.onWechatStatus?.({ ...fakeWechat });
+      };
       const client = {
         session(id?: string) {
           const s = id ? daemonSessions.get(id) : undefined;
@@ -2710,13 +2723,13 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
           fakeWechatQrPolls += 1;
           if (fakeWechatQrPolls < 2) return { status: "waiting" as const };
           fakeWechatQrActive = false;
-          fakeWechat = { ...fakeWechat, status: "connected", pairingCode: "654321" };
+          fakeWechat = { ...fakeWechat, status: "connected", accountId: "fake-wechat-bot", pairingCode: "654321" };
           pushWechat();
           return { status: "connected" as const, accountId: "fake-wechat-bot" };
         },
         async wechatDisconnect() {
           fakeWechatQrActive = false;
-          fakeWechat = { status: "unlinked", pairingCode: undefined, pairedCount: 0, boundPersonaId: undefined };
+          fakeWechat = { status: "unlinked", pairingCode: undefined, pairedCount: 0, boundPersonaId: undefined, accountId: undefined };
           pushWechat();
           return { ok: true };
         },
@@ -2726,6 +2739,7 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
           return { pairingCode: fakeWechat.pairingCode, expiresAt: Date.now() + 600_000, rotation: 2 };
         },
         async wechatBindPersona(personaId: string) {
+          fakeWechatBindCalls.push(personaId);
           fakeWechat.boundPersonaId = personaId;
           pushWechat();
           return { ok: true };

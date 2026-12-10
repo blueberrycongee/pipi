@@ -112,6 +112,7 @@ const BLOCK_FADE_MS = 220;
 /** The table's typography inside the zoom layer: the same recipe, a step roomier. */
 const zoomTableClasses = computed(() => ({
   ...proseClasses(),
+  code: `rounded-[4px] bg-muted/85 text-[${inlineCodeSize()}px] ${readingLeading()} text-foreground`,
   tableCell: `px-3.5 py-2 ${readingType("base")}`,
   tableHeaderCell: `${readingType("sm")} font-semibold text-muted-foreground`,
 }));
@@ -252,7 +253,14 @@ interface InlineRun extends InlineMarks {
   text: string;
 }
 
-function collectRuns(content: readonly TextViewInline[], marks: InlineMarks, out: InlineRun[], inBubble = false, token: FontToken = "md") {
+function collectRuns(
+  content: readonly TextViewInline[],
+  marks: InlineMarks,
+  out: InlineRun[],
+  inBubble = false,
+  token: FontToken = "md",
+  inTable = false,
+) {
   for (const n of content) {
     switch (n.type) {
       case "text":
@@ -265,31 +273,36 @@ function collectRuns(content: readonly TextViewInline[], marks: InlineMarks, out
           out,
           inBubble,
           token,
+          inTable,
         );
         break;
       case "emphasis":
-        collectRuns(n.content, { ...marks, cls: `${marks.cls} italic` }, out, inBubble, token);
+        collectRuns(n.content, { ...marks, cls: `${marks.cls} italic` }, out, inBubble, token, inTable);
         break;
       case "strikethrough":
-        collectRuns(n.content, { ...marks, strikethrough: true }, out, inBubble, token);
+        collectRuns(n.content, { ...marks, strikethrough: true }, out, inBubble, token, inTable);
         break;
       case "underline":
-        collectRuns(n.content, { ...marks, underline: true }, out, inBubble, token);
+        collectRuns(n.content, { ...marks, underline: true }, out, inBubble, token, inTable);
         break;
       case "highlight":
-        collectRuns(n.content, { ...marks, cls: `${marks.cls} rounded-xs corner-squircle`, bg: "brand-soft" }, out, inBubble, token);
+        collectRuns(n.content, { ...marks, cls: `${marks.cls} rounded-xs corner-squircle`, bg: "brand-soft" }, out, inBubble, token, inTable);
         break;
       case "small":
       case "subscript":
       case "superscript":
-        collectRuns(n.content, { ...marks, fontSize: readingFontSize("xs"), lineHeight: undefined }, out, inBubble, token);
+        collectRuns(n.content, { ...marks, fontSize: readingFontSize("xs"), lineHeight: undefined }, out, inBubble, token, inTable);
         break;
       case "code":
         if (n.code) {
+          // Omit horizontal inline padding (`px-1`) inside table cells: nsh represents
+          // span padding as U+FFFC attachment spacers (UAX #14 class CB), which CoreText
+          // breaks after when a long identifier wraps in a narrow cell, stranding an empty
+          // first line above the code text.
           out.push({
             ...marks,
             text: n.code,
-            cls: `${marks.cls} font-mono rounded-sm corner-squircle px-1`,
+            cls: `${marks.cls} font-mono rounded-sm corner-squircle${inTable ? "" : " px-1"}`,
             fontSize: inlineCodeSize(token),
             lineHeight: inBubble ? bubbleLineHeight(token) : readingLineHeight(token),
             tone: marks.tone === "brand" ? "brand" : "fg",
@@ -302,7 +315,7 @@ function collectRuns(content: readonly TextViewInline[], marks: InlineMarks, out
           out.push({
             ...marks,
             text: n.text,
-            cls: `${marks.cls} font-mono rounded-sm corner-squircle px-1`,
+            cls: `${marks.cls} font-mono rounded-sm corner-squircle${inTable ? "" : " px-1"}`,
             fontSize: readingFontSize("xs"),
             lineHeight: undefined,
             bg: inBubble ? "sms-code" : "muted",
@@ -310,7 +323,7 @@ function collectRuns(content: readonly TextViewInline[], marks: InlineMarks, out
         }
         break;
       case "link":
-        collectRuns(n.content, { ...marks, tone: "brand", underline: true, url: n.url }, out, inBubble, token);
+        collectRuns(n.content, { ...marks, tone: "brand", underline: true, url: n.url }, out, inBubble, token, inTable);
         break;
       case "break":
         out.push({ ...marks, text: "\n", bg: undefined });
@@ -439,10 +452,11 @@ export function renderVeiledInlines(
   baseTone: ToneRole,
   inBubble = false,
   token: FontToken = "md",
+  inTable = false,
 ): JSX.Element[] {
   pruneSettledChunks(chunks, Date.now());
   const runs: InlineRun[] = [];
-  collectRuns(content, { cls: "", tone: baseTone }, runs, inBubble, token);
+  collectRuns(content, { cls: "", tone: baseTone }, runs, inBubble, token, inTable);
   const out: JSX.Element[] = [];
   let offset = 0;
 
@@ -733,6 +747,137 @@ function VeiledListView(props: {
   );
 }
 
+export interface TableColumnSpec {
+  minWidth: number;
+  grow: number;
+}
+
+const TABLE_CELL_CHROME_PX = 30; // px-3 (24px) + 6px optical metric cushion
+const TABLE_MIN_COL_BASE_PX = 52;
+const TABLE_MAX_COL_BASE_PX = 240;
+const TABLE_BUBBLE_MAX_COL_BASE_PX = 200;
+
+function isWideGlyph(cp: number): boolean {
+  return (
+    (cp >= 0x1100 && cp <= 0x115f) ||
+    (cp >= 0x2e80 && cp <= 0xa4cf) ||
+    (cp >= 0xac00 && cp <= 0xd7a3) ||
+    (cp >= 0xf900 && cp <= 0xfaff) ||
+    (cp >= 0xfe10 && cp <= 0xfe6f) ||
+    (cp >= 0xff00 && cp <= 0xff60) ||
+    (cp >= 0xffe0 && cp <= 0xffe6) ||
+    cp >= 0x1f300
+  );
+}
+
+function measureTextSpanWidth(text: string, fontSize: number, mono: boolean, bold: boolean): number {
+  let width = 0;
+  for (const ch of text) {
+    const cp = ch.codePointAt(0) ?? 0;
+    if (isWideGlyph(cp)) {
+      width += fontSize * (mono ? 1.05 : 1.02);
+    } else if (mono) {
+      width += fontSize * 0.63;
+    } else if (cp === 0x20) {
+      width += fontSize * 0.28;
+    } else if ("ilI1.,:;!|'\"()[]/-".includes(ch)) {
+      width += fontSize * 0.36;
+    } else if ((cp >= 0x41 && cp <= 0x5a) || ch === "m" || ch === "w" || ch === "@" || ch === "#" || ch === "%") {
+      width += fontSize * 0.72;
+    } else {
+      width += fontSize * 0.57;
+    }
+  }
+  return bold && !mono ? width * 1.05 : width;
+}
+
+function measureCellLineWidth(
+  content: readonly TextViewInline[],
+  fontSize: number,
+  codeFontSize: number,
+  bold: boolean,
+): number {
+  let maxLine = 0;
+  let current = 0;
+  const walk = (nodes: readonly TextViewInline[], isBold: boolean) => {
+    for (const n of nodes) {
+      if (n.type === "text") {
+        const parts = n.text.split("\n");
+        for (let i = 0; i < parts.length; i++) {
+          if (i > 0) {
+            if (current > maxLine) maxLine = current;
+            current = 0;
+          }
+          current += measureTextSpanWidth(parts[i], fontSize, false, isBold);
+        }
+      } else if (n.type === "code") {
+        current += measureTextSpanWidth(n.code, codeFontSize, true, false);
+      } else if (n.type === "keyboard") {
+        current += measureTextSpanWidth(n.text, codeFontSize, true, false);
+      } else if (n.type === "break") {
+        if (current > maxLine) maxLine = current;
+        current = 0;
+      } else if (n.type === "strong") {
+        walk(n.content, true);
+      } else if (n.type === "small" || n.type === "subscript" || n.type === "superscript") {
+        current += measureCellLineWidth(n.content, Math.max(9, Math.round(fontSize * 0.85)), codeFontSize, isBold);
+      } else if ("content" in n && n.content) {
+        walk(n.content, isBold);
+      }
+    }
+  };
+  walk(content, bold);
+  return Math.max(maxLine, current);
+}
+
+/**
+ * Computes content-proportional column widths for `VeiledTableView` so compact
+ * numeric columns stay tight, monospace identifiers do not get crushed mid-word,
+ * and long prose columns wrap cleanly without blowing out horizontal scroll.
+ */
+export function tableColumnSpecs(
+  block: Extract<TextViewBlock, { type: "table" }>,
+  inBubble = false,
+): TableColumnSpec[] {
+  const rows = block.rows ?? [];
+  let colCount = block.head.length;
+  for (const row of rows) {
+    if (row.length > colCount) colCount = row.length;
+  }
+  if (colCount === 0) return [];
+
+  const mobileBoost = inBubble && !platform.desktop ? 16 / 14 : 1;
+  const scale = (readingSize() / FONT_SIZES.reading.default) * mobileBoost;
+  const headFont = Math.round(readingFontSize("xs") * mobileBoost);
+  const headCodeFont = Math.round(inlineCodeSize("xs") * mobileBoost);
+  const bodyFont = Math.round(readingFontSize("sm") * mobileBoost);
+  const bodyCodeFont = Math.round(inlineCodeSize("sm") * mobileBoost);
+  const minFloor = Math.round(TABLE_MIN_COL_BASE_PX * scale);
+  const maxCap = Math.round((inBubble ? TABLE_BUBBLE_MAX_COL_BASE_PX : TABLE_MAX_COL_BASE_PX) * scale);
+
+  const specs: TableColumnSpec[] = new Array(colCount);
+  for (let c = 0; c < colCount; c++) {
+    let maxText = 0;
+    const headCell = block.head[c];
+    if (headCell) {
+      maxText = Math.max(maxText, measureCellLineWidth(headCell.content, headFont, headCodeFont, true));
+    }
+    for (const row of rows) {
+      const cell = row[c];
+      if (!cell) continue;
+      maxText = Math.max(maxText, measureCellLineWidth(cell.content, bodyFont, bodyCodeFont, false));
+    }
+    const natural = Math.ceil(maxText) + TABLE_CELL_CHROME_PX;
+    const minWidth = Math.max(minFloor, Math.min(maxCap, natural));
+    const overflow = Math.max(0, Math.min(maxCap * 2, natural) - minWidth);
+    const grow = Math.max(1, Math.round(minWidth * 0.5 + overflow * 2));
+    specs[c] = { minWidth, grow };
+  }
+  return specs;
+}
+
+const FALLBACK_COL_SPEC: TableColumnSpec = { minWidth: 96, grow: 48 };
+
 function VeiledTableView(props: {
   block: Extract<TextViewBlock, { type: "table" }>;
   blockIdx: () => number;
@@ -740,6 +885,17 @@ function VeiledTableView(props: {
   chunks: () => ReadonlyMap<string, VeilChunk[]>;
   inBubble?: boolean;
 }) {
+  const columns = computed(() => tableColumnSpecs(props.block, props.inBubble));
+  const totalMinWidth = computed(() => columns().reduce((sum, spec) => sum + spec.minWidth, 0));
+  const cellStyle = (col: number): ViewStyle => {
+    const spec = columns()[col] ?? FALLBACK_COL_SPEC;
+    return {
+      minWidth: spec.minWidth,
+      flexBasis: spec.minWidth,
+      flexGrow: spec.grow,
+      flexShrink: 0,
+    };
+  };
   const alignClass = (col: number) => {
     const a = props.block.align?.[col];
     if (a === "right") return "text-right";
@@ -755,14 +911,14 @@ function VeiledTableView(props: {
           props.inBubble ? "border-hairline bg-background/70" : "border-border"
         }`}
       >
-        <Scroll horizontal class="w-full">
-          <View class="min-w-full">
+        <Scroll horizontal class="w-full" onTouchStartCapture={markHorizontalScrollTouch}>
+          <View class="min-w-full" style={totalMinWidth() > 0 ? { width: totalMinWidth() } : undefined}>
             <View class={`flex-row border-b ${props.inBubble ? "border-hairline bg-background/90" : "border-border bg-muted"}`}>
               <Each of={props.block.head} key="index">
                 {(cell, c) => (
-                  <View class="min-w-24 flex-1 px-3 py-1.5">
+                  <View class="px-3 py-1.5" style={cellStyle(c())}>
                     <Text class={`${props.inBubble ? bubbleType("xs") : `${readingType("xs")} ${readingLeading("xs")}`} font-semibold ${alignClass(c())}`}>
-                      {renderVeiledInlines(cell().content, props.chunks().get(`th:${props.blockIdx()}:${c()}`) ?? [], "muted", props.inBubble, "xs")}
+                      {renderVeiledInlines(cell().content, props.chunks().get(`th:${props.blockIdx()}:${c()}`) ?? [], "muted", props.inBubble, "xs", true)}
                     </Text>
                   </View>
                 )}
@@ -773,9 +929,9 @@ function VeiledTableView(props: {
                 <View class={`flex-row ${r() > 0 ? "border-t border-hairline" : ""}`}>
                   <Each of={row()} key="index">
                     {(cell, c) => (
-                      <View class="min-w-24 flex-1 px-3 py-1.5">
+                      <View class="px-3 py-1.5" style={cellStyle(c())}>
                         <Text class={`${props.inBubble ? bubbleType("sm") : `${readingType("sm")} ${readingLeading("sm")}`} ${alignClass(c())}`}>
-                          {renderVeiledInlines(cell().content, props.chunks().get(`td:${props.blockIdx()}:${r()}:${c()}`) ?? [], "fg", props.inBubble, "sm")}
+                          {renderVeiledInlines(cell().content, props.chunks().get(`td:${props.blockIdx()}:${r()}:${c()}`) ?? [], "fg", props.inBubble, "sm", true)}
                         </Text>
                       </View>
                     )}
@@ -796,10 +952,15 @@ function VeiledTableView(props: {
 function FallbackTextViewBlock(props: { block: TextViewBlock; settled: boolean; inBubble?: boolean }) {
   const getStream = MediaStreamContext();
   const scrollable = props.block.type === "codeBlock" || props.block.type === "table";
+  const classes = () => {
+    const base = props.inBubble ? bubbleProseClasses() : proseClasses();
+    if (props.block.type !== "table") return base;
+    return { ...base, code: base.code.replace(/\bpx-1\b/g, "").replace(/\s+/g, " ").trim() };
+  };
   const view = (
     <TextView
       document={{ blocks: [props.block] }}
-      classes={props.inBubble ? bubbleProseClasses() : proseClasses()}
+      classes={classes()}
       selectable
       links="report"
       onLinkPress={({ url }) => openProseLink(url)}

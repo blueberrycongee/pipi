@@ -4,7 +4,7 @@ import { thinkingText, tr, tf } from "../lib/i18n";
 import { compactLayout, hapticSelection } from "../lib/layout";
 import type { Model, SessionModelConfig, ThinkingLevel } from "../pi/protocol";
 import { providerName } from "../pi/providers";
-import { activeAgent, availableModels, chooseModel, chooseModelConfig, chooseThinkingLevel, draftModel, draftThinkingLevel, focusComposer, modelPickerTick, sessionState, showAgentSettings, sidecarPhase, thinkingLevels } from "../store/app";
+import { activeAgent, availableModels, chooseModel, chooseModelConfig, chooseThinkingLevel, focusComposer, modelPickerTick, optimisticSessionModel, optimisticThinkingLevel, sessionState, showAgentSettings, sidecarPhase, thinkingLevels } from "../store/app";
 import { Chip } from "../ui/Button";
 import { Icon } from "../ui/Icon";
 import { MobileSheet } from "../ui/MobileSheet";
@@ -19,7 +19,7 @@ export function ModelList(props: { onChosen: () => void; touch?: boolean; class?
   const query = signal("");
   const touch = () => Boolean(props.touch);
   const current = () => {
-    const model = draftModel() ?? sessionState()?.model;
+    const model = optimisticSessionModel() ?? sessionState()?.model;
     return model ? modelKey(model) : "";
   };
   const items = computed<CommandItem[]>(() =>
@@ -125,8 +125,8 @@ export function effectiveThinkingLevels(
 }
 
 function activeComposerThinkingLevels(): ThinkingLevel[] {
-  const draft = draftModel();
-  return effectiveThinkingLevels(thinkingLevels(), draft ?? sessionState()?.model, Boolean(draft));
+  const optimistic = optimisticSessionModel();
+  return effectiveThinkingLevels(thinkingLevels(), optimistic ?? sessionState()?.model, Boolean(optimistic && !sessionState()?.model));
 }
 
 function fallbackThinkingLevel(options: readonly ThinkingLevel[]): ThinkingLevel {
@@ -136,7 +136,7 @@ function fallbackThinkingLevel(options: readonly ThinkingLevel[]): ThinkingLevel
 /** Compact horizontal thinking-depth bar surfaced inside the mobile model sheet when the model reasons. */
 export function MobileThinkingStrip() {
   const options = () => activeComposerThinkingLevels();
-  const level = () => draftThinkingLevel() ?? sessionState()?.thinkingLevel ?? fallbackThinkingLevel(options());
+  const level = () => optimisticThinkingLevel() ?? sessionState()?.thinkingLevel ?? fallbackThinkingLevel(options());
   return (
     <If when={options().length > 1}>
       <View class="gap-1.5 px-4 pb-3">
@@ -179,11 +179,12 @@ export function dedupeModelLabel(label: string, agentName: string): string {
 }
 
 /** The composer's model chip: shows the model in use, opens the list to change it. */
-export function ModelPicker(props: { onOpen?: () => void; agentName?: string }) {
+export function ModelPicker(props: { onOpen?: () => void; agentName?: string; holdPresentation?: () => boolean }) {
   const open = signal(false);
   let held = "";
   const label = () => {
-    const model = draftModel() ?? sessionState()?.model;
+    if (props.holdPresentation?.() && held) return held;
+    const model = optimisticSessionModel() ?? sessionState()?.model;
     // While the agent starts (a session switch), the chip keeps its words rather than passing through "No model".
     if (!model && held && sidecarPhase().name === "starting") return held;
     const raw = model && model.provider !== "unknown" ? model.name || model.id : tr("No model", "无模型");
@@ -292,7 +293,7 @@ function ModelConfigPicker(props: { config: SessionModelConfig; onOpen?: () => v
               void chooseModelConfig(props.config.id, choice().value);
               if (platform.desktop) focusComposer();
             }}
-            class={`${uiHeight(32)} flex-row items-center gap-2 rounded-md corner-squircle px-2 ${PRESS} hover:bg-accent focus:bg-accent active:bg-accent`}
+            class={`${uiHeight(32)} flex-row items-center gap-2 rounded-md corner-squircle px-2 ${PRESS} hover:bg-accent focus-visible:bg-accent active:bg-accent`}
           >
             <Text class={`${uiType("base")} text-foreground`}>{choice().name}</Text>
             <Text class={`flex-1 truncate ${uiType("xs")} text-subtle`}>{choice().description ?? ""}</Text>
@@ -305,9 +306,10 @@ function ModelConfigPicker(props: { config: SessionModelConfig; onOpen?: () => v
 }
 
 /** Every model-adjacent selector the active engine reported, beside the model itself as ACP asks. */
-export function ModelConfigPickers(props: { onOpen?: () => void }) {
+export function ModelConfigPickers(props: { onOpen?: () => void; holdPresentation?: () => boolean }) {
   let held: SessionModelConfig[] = [];
   const configs = () => {
+    if (props.holdPresentation?.()) return held;
     const now = sessionState()?.modelConfigs;
     // As the model and thinking chips do: hold reported chips while an agent starts on a switch.
     if (!now && held.length > 0 && sidecarPhase().name === "starting") return held;
@@ -321,12 +323,17 @@ export function ModelConfigPickers(props: { onOpen?: () => void }) {
 }
 
 /** The composer's thinking chip, shown for models that reason. */
-export function ThinkingPicker(props: { onOpen?: () => void }) {
+export function ThinkingPicker(props: { onOpen?: () => void; holdPresentation?: () => boolean }) {
   const open = signal(false);
   let held: ThinkingLevel | undefined;
-  const options = () => activeComposerThinkingLevels();
+  let heldOptions: ThinkingLevel[] = [];
+  const options = () => {
+    if (props.holdPresentation?.() && heldOptions.length > 0) return heldOptions;
+    return (heldOptions = activeComposerThinkingLevels());
+  };
   const level = () => {
-    const now = draftThinkingLevel() ?? sessionState()?.thinkingLevel;
+    if (props.holdPresentation?.() && held) return held;
+    const now = optimisticThinkingLevel() ?? sessionState()?.thinkingLevel;
     // As the model chip does: an agent that is starting has not said otherwise.
     if (!now && held && sidecarPhase().name === "starting") return held;
     return (held = now ?? fallbackThinkingLevel(options()));
@@ -361,7 +368,7 @@ export function ThinkingPicker(props: { onOpen?: () => void }) {
                 void chooseThinkingLevel(option());
                 if (platform.desktop) focusComposer();
               }}
-              class={`${uiHeight(32)} flex-row items-center gap-2 rounded-md corner-squircle px-2 ${PRESS} hover:bg-accent focus:bg-accent active:bg-accent`}
+              class={`${uiHeight(32)} flex-row items-center gap-2 rounded-md corner-squircle px-2 ${PRESS} hover:bg-accent focus-visible:bg-accent active:bg-accent`}
             >
               <Text class={`shrink-0 ${uiType("base")} text-foreground`}>{thinkingText(option()).label}</Text>
               <Text class={`flex-1 truncate ${uiType("xs")} text-subtle`}>{thinkingText(option()).hint}</Text>

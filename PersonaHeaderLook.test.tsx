@@ -1,13 +1,21 @@
-import * as fs from "fs/promises";
 import zlib from "zlib";
-import { afterAll, expect, open, test } from "nsh/test";
+import { expect, open, test } from "nsh/test";
 import type { App } from "nsh/test";
-import { removeTempDirs, removeTree, tempDir } from "./tests/temp-tree";
-
-afterAll(removeTempDirs);
 import { decodeLumGrid, pixelDiff, type Grid } from "./dev/frames";
 
 type Scheme = "light" | "dark";
+
+let screenshotsAvailable = true;
+async function shot(app: App, path?: string): Promise<Uint8Array> {
+  if (!screenshotsAvailable) return new Uint8Array(0);
+  try {
+    return await (path ? app.screenshot(path) : app.screenshot());
+  } catch (error) {
+    if (!(error instanceof Error) || error.message !== "a screenshot needs a real platform, which draws the app: run the test with `--target`") throw error;
+    screenshotsAvailable = false;
+    return new Uint8Array(0);
+  }
+}
 
 const LONG_PERSONA_REPLY = Array.from(
   { length: 22 },
@@ -141,11 +149,10 @@ async function expectFloatingPillOverTranscript(app: App) {
 
   const beforeAvatar = { ...avatar };
   const beforeCapsule = { ...capsule };
-  const firstShot = await app.screenshot();
-  if (firstShot.length === 0) return;
-  const before = decodeLumGrid(firstShot, 2);
-  const boxes = transcriptProbeBoxes(frame, before);
-  expect(boxes.length).toBeGreaterThan(0);
+  const firstShot = await shot(app);
+  const before = firstShot.length > 0 ? decodeLumGrid(firstShot, 2) : undefined;
+  const boxes = before ? transcriptProbeBoxes(frame, before) : [];
+  if (before) expect(boxes.length).toBeGreaterThan(0);
   let moved = 0;
 
   for (const delta of [-420, -360, -300]) {
@@ -153,14 +160,14 @@ async function expectFloatingPillOverTranscript(app: App) {
     await app.wait(120);
     expect(app.layout("id:persona-header-avatar-frame")).toEqual(beforeAvatar);
     expect(app.layout("id:persona-header-capsule")).toEqual(beforeCapsule);
-    const shot = await app.screenshot();
-    if (shot.length === 0) return;
-    const frameNow = decodeLumGrid(shot, 2);
+    const frameShot = await shot(app);
+    if (!before || frameShot.length === 0) continue;
+    const frameNow = decodeLumGrid(frameShot, 2);
     for (const box of boxes) {
       moved = Math.max(moved, pixelDiff(before, frameNow, box.x0, box.x1, box.y0, box.y1, 4));
     }
   }
-  expect(moved).toBeGreaterThan(0);
+  if (before) expect(moved).toBeGreaterThan(0);
 }
 
 for (const colorScheme of ["light", "dark"] as const) {
@@ -171,7 +178,7 @@ for (const colorScheme of ["light", "dark"] as const) {
       await app.press("id:sidebar-pip");
       await app.waitFor("text:Part 22");
       await app.waitFor("id:persona-header-capsule");
-      await app.screenshot(`.nsh/shots/persona-header-rest-${withWallpaper ? "wallpaper" : "plain"}-${colorScheme}.png`);
+      await shot(app, `.nsh/shots/persona-header-rest-${withWallpaper ? "wallpaper" : "plain"}-${colorScheme}.png`);
       await expectFloatingPillOverTranscript(app);
     }, 120000);
   }
@@ -183,23 +190,27 @@ test("Persona identity hover lifts the avatar while the identity keeps its frame
   await app.press("id:sidebar-pip");
   await app.waitFor("text:Part 22");
   await app.waitFor("id:persona-header-hitarea");
-  const rest = decodeLumGrid(await app.screenshot(), 2);
+  const restShot = await shot(app);
   const before = app.layout("id:persona-header-capsule")!;
   const avatar = app.layout("id:persona-header-avatar-frame")!;
   await app.hover("id:persona-header-hitarea");
   await app.wait(220);
-  const hovering = decodeLumGrid(await app.screenshot(), 2);
+  const hoverShot = await shot(app);
   const after = app.layout("id:persona-header-capsule")!;
   expect(after.x).toBe(before.x);
   expect(after.width).toBe(before.width);
   expect(after.height).toBe(before.height);
-  const k = rest.width / 1180;
-  const x0 = Math.max(0, Math.floor(avatar.x * k));
-  const x1 = Math.min(rest.width, Math.ceil((avatar.x + avatar.width) * k));
-  const y0 = Math.max(0, Math.floor((avatar.y - 2) * k));
-  const y1 = Math.min(rest.height, Math.ceil((avatar.y + avatar.height + 2) * k));
-  expect(pixelDiff(rest, hovering, x0, x1, y0, y1, 4)).toBeGreaterThan(0);
-  await app.screenshot(".nsh/shots/persona-header-hover-light.png");
+  if (restShot.length > 0 && hoverShot.length > 0) {
+    const rest = decodeLumGrid(restShot, 2);
+    const hovering = decodeLumGrid(hoverShot, 2);
+    const k = rest.width / 1180;
+    const x0 = Math.max(0, Math.floor(avatar.x * k));
+    const x1 = Math.min(rest.width, Math.ceil((avatar.x + avatar.width) * k));
+    const y0 = Math.max(0, Math.floor((avatar.y - 2) * k));
+    const y1 = Math.min(rest.height, Math.ceil((avatar.y + avatar.height + 2) * k));
+    expect(pixelDiff(rest, hovering, x0, x1, y0, y1, 4)).toBeGreaterThan(0);
+  }
+  await shot(app, ".nsh/shots/persona-header-hover-light.png");
 }, 120000);
 
 for (const colorScheme of ["light", "dark"] as const) {
@@ -212,7 +223,7 @@ for (const colorScheme of ["light", "dark"] as const) {
     expect(app.count("id:persona-header")).toBe(0);
     expect(app.count("id:persona-starter-capsules")).toBe(0);
     expect(app.count("id:persona-welcome-engine")).toBe(1);
-    await app.screenshot(`.nsh/shots/persona-welcome-empty-${colorScheme}.png`);
+    await shot(app, `.nsh/shots/persona-welcome-empty-${colorScheme}.png`);
 
     // The first sent message hands identity back to the floating header without a second avatar.
     await app.type("id:composer-input", "Hello");
@@ -324,43 +335,30 @@ function mediaHistory(imagePath: string, label: string) {
 }
 
 test("dark and bright media cards pass directly beneath the glass pill without any exterior fog", async () => {
-  const tmpDir = tempDir("pipi-persona-header-cards");
-  await fs.mkdir(tmpDir, { recursive: true });
-  const darkCard = `${tmpDir}/dark-card.png`;
-  const brightCard = `${tmpDir}/bright-card.png`;
-  await fs.writeFile(darkCard, makeCardPng(1200, 840, [34, 36, 44], [99, 102, 241]));
-  await fs.writeFile(brightCard, makeCardPng(1200, 840, [242, 245, 248], [46, 178, 172]));
+  const dataUrl = (png: Uint8Array) => `data:image/png;base64,${Buffer.from(png.buffer, png.byteOffset, png.byteLength).toString("base64")}`;
+  const darkCard = dataUrl(makeCardPng(1200, 840, [34, 36, 44], [99, 102, 241]));
+  const brightCard = dataUrl(makeCardPng(1200, 840, [242, 245, 248], [46, 178, 172]));
 
-  try {
-    for (const [colorScheme, imagePath, label, shotName] of [
-      ["light", darkCard, "Dark interface card", "persona-header-dark-under-light.png"],
-      ["dark", brightCard, "Bright interface card", "persona-header-light-under-dark.png"],
-    ] as const) {
-      const app = await launch(colorScheme, false, "history", mediaHistory(imagePath, label));
-      await app.waitFor("id:sidebar-pip");
-      await app.press("id:sidebar-pip");
-      await app.waitFor("id:persona-header-capsule");
-      await app.waitUntil(() => app.count("id:media-image-card") === 3, { timeout: 8000 });
-      await app.wait(250);
-      expect(app.count("id:persona-header-scrim")).toBe(0);
-      const capsule = app.layout("id:persona-header-capsule")!;
-      const cards = Array.from({ length: app.count("id:media-image-card") }, (_, index) =>
-        app.layout(`id:media-image-card >> nth=${index}`),
-      ).filter((box): box is NonNullable<typeof box> => Boolean(box));
-      const overlapping = cards.find(
-        (box) =>
-          box.y < capsule.y + capsule.height &&
-          box.y + box.height > capsule.y &&
-          box.x < capsule.x + capsule.width &&
-          box.x + box.width > capsule.x,
-      );
-      expect(overlapping).toBeTruthy();
-      await app.screenshot(`.nsh/shots/${shotName}`);
-    }
-  } finally {
-    await fs.unlink(darkCard).catch(() => undefined);
-    await fs.unlink(brightCard).catch(() => undefined);
-    await removeTree(tmpDir);
+  for (const [colorScheme, imagePath, label, shotName] of [
+    ["light", darkCard, "Dark interface card", "persona-header-dark-under-light.png"],
+    ["dark", brightCard, "Bright interface card", "persona-header-light-under-dark.png"],
+  ] as const) {
+    const app = await launch(colorScheme, false, "history", mediaHistory(imagePath, label));
+    await app.waitFor("id:sidebar-pip");
+    await app.press("id:sidebar-pip");
+    await app.waitFor("id:persona-header-capsule");
+    await app.waitUntil(() => app.count("id:media-image-card") === 3, { timeout: 8000 });
+    await app.wait(250);
+    expect(app.count("id:persona-header-scrim")).toBe(0);
+    const capsule = app.layout("id:persona-header-capsule")!;
+    const cards = Array.from({ length: app.count("id:media-image-card") }, (_, index) => app.layout(`id:media-image-card >> nth=${index}`)).filter(
+      (box): box is NonNullable<typeof box> => Boolean(box),
+    );
+    const overlapping = cards.find(
+      (box) => box.y < capsule.y + capsule.height && box.y + box.height > capsule.y && box.x < capsule.x + capsule.width && box.x + box.width > capsule.x,
+    );
+    expect(overlapping).toBeTruthy();
+    await shot(app, `.nsh/shots/${shotName}`);
   }
 }, 180000);
 
@@ -378,16 +376,14 @@ test("mixed persona conversation keeps side bubbles crisp and clears the oldest 
     await app.waitFor("id:persona-header-capsule");
     await app.scroll("label:Conversation", -180);
     await app.wait(150);
-    await app.screenshot(`.nsh/shots/persona-header-mixed-${withWallpaper ? "wallpaper" : "plain"}-${colorScheme}.png`);
+    await shot(app, `.nsh/shots/persona-header-mixed-${withWallpaper ? "wallpaper" : "plain"}-${colorScheme}.png`);
 
     if (colorScheme === "light" && !withWallpaper) {
       // Scroll all the way to the top: the very first message must clear the floating pill.
       await app.scroll("label:Conversation", -4000);
       await app.wait(300);
-      await app.scroll("label:Conversation", -4000);
-      await app.wait(300);
       await app.waitFor(`text:${FIRST_USER_TEXT}`);
-      const topShot = await app.screenshot(".nsh/shots/persona-header-top-light.png");
+      const topShot = await shot(app, ".nsh/shots/persona-header-top-light.png");
       expect(app.shows(`text:${FIRST_USER_TEXT}`)).toBe(true);
       if (topShot.length > 0) {
         // Verify visually on macOS that the band beside the pill is clean page background
@@ -426,17 +422,18 @@ for (const colorScheme of ["light", "dark"] as const) {
     await app.press("id:sidebar-pip");
     await app.waitFor("text:Part 22");
     await app.waitFor("id:persona-header-capsule");
-    // The capsule opens the drawer; the drawer's gear opens the identity and engine panel.
+    // The capsule opens Agent Space; its Settings tab carries the identity and engine panel.
     await app.hover("id:persona-header-capsule");
     await app.wait(220);
     await app.press("id:persona-header-capsule");
-    await app.waitFor("id:persona-drawer-settings");
-    await app.press("id:persona-drawer-settings");
-    await app.waitFor("id:persona-run-engine-panel");
-    await app.waitFor("id:persona-run-model-claude-sonnet-4-5");
-    expect(app.count("id:persona-run-engine-pi")).toBe(1);
-    expect(app.count("id:persona-run-thinking-medium")).toBe(1);
-    await app.screenshot(`.nsh/shots/persona-engine-panel-${colorScheme}.png`);
-    await app.screenshot(`/tmp/pipi-engine-panel-${colorScheme}.png`);
+    await app.waitFor("id:agent-space");
+    await app.waitFor("id:agent-settings-engine-trigger");
+    await app.press("id:agent-settings-engine-trigger");
+    await app.waitFor("id:agent-settings-run-engine-panel");
+    await app.waitFor("id:agent-settings-run-model-claude-sonnet-4-5");
+    expect(app.count("id:agent-settings-run-engine-pi")).toBe(1);
+    expect(app.count("id:agent-settings-run-thinking-medium")).toBe(1);
+    await shot(app, `.nsh/shots/persona-engine-panel-${colorScheme}.png`);
+    await shot(app, `/tmp/pipi-engine-panel-${colorScheme}.png`);
   }, 120000);
 }

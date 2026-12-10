@@ -142,23 +142,46 @@ export function mediaExtensionForMime(mimeType) {
   if (mime === "image/png") return "png";
   if (mime === "image/webp") return "webp";
   if (mime === "image/gif") return "gif";
+  if (mime === "video/mp4") return "mp4";
+  if (mime === "video/quicktime") return "mov";
+  if (mime === "audio/silk") return "silk";
+  if (mime === "audio/mpeg" || mime === "audio/mp3") return "mp3";
+  if (mime === "audio/wav" || mime === "audio/x-wav" || mime === "audio/wave") return "wav";
+  if (mime === "audio/x-m4a" || mime === "audio/mp4") return "m4a";
+  if (mime === "audio/ogg" || mime === "application/ogg") return "ogg";
+  if (mime === "audio/flac" || mime === "audio/x-flac") return "flac";
+  if (mime === "application/pdf") return "pdf";
+  if (mime === "text/plain") return "txt";
+  if (mime === "text/markdown") return "md";
+  if (mime === "text/csv") return "csv";
+  if (mime === "application/json") return "json";
+  if (mime === "application/zip") return "zip";
   return "bin";
 }
 
+/** A filename suffix is only a cache-label hint: never a path, never case-sensitive, never long. */
+function safeOriginalExtension(fileName) {
+  const ext = path.extname(String(fileName || "")).slice(1).toLowerCase();
+  return /^[a-z0-9]{1,12}$/.test(ext) ? ext : "";
+}
+
 /**
- * Writes base64 media into the cache and answers `{ path, bytes, sha256 }`.
+ * Writes media bytes into the cache and answers `{ path, bytes, sha256 }`.
  * The same bytes always land on the same file, so a re-sent or re-read picture
  * costs no second copy; a concurrent writer that won the race is reused.
  */
-export async function materializeMediaCache(dir, data, mimeType) {
-  const raw = String(data || "");
-  const base64 = raw.startsWith("data:") ? raw.slice(raw.indexOf(",") + 1) : raw;
-  const bytes = Buffer.from(base64, "base64");
+export async function materializeMediaCacheBuffer(dir, bytes, mimeType, fileName) {
+  if (!Buffer.isBuffer(bytes)) bytes = Buffer.from(bytes ?? []);
   if (!bytes.length) throw new Error("attachment image is empty");
   const sha256 = crypto.createHash("sha256").update(bytes).digest("hex");
   await fsp.mkdir(dir, { recursive: true, mode: 0o700 });
   await fsp.chmod(dir, 0o700).catch(() => undefined);
-  const file = path.join(dir, `${sha256}.${mediaExtensionForMime(mimeType)}`);
+  let extension = mediaExtensionForMime(mimeType);
+  if (extension === "bin") {
+    const original = safeOriginalExtension(fileName);
+    if (original) extension = original;
+  }
+  const file = path.join(dir, `${sha256}.${extension}`);
   try {
     const st = await fsp.stat(file);
     if (st.isFile() && st.size === bytes.length) return { path: file, bytes: bytes.length, sha256 };
@@ -179,4 +202,16 @@ export async function materializeMediaCache(dir, data, mimeType) {
   }
   await fsp.chmod(file, 0o600).catch(() => undefined);
   return { path: file, bytes: bytes.length, sha256 };
+}
+
+/**
+ * Writes base64 media into the cache and answers `{ path, bytes, sha256 }`.
+ * Kept as the original string-based API for attachment images; callers that
+ * already hold bytes use `materializeMediaCacheBuffer` instead of copying them
+ * through base64 first.
+ */
+export async function materializeMediaCache(dir, data, mimeType) {
+  const raw = String(data || "");
+  const base64 = raw.startsWith("data:") ? raw.slice(raw.indexOf(",") + 1) : raw;
+  return materializeMediaCacheBuffer(dir, Buffer.from(base64, "base64"), mimeType);
 }

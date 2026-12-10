@@ -110,6 +110,16 @@ export interface DaemonSession {
   lastActive: number;
 }
 
+/**
+ * Whether a daemon session represents user-visible work right now.
+ * `starting` is deliberately not work: it also covers an idle process merely
+ * being reopened for an attach or engine switch. Real runs report `working`
+ * before their process startup begins; a graceful stop remains work until enforced.
+ */
+export function daemonSessionHasLiveWork(session: Pick<DaemonSession, "status" | "stopping"> | undefined): boolean {
+  return session?.status === "working" || session?.status === "blocked" || session?.stopping === true;
+}
+
 /** What `workspace_health` reports for the UI's curated folder list. */
 export interface WorkspaceHealth {
   missingWorkspaces: string[];
@@ -148,6 +158,7 @@ export interface MemoryStats {
 
 export interface MemoryListInput {
   personaId?: string;
+  allPersonas?: boolean;
   query?: string;
   pinnedOnly?: boolean;
   scope?: MemoryScope;
@@ -329,6 +340,8 @@ export class DaemonClient {
   private streams = new Map<string, Set<VirtualStream>>();
   private sessions = new Map<string, DaemonSession>();
   private attachStarts = new Map<string, DaemonSession>();
+  private sessionControlOps: Array<{ type: "update"; session: DaemonSession } | { type: "remove"; sessionId: string }> = [];
+  private sessionControlFlushQueued = false;
   private staleDaemon = false;
   private restartExpected = false;
   private compactHello = false;
@@ -350,15 +363,16 @@ export class DaemonClient {
       } catch {}
     });
     transport.onStdout((chunk) => splitter.push(chunk));
-    // Ask the daemon for coalesced `out_batch` frames: one frame and one parse per
-    // stream window instead of one per delta. A daemon that predates the
-    // capability ignores the frame and keeps sending plain `out` lines, which the
-    // same splitter already reads.
-    client.notify("capabilities", { outBatch: true });
+    // Ask the daemon for coalesced `out_batch` and `sessions_updated` frames:
+    // one frame and one parse per stream/control-plane window instead of one per
+    // delta. A daemon that predates the capabilities ignores the frame and keeps
+    // sending the plain lines the same splitter already reads.
+    client.notify("capabilities", { outBatch: true, sessionsBatch: true });
     transport.onStderr((chunk) => {
       client.lastError = (client.lastError + chunk).slice(-4000);
     });
     transport.onExit((exit) => {
+      client.flushSessionControlOps();
       const streamExit: Exit = client.restartExpected ? { ...exit, expected: true } : exit;
       for (const [, w] of client.pending) w.reject(new Error("daemon link stopped"));
       client.pending.clear();
@@ -388,6 +402,52 @@ export class DaemonClient {
 
   private _hello?: { resolve: () => void; reject: (e: Error) => void };
   private lastError = "";
+
+  /**
+   * Coalesces a burst of registry pushes at the microtask boundary. Removal is
+   * a causal barrier for the updates before it: those updates publish together,
+   * then the removal lands, so a stale update can never resurrect a row.
+   */
+  private queueSessionControlOps(ops: Array<{ type: "update"; session: DaemonSession } | { type: "remove"; sessionId: string }>) {
+    if (!ops.length) return;
+    this.sessionControlOps.push(...ops);
+    if (this.sessionControlFlushQueued) return;
+    this.sessionControlFlushQueued = true;
+    queueMicrotask(() => {
+      this.sessionControlFlushQueued = false;
+      this.flushSessionControlOps();
+    });
+  }
+
+  private flushSessionControlOps() {
+    this.sessionControlFlushQueued = false;
+    const ops = this.sessionControlOps.splice(0);
+    if (!ops.length) return;
+    batch(() => {
+      let updates: DaemonSession[] = [];
+      const publishUpdates = () => {
+        if (!updates.length) return;
+        const latest = new Map<string, DaemonSession>();
+        for (const session of updates) latest.set(session.id, session);
+        const deduped = [...latest.values()];
+        updates = [];
+        if (deduped.length === 1 || !this.callbacks.onSessions) {
+          for (const session of deduped) this.callbacks.onSession(session);
+        } else {
+          this.callbacks.onSessions(deduped);
+        }
+      };
+      for (const op of ops) {
+        if (op.type === "update") {
+          updates.push(op.session);
+        } else {
+          publishUpdates();
+          this.callbacks.onSessionRemoved?.(op.sessionId);
+        }
+      }
+      publishUpdates();
+    });
+  }
 
   private onRecord(msg: Record<string, unknown>) {
     switch (msg.type) {
@@ -457,28 +517,43 @@ export class DaemonClient {
         if (session?.id) {
           this.sessions.set(session.id, session);
           if (typeof msg.attachTag === "string") this.attachStarts.set(msg.attachTag, session);
-          this.callbacks.onSession(session);
+          this.queueSessionControlOps([{ type: "update", session }]);
         }
+        return;
+      }
+      case "sessions_updated": {
+        const list = Array.isArray(msg.sessions) ? (msg.sessions as DaemonSession[]) : [];
+        const ops: Array<{ type: "update"; session: DaemonSession }> = [];
+        for (const session of list) {
+          if (!session?.id) continue;
+          this.sessions.set(session.id, session);
+          ops.push({ type: "update" as const, session });
+        }
+        this.queueSessionControlOps(ops);
         return;
       }
       case "session": {
         const session = msg.session as DaemonSession;
         this.sessions.set(session.id, session);
-        this.callbacks.onSession(session);
         // `start_session`/`set_session_choices` answer with the session record itself:
-        // the same frame is a push and the pending call's response.
+        // the same frame is a push and the pending call's response. A response
+        // keeps its synchronous callback while queued pushes before it publish first.
         if (typeof msg.id === "string" && this.pending.has(msg.id)) {
           const w = this.pending.get(msg.id)!;
           this.pending.delete(msg.id);
           this.pendingAttaches.delete(msg.id);
+          this.flushSessionControlOps();
+          this.callbacks.onSession(session);
           w.resolve(msg);
+        } else {
+          this.queueSessionControlOps([{ type: "update", session }]);
         }
         return;
       }
       case "session_removed": {
         const sessionId = String(msg.sessionId);
         this.sessions.delete(sessionId);
-        this.callbacks.onSessionRemoved?.(sessionId);
+        this.queueSessionControlOps([{ type: "remove", sessionId }]);
         return;
       }
       case "group_update": {
@@ -728,6 +803,7 @@ export class DaemonClient {
       ]);
       const incoming = sessionList.sessions ?? [];
       for (const session of incoming) this.sessions.set(session.id, session);
+      this.flushSessionControlOps();
       batch(() => {
         if (this.callbacks.onSessions) {
           this.callbacks.onSessions(incoming, { hydrate: true });

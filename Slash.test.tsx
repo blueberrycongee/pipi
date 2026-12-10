@@ -86,11 +86,11 @@ test("pipi's commands run in the app and are never sent to the agent", async () 
   await app.submit(MESSAGE);
   expect(draft(app)).toBe("/model ");
   await closed(app);
-  expect(app.count("text:Search models")).toBe(0);
+  expect(app.count("id:composer-run-engine-panel")).toBe(0);
   await app.submit(MESSAGE);
-  await app.waitFor("text:Search models");
+  await app.waitFor("id:composer-run-engine-panel");
   await app.keyboard.press("escape");
-  await app.waitUntil(() => app.count("text:Search models") === 0);
+  await app.waitUntil(() => app.count("id:composer-run-engine-panel") === 0);
 
   // Arguments follow Enter confirmation too; what a command takes is used, not sent as a message.
   await app.type(MESSAGE, "/name");
@@ -264,8 +264,11 @@ test("Enter during IME composition does not confirm or send; ending composition 
 test("another agent lists its own commands, and only what pipi can do on it", async () => {
   const app = await launch();
   await app.waitFor("text:What are we building?");
-  await app.press("id:agent-chip");
-  await app.press("id:agent-picker >> text:Claude Code");
+  await app.press("id:composer-engine");
+  await app.waitFor("id:composer-run-engine-panel");
+  await app.press("id:composer-run-engine-claude");
+  await app.waitFor("id:composer-run-apply");
+  await app.press("id:composer-run-apply");
   await app.waitFor("text:Default");
   await app.type(MESSAGE, "/");
   await app.waitFor(MENU);

@@ -4,8 +4,8 @@
 import { effect, Storage } from "nsh";
 import { expect, test } from "nsh/test";
 import {
+  applyActiveTheme,
   archivedSessions,
-  clampPersonaDrawerWidth,
   collapsedWorkspaces,
   cycleSidebar,
   docRankOverrides,
@@ -18,10 +18,9 @@ import {
   isWorkspaceCollapsed,
   lastActiveWorkspace,
   loadPrefs,
-  personaDrawerWidth,
   personaOrder,
-  setPersonaDrawerWidth,
   storedPinnedPersonalAgentIds,
+  setAccentColor,
   setPinnedPersonalAgentIds,
   recentRankOverrides,
   recentWorkspaces,
@@ -45,6 +44,7 @@ import {
   sidebarOpen,
   sidebarRail,
   storedOpenTabs,
+  themeApplyMetrics,
   toggleSidebarHidden,
 } from "./prefs";
 
@@ -323,32 +323,6 @@ test("stored workspaces are hydrated with historical pipi-worktrees pollution cl
   expect(JSON.stringify(persisted).includes("/.pipi-worktrees/")).toBe(false);
 });
 
-test("the Super Agent drawer's width clamps on read and on write, and persists", async () => {
-  // Stored widths outside the drawer's range are clamped when read.
-  await Storage.setItem("pipi.prefs.v1", JSON.stringify({ personaDrawerWidth: 1000 }));
-  await loadPrefs();
-  expect(personaDrawerWidth()).toBe(480);
-  await Storage.setItem("pipi.prefs.v1", JSON.stringify({ personaDrawerWidth: 50 }));
-  await loadPrefs();
-  expect(personaDrawerWidth()).toBe(240);
-  await Storage.setItem("pipi.prefs.v1", JSON.stringify({ personaDrawerWidth: "wide" }));
-  await loadPrefs();
-  expect(personaDrawerWidth()).toBe(288);
-
-  // Writes are clamped too, and land in storage.
-  setPersonaDrawerWidth(320);
-  expect(personaDrawerWidth()).toBe(320);
-  await Storage.setItem("pipi.prefs.v1", JSON.stringify({}));
-  setPersonaDrawerWidth(10);
-  expect(personaDrawerWidth()).toBe(240);
-  await flushPrefsNow();
-  expect(JSON.parse((await Storage.getItem("pipi.prefs.v1")) ?? "{}").personaDrawerWidth).toBe(240);
-
-  // The pane-aware ceiling never squeezes the conversation past 55%, nor below the floor.
-  expect(clampPersonaDrawerWidth(900, 600)).toBe(330);
-  expect(clampPersonaDrawerWidth(300, 400)).toBe(240);
-  expect(clampPersonaDrawerWidth(9999, 1600)).toBe(480);
-});
 
 test("temp and scratch folders are never remembered as workspaces, and never adopted by viewing", () => {
   const tempPaths = ["/tmp/pipi-ws/w04", "/private/tmp/pipi-ws/w05", "/var/folders/a/b/T/c", "/tmp/pipi-ws/.pipi-worktrees/repo/task", "/tmp/.pipi-worktrees/malformed"];
@@ -545,4 +519,21 @@ test("3-state sidebar prefs (hidden / rail / full): hydration, persistence, isol
   // Restore defaults for subsequent tests.
   await Storage.setItem("pipi.prefs.v1", JSON.stringify({ sidebarOpen: true, sidebarRail: false }));
   await loadPrefs();
+});
+
+test("default no-override theme resets apply once and then dedupe", async () => {
+  await Storage.setItem("pipi.prefs.v1", JSON.stringify({ themePreset: "default", accentColor: "auto", wallpaperThemeColors: false }));
+  await loadPrefs();
+
+  setAccentColor("cobalt");
+  const beforeReset = themeApplyMetrics.setThemeCalls;
+  setAccentColor("auto");
+  expect(themeApplyMetrics.setThemeCalls).toBe(beforeReset + 1);
+
+  const beforeRepeats = themeApplyMetrics.setThemeCalls;
+  const skippedBefore = themeApplyMetrics.skippedDefaultResets;
+  applyActiveTheme();
+  applyActiveTheme();
+  expect(themeApplyMetrics.setThemeCalls).toBe(beforeRepeats);
+  expect(themeApplyMetrics.skippedDefaultResets).toBe(skippedBefore + 2);
 });

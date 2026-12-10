@@ -960,7 +960,6 @@ export async function addDocToNewSession(path: string, options?: { selection?: b
     return;
   }
   const targets = docChatTargets();
-  attachDoc({ path, title: docTabTitle(path), text: passage.text, ...(passage.excerpt ? { excerpt: true } : {}) });
   void flushDoc(path);
   clearDraftOrigin(path);
   if (targets.draftTab && !targets.hasActiveDraft) {
@@ -969,6 +968,7 @@ export async function addDocToNewSession(path: string, options?: { selection?: b
   } else {
     void openNewSessionTab({ newTab: true });
   }
+  attachDoc({ path, title: docTabTitle(path), text: passage.text, ...(passage.excerpt ? { excerpt: true } : {}) });
 }
 
 /** Switches to an explicit chat tab and attaches this document (or selection) to its composer. */
@@ -979,11 +979,11 @@ export async function addDocToTab(path: string, tab: OpenTab, options?: { select
     toast("info", tr("Nothing written to add yet", "还没有写下可以添加的内容"));
     return;
   }
-  attachDoc({ path, title: docTabTitle(path), text: passage.text, ...(passage.excerpt ? { excerpt: true } : {}) });
   void flushDoc(path);
   clearDraftOrigin(path);
   selectTab(tab);
   showChat();
+  attachDoc({ path, title: docTabTitle(path), text: passage.text, ...(passage.excerpt ? { excerpt: true } : {}) });
 }
 
 /** Returns a `⌘E` expanded draft document back to the exact session it came from. */
@@ -1057,7 +1057,6 @@ export function registerSplitCoordinator(coordinator: SplitTabCoordinator) {
  */
 const visibleDocPathsKey = computed(() => {
   const view = currentView();
-  if (view.name === "settings") return "";
   const primary = view.name === "doc" ? view.docId : undefined;
   const splitDoc = splitDocPathSource()?.read();
   if (!primary && !splitDoc) return "";

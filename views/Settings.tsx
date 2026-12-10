@@ -1,4 +1,4 @@
-import { computed, effect, keymap, List, openUrl, platform, Scroll, signal, Text, untracked, View, windowSize } from "nsh";
+import { batch, cleanup, computed, createAnimatedValue, effect, keymap, List, openUrl, Overlay, platform, reduceMotion, Scroll, signal, Text, untracked, View } from "nsh";
 import type { JSX, ViewStyle } from "nsh";
 import { AlertDialog, Button as BaseButton, Popover, Tab, Tabs } from "nsh/base";
 import { BUILTIN_AGENTS } from "../agents/catalog";
@@ -8,8 +8,8 @@ import { editorPreferenceChoices, openLabel, type EditorChoice } from "../lib/ed
 import { basename, compactNumber, compactPath, formatInteger, money, relativeTime, tildePath } from "../lib/format";
 import { undoableAction } from "../lib/undoable";
 import { activeLanguage, formatAgentMeta, getLangMeta, queueModeLabel, runtimeModeText, SUPPORTED_LANGUAGES, tr, tf, tp } from "../lib/i18n";
-import { compactLayout } from "../lib/layout";
-import { nonMacTitleBarHeight } from "../lib/platform-chrome";
+import { compactLayout, paneTopInset } from "../lib/layout";
+import { glassDuringResize } from "../lib/resize";
 import {
   AVAILABLE_WALLPAPER_EFFECTS,
   DYNAMIC_WALLPAPER_ENABLED,
@@ -28,6 +28,7 @@ import { COAT_IDS, COATS } from "../mascot/geometry";
 import { Pip } from "../mascot/Pip";
 import { coatName as coatLabel } from "./persona-coat";
 import { LanguageSelect } from "../ui/LanguageSelect";
+import { stageCanvasClass, stageCanvasStyle } from "../ui/StageSurface";
 import { agentDir } from "../pi/credentials";
 import type { QueueMode } from "../pi/protocol";
 import { PROVIDERS, type ProviderInfo, providerName } from "../pi/providers";
@@ -143,6 +144,8 @@ import {
   pipListeningCompanion,
   preferredRuntimeMode,
   runInBackground,
+  SEND_MODES,
+  sendMode,
   setAgentSendScope,
   setAgentSessionTools,
   setAppearance,
@@ -150,6 +153,7 @@ import {
   setPipListeningCompanion,
   setPreferredRuntimeMode,
   setRunInBackground,
+  setSendMode,
   setWorktreeIsolationDefault,
   storedAgentOverrides,
   storedCustomAgents,
@@ -159,13 +163,18 @@ import {
 import { AgentLogo } from "../ui/AgentLogo";
 import { Button, Chip, IconButton, Kbd } from "../ui/Button";
 import { Rule, Segmented, SettingGroup, SettingRow, Switch, TextField } from "../ui/Controls";
+import { EmptyMark } from "../ui/EmptyMark";
 import { Icon } from "../ui/Icon";
+import { InkTag } from "../ui/InkTag";
+import { StudioMat } from "../ui/StudioMat";
 import { SETTINGS_SECTIONS as SECTIONS } from "../lib/settings-sections";
-import { animateNextLayout, delayedFade, FloatingLayer, keepLast, LayerActive, popupHiddenStyle, popupLeavingStyle, popupStyle, Presence, Reveal, ViewDeck } from "../ui/motion";
-import { FOCUS_RING, POPUP, PRESS } from "../ui/styles";
+import { animateNextLayout, delayedFade, keepLast, LayerActive, popupHiddenStyle, popupLeavingStyle, popupStyle, Presence, Reveal, ViewDeck } from "../ui/motion";
+import { FOCUS_RING, POPUP, PRESS, WALLPAPER_FROST } from "../ui/styles";
 import { tip } from "../ui/Tip";
 import { readingType, codeType, uiHeight, uiIconSize, uiMinHeight, uiType } from "../ui/typography";
 import { EditorGlyph } from "./EditorOpen";
+import { AgentMemoryTab } from "./AgentMemoryTab";
+import { ThemePicker } from "./ThemePicker";
 import { CroppedWallpaperSurface, openWallpaperAdjust } from "./Wallpaper";
 
 /**
@@ -179,8 +188,8 @@ const settingsNavOpen = signal(true);
 function Page(props: { title: string; lead?: string; action?: JSX.Element; back?: { label: string; onPress: () => void }; children?: JSX.Element }) {
   const backAction = () => props.back ?? (compactLayout() ? { label: tr("Settings", "设置"), onPress: () => settingsNavOpen.set(true) } : undefined);
   return (
-    <Scroll class="mb-2.5 flex-1" contentClass="items-center px-8 pb-10 pt-6">
-      <View class="w-full max-w-160 gap-6">
+    <Scroll class="flex-1" contentClass="items-center px-10 pb-16 pt-4">
+      <View class="w-full max-w-[700px] gap-6">
         <View class="flex-row items-start justify-between gap-4">
           <View class="min-w-0 flex-1 gap-1">
             <If when={backAction()}>
@@ -1388,10 +1397,10 @@ function ExternalEditorSelect() {
           setExternalEditor(id);
           open.set(false);
         }}
-        class={`${uiMinHeight(34)} flex-row items-center gap-2 rounded-md corner-squircle px-2 py-1 ${PRESS} hover:bg-accent focus:bg-accent active:bg-accent`}
+        class={`${uiMinHeight(34)} flex-row items-center gap-2 rounded-md corner-squircle px-2 py-1 ${PRESS} hover:bg-accent focus-visible:bg-accent active:bg-accent`}
       >
         {glyph()}
-        <View class="min-w-0 flex-1 flex-row items-baseline gap-2">
+        <View class="min-w-0 flex-1 flex-row items-center gap-2">
           <Text class={`shrink truncate ${uiType("base")} ${selected() ? "font-medium text-foreground" : "text-muted-foreground"}`}>{text()}</Text>
           {detail ? <Text class={`min-w-0 flex-1 truncate ${uiType("xs")} text-subtle`}>{detail()}</Text> : null}
         </View>
@@ -1590,6 +1599,8 @@ function General() {
         <SettingRow title={tr("Theme", "主题")}>
           <Segmented label={tr("Theme", "主题")} value={appearance()} options={APPEARANCE_VALUES.map((value) => ({ value, label: appearanceLabel(value) }))} onChange={setAppearance} />
         </SettingRow>
+        <Rule />
+        <ThemePicker />
         <Rule />
         <SettingRow title={tr("Language", "语言")}>
           <LanguageSelect />
@@ -1901,6 +1912,28 @@ function General() {
             </SettingRow>
           </View>
         </Reveal>
+      </SettingGroup>
+      <SettingGroup title={tr("Composer", "输入框")}>
+        <SettingRow
+          title={tr("Sending while running", "运行中发送方式")}
+          description={
+            sendMode() === "queue"
+              ? tf("Enter queues messages until the run finishes. {keys} always queues.", "按 Enter 排队等待本轮结束；{keys} 始终排队发送。", { keys: keymap.label("mod+enter") })
+              : tf("Enter interrupts at the next step. {keys} queues until the run finishes.", "按 Enter 在下一步打断并发送；{keys} 排队等待本轮结束。", { keys: keymap.label("mod+enter") })
+          }
+        >
+          <Segmented
+            testID="settings-send-mode"
+            optionTestID={(value) => `settings-send-mode-${value}`}
+            label={tr("Sending while running", "运行中发送方式")}
+            value={sendMode()}
+            options={SEND_MODES.map((value) => ({
+              value,
+              label: value === "queue" ? tr("Queue", "排队发送") : tr("Interrupt & send", "打断发送"),
+            }))}
+            onChange={setSendMode}
+          />
+        </SettingRow>
       </SettingGroup>
       <SettingGroup title={tr("Documents", "文档")}>
         <SettingRow
@@ -2320,9 +2353,14 @@ function ArchivePage() {
               <View class="w-full max-w-160">
                 <SettingGroup>
                   <View class="items-center gap-1 py-10">
-                    <View class="mb-2 size-11 items-center justify-center rounded-full bg-accent">
-                      <Icon name={noMatches() ? "search" : "archive"} size={20} tone="muted-foreground" />
-                    </View>
+                    <If
+                      when={noMatches()}
+                      else={<EmptyMark testID="settings-archive-empty-mark" kind="archive" class="mb-2" />}
+                    >
+                      <View class="mb-2 size-11 items-center justify-center rounded-full bg-accent">
+                        <Icon name="search" size={20} tone="muted-foreground" />
+                      </View>
+                    </If>
                     <Text class={`${uiType("base")} font-medium text-foreground`}>
                       {noMatches() ? tr("No matching archived items", "没有匹配的归档内容") : tr("No archived conversations", "暂无已归档的对话")}
                     </Text>
@@ -3011,12 +3049,13 @@ function About() {
   const updateInFlight = () => updatePhase() === "downloading" || updatePhase() === "ready" || updatePhase() === "installing";
   return (
     <Page title={tr("About", "关于")}>
-      <View class="items-center rounded-xl corner-squircle bg-muted/50 px-8 pb-8 pt-9">
+      <View class="relative items-center overflow-hidden rounded-xl corner-squircle bg-muted/50 px-8 pb-8 pt-9">
+        <StudioMat testID="about-studio-mat" pattern="dots" />
         <Pip size={88} listening />
         <View class="mt-4 flex-row items-center gap-2">
           <Text class={`${uiType("2xl")} font-semibold tracking-tight text-foreground`}>pipi</Text>
-          <View testID="about-version" onPress={tapVersion} class="rounded-full border-[0.5px] border-hairline bg-card px-2 py-0.5">
-            <Text class={`font-mono ${uiType("2xs")} text-muted-foreground`}>{`v${manifest.version}`}</Text>
+          <View class="items-center justify-center">
+            <InkTag testID="about-version" onPress={tapVersion} label={`v${manifest.version}`} />
           </View>
         </View>
         <Text class={`mt-1.5 text-center ${uiType("base")} text-foreground`}>
@@ -3068,40 +3107,67 @@ function About() {
   );
 }
 
-/** Who these settings belong to: pipi in its chosen coat, standing over its name. Opens General, where the coat is picked. */
+/** The quiet horizontal identity row above the sections. Opens General, where pipi's coat is picked. */
 function SettingsIdentity() {
   const layerActive = LayerActive();
   const coatName = () => coatLabel(pipCoat());
   return (
-    <BaseButton
-      testID="settings-identity"
-      onPress={() => showSettings("general")}
-      accessibilityLabel={tr("pipi's coat", "pipi 的毛色")}
-      tooltip={tip(tf("Coat: {coat}", "毛色：{coat}", { coat: coatName() }))}
-      class={`mb-2 items-center rounded-xl corner-squircle pb-3 pt-4 ${PRESS} ${FOCUS_RING}`}
-    >
-      <Pip size={52} still={!layerActive()} />
-      <View class={`-mt-1 ${uiHeight(26)} flex-row items-center rounded-full border-[0.5px] border-hairline bg-card px-3 shadow-raised`}>
-        <Text class={`${uiType("sm")} font-medium text-foreground`} role="header">
+    <View class="px-4 pb-2">
+      <BaseButton
+        testID="settings-identity"
+        onPress={() => showSettings("general")}
+        accessibilityLabel={tr("pipi's coat", "pipi 的毛色")}
+        tooltip={tip(tf("Coat: {coat}", "毛色：{coat}", { coat: coatName() }))}
+        class={`-ml-1 flex-row items-center gap-2 self-start rounded-lg corner-squircle px-1 py-1 ${PRESS} ${FOCUS_RING} hover:bg-accent`}
+      >
+        <Pip size={22} still={!layerActive()} />
+        <Text class="text-[13px] font-semibold text-foreground" role="header">
           pipi
         </Text>
-        <Text class={`ml-1.5 ${uiType("sm")} text-subtle`}>{tr("Settings", "设置")}</Text>
+        <Text class="text-[13px] text-subtle">{tr("Settings", "设置")}</Text>
+      </BaseButton>
+    </View>
+  );
+}
+
+/** The Linear-style way out of the full-canvas settings stage. */
+function SettingsBackButton(props: { testID?: string }) {
+  return (
+    <BaseButton
+      testID={props.testID ?? "settings-back"}
+      onPress={leaveSettings}
+      accessibilityLabel={tr("Back to pipi", "返回 pipi")}
+      class={`mx-2.5 mb-3 h-8 flex-row items-center justify-between rounded-lg corner-squircle px-2.5 ${PRESS} ${FOCUS_RING} hover:bg-accent`}
+    >
+      <View class="flex-row items-center gap-1.5">
+        <Icon name="arrowLeft" size={14} tone="foreground" />
+        <Text class="text-[13px] font-medium text-foreground">{tr("Back to pipi", "返回 pipi")}</Text>
       </View>
+      <Text class="text-[11px] text-subtle">Esc</Text>
     </BaseButton>
   );
 }
 
 /** The section nav inside the settings panel: the same sections whichever agent is active. */
-function SettingsNav(props: { section: SettingsSection }) {
+function SettingsNav(props: { section: SettingsSection; backTestID?: string }) {
   const sections = () => {
     const all = [...SECTIONS];
-    if (mobileBetaEnabled()) all.splice(3, 0, { id: "devices", label: () => tr("Devices", "设备"), icon: "phone" });
+    if (mobileBetaEnabled()) all.splice(4, 0, { id: "devices", label: () => tr("Devices", "设备"), icon: "phone" });
     return all;
   };
   return (
-    <View class={compactLayout() ? "flex-1" : `${uiSize() >= 15 ? "w-52" : "w-48"} shrink-0 border-r border-border`}>
-      <View class="min-h-0 flex-1 gap-0.5 p-2">
-        <SettingsIdentity />
+    <View
+      testID="settings-nav"
+      class={
+        compactLayout()
+          ? "min-w-0 flex-1 bg-sidebar/75 dark:bg-sidebar/65"
+          : "w-[232px] shrink-0 border-r-[0.5px] border-hairline bg-sidebar/75 dark:bg-sidebar/65"
+      }
+    >
+      <View desktop={{ windowDrag: true }} class="shrink-0" style={{ paddingTop: Math.max(44, paneTopInset() + 36) }} />
+      <SettingsBackButton testID={props.backTestID} />
+      <SettingsIdentity />
+      <View class="min-h-0 flex-1 gap-0.5 px-2 pb-2">
         <Tabs class="gap-0.5" indicatorClass="inset-x-0 rounded-lg corner-squircle bg-accent">
           <Each of={sections()}>
             {(item) => {
@@ -3132,29 +3198,19 @@ function SettingsNav(props: { section: SettingsSection }) {
 
 type SettingsPaneId = SettingsSection | "providers";
 
-function linuxSettingsFrameStyle(): ViewStyle {
-  const { width, height } = windowSize();
-  const top = Math.max(24, nonMacTitleBarHeight() + 4);
-  const bottom = 28;
-  const availableHeight = Math.max(0, height - top - bottom);
-  const compact = compactLayout();
-  const sideMargin = compact ? 24 : 32;
-  const maxWidth = Math.max(0, width - sideMargin * 2);
-  const proportionalWidth = compact ? maxWidth : Math.min(maxWidth, Math.max(740, Math.round(width * 0.74)));
-  const proportionalHeight = compact ? availableHeight : Math.min(availableHeight, Math.max(500, Math.round(availableHeight * 0.86)));
-  const horizontalInset = Math.max(sideMargin, (width - proportionalWidth) / 2);
-  const verticalInset = Math.max(0, (availableHeight - proportionalHeight) / 2);
-  return {
-    paddingTop: top + verticalInset,
-    paddingBottom: bottom + verticalInset,
-    paddingLeft: horizontalInset,
-    paddingRight: horizontalInset,
-  };
-}
+const SETTINGS_FADE_MS = 150;
+const EASE_OUT_QUINT: [number, number, number, number] = [0.22, 1, 0.36, 1];
 
-/** Settings floats over the chat via `FloatingLayer`, keeping visited sections alive in `ViewDeck` so switching never flashes or cold-remounts canvases. */
+/**
+ * Settings takes over the whole window as a Linear-style two-column stage.
+ * Visited sections stay alive in `ViewDeck`; once closed the stage itself is
+ * hidden with `display: "none"` rather than unmounted, so a later open returns
+ * without cold-remounting canvas-heavy panes.
+ */
 export function Settings() {
   const open = () => currentView().name === "settings";
+  const parentActive = LayerActive();
+  const layerActive = () => parentActive() && open();
   const shown = keepLast<Extract<AppView, { name: "settings" }>>(() => {
     const view = currentView();
     return view.name === "settings" ? view : undefined;
@@ -3180,6 +3236,17 @@ export function Settings() {
     },
     { id: "sessions", render: () => <SessionsPage /> },
     {
+      id: "memory",
+      render: () => (
+        <Page
+          title={tr("Memory", "记忆")}
+          lead={tr("Things your Super Agents remember across conversations.", "Super Agent 在对话中为你记住的偏好与背景。")}
+        >
+          <AgentMemoryTab embedded active={() => open() && section() === "memory"} />
+        </Page>
+      ),
+    },
+    {
       id: "devices",
       render: () => (
         <If when={mobileBetaEnabled()}>
@@ -3195,7 +3262,64 @@ export function Settings() {
     { id: "about", render: () => <About /> },
   ];
 
-  // Opening the panel refreshes any CLI-written Mobile Beta flag (and on a phone starts at the section list).
+  const initiallyOpen = untracked(open);
+  const entersOnMount = initiallyOpen && !untracked(reduceMotion);
+  const awake = signal(initiallyOpen);
+  const opacity = createAnimatedValue(initiallyOpen && !entersOnMount ? 1 : 0);
+  let wasOpen = initiallyOpen;
+  let enterOnMount = entersOnMount;
+  let seq = 0;
+  let exitTimer: ReturnType<typeof setTimeout> | undefined;
+
+  effect(() => {
+    const isOpen = open();
+    const entersNow = enterOnMount;
+    enterOnMount = false;
+    if (isOpen === wasOpen && !entersNow) return;
+    wasOpen = isOpen;
+    const mySeq = ++seq;
+    const reduced = untracked(reduceMotion);
+    untracked(() => {
+      clearTimeout(exitTimer);
+      exitTimer = undefined;
+      void opacity.stop();
+      if (isOpen) {
+        if (reduced) {
+          batch(() => {
+            opacity.set(1);
+            if (!awake()) awake.set(true);
+          });
+          return;
+        }
+        if (!awake()) {
+          batch(() => {
+            opacity.set(0);
+            awake.set(true);
+          });
+        }
+        void opacity.timing(1, { duration: SETTINGS_FADE_MS, easing: EASE_OUT_QUINT });
+      } else {
+        if (reduced) {
+          batch(() => {
+            opacity.set(0);
+            if (awake()) awake.set(false);
+          });
+          return;
+        }
+        void opacity.timing(0, { duration: SETTINGS_FADE_MS, easing: EASE_OUT_QUINT });
+        exitTimer = setTimeout(() => {
+          if (seq === mySeq) awake.set(false);
+        }, SETTINGS_FADE_MS + 16);
+      }
+    });
+  });
+
+  cleanup(() => {
+    clearTimeout(exitTimer);
+    void opacity.stop();
+  });
+
+  // Opening the stage refreshes any CLI-written Mobile Beta flag (and on a phone starts at the section list).
   effect(() => {
     if (!open()) return;
     if (compactLayout()) untracked(() => settingsNavOpen.set(true));
@@ -3204,24 +3328,38 @@ export function Settings() {
     });
   });
 
+  const escapeSettings = () => {
+    if (pagedAgent()) showSettings("agents");
+    else leaveSettings();
+  };
+
   return (
-    <FloatingLayer
-      open={open()}
-      onClose={leaveSettings}
-      closeLabel={tr("Close settings", "关闭设置")}
+    <View
       testID="settings-modal"
-      frameStyle={platform.os === "linux" ? linuxSettingsFrameStyle() : undefined}
-      panelClass={compactLayout() ? "h-full w-full min-h-0 flex-row" : "h-full max-h-160 w-full max-w-228 min-h-0 flex-row"}
+      class={`absolute inset-0 z-[25] flex-row ${stageCanvasClass()}${open() ? "" : " pointer-events-none"}`}
+      style={{ ...stageCanvasStyle(), opacity, ...(awake() ? {} : { display: "none" as const }) }}
     >
-      <If when={!compactLayout() || settingsNavOpen()}>
-        <SettingsNav section={section()} />
+      <If when={open()}>
+        <Overlay onCancel={escapeSettings} class="pointer-events-none" />
       </If>
-      <View
-        class="min-h-0 min-w-0 flex-1"
-        style={compactLayout() && settingsNavOpen() ? { display: "none" } : undefined}
-      >
-        <ViewDeck active={activePane()} panes={panes} />
+      <View testID="settings-modal-panel" class="min-h-0 min-w-0 flex-1 flex-row">
+        <LayerActive.Provider value={layerActive}>
+          <If when={!compactLayout() || settingsNavOpen()}>
+            <SettingsNav
+              section={section()}
+              // Providers owns the legacy `settings-back`; duplicate pressable ids are ambiguous to tests.
+              backTestID={!compactLayout() && pagedAgent() ? "settings-home-back" : "settings-back"}
+            />
+          </If>
+          <View
+            class="min-h-0 min-w-0 flex-1 flex-col"
+            style={compactLayout() && settingsNavOpen() ? { display: "none" } : undefined}
+          >
+            <View desktop={{ windowDrag: true }} class="h-10 shrink-0" />
+            <ViewDeck active={activePane()} panes={panes} />
+          </View>
+        </LayerActive.Provider>
       </View>
-    </FloatingLayer>
+    </View>
   );
 }

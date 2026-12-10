@@ -39,6 +39,7 @@ for (const colorScheme of ["light", "dark"] as const) {
     await app.wait(200);
     await app.screenshot(`.nsh/shots/pip-working-${colorScheme}.png`);
     await app.waitFor("id:pip-waiting-label", { timeout: 60_000 });
+    await app.waitUntil(() => !app.shows("id:pip-typing-bubble"), { timeout: 1500 });
     expect(app.shows("id:pip-typing-bubble")).toBe(false);
     await app.wait(200);
     await app.screenshot(`.nsh/shots/pip-waiting-${colorScheme}.png`);
@@ -52,6 +53,63 @@ for (const colorScheme of ["light", "dark"] as const) {
     expect(app.count("id:pip-status-child-s_child_1")).toBe(0);
   });
 }
+
+test("Pip idle lifecycle states never paint Ready in the working footer", async () => {
+  const now = Date.now();
+  const silentHistory = JSON.stringify([
+    { role: "user", content: "silent protocol check", timestamp: 1 },
+    {
+      role: "assistant",
+      content: [{ type: "thinking", thinking: "A protocol-only turn leaves no prose behind." }],
+      provider: "anthropic",
+      model: "claude-sonnet-4-5",
+      stopReason: "stop",
+      timestamp: 2,
+    },
+  ]);
+  const app = await open("./Harness.tsx", {
+    width: 1180,
+    height: 780,
+    platform: "macos",
+    locale: "en-US",
+    colorScheme: "light",
+    clock: {},
+    storage: {
+      "harness.scenario": "history",
+      "harness.history": silentHistory,
+      "harness.daemonSessions": JSON.stringify([
+        {
+          id: "s_pip_1", title: "Pip", titleLocked: true, persona: true, personaId: "default",
+          cwd: "/Users/pip/.pipi/persona", agentId: "pi", agentName: "Pi", driver: "pi",
+          runtimeMode: "full-access", status: "idle", starting: true, unread: false, loaded: true,
+          depth: 0, createdAt: now - 60_000, lastActive: now - 5000,
+        },
+        {
+          id: "s_child_failed", title: "Failed review", titleLocked: true, parentId: "s_pip_1",
+          cwd: "/Users/pip/code/pipi", agentId: "claude", agentName: "Claude Code", driver: "claude",
+          runtimeMode: "full-access", status: "failed", unread: false, loaded: false,
+          depth: 1, createdAt: now - 30_000, lastActive: now - 1000,
+        },
+        {
+          id: "s_child_interrupted", title: "Interrupted review", titleLocked: true, parentId: "s_pip_1",
+          cwd: "/Users/pip/code/pipi", agentId: "claude", agentName: "Claude Code", driver: "claude",
+          runtimeMode: "full-access", status: "interrupted", unread: false, loaded: false,
+          depth: 1, createdAt: now - 29_000, lastActive: now - 900,
+        },
+      ]),
+    },
+  });
+
+  await app.waitFor("id:sidebar-pip");
+  await app.press("id:sidebar-pip");
+  await app.waitFor("text:silent protocol check");
+  await app.wait(700);
+
+  expect(app.count("id:pip-working-row")).toBe(0);
+  expect(app.count("id:pip-waiting-label")).toBe(0);
+  expect(app.count("id:pip-working-footer >> text:Ready")).toBe(0);
+  expect(app.layout("id:pip-working-footer")?.height ?? 0).toBeLessThanOrEqual(0.5);
+});
 
 async function typingBubbleDiff(app: App): Promise<number> {
   await app.waitFor("id:pip-typing-bubble", { timeout: 20_000 });

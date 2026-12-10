@@ -941,6 +941,8 @@ export function withoutImageNotes(text: string): string {
 const HANDOFF_PREFIX = /^<conversation_handoff\b[^>]*>[\s\S]*?<\/conversation_handoff>\s*User message:\n/;
 /** What the daemon opens a fresh conversation with the personal agent with (`withPersona` in `sidecar/pipi-daemon.mjs`). */
 const PERSONA_PREFIX = /^<pipi-persona\b[^>]*>[\s\S]*?<\/pipi-persona>\s*/;
+/** One-time cross-version capability refresh injected by `withPersona` when an existing Super Agent wakes after an upgrade. */
+const CAPABILITIES_UPDATE_PREFIX = /^<pipi-capabilities-update\b[^>]*>[\s\S]*?<\/pipi-capabilities-update>\s*/;
 
 interface StagedUserEntry {
   row: Extract<Row, { kind: "user" }>;
@@ -1011,7 +1013,8 @@ class UserEchoHistory {
  * a Portable Context Handoff — so the user bubble shows only what the person wrote.
  */
 export function withoutPreamble(text: string, options?: { keepReply?: boolean }): string {
-  const said = text.startsWith("<pipi-persona") ? text.replace(PERSONA_PREFIX, "") : text;
+  let said = text.startsWith("<pipi-persona") ? text.replace(PERSONA_PREFIX, "") : text;
+  if (said.startsWith("<pipi-capabilities-update")) said = said.replace(CAPABILITIES_UPDATE_PREFIX, "");
   const clean = said.startsWith("<conversation_handoff") ? said.replace(HANDOFF_PREFIX, "") : said;
   return options?.keepReply ? clean : splitReplyMessage(clean).said;
 }

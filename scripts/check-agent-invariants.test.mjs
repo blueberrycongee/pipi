@@ -197,6 +197,41 @@ const AUTOMATION_ACTIONS = new Set(["list", "events", "help"]);
   assert.ok(hits.some((entry) => /teleport/.test(entry.message)), "the unknown action was not caught");
 });
 
+test("INV-19 catches unregistered Super Agent tools and obsolete UI entry copy in capability docs", () => {
+  const daemon = `const SESSION_TOOLS = [
+  {
+    name: "agents_list",
+    description: "x",
+  },
+  {
+    name: "calendar_sync",
+    description: "x",
+  },
+];
+const PERSONA_SESSION_TOOL_NAMES = ["agents_list", "calendar_sync"];
+const AUTOMATIONS_HELP = \`Check your name pill at the top of the chat (⌘⇧I) or MEMORY.md.\`;
+`;
+  const capabilities = `export const PIPI_CAPABILITY_REGISTRY = Object.freeze([
+  Object.freeze({
+    id: "coding",
+    tools: Object.freeze(["agents_list", "ghost_tool"]),
+  }),
+]);
+export const CAPABILITIES_HELP = "Read MEMORY.md or press ⌘⇧I.";
+`;
+  const files = new Map([
+    ["lib/locales/source-messages.json", EMPTY_BASELINE],
+    ["sidecar/pipi-daemon.mjs", daemon],
+    ["sidecar/pipi-capabilities.mjs", capabilities],
+  ]);
+  const hits = lintRepo({ files, ...manifests, extracted: EMPTY_EXTRACT }).filter((entry) => entry.rule === "INV-19");
+  assert.ok(hits.some((entry) => /calendar_sync/.test(entry.message)), "unregistered Super Agent tool must fail");
+  assert.ok(hits.some((entry) => /ghost_tool/.test(entry.message)), "ghost tool in registry must fail");
+  assert.ok(hits.some((entry) => entry.file === "sidecar/pipi-capabilities.mjs" && /MEMORY\.md/.test(entry.message)), "obsolete MEMORY.md in capabilities must fail");
+  assert.ok(hits.some((entry) => entry.file === "sidecar/pipi-capabilities.mjs" && /⌘⇧I/.test(entry.message)), "obsolete ⌘⇧I in capabilities must fail");
+  assert.ok(hits.some((entry) => entry.file === "sidecar/pipi-daemon.mjs" && /⌘⇧I/.test(entry.message)), "obsolete ⌘⇧I in daemon help must fail");
+});
+
 test("INV-20 catches fold state keyed by sessionId", () => {
   fired("INV-20", "views/Rows.tsx", "const chosen = (id) => choices()[sessionId]?.[id];");
   fired("INV-20", "views/Rows.tsx", "const chosen = (id) => choices()[conversationKey()]?.[id];\nchoices.update((all) => ({ ...all, [sessionId]: {} }));");

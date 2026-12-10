@@ -1168,10 +1168,10 @@ function UserRow(props: { row: DisplayUserRow; presence?: PipPresenceScope }) {
         {/* A conversation with Pip has no queue to show: a message the engine
          * holds reads as sent, and only the last of the run wears the receipt
          * (`pi/turns.ts`), so the queue letting go changes nothing on screen. */}
-        <If when={sms()?.receipt}>
+        <If when={sms()?.receipt === "read" || sms()?.receipt === "delivered"}>
           <View class="h-6 select-none flex-row items-center gap-1.5 pt-0.5" style={{ opacity: flying() ? 0 : 1 }}>
-            <Text testID="sms-receipt" class={`pr-1 ${uiType("2xs")} font-medium ${sms()?.receipt === "failed" ? "text-destructive/85" : "text-subtle"}`}>
-              {sms()?.receipt === "read" ? tr("Read", "已读") : sms()?.receipt === "failed" ? tr("Not Delivered · Tap to retry", "未送达 · 点左侧重发") : tr("Delivered", "已送达")}
+            <Text testID="sms-receipt" class={`pr-1 ${uiType("2xs")} font-medium text-subtle`}>
+              {sms()?.receipt === "read" ? tr("Read", "已读") : tr("Delivered", "已送达")}
             </Text>
           </View>
         </If>

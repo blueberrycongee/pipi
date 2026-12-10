@@ -31,3 +31,35 @@ test("Settings on a phone pushes a section over the section list", async () => {
   await app.waitFor("id:settings-nav-agents");
   expect(app.shows("id:settings-nav-usage")).toBe(true);
 });
+
+test("the theme picker wraps inside phone Settings without overflowing", async () => {
+  const app = await open("./Harness.tsx", {
+    width: 390,
+    height: 844,
+    platform: "macos",
+    locale: "en-US",
+    storage: { "harness.scenario": "welcome" },
+  });
+  await app.waitFor("text:What are we building?");
+
+  await app.press("label:Show sidebar");
+  await app.waitFor("id:sidebar-drawer");
+  await app.press("label:Settings");
+  await app.waitFor("id:settings-nav-general");
+  await app.press("id:settings-nav-general");
+  await app.waitFor("id:theme-preset-default");
+
+  const presetIds = ["default", "paper", "graphite", "nord", "tokyo", "catppuccin"];
+  const boxes = presetIds.map((id) => app.layout(`id:theme-preset-${id}`)!);
+  expect(boxes.every(Boolean)).toBe(true);
+  expect(new Set(boxes.map((box) => Math.round(box.y))).size).toBe(2);
+  for (const box of boxes) {
+    expect(box.x).toBeGreaterThanOrEqual(-0.5);
+    expect(box.x + box.width).toBeLessThanOrEqual(390.5);
+  }
+  for (const id of ["auto", "cobalt", "frost", "violet", "rose", "terracotta", "emerald", "graphite"]) {
+    const dot = app.layout(`id:theme-accent-${id}`)!;
+    expect(dot).toBeTruthy();
+    expect(dot.x + dot.width).toBeLessThanOrEqual(390.5);
+  }
+});

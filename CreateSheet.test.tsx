@@ -104,19 +104,93 @@ test("browse lists the blank start, every preset, and the Super Agents already h
 });
 
 
-test("the golden panel keeps the blank configure main page compact and zero-scroll", async () => {
+test("the preview mat stays silent while exactly one preset kind tag appears", async () => {
   const app = await launch();
   await openSheet(app);
 
-  expect(Math.round(app.layout("id:create-sheet")!.width)).toBe(780);
-  expect(Math.round(app.layout("id:create-sheet")!.height)).toBe(560);
-  expect(Math.round(app.layout("id:create-preview")!.width)).toBe(268);
+  await app.waitFor("id:create-preview-studio-mat");
+  expect(app.count("id:create-preview-studio-mat")).toBe(1);
+  expect(app.count("id:create-preview-preset-kind")).toBe(0);
+
+  await app.hover("id:create-option-preset-tech-radar");
+  await app.waitFor("id:create-preview-preset-kind");
+  expect(app.count("id:create-preview-preset-kind")).toBe(1);
+  expect(app.count("id:create-preview-preset-kind >> text:Radar")).toBe(1);
+
+  await app.hover("id:create-option-preset-github-steward");
+  await app.waitUntil(() => app.count("id:create-preview-preset-kind >> text:GitHub") === 1);
+  expect(app.count("id:create-preview-preset-kind")).toBe(1);
+  expect(app.count("id:create-preview-preset-kind >> text:Radar")).toBe(0);
+
+  await app.press("id:create-option-preset-tech-radar");
+  await app.waitFor("id:preset-config");
+  expect(app.count("id:create-preview-studio-mat")).toBe(1);
+  expect(app.count("id:create-preview-preset-kind")).toBe(1);
+
+  await app.press("id:create-back");
+  await app.waitFor("id:create-option-blank");
+  await app.press("id:create-option-blank");
+  await app.waitFor("id:persona-create-form");
+  expect(app.count("id:create-preview-studio-mat")).toBe(1);
+  expect(app.count("id:create-preview-preset-kind")).toBe(0);
+});
+
+test("preset kind labels use concise Chinese category names in a Chinese UI", async () => {
+  const app = await launch({ "pipi.prefs.v1": JSON.stringify({ language: "zh" }) });
+  await app.waitFor("id:sidebar-create");
+  await app.press("id:sidebar-create");
+  await app.waitFor("id:create-sheet");
+
+  await app.hover("id:create-option-preset-docs-notes");
+  await app.waitUntil(() => app.count("id:create-preview-preset-kind >> text:写作") === 1);
+  expect(app.count("id:create-preview-preset-kind")).toBe(1);
+
+  await app.hover("id:create-option-preset-wechat-companion");
+  await app.waitUntil(() => app.count("id:create-preview-preset-kind >> text:微信") === 1);
+  expect(app.count("id:create-preview-preset-kind")).toBe(1);
+});
+
+test("the preview mat yields whenever a wallpaper is active", async () => {
+  const app = await launch({
+    "pipi.prefs.v1": JSON.stringify({
+      wallpaper: {
+        path: "/wallpapers/still.png",
+        name: "still.png",
+        width: 1600,
+        height: 1000,
+        adjustment: { focalX: 0.5, focalY: 0.5, zoom: 1 },
+        kind: "image",
+      },
+    }),
+  });
+  await openSheet(app);
+  await app.waitFor("id:create-preview");
+  expect(app.count("id:create-preview-studio-mat")).toBe(0);
+});
+
+test("the workspace-wide stage keeps the blank configure main page compact and zero-scroll", async () => {
+  const app = await launch();
+  await openSheet(app);
+
+  expect(Math.round(app.layout("id:create-sheet-layer")!.width)).toBe(916);
+  expect(Math.round(app.layout("id:create-sheet-layer")!.height)).toBe(920);
+  expect(Math.round(app.layout("id:create-stage-header")!.height)).toBe(52);
+  expect(Math.round(app.layout("id:create-stage-body")!.width)).toBe(880);
+  expect(Math.round(app.layout("id:create-sheet")!.width)).toBe(816);
+  expect(Math.round(app.layout("id:create-sheet")!.height)).toBe(820);
+  expect(Math.round(app.layout("id:create-preview")!.width)).toBe(300);
 
   await app.press("id:create-option-blank");
   await app.waitFor("id:persona-configure-main");
   expect(app.count("id:create-configure-scroll")).toBe(0);
   expect(app.count("id:persona-create-coat-picker")).toBe(0);
   expect(app.count("id:persona-engine-island")).toBe(0);
+  expect(app.count("id:persona-preset-quick-picks")).toBe(0);
+  expect(app.count("id:persona-preset-general")).toBe(0);
+  expect(app.count("id:persona-preset-coding")).toBe(0);
+  expect(app.count("id:persona-preset-design")).toBe(0);
+  expect(app.count("id:persona-preset-writing")).toBe(0);
+  expect(app.count("id:persona-preset-research")).toBe(0);
   expect(app.count("id:persona-look-row")).toBe(1);
   expect(app.count("id:persona-engine-row")).toBe(1);
   expect(Math.round(app.layout("id:persona-name-input")!.height)).toBe(36);
@@ -188,24 +262,24 @@ test("Escape backs out one disclosure level at a time", async () => {
   await app.waitUntil(() => app.count("id:create-sheet-layer") === 0);
 });
 
-test("ten engines stay inside customize engine and the picker returns to the model list", async () => {
+test("ten engines stay inside customize engine's left rail and switch models directly", async () => {
   const ids = ["pi", "claude", "codex", "devin", "cursor", "opencode", "gemini", "copilot", "amp", "antigravity"];
   const app = await launch({ "harness.agents": JSON.stringify(ids) });
   await openSheet(app);
   await app.press("id:create-option-blank");
   await app.waitFor("id:persona-configure-main");
   await app.press("id:persona-engine-row");
-  await app.waitFor("id:persona-engine-picker-toggle");
-  expect(Math.round(app.layout("id:persona-engine-picker-toggle")!.height)).toBe(36);
+  await app.waitFor("id:persona-engine-rail");
 
-  await app.press("id:persona-engine-picker-toggle");
-  await app.waitFor("id:persona-engine-picker-grid");
   const panel = app.layout("id:persona-engine-subview")!;
-  const grid = app.layout("id:persona-engine-picker-grid")!;
-  expect(grid.y + grid.height).toBeLessThanOrEqual(panel.y + panel.height + 1);
-  await app.type("id:persona-engine-search", "gemini");
-  await app.press("id:persona-engine-option-gemini");
-  await app.waitUntil(() => app.count("id:persona-engine-picker-grid") === 0);
+  const rail = app.layout("id:persona-engine-rail")!;
+  expect(Math.round(rail.width)).toBe(48);
+  expect(rail.y + rail.height).toBeLessThanOrEqual(panel.y + panel.height + 1);
+  for (const id of ids) expect(app.count(`id:persona-engine-${id}`)).toBe(1);
+
+  await app.press("id:persona-engine-gemini");
+  await app.waitUntil(() => app.accessibility("id:persona-engine-gemini")?.selected === true);
+  expect(app.count("id:persona-engine-header")).toBe(0);
   expect(app.count("id:persona-thinking-segmented")).toBe(1);
   expect(app.count("id:persona-model-skeleton") + app.count("id:persona-model-fallback") + app.count("id:persona-model-list")).toBeGreaterThan(0);
   await app.press("id:create-submit");
@@ -480,7 +554,7 @@ test("the panel fits a narrow window without clipping the list or the footer", a
   await app.waitFor("id:create-sheet");
   const sheet = app.layout("id:create-sheet")!;
   expect(sheet.x).toBeGreaterThanOrEqual(0);
-  expect(Math.round(sheet.width)).toBe(472);
+  expect(Math.round(sheet.width)).toBe(456);
   expect(app.count("id:create-preview")).toBe(0);
   const submit = app.layout("id:create-submit")!;
   expect(submit.x + submit.width).toBeLessThanOrEqual(sheet.x + sheet.width + 1);

@@ -84,17 +84,23 @@ test("persona and user running marks in the sidebar", async () => {
     const first = decodeLumGrid(await app.screenshot(), 2);
     await app.wait(180);
     const second = decodeLumGrid(await app.screenshot(), 2);
-    const spinner = app.layout("id:sidebar-workspaces >> id:sidebar-running-spinner")!;
-    const changed = pixelDiff(
-      first,
-      second,
-      Math.floor(spinner.x),
-      Math.ceil(spinner.x + spinner.width),
-      Math.floor(spinner.y),
-      Math.ceil(spinner.y + spinner.height),
-      12,
-    );
-    expect(changed).toBeGreaterThan(0);
+    const regionDiff = (selector: string) => {
+      const box = app.layout(selector)!;
+      return pixelDiff(
+        first,
+        second,
+        Math.floor(box.x),
+        Math.ceil(box.x + box.width),
+        Math.floor(box.y),
+        Math.ceil(box.y + box.height),
+        12,
+      );
+    };
+    expect(regionDiff("id:sidebar-workspaces >> id:sidebar-running-spinner")).toBeGreaterThan(0);
+    // All sidebar running persona marks — mascot coats and custom images alike — stay still (no vertical bob).
+    expect(regionDiff("id:sidebar-workspaces >> id:sidebar-running-persona-ginger")).toBe(0);
+    expect(regionDiff("id:sidebar-workspaces >> id:sidebar-running-persona-cow")).toBe(0);
+    expect(regionDiff("id:sidebar-workspaces >> id:sidebar-running-persona-nebula")).toBe(0);
     expect(app.count("id:sidebar-workspaces >> id:sidebar-running-persona-ginger")).toBeGreaterThan(0);
     expect(app.count("id:sidebar-workspaces >> id:sidebar-running-persona-cow")).toBeGreaterThan(0);
     expect(app.count("id:sidebar-workspaces >> id:sidebar-running-persona-nebula >> label:Super Agent avatar")).toBeGreaterThan(0);

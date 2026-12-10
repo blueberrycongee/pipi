@@ -335,59 +335,6 @@ test("PersonaHeader stays centered when clear and shifts into the same safe span
   }
 }, 90000);
 
-test("a docked PersonaInfoDrawer owns the right frame inset and Linux CSD overlay clears 58pt", async () => {
-  const cases: Array<{ name: string; os: Os; area: Area; overlayTop: number }> = [
-    { name: "Windows", os: "windows", area: WINDOWS_RIGHT, overlayTop: 51 },
-    { name: "Linux CSD right", os: "linux", area: LINUX_RIGHT, overlayTop: 58 },
-  ];
-
-  for (const item of cases) {
-    const pip = personaSession("default", "Pip");
-    const app = await launch({
-      os: item.os,
-      area: item.area,
-      storage: { "harness.daemonSessions": JSON.stringify([pip]) },
-    });
-    await app.press("id:sidebar-pip");
-    await app.waitFor("id:composer-input");
-    if (app.count("id:persona-welcome-engine")) {
-      await app.type("id:composer-input", "Hello");
-      await app.submit("id:composer-input");
-    }
-    await app.waitFor("id:persona-header-hitarea", { timeout: 10_000 });
-    await app.press("id:persona-header-capsule");
-    await app.waitFor("id:persona-info-drawer-docked", { timeout: 10_000 });
-    await app.wait(250);
-
-    const drawer = box(app, "id:persona-info-drawer");
-    for (const selector of ["id:top-chrome-split", "id:top-chrome-persona-panel"]) {
-      const control = box(app, selector);
-      expect(control.x + control.width).toBeLessThanOrEqual(drawer.x - 12 + 1);
-    }
-    const dockedHeader = box(app, "id:persona-info-drawer-docked");
-    expect(Math.abs(dockedHeader.y - item.overlayTop)).toBeLessThanOrEqual(1);
-    expectNoChromeCollisions(
-      app,
-      1180,
-      item.area,
-      "id:persona-header-hitarea",
-      ["id:top-chrome-sidebar", "id:top-chrome-new-session", "id:top-chrome-back-parent"],
-      ["id:top-chrome-split", "id:top-chrome-persona-panel"],
-    );
-
-    await app.setViewport(820, 780);
-    await app.waitFor("id:persona-info-drawer-overlay", { timeout: 10_000 });
-    await app.wait(250);
-    const overlay = box(app, "id:persona-info-drawer");
-    expect(Math.abs(overlay.y - item.overlayTop)).toBeLessThanOrEqual(1);
-    const panel = box(app, "id:top-chrome-persona-panel");
-    if (item.area.right) {
-      expect(panel.x + panel.width).toBeLessThanOrEqual(820 - item.area.right - 12 + 1);
-    }
-  }
-}, 90000);
-
-
 test("split PersonaHeader clears its control capsule and OS captions on Windows and Linux CSD", async () => {
   for (const item of [
     { os: "windows" as const, area: WINDOWS_RIGHT },

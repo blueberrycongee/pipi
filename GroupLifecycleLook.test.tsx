@@ -69,7 +69,11 @@ test("Super Agent and group lifecycle visual walkthrough", async () => {
   await app.waitFor("id:persona-create-form");
   await app.type("id:persona-name-input", "发布管家");
   await app.type("id:persona-description-input", "负责发版检查、CI 巡检与发布说明整理");
+  await app.press("id:persona-look-row");
+  await app.waitFor("id:persona-look-subview");
   await app.press("id:persona-create-coat-shiba");
+  await app.press("id:create-submit");
+  await app.waitFor("id:persona-configure-main");
   await app.wait(320);
   await app.screenshot(".nsh/shots/lifecycle-1-add-super-agent.png");
 
@@ -132,9 +136,8 @@ test("Super Agent and group lifecycle visual walkthrough", async () => {
   await app.waitFor("id:top-chrome-persona-panel");
   await app.wait(280);
   await app.press("id:top-chrome-persona-panel");
-  await app.waitFor("id:persona-drawer-settings");
-  await app.press("id:persona-drawer-settings");
-  await app.waitFor("id:persona-settings-modal");
+  await app.waitFor("id:agent-space");
+  await app.waitFor("id:agent-settings-delete");
   await app.wait(320);
   await app.screenshot(".nsh/shots/lifecycle-6-super-agent-delete.png");
 }, 180000);

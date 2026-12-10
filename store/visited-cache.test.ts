@@ -26,7 +26,7 @@ test("visited eviction enforces count and byte budgets, with pinned entries last
   const byteEvictions = selectVisitedEvictions(entries, 12, 10_000_000);
   expect(byteEvictions.map((item) => item.key)).toEqual(["old-plain", "new-plain", "mid-pinned"]);
 
-  expect(VISITED_TRANSCRIPT_LIMIT).toBe(5);
+  expect(VISITED_TRANSCRIPT_LIMIT).toBe(10);
   expect(VISITED_TRANSCRIPT_BYTES_BUDGET).toBe(8 * 1024 * 1024);
 
   const countEvictions = selectVisitedEvictions(

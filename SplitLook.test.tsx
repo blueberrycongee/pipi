@@ -27,6 +27,17 @@ function expectSplitTopChromeAligned(app: App) {
   expect(hit!.height).toBeGreaterThan(100);
 }
 
+function expectSplitComposersAligned(app: App) {
+  const splitBar = app.layout("id:split-pane >> id:composer-message-bar");
+  const a = app.layout("id:composer-message-bar >> nth=0");
+  const b = app.layout("id:composer-message-bar >> nth=1");
+  expect(splitBar).toBeTruthy();
+  expect(a).toBeTruthy();
+  expect(b).toBeTruthy();
+  expect(Math.abs(a!.height - b!.height)).toBeLessThanOrEqual(0.5);
+  expect(Math.abs((a!.y + a!.height) - (b!.y + b!.height))).toBeLessThanOrEqual(0.5);
+}
+
 const launch = (colorScheme: "light" | "dark", extra: Record<string, string> = {}) =>
   open("./Harness.tsx", {
     width: 1220,
@@ -65,12 +76,30 @@ test("split drop zones and side-by-side chat screenshots", async () => {
       await app.waitFor(`id:split-pane >> text:${NOTES}`);
       await app.wait(220);
       expectSplitTopChromeAligned(app);
+      expectSplitComposersAligned(app);
       await app.screenshot(`.nsh/shots/split-chat-${withWallpaper ? "wallpaper-" : ""}${colorScheme}.png`);
 
       await app.press("id:split-swap");
       await app.waitFor("label:Left split pane");
       expectSplitTopChromeAligned(app);
+      expectSplitComposersAligned(app);
       await app.screenshot(`.nsh/shots/split-chat-${withWallpaper ? "wallpaper-" : ""}${colorScheme}-left.png`);
     }
   }
+
+  // Super Agent (left) + Coding session (right) side-by-side: bottom edges stay 100% flush.
+  const mixed = await launch("light");
+  await mixed.waitFor("text:What are we building?");
+  await mixed.press("id:sidebar-pip");
+  await mixed.waitFor("text:Hey, I'm Pip.");
+  await mixed.type("label:Message", "hello Pip");
+  await mixed.submit("label:Message");
+  await mixed.waitFor("label:Conversation >> text:Here is the plan.");
+  await mixed.rightClick(row(REFACTOR));
+  await mixed.chooseMenuItem("Split Right");
+  await mixed.waitFor("id:split-pane");
+  await mixed.waitFor(`id:split-pane >> text:${REFACTOR}`);
+  await mixed.wait(220);
+  expectSplitComposersAligned(mixed);
+  await mixed.screenshot(".nsh/shots/split-mixed-coding-persona-light.png");
 }, 120000);

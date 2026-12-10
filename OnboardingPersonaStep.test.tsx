@@ -104,7 +104,8 @@ test("the embedded dual-wing form reports the full selection and finishing persi
   await app.type("id:onboarding-name-input", "Nova");
   // Text-field focus reports through onInputFocusChange.
   expect(app.storage()["stage.focused"]).toBe("1");
-  await app.press("id:onboarding-preset-coding");
+  expect(app.count("id:onboarding-preset-coding")).toBe(0);
+  await app.type("id:onboarding-description-input", "A pragmatic pair programmer who knows my projects.");
   expect(await app.value("id:onboarding-description-input")).toBe(
     "A pragmatic pair programmer who knows my projects.",
   );

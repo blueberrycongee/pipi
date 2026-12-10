@@ -1,6 +1,7 @@
-import { signal } from "nsh";
+import { signal, type JSX } from "nsh";
 import { expect, open, test, type App } from "nsh/test";
 import { LayerActive } from "../ui/motion";
+import { PersonaRunningAvatar } from "../views/PersonaAvatar";
 import { SurfaceActiveContext } from "../views/PipAdornments";
 import { BOUNDS, COAT_IDS, GRID, pip, tailPivot, type Mood } from "./geometry";
 import {
@@ -481,4 +482,62 @@ test("a tailless coat skips tail wag keyframes while keeping body motion active"
   expect(withoutTail.starts).toContain("work");
   expect(withoutTail.tailCalls).toBe(0);
   expect(withoutTail.bodyCalls).toBe(1);
+});
+
+test("PersonaRunningAvatar and still working Pip never start bobbing motion", () => {
+  const probeMount = (renderChild: () => JSX.Element) => {
+    let bodyCalls = 0;
+    let tailCalls = 0;
+    const starts: string[] = [];
+    _setPipMotionObserver((event) => {
+      if (event.type === "probe") {
+        const probe: PipMotionProbe = event.probe;
+        const origKeyframes = probe.tail.keyframes.bind(probe.tail);
+        probe.tail.keyframes = ((...args: Parameters<typeof probe.tail.keyframes>) => {
+          tailCalls++;
+          return origKeyframes(...args);
+        }) as typeof probe.tail.keyframes;
+        const origPlay = probe.body.play.bind(probe.body);
+        probe.body.play = ((...args: Parameters<typeof probe.body.play>) => {
+          bodyCalls++;
+          return origPlay(...args);
+        }) as typeof probe.body.play;
+      }
+      if (event.type === "start") starts.push(event.mood);
+    });
+    try {
+      const mounted = signal(true);
+      const active = signal(true);
+      <If when={mounted()}>
+        <LayerActive.Provider value={active}>
+          <SurfaceActiveContext.Provider value={{ key: 100, active }}>
+            {renderChild()}
+          </SurfaceActiveContext.Provider>
+        </LayerActive.Provider>
+      </If>;
+      mounted.set(false);
+    } finally {
+      _setPipMotionObserver(null);
+    }
+    return { bodyCalls, tailCalls, starts };
+  };
+
+  // Control: an un-stilled working Pip starts bobbing.
+  const animated = probeMount(() => <Pip size={16} mood="work" coat="ghost" />);
+  expect(animated.starts).toContain("work");
+  expect(animated.bodyCalls).toBe(1);
+
+  // Sidebar / tab compact running marks stay completely still across coats, matching static custom avatars.
+  for (const coat of ["ghost", "ginger", "cow"] as const) {
+    const mark = probeMount(() => <PersonaRunningAvatar coat={coat} size={16} />);
+    expect(mark.starts).toEqual([]);
+    expect(mark.bodyCalls).toBe(0);
+    expect(mark.tailCalls).toBe(0);
+  }
+
+  // Fallback running Pip in RunningCue / StatusMark also stays still.
+  const fallback = probeMount(() => <Pip size={16} mood="work" still />);
+  expect(fallback.starts).toEqual([]);
+  expect(fallback.bodyCalls).toBe(0);
+  expect(fallback.tailCalls).toBe(0);
 });

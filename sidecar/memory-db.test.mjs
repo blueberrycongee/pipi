@@ -463,6 +463,12 @@ test("listMemories filters, sorts, paginates, escapes LIKE terms, and reports pe
 
   assert.equal(listMemories(db, { personaId: "other", query: "secret" }).total, 2, "the owning persona can list its own rows");
   assert.equal(listMemories(db, { personaId: "pip", query: "secret" }).total, 0, "other personas' rows never leak into pip's list");
+  const all = listMemories(db, { allPersonas: true, limit: 50 });
+  assert.ok(all.memories.some((row) => row.id === "persona-own"), "allPersonas lists pip's own rows");
+  assert.ok(all.memories.some((row) => row.id === "global-pin"), "allPersonas lists global rows");
+  assert.ok(all.memories.some((row) => row.persona_id === "other"), "allPersonas lists other personas' rows for global Settings → Memory");
+  const forgotten = forgetMemory(db, "persona-own");
+  assert.equal(forgotten.personaId, "pip", "forgetMemory reports the archived row's real owner personaId");
   assert.throws(() => listMemories(db, { personaId: "pip", kind: "other" }), /kind must be one of/);
   assert.throws(() => listMemories(db, { personaId: "pip", scope: "workspace" }), /scope must be one of/);
 });
@@ -717,6 +723,29 @@ test("CJK message fallback searches only the bounded recent-message window", (t)
   const result = searchMemory(db, "过期词");
   assert.equal(result.results.some((hit) => hit.id === "cjk-old"), false, "the unbounded table scan would have found the old row");
   assert.equal(result.results.some((hit) => hit.id === "cjk-new"), true, "the bounded fallback still finds recent CJK text");
+});
+
+test("CJK message fallback gives each persona its own bounded recent-message window", (t) => {
+  const { db } = openTestDb(t);
+  const insertSession = db.prepare("INSERT INTO indexed_sessions (session_id, persona_id, cwd) VALUES (?, ?, ?)");
+  insertSession.run("s-cjk-rare", "rare", "/repo/pipi");
+  insertSession.run("s-cjk-frequent", "frequent", "/repo/pipi");
+  const insert = db.prepare("INSERT INTO indexed_messages (id, session_id, role, text, at) VALUES (?, ?, 'user', ?, ?)");
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    insert.run("cjk-rare-old", "s-cjk-rare", "低频角色埋下的茉莉花茶线索", 1);
+    for (let index = 0; index < 5001; index++) insert.run(`cjk-frequent-${index}`, "s-cjk-frequent", `高频噪声 ${index}`, 10 + index);
+    db.exec("COMMIT");
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
+  }
+
+  const result = searchMemory(db, "茉莉花茶", { personaId: "rare" });
+  const hit = result.results.find((row) => row.id === "cjk-rare-old");
+  assert.ok(hit, "the frequent persona's 5,001 newer messages must not starve the rare persona's older CJK recall");
+  assert.equal(hit.session_id, "s-cjk-rare");
+  assert.equal(hit.persona_id, "rare");
 });
 
 test("queryMemorySql allows read-only SQL and rejects writes, attaches and multi-statements", (t) => {

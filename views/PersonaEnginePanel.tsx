@@ -16,17 +16,17 @@ import {
   chooseModel,
   chooseModelConfig,
   chooseThinkingLevel,
-  draftModel,
-  draftThinkingLevel,
+  optimisticSessionModel,
+  optimisticThinkingLevel,
   prewarmAgentCatalog,
   sessionState,
   switchAgentHarness,
   thinkingLevels,
 } from "../store/app";
-import { storedPersonaAgentChoice, type AgentSessionChoice } from "../store/prefs";
+import { storedPersonaAgentChoice, storedSessionChoice, type AgentSessionChoice } from "../store/prefs";
 import { AgentLogo } from "../ui/AgentLogo";
 import { Icon } from "../ui/Icon";
-import { appForeground, Reveal } from "../ui/motion";
+import { appForeground } from "../ui/motion";
 import { FOCUS_RING, PRESS, PRESS_SCALE } from "../ui/styles";
 import { tip } from "../ui/Tip";
 import { uiHeight, uiType } from "../ui/typography";
@@ -283,189 +283,9 @@ function engineChip(tid: string, agent: AgentHarnessStatus, selected: () => bool
   );
 }
 
-export interface EngineSelectorBarProps {
-  /** Engines already filtered by the host to the ones the person may pick. */
-  agents: Read<AgentHarnessStatus[]>;
-  /** The engine currently being shown (browsing state, not necessarily the live session engine). */
-  agentId: Read<string>;
-  /** Direct engine pick for the 2–6 pill mode. */
-  onSelectAgent: (agentId: string) => void;
-  /** Controlled expansion state for the fixed single-row 7+ engine switcher. */
-  pickerOpen?: Read<boolean>;
-  /** Host toggle callback for the 7+ mode; the host owns where `EnginePickerGrid` is rendered. */
-  onTogglePicker?: () => void;
-  testIDPrefix?: string;
-}
-
-/**
- * Adaptive engine selector that mathematically cannot overflow: one quiet badge for a single
- * engine, direct wrap pills for a handful, and a constant-height picker button for large catalogs.
- */
-export function EngineSelectorBar(props: EngineSelectorBarProps) {
-  const tid = props.testIDPrefix ?? "engine";
-  const agents = () => readProp(props.agents, [] as AgentHarnessStatus[]);
-  const count = () => agents().length;
-  const agentId = () => readProp(props.agentId, "");
-  const current = () => agents().find((agent) => agent.id === agentId()) ?? agents()[0];
-  const open = () => readProp(props.pickerOpen, false);
-
-  return (
-    <View testID={`${tid}-engine-selector`} class="w-full">
-      <If when={count() === 1}>
-        <View testID={`${tid}-engine-single`} class={`${uiHeight(32)} w-full flex-row items-center gap-1.5 px-1`}>
-          <AgentLogo id={current()?.id ?? ""} size={14} />
-          <Text class={`truncate ${uiType("sm")} font-medium text-foreground`}>{current()?.name ?? ""}</Text>
-        </View>
-      </If>
-
-      <If when={count() > 1 && count() <= 6}>
-        <View
-          testID={`${tid}-engine-pills`}
-          class="w-full flex-row flex-wrap items-center gap-1"
-        >
-          {agents().map((agent) => engineChip(tid, agent, () => agentId() === agent.id, () => props.onSelectAgent(agent.id), 28))}
-        </View>
-      </If>
-
-      <If when={count() >= 7}>
-        <BaseButton
-          testID={`${tid}-engine-picker-toggle`}
-          accessibilityLabel={tf("Choose engine ({count} available)", "选择引擎（共 {count} 个）", { count: count() })}
-          onPress={() => props.onTogglePicker?.()}
-          class={`${uiHeight(36)} w-full flex-row items-center gap-2 rounded-xl corner-squircle border-[0.5px] px-2.5 ${PRESS} ${PRESS_SCALE} ${FOCUS_RING} ${
-            open() ? "border-hairline-hover bg-card shadow-field dark:bg-card" : "border-hairline bg-card/70 hover:bg-accent/70 dark:bg-card/45"
-          }`}
-        >
-          <AgentLogo id={current()?.id ?? ""} size={15} />
-          <Text class={`min-w-0 flex-1 truncate text-left ${uiType("sm")} font-medium text-foreground`}>{current()?.name ?? ""}</Text>
-          <View class="h-5 shrink-0 flex-row items-center gap-0.5 rounded-full bg-muted/70 px-2 dark:bg-muted/55">
-            <Text class={`${uiType("2xs")} text-muted-foreground`}>{tf("{count} engines", "共 {count} 个引擎", { count: count() })}</Text>
-            <Icon name={open() ? "chevronUp" : "chevronDown"} size={10} tone="subtle" />
-          </View>
-        </BaseButton>
-      </If>
-    </View>
-  );
-}
-
-export interface EnginePickerGridProps {
-  /** Engines shown in the expanded two-column grid. */
-  agents: Read<AgentHarnessStatus[]>;
-  /** The engine currently being shown; selecting another calls `onSelectAgent` exactly once. */
-  agentId: Read<string>;
-  /** Pick callback. The host controls navigation/collapse after receiving it. */
-  onSelectAgent: (agentId: string) => void;
-  /** Fill the host's flexible middle zone; leave false inside intrinsic popups. */
-  fillHeight?: Read<boolean>;
-  /** Optional maximum height for intrinsic surfaces. */
-  maxHeight?: Read<number | undefined>;
-  /** Mirrors search-focus transitions so hosts can suspend outside-click dismissal while typing. */
-  onInputFocusChange?: (focused: boolean) => void;
-  testIDPrefix?: string;
-}
-
-function rowsOf<T>(list: readonly T[], columns: number): T[][] {
-  const rows: T[][] = [];
-  for (let index = 0; index < list.length; index += columns) rows.push(list.slice(index, index + columns));
-  return rows;
-}
-
-/** Searchable two-column engine grid for the 7+ mode, scrollable inside the host's middle zone. */
-export function EnginePickerGrid(props: EnginePickerGridProps) {
-  const tid = props.testIDPrefix ?? "engine";
-  const query = signal("");
-  const agents = () => readProp(props.agents, [] as AgentHarnessStatus[]);
-  const agentId = () => readProp(props.agentId, "");
-  const fill = () => readProp(props.fillHeight, false);
-  const gridMaxHeight = () => readOptional(props.maxHeight);
-  const filtered = computed<AgentHarnessStatus[]>(() => {
-    const q = query().trim().toLowerCase();
-    if (!q) return agents();
-    return agents().filter((agent) =>
-      [agent.name, agent.id, agent.driver, agent.statusText, agent.description].some((text) => text.toLowerCase().includes(q)),
-    );
-  });
-  const rows = computed(() => rowsOf(filtered(), 2));
-
-  return (
-    <View
-      testID={`${tid}-engine-picker-grid`}
-      class={fill() ? "min-h-0 w-full flex-1 flex-col gap-2" : "w-full flex-col gap-2"}
-      style={gridMaxHeight() !== undefined ? { maxHeight: gridMaxHeight()! } : undefined}
-    >
-      <View class="w-full shrink-0 flex-row items-center gap-1.5 rounded-lg corner-squircle border-[0.5px] border-hairline bg-card/85 px-2.5 shadow-field dark:bg-card/70">
-        <Icon name="search" size={12} tone="subtle" />
-        <Input
-          testID={`${tid}-engine-search`}
-          value={query()}
-          placeholder={tr("Search engines", "搜索引擎")}
-          accessibilityLabel={tr("Search engines", "搜索引擎")}
-          autoFocus
-          onChange={({ value }) => query.set(value)}
-          onFocus={() => props.onInputFocusChange?.(true)}
-          onBlur={() => props.onInputFocusChange?.(false)}
-          class={`${uiHeight(28)} min-w-0 flex-1 ${uiType("xs")} text-foreground caret-brand placeholder:text-subtle`}
-        />
-        <If when={Boolean(query())}>
-          <BaseButton
-            testID={`${tid}-engine-search-clear`}
-            accessibilityLabel={tr("Clear search", "清空搜索")}
-            onPress={() => query.set("")}
-            class={`size-4 items-center justify-center rounded-full ${PRESS} hover:bg-accent`}
-          >
-            <Icon name="x" size={10} tone="subtle" />
-          </BaseButton>
-        </If>
-      </View>
-
-      <Scroll
-        testID={`${tid}-engine-grid-scroll`}
-        class={fill() || gridMaxHeight() !== undefined ? "min-h-0 w-full flex-1" : "max-h-64 w-full"}
-        contentClass="gap-1.5 pb-1"
-      >
-        <If when={filtered().length === 0}>
-          <View class="items-center px-4 py-8">
-            <Text testID={`${tid}-engine-grid-empty`} class={`text-center ${uiType("xs")} text-muted-foreground`}>
-              {tf("No engines match “{engineQuery}”.", "没有与“{engineQuery}”匹配的引擎。", { engineQuery: query() })}
-            </Text>
-          </View>
-        </If>
-        {rows().map((row) => (
-          <View class="w-full flex-row gap-1.5">
-            {row.map((agent) => {
-              const selected = () => agentId() === agent.id;
-              return (
-                <View class="min-w-0 flex-1">
-                  <BaseButton
-                    testID={`${tid}-engine-option-${agent.id}`}
-                    role="radio"
-                    selected={selected()}
-                    accessibilityLabel={agent.name}
-                    onPress={() => props.onSelectAgent(agent.id)}
-                    class={`${uiHeight(40)} w-full flex-row items-center gap-2 rounded-xl corner-squircle border-[0.5px] px-2.5 ${PRESS} ${FOCUS_RING} ${
-                      selected() ? "border-hairline-hover bg-card shadow-field dark:bg-card/95" : "border-transparent hover:bg-accent/80"
-                    }`}
-                  >
-                    <AgentLogo id={agent.id} size={16} />
-                    <Text class={`min-w-0 flex-1 truncate text-left ${uiType("sm")} ${selected() ? "font-medium text-foreground" : "text-foreground/85"}`}>
-                      {agent.name}
-                    </Text>
-                    <View class="w-4 shrink-0 items-center">{selected() ? <Icon name="check" size={13} tone="brand-text" /> : null}</View>
-                  </BaseButton>
-                </View>
-              );
-            })}
-            {row.length === 1 ? <View class="min-w-0 flex-1" /> : null}
-          </View>
-        ))}
-      </Scroll>
-    </View>
-  );
-}
-
 /**
  * The shared engine/model/thinking inspector: creation form wing, compact
- * single-column reveal, and live-session tabbed popup all render the same
+ * single-column reveal, and live-session rail+detail popup all render the same
  * catalog body while their callers own the selection.
  */
 export function PersonaEnginePanel(props: {
@@ -491,7 +311,7 @@ export function PersonaEnginePanel(props: {
   onCollapse?: () => void;
   onInputFocusChange?: (focused: boolean) => void;
   footerSlot?: JSX.Element;
-  /** `title` only: what stands at the end of the engine's title row (a layer's close button). */
+  /** `title` or `tabs`: what stands at the end of the engine's top row (a layer's close button). */
   headerAccessory?: JSX.Element;
   /** Host-controlled exact width for anchored dual-wing panels; omitted keeps the popup's window-derived measure. */
   panelWidth?: Read<number | undefined>;
@@ -501,7 +321,6 @@ export function PersonaEnginePanel(props: {
 }) {
   const tid = props.testIDPrefix ?? "persona";
   const modelQuery = signal("");
-  const enginePickerOpen = signal(false);
   const timedOutAgents = signal<Record<string, boolean>>({});
   let probeTimer: ReturnType<typeof setTimeout> | undefined;
   const prewarmedAgents = new Set<string>();
@@ -519,11 +338,6 @@ export function PersonaEnginePanel(props: {
   const visibleModelConfigs = () => {
     if (coldCatalog()) return [];
     return readProp(props.modelConfigs, [] as SessionModelConfig[]).filter((cfg) => configChoices(cfg).length >= 2);
-  };
-  const enginePickerActive = () => props.headerMode === "tabs" && agents().length >= 7 && enginePickerOpen();
-  const pickEngineFromGrid = (agentId: string) => {
-    props.onSelectEngine?.(agentId);
-    enginePickerOpen.set(false);
   };
   const retryCatalogProbe = () => {
     const agentId = engine();
@@ -546,12 +360,7 @@ export function PersonaEnginePanel(props: {
     if (id !== lastEngine) {
       lastEngine = id;
       modelQuery.set("");
-      enginePickerOpen.set(false);
     }
-  });
-
-  effect(() => {
-    if (!active()) enginePickerOpen.set(false);
   });
 
   // Cold-cache prewarm trigger for local engines while the panel is actually open.
@@ -585,7 +394,7 @@ export function PersonaEnginePanel(props: {
     if (coldCatalog()) return showSkeleton() ? "skeleton" : "fallback";
     return "list";
   };
-  const showSearch = () => !enginePickerActive() && !coldCatalog() && engineModels().length > SEARCH_LIST_THRESHOLD;
+  const showSearch = () => !coldCatalog() && engineModels().length > SEARCH_LIST_THRESHOLD;
 
   const filteredModels = computed<Model[]>(() => {
     const list = engineModels();
@@ -618,263 +427,326 @@ export function PersonaEnginePanel(props: {
   const tabs = props.headerMode === "tabs";
   const titled = props.headerMode === "title";
   const popup = tabs || titled;
+  const hasEngineRail = () => tabs && agents().length >= 2;
+  const railFlushTop = () => hasEngineRail() && !props.headerAccessory;
   const fill = () => readProp(props.fillHeight, false);
   const stretches = () => (!compact && !popup) || fill();
-  const popupWidth = () => readOptional(props.panelWidth) ?? Math.max(240, Math.min(300, windowSize().width - 24));
+  const popupWidth = () =>
+    readOptional(props.panelWidth) ?? Math.max(240, Math.min(hasEngineRail() ? 368 : 300, windowSize().width - 24));
   const popupListHeight = () => readOptional(props.listMaxHeight) ?? Math.max(132, Math.min(272, windowSize().height - 260));
   const fallbackText = () =>
     readProp(props.fallbackText, undefined as string | undefined) ??
     tr("Starts with the default model. Switch anytime from the top menu.", "默认模型启动，创建后可在顶部菜单切换");
 
-  const engineTabs = () => (
-    <View class="px-3 pb-2 pt-3">
-      <EngineSelectorBar
-        agents={agents}
-        agentId={engine}
-        onSelectAgent={(agentId) => props.onSelectEngine?.(agentId)}
-        pickerOpen={enginePickerOpen}
-        onTogglePicker={() => enginePickerOpen.set(!enginePickerOpen())}
-        testIDPrefix={tid}
-      />
+  const engineRail = () => (
+    <View
+      testID={`${tid}-engine-rail`}
+      class="relative w-[48px] shrink-0 overflow-hidden border-r-[0.5px] border-border/80 bg-muted/32 dark:bg-muted/24"
+    >
+      <Scroll
+        testID={`${tid}-engine-rail-scroll`}
+        class="absolute inset-0"
+        contentClass="items-center gap-1 py-2.5 px-1.5"
+      >
+        {agents().map((agent) => {
+          const selected = () => engine() === agent.id;
+          return (
+            <BaseButton
+              testID={`${tid}-engine-${agent.id}`}
+              role="radio"
+              selected={selected()}
+              accessibilityLabel={agent.name}
+              tooltip={tip(agent.name, undefined, "right")}
+              onPress={() => props.onSelectEngine?.(agent.id)}
+              class={`size-9 shrink-0 items-center justify-center rounded-lg corner-squircle border-[0.5px] ${PRESS} ${PRESS_SCALE} ${FOCUS_RING} ${
+                selected()
+                  ? "border-hairline-hover bg-card shadow-field dark:bg-card"
+                  : "border-transparent opacity-65 hover:opacity-100 hover:bg-accent/80"
+              }`}
+            >
+              <AgentLogo id={agent.id} size={18} />
+            </BaseButton>
+          );
+        })}
+      </Scroll>
     </View>
   );
 
   const body = (
     <View
       testID={`${tid}-engine-panel`}
-      class={stretches() ? "min-h-0 flex-1 flex-col w-full" : "w-full"}
+      class={
+        hasEngineRail()
+          ? stretches()
+            ? "min-h-0 flex-1 flex-row items-stretch w-full"
+            : "flex-row items-stretch w-full"
+          : stretches()
+            ? "min-h-0 flex-1 flex-col w-full"
+            : "w-full"
+      }
       style={popup ? { width: popupWidth(), maxWidth: windowSize().width - 24 } : undefined}
     >
-      <If when={props.headerMode === "wing"}>
-        <View class="flex-row items-center justify-between gap-2 px-4 pb-2.5 pt-4">
-          <View class="min-w-0 flex-1 flex-row items-center gap-2">
-            <AgentLogo id={engine()} size={15} />
-            <Text class={`truncate ${uiType("sm")} font-medium text-foreground`}>{currentEngine()?.name ?? ""}</Text>
-          </View>
-          <BaseButton
-            testID={`${tid}-wing-close`}
-            accessibilityLabel={tr("Collapse model panel", "收起模型面板")}
-            tooltip={tip(tr("Collapse", "收起"))}
-            onPress={() => props.onCollapse?.()}
-            class={`size-6 shrink-0 items-center justify-center rounded-full ${PRESS} ${FOCUS_RING} hover:bg-accent active:bg-accent`}
-          >
-            <Icon name="chevronLeft" size={13} tone="subtle" />
-          </BaseButton>
-        </View>
-      </If>
+      <If when={hasEngineRail()}>{engineRail()}</If>
 
-      <If when={tabs}>{engineTabs()}</If>
-      <If when={titled}>
-        <View testID={`${tid}-engine-title`} class="flex-row items-center justify-between gap-2 pb-2 pl-4 pr-3 pt-3">
-          <View class="min-w-0 flex-1 flex-row items-center gap-2">
-            <AgentLogo id={engine()} size={15} />
-            <Text class={`truncate ${uiType("sm")} font-medium text-foreground`}>{currentEngine()?.name ?? ""}</Text>
-          </View>
-          {props.headerAccessory}
-        </View>
-      </If>
-
-      <If when={enginePickerActive()}>
-        <View class={stretches() ? "min-h-0 w-full flex-1 px-3 pb-2" : "w-full px-3 pb-2"}>
-          <EnginePickerGrid
-            agents={agents}
-            agentId={engine}
-            onSelectAgent={pickEngineFromGrid}
-            fillHeight={stretches}
-            maxHeight={() => (stretches() ? undefined : popupListHeight())}
-            onInputFocusChange={props.onInputFocusChange}
-            testIDPrefix={tid}
-          />
-        </View>
-      </If>
-
-      <If when={showSearch()}>
-        <View class="mx-3 mb-1.5 flex-row items-center gap-1.5 rounded-lg corner-squircle border-[0.5px] border-hairline bg-card/85 px-2.5 shadow-field dark:bg-card/70">
-          <Icon name="search" size={12} tone="subtle" />
-          <Input
-            testID={`${tid}-model-search`}
-            value={modelQuery()}
-            placeholder={tr("Search models", "搜索模型")}
-            accessibilityLabel={tr("Search models", "搜索模型")}
-            onChange={({ value }) => modelQuery.set(value)}
-            onFocus={() => props.onInputFocusChange?.(true)}
-            onBlur={() => props.onInputFocusChange?.(false)}
-            class={`${uiHeight(28)} min-w-0 flex-1 ${uiType("xs")} text-foreground caret-brand placeholder:text-subtle`}
-          />
-          <If when={Boolean(modelQuery())}>
+      <View
+        class={
+          hasEngineRail()
+            ? stretches()
+              ? "min-h-0 min-w-0 flex-1 flex-col"
+              : "min-w-0 flex-1 flex-col"
+            : stretches()
+              ? "min-h-0 flex-1 flex-col w-full"
+              : "w-full"
+        }
+      >
+        <If when={props.headerMode === "wing"}>
+          <View class="flex-row items-center justify-between gap-2 px-4 pb-2.5 pt-4">
+            <View class="min-w-0 flex-1 flex-row items-center gap-2">
+              <AgentLogo id={engine()} size={15} />
+              <Text class={`truncate ${uiType("sm")} font-medium text-foreground`}>{currentEngine()?.name ?? ""}</Text>
+            </View>
             <BaseButton
-              testID={`${tid}-model-search-clear`}
-              accessibilityLabel={tr("Clear search", "清空搜索")}
-              onPress={() => modelQuery.set("")}
-              class={`size-4 items-center justify-center rounded-full ${PRESS} hover:bg-accent`}
+              testID={`${tid}-wing-close`}
+              accessibilityLabel={tr("Collapse model panel", "收起模型面板")}
+              tooltip={tip(tr("Collapse", "收起"))}
+              onPress={() => props.onCollapse?.()}
+              class={`size-6 shrink-0 items-center justify-center rounded-full ${PRESS} ${FOCUS_RING} hover:bg-accent active:bg-accent`}
             >
-              <Icon name="x" size={10} tone="subtle" />
+              <Icon name="chevronLeft" size={13} tone="subtle" />
             </BaseButton>
-          </If>
-        </View>
-      </If>
+          </View>
+        </If>
 
-      <If when={!enginePickerActive() && modelMode() === "skeleton"}>
-        <View class={stretches() ? "min-h-0 flex-1 justify-start pt-0.5" : "w-full py-1"}>
-          <SkeletonModelRows active={() => active() && showSkeleton()} testIDPrefix={tid} />
-        </View>
-      </If>
-      <If when={!enginePickerActive() && modelMode() === "fallback"}>
-        <View class={stretches() ? "min-h-0 flex-1 items-center justify-center px-6" : "w-full px-4 py-4"}>
-          <View class="items-center gap-2">
-            <Text testID={`${tid}-model-fallback`} class={`text-center ${uiType("xs")} leading-relaxed text-subtle`}>
-              {fallbackText()}
-            </Text>
-            <If when={coldCatalog() && canPrewarmCatalog(currentEngine()) && Boolean(timedOutAgents()[engine()])}>
+        <If when={hasEngineRail() && Boolean(props.headerAccessory)}>
+          <View
+            testID={`${tid}-engine-header`}
+            class="flex-row items-center justify-end gap-2 px-3 pb-1 pt-2.5"
+          >
+            {props.headerAccessory}
+          </View>
+        </If>
+
+        <If when={tabs && !hasEngineRail()}>
+          <View
+            testID={`${tid}-engine-header`}
+            class="flex-row items-center justify-between gap-2 px-3.5 pb-1.5 pt-3"
+          >
+            <View testID={`${tid}-engine-single`} class="min-w-0 flex-1 flex-row items-center gap-1.5">
+              <AgentLogo id={currentEngine()?.id ?? ""} size={14} />
+              <Text class={`min-w-0 flex-1 truncate ${uiType("sm")} font-semibold text-foreground`}>
+                {currentEngine()?.name ?? ""}
+              </Text>
+            </View>
+            <If when={Boolean(props.headerAccessory)}>{props.headerAccessory}</If>
+          </View>
+        </If>
+
+        <If when={titled}>
+          <View testID={`${tid}-engine-title`} class="flex-row items-center justify-between gap-2 pb-2 pl-4 pr-3 pt-3">
+            <View class="min-w-0 flex-1 flex-row items-center gap-2">
+              <AgentLogo id={engine()} size={15} />
+              <Text class={`truncate ${uiType("sm")} font-medium text-foreground`}>{currentEngine()?.name ?? ""}</Text>
+            </View>
+            {props.headerAccessory}
+          </View>
+        </If>
+
+        <If when={showSearch()}>
+          <View class={`mx-3 mb-1.5 ${railFlushTop() ? "mt-2.5" : ""} flex-row items-center gap-1.5 rounded-lg corner-squircle border-[0.5px] border-hairline bg-card/85 px-2.5 shadow-field dark:bg-card/70`}>
+            <Icon name="search" size={12} tone="subtle" />
+            <Input
+              testID={`${tid}-model-search`}
+              value={modelQuery()}
+              placeholder={tr("Search models", "搜索模型")}
+              accessibilityLabel={tr("Search models", "搜索模型")}
+              onChange={({ value }) => modelQuery.set(value)}
+              onFocus={() => props.onInputFocusChange?.(true)}
+              onBlur={() => props.onInputFocusChange?.(false)}
+              class={`${uiHeight(28)} min-w-0 flex-1 ${uiType("xs")} text-foreground caret-brand placeholder:text-subtle`}
+            />
+            <If when={Boolean(modelQuery())}>
               <BaseButton
-                testID={`${tid}-model-reload`}
-                accessibilityLabel={tr("Reload", "重新读取")}
-                onPress={retryCatalogProbe}
-                class={`${uiHeight(24)} flex-row items-center gap-1 rounded-full border-[0.5px] border-hairline bg-card/75 px-2.5 ${PRESS} ${FOCUS_RING} hover:bg-accent`}
+                testID={`${tid}-model-search-clear`}
+                accessibilityLabel={tr("Clear search", "清空搜索")}
+                onPress={() => modelQuery.set("")}
+                class={`size-4 items-center justify-center rounded-full ${PRESS} hover:bg-accent`}
               >
-                <Icon name="refresh" size={10} tone="subtle" />
-                <Text class={`${uiType("2xs")} text-muted-foreground`}>{tr("Reload", "重新读取")}</Text>
+                <Icon name="x" size={10} tone="subtle" />
               </BaseButton>
             </If>
           </View>
-        </View>
-      </If>
-      <If when={!enginePickerActive() && modelMode() === "list"}>
-        <Scroll
-          testID={`${tid}-model-list`}
-          class={stretches() ? "min-h-0 flex-1 w-full" : compact ? "max-h-52 w-full" : "w-full"}
-          style={popup && !stretches() ? { maxHeight: popupListHeight() } : undefined}
-          contentClass="px-2.5 pb-2.5 pt-0.5 gap-0.5"
-        >
-          <If when={groupedModels().length === 0}>
-            <View class="items-center px-4 py-8">
-              <Text class={`text-center ${uiType("xs")} text-muted-foreground`}>
-                {tf("No models match “{modelQuery}”.", "没有与“{modelQuery}”匹配的模型。", {"modelQuery": modelQuery()})}
-              </Text>
-            </View>
-          </If>
-          {groupedModels().map((section, sectionIdx) => (
-            <View class={section.group && sectionIdx > 0 ? "mt-2" : undefined}>
-              {section.group ? <Text class={`px-2.5 pb-1 pt-1 ${uiType("2xs")} font-medium text-subtle`}>{section.group}</Text> : null}
-              <View class="gap-0.5">
-                {section.models.map((model) => {
-                  const key = modelKey(model);
-                  const selected = () => Boolean(selectedModel() && modelKey(selectedModel()!) === key);
-                  const label = () => dedupeModelLabel(model.name || model.id, currentEngine()?.name ?? "");
-                  return (
-                    <BaseButton
-                      testID={`${tid}-model-${model.id}`}
-                      role="radio"
-                      selected={selected()}
-                      accessibilityLabel={label()}
-                      onPress={() => props.onSelectModel?.(model)}
-                      class={`${uiHeight(34)} w-full flex-row items-center gap-2 rounded-lg corner-squircle border-[0.5px] px-2.5 ${PRESS} ${FOCUS_RING} ${
-                        selected() ? "border-hairline-hover bg-card shadow-field dark:bg-card/95" : "border-transparent hover:bg-accent/80"
-                      }`}
-                    >
-                      <Text class={`min-w-0 flex-1 truncate ${uiType("sm")} ${selected() ? "font-medium text-foreground" : "text-foreground/85"}`}>
-                        {label()}
-                      </Text>
-                      {model.reasoning ? <Icon name="sparkle" size={11} tone="subtle" class="shrink-0 opacity-60" /> : null}
-                      <View class="w-4 shrink-0 items-center">{selected() ? <Icon name="check" size={13} tone="brand-text" /> : null}</View>
-                    </BaseButton>
-                  );
-                })}
-              </View>
-            </View>
-          ))}
-        </Scroll>
-      </If>
+        </If>
 
-      <If when={availableThinking().length > 1 || visibleModelConfigs().length > 0}>
-        <View class="w-full shrink-0">
-          <View class="mx-3 h-[0.5px] bg-border/80" />
-          <View testID={`${tid}-model-controls`} class="w-full gap-2.5 px-4 pb-4 pt-3">
-            <If when={availableThinking().length > 1}>
-              <View class="w-full gap-1.5">
-                <View class="flex-row items-center justify-between gap-2 px-0.5">
-                  <View class="flex-row items-center gap-1.5">
-                    <Icon name="thinking" size={12} tone="subtle" />
-                    <Text class={`${uiType("xs")} text-muted-foreground`}>{tr("Thinking", "思考深度")}</Text>
-                  </View>
-                  {selectedThinking() ? <Text class={`truncate ${uiType("2xs")} text-subtle`}>{thinkingText(selectedThinking()!).hint}</Text> : null}
-                </View>
-                <View
-                  testID={`${tid}-thinking-segmented`}
-                  class="w-full flex-row items-center gap-0.5 rounded-lg corner-squircle border-[0.5px] border-hairline bg-background/70 p-0.5 dark:bg-background/40"
+        <If when={modelMode() === "skeleton"}>
+          <View class={stretches() ? `min-h-0 flex-1 justify-start ${railFlushTop() ? "pt-1.5" : "pt-0.5"}` : `w-full ${railFlushTop() ? "pb-1 pt-1.5" : "py-1"}`}>
+            <SkeletonModelRows active={() => active() && showSkeleton()} testIDPrefix={tid} />
+          </View>
+        </If>
+        <If when={modelMode() === "fallback"}>
+          <View class={stretches() ? "min-h-0 flex-1 items-center justify-center px-6" : `w-full px-4 ${railFlushTop() ? "pb-4 pt-5" : "py-4"}`}>
+            <View class="items-center gap-2">
+              <Text testID={`${tid}-model-fallback`} class={`text-center ${uiType("xs")} leading-relaxed text-subtle`}>
+                {fallbackText()}
+              </Text>
+              <If when={coldCatalog() && canPrewarmCatalog(currentEngine()) && Boolean(timedOutAgents()[engine()])}>
+                <BaseButton
+                  testID={`${tid}-model-reload`}
+                  accessibilityLabel={tr("Reload", "重新读取")}
+                  onPress={retryCatalogProbe}
+                  class={`${uiHeight(24)} flex-row items-center gap-1 rounded-full border-[0.5px] border-hairline bg-card/75 px-2.5 ${PRESS} ${FOCUS_RING} hover:bg-accent`}
                 >
-                  {availableThinking().map((level) => {
-                    const selected = () => selectedThinking() === level;
-                    const info = thinkingText(level);
+                  <Icon name="refresh" size={10} tone="subtle" />
+                  <Text class={`${uiType("2xs")} text-muted-foreground`}>{tr("Reload", "重新读取")}</Text>
+                </BaseButton>
+              </If>
+            </View>
+          </View>
+        </If>
+        <If when={modelMode() === "list"}>
+          <Scroll
+            testID={`${tid}-model-list`}
+            class={stretches() ? "min-h-0 flex-1 w-full" : compact ? "max-h-52 w-full" : "w-full"}
+            style={popup && !stretches() ? { maxHeight: popupListHeight() } : undefined}
+            contentClass={railFlushTop() && !showSearch() ? "px-2.5 pb-2.5 pt-2.5 gap-0.5" : "px-2.5 pb-2.5 pt-0.5 gap-0.5"}
+          >
+            <If when={groupedModels().length === 0}>
+              <View class="items-center px-4 py-8">
+                <Text class={`text-center ${uiType("xs")} text-muted-foreground`}>
+                  {tf("No models match “{modelQuery}”.", "没有与“{modelQuery}”匹配的模型。", {"modelQuery": modelQuery()})}
+                </Text>
+              </View>
+            </If>
+            {groupedModels().map((section, sectionIdx) => (
+              <View class={section.group && sectionIdx > 0 ? "mt-2" : undefined}>
+                {section.group ? <Text class={`px-2.5 pb-1 pt-1 ${uiType("2xs")} font-medium text-subtle`}>{section.group}</Text> : null}
+                <View class="gap-0.5">
+                  {section.models.map((model) => {
+                    const key = modelKey(model);
+                    const selected = () => Boolean(selectedModel() && modelKey(selectedModel()!) === key);
+                    const label = () => dedupeModelLabel(model.name || model.id, currentEngine()?.name ?? "");
                     return (
                       <BaseButton
-                        testID={`${tid}-thinking-${level}`}
+                        testID={`${tid}-model-${model.id}`}
                         role="radio"
                         selected={selected()}
-                        tooltip={!selected() && info.hint ? tip(info.hint, undefined, "top") : undefined}
-                        accessibilityLabel={`${tr("Thinking", "思考深度")}: ${info.label}`}
-                        onPress={() => props.onSelectThinking?.(level)}
-                        class={`${uiHeight(24)} min-w-0 flex-1 items-center justify-center rounded-md corner-squircle px-1 ${PRESS} ${FOCUS_RING} ${
-                          selected() ? "bg-card shadow-field dark:bg-card" : "hover:bg-accent/70"
+                        accessibilityLabel={label()}
+                        onPress={() => props.onSelectModel?.(model)}
+                        class={`${uiHeight(34)} w-full flex-row items-center gap-2 rounded-lg corner-squircle border-[0.5px] px-2.5 ${PRESS} ${FOCUS_RING} ${
+                          selected() ? "border-hairline-hover bg-card shadow-field dark:bg-card/95" : "border-transparent hover:bg-accent/80"
                         }`}
                       >
-                        <Text class={`truncate ${uiType("2xs")} ${selected() ? "font-medium text-foreground" : "text-muted-foreground"}`}>{info.label}</Text>
+                        <Text class={`min-w-0 flex-1 truncate ${uiType("sm")} ${selected() ? "font-medium text-foreground" : "text-foreground/85"}`}>
+                          {label()}
+                        </Text>
+                        {model.reasoning ? <Icon name="sparkle" size={11} tone="subtle" class="shrink-0 opacity-60" /> : null}
+                        <View class="w-4 shrink-0 items-center">{selected() ? <Icon name="check" size={13} tone="brand-text" /> : null}</View>
                       </BaseButton>
                     );
                   })}
                 </View>
               </View>
-            </If>
+            ))}
+          </Scroll>
+        </If>
 
-            {visibleModelConfigs().map((cfg) => {
-              const choices = configChoices(cfg);
-              const currentVal = () => selectedConfigs()[cfg.id] ?? cfg.currentValue;
-              return (
+        <If when={availableThinking().length > 1 || visibleModelConfigs().length > 0}>
+          <View class="w-full shrink-0">
+            <View class="mx-3 h-[0.5px] bg-border/80" />
+            <View testID={`${tid}-model-controls`} class="w-full gap-2.5 px-3.5 pb-3.5 pt-2.5">
+              <If when={availableThinking().length > 1}>
                 <View class="w-full gap-1.5">
-                  <View class="flex-row items-center gap-1.5 px-0.5">
-                    {cfg.id === "speed" ? <Icon name="bolt" size={12} tone="subtle" /> : null}
-                    <Text class={`${uiType("xs")} text-muted-foreground`}>{cfg.name}</Text>
+                  <View class="flex-row items-center justify-between gap-2 px-0.5">
+                    <View class="flex-row items-center gap-1.5">
+                      <Icon name="thinking" size={12} tone="subtle" />
+                      <Text class={`${uiType("xs")} text-muted-foreground`}>{tr("Thinking", "思考深度")}</Text>
+                    </View>
+                    {selectedThinking() ? <Text class={`truncate ${uiType("2xs")} text-subtle`}>{thinkingText(selectedThinking()!).hint}</Text> : null}
                   </View>
                   <View
-                    testID={`${tid}-config-${cfg.id}`}
+                    testID={`${tid}-thinking-segmented`}
                     class="w-full flex-row items-center gap-0.5 rounded-lg corner-squircle border-[0.5px] border-hairline bg-background/70 p-0.5 dark:bg-background/40"
                   >
-                    {choices.map((choice) => {
-                      const selected = () => currentVal() === choice.value;
+                    {availableThinking().map((level) => {
+                      const selected = () => selectedThinking() === level;
+                      const info = thinkingText(level);
                       return (
                         <BaseButton
-                          testID={`${tid}-config-${cfg.id}-${String(choice.value)}`}
+                          testID={`${tid}-thinking-${level}`}
                           role="radio"
                           selected={selected()}
-                          tooltip={choice.description && choice.description !== choice.name ? tip(choice.description, undefined, "top") : undefined}
-                          accessibilityLabel={`${cfg.name}: ${choice.name}`}
-                          onPress={() => props.onSelectConfig?.(cfg.id, choice.value)}
-                          class={`${uiHeight(24)} min-w-0 flex-1 items-center justify-center rounded-md corner-squircle px-2 ${PRESS} ${FOCUS_RING} ${
+                          tooltip={!selected() && info.hint ? tip(info.hint, undefined, "top") : undefined}
+                          accessibilityLabel={`${tr("Thinking", "思考深度")}: ${info.label}`}
+                          onPress={() => props.onSelectThinking?.(level)}
+                          class={`${uiHeight(24)} min-w-0 flex-1 items-center justify-center rounded-md corner-squircle px-1 ${PRESS} ${FOCUS_RING} ${
                             selected() ? "bg-card shadow-field dark:bg-card" : "hover:bg-accent/70"
                           }`}
                         >
-                          <Text class={`truncate ${uiType("2xs")} ${selected() ? "font-medium text-foreground" : "text-muted-foreground"}`}>{choice.name}</Text>
+                          <Text class={`truncate ${uiType("2xs")} ${selected() ? "font-medium text-foreground" : "text-muted-foreground"}`}>{info.label}</Text>
                         </BaseButton>
                       );
                     })}
                   </View>
                 </View>
-              );
-            })}
+              </If>
+
+              {visibleModelConfigs().map((cfg) => {
+                const choices = configChoices(cfg);
+                const currentVal = () => selectedConfigs()[cfg.id] ?? cfg.currentValue;
+                return (
+                  <View class="w-full gap-1.5">
+                    <View class="flex-row items-center gap-1.5 px-0.5">
+                      {cfg.id === "speed" ? <Icon name="bolt" size={12} tone="subtle" /> : null}
+                      <Text class={`${uiType("xs")} text-muted-foreground`}>{cfg.name}</Text>
+                    </View>
+                    <View
+                      testID={`${tid}-config-${cfg.id}`}
+                      class="w-full flex-row items-center gap-0.5 rounded-lg corner-squircle border-[0.5px] border-hairline bg-background/70 p-0.5 dark:bg-background/40"
+                    >
+                      {choices.map((choice) => {
+                        const selected = () => currentVal() === choice.value;
+                        return (
+                          <BaseButton
+                            testID={`${tid}-config-${cfg.id}-${String(choice.value)}`}
+                            role="radio"
+                            selected={selected()}
+                            tooltip={choice.description && choice.description !== choice.name ? tip(choice.description, undefined, "top") : undefined}
+                            accessibilityLabel={`${cfg.name}: ${choice.name}`}
+                            onPress={() => props.onSelectConfig?.(cfg.id, choice.value)}
+                            class={`${uiHeight(24)} min-w-0 flex-1 items-center justify-center rounded-md corner-squircle px-2 ${PRESS} ${FOCUS_RING} ${
+                              selected() ? "bg-card shadow-field dark:bg-card" : "hover:bg-accent/70"
+                            }`}
+                          >
+                            <Text class={`truncate ${uiType("2xs")} ${selected() ? "font-medium text-foreground" : "text-muted-foreground"}`}>{choice.name}</Text>
+                          </BaseButton>
+                        );
+                      })}
+                    </View>
+                  </View>
+                );
+              })}
+            </View>
           </View>
-        </View>
-      </If>
-      {props.footerSlot}
+        </If>
+        {props.footerSlot}
+      </View>
     </View>
   );
 
   return body;
 }
 
-/** Live personal-agent session operations the run panel needs; the main window and split panes each bind their own. */
+/** Short model name for the compact composer capsule pill (`Claude Sonnet 4.5` → `Sonnet 4.5`). */
+export function compactModelLabel(label: string, agentName: string): string {
+  const clean = dedupeModelLabel(label, agentName).trim();
+  const shortClaude = clean.replace(/^Claude\s+(?=(?:Sonnet|Opus|Haiku)\b)/i, "");
+  return shortClaude || clean;
+}
+
+/** Live session operations the run panel needs; the main window and split panes each bind their own. */
 export interface PersonaEngineAdapter {
   activeAgentId: () => string;
-  personaId?: () => string;
+  personaId?: () => string | undefined;
+  preferredChoice?: (agentId: string) => AgentSessionChoice | undefined;
   models?: () => Model[];
   currentModel?: () => Model | undefined;
   thinkingLevels?: () => ThinkingLevel[];
@@ -921,7 +793,11 @@ export function personaAdapterRunSummary(adapter: PersonaEngineAdapter): string 
 export function createPersonaRun(props: { adapter: PersonaEngineAdapter; active?: Read<boolean>; onClose?: () => void }) {
   const adapter = props.adapter;
   const activeAgent = () => adapter.activeAgentId();
-  const personaId = () => adapter.personaId?.() ?? "default";
+  const preferredFor = (agentId: string): AgentSessionChoice | undefined => {
+    if (adapter.preferredChoice) return adapter.preferredChoice(agentId);
+    const pid = adapter.personaId?.();
+    return pid ? storedPersonaAgentChoice(pid, agentId) : storedSessionChoice(agentId);
+  };
   const agents = () =>
     availableAgents().filter((agent) => agent.id === activeAgent() || (agent.enabled !== false && agent.available));
   const browsing = signal(untracked(activeAgent));
@@ -954,7 +830,7 @@ export function createPersonaRun(props: { adapter: PersonaEngineAdapter; active?
   const hydrateDraft = (agentId: string, preserveThinking = false) => {
     const agent = agents().find((a) => a.id === agentId);
     const models = modelsFor(agentId);
-    const pref = storedPersonaAgentChoice(personaId(), agentId);
+    const pref = preferredFor(agentId);
     const model = pickInitialModel(models, pref?.model);
     const levels = thinkingLevelsForSelection(agent, model, levelsFor(agentId));
     const thinking = reconcileThinkingLevel(preserveThinking ? untracked(draftThinking) : undefined, levels, pref?.thinkingLevel);
@@ -1004,7 +880,7 @@ export function createPersonaRun(props: { adapter: PersonaEngineAdapter; active?
   const panelModels = () => modelsFor(browsing());
   const panelModel = () => {
     if (!sameEngine()) return draftModel();
-    return adapter.currentModel?.() ?? pickInitialModel(panelModels(), storedPersonaAgentChoice(personaId(), browsing())?.model);
+    return adapter.currentModel?.() ?? pickInitialModel(panelModels(), preferredFor(browsing())?.model);
   };
   const panelThinking = () => {
     if (!sameEngine()) return draftThinking();
@@ -1026,7 +902,7 @@ export function createPersonaRun(props: { adapter: PersonaEngineAdapter; active?
     }
     const levels = thinkingLevelsForSelection(browsingAgent(), model, levelsFor(browsing()));
     draftModel.set(model);
-    draftThinking.set(reconcileThinkingLevel(draftThinking(), levels, storedPersonaAgentChoice(personaId(), browsing())?.thinkingLevel));
+    draftThinking.set(reconcileThinkingLevel(draftThinking(), levels, preferredFor(browsing())?.thinkingLevel));
   };
   const pressThinking = (level: ThinkingLevel) => {
     if (sameEngine()) void adapter.chooseThinkingLevel(level);
@@ -1111,23 +987,37 @@ export function PersonaRunPanel(props: {
   const run = props.run ?? createPersonaRun(props);
 
   const confirmation = (
-    <Reveal open={!run.sameEngine()} offset={4}>
+    <If when={run.agents().length >= 2}>
       <View class="w-full shrink-0">
         <View class="mx-3 h-[0.5px] bg-border/80" />
         <View class="w-full px-3 pb-3 pt-2.5">
-          <BaseButton
-            testID={`${tid}-apply`}
-            onPress={run.apply}
-            accessibilityLabel={tf("Switch to {name}", "切换到 {name}", {"name": run.browsingAgent()?.name ?? ""})}
-            class={`${uiHeight(30)} w-full items-center justify-center rounded-full bg-primary ${PRESS} ${FOCUS_RING}`}
+          <If
+            when={!run.sameEngine()}
+            else={
+              <View
+                testID={`${tid}-current-engine`}
+                class={`${uiHeight(30)} w-full items-center justify-center rounded-full border-[0.5px] border-hairline bg-muted/50 px-3`}
+              >
+                <Text class={`truncate ${uiType("sm")} font-medium text-subtle`}>
+                  {tf("Using {name}", "当前使用 {name}", { name: run.browsingAgent()?.name ?? "" })}
+                </Text>
+              </View>
+            }
           >
-            <Text class={`${uiType("sm")} font-medium text-primary-foreground`}>
-              {tf("Switch to {name}", "切换到 {name}", {"name": run.browsingAgent()?.name ?? ""})}
-            </Text>
-          </BaseButton>
+            <BaseButton
+              testID={`${tid}-apply`}
+              onPress={run.apply}
+              accessibilityLabel={tf("Switch to {name}", "切换到 {name}", { name: run.browsingAgent()?.name ?? "" })}
+              class={`${uiHeight(30)} w-full items-center justify-center rounded-full bg-primary px-3 ${PRESS} ${FOCUS_RING}`}
+            >
+              <Text class={`truncate ${uiType("sm")} font-medium text-primary-foreground`}>
+                {tf("Switch to {name}", "切换到 {name}", { name: run.browsingAgent()?.name ?? "" })}
+              </Text>
+            </BaseButton>
+          </If>
         </View>
       </View>
-    </Reveal>
+    </If>
   );
 
   return (
@@ -1165,13 +1055,24 @@ export function PersonaRunPanel(props: {
 
 const mainAdapter: PersonaEngineAdapter = {
   activeAgentId,
-  personaId: () => activePersonaSession()?.personaId ?? "default",
+  personaId: () => {
+    const persona = activePersonaSession();
+    return persona ? (persona.personaId ?? "default") : undefined;
+  },
+  preferredChoice: (agentId) => {
+    const persona = activePersonaSession();
+    return persona ? storedPersonaAgentChoice(persona.personaId ?? "default", agentId) : storedSessionChoice(agentId);
+  },
   models: () => availableModels(),
-  currentModel: () => draftModel() ?? sessionState()?.model,
+  currentModel: () => optimisticSessionModel() ?? sessionState()?.model,
   thinkingLevels,
-  currentThinkingLevel: () => draftThinkingLevel() ?? sessionState()?.thinkingLevel,
+  currentThinkingLevel: () => optimisticThinkingLevel() ?? sessionState()?.thinkingLevel,
   modelConfigs: () => sessionState()?.modelConfigs ?? cachedModelConfigsForAgent(activeAgentId()),
-  selectedConfigs: () => storedPersonaAgentChoice(activePersonaSession()?.personaId ?? "default", activeAgentId())?.modelConfigs ?? {},
+  selectedConfigs: () => {
+    const persona = activePersonaSession();
+    const id = activeAgentId();
+    return (persona ? storedPersonaAgentChoice(persona.personaId ?? "default", id) : storedSessionChoice(id))?.modelConfigs ?? {};
+  },
   chooseModel,
   chooseThinkingLevel,
   chooseModelConfig,

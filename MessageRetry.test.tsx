@@ -25,13 +25,17 @@ test("a failed Pip message retries in place and settles without a toast or a twi
 
   await app.type("label:Message", "refuse once");
   await app.submit("label:Message");
-  await app.waitUntil(() => app.count("text:Not Delivered · Tap to retry") > 0, { timeout: 7000 });
+  await app.waitUntil(() => app.count("label:Retry message") > 0, { timeout: 7000 });
 
   expect(bubbleCount(app, "refuse once")).toBe(1);
   expect(app.count("id:message-retry")).toBe(1);
+  expect(app.count("id:sms-receipt")).toBe(0);
+  expect(app.count("text:Not Delivered · Tap to retry")).toBe(0);
   expect(app.count("text:The message was not sent")).toBe(0);
   expect(app.value("label:Message") ?? "").toBe("");
   const before = app.layout("text:refuse once")!;
+  const retryBefore = app.layout("id:message-retry")!;
+  expect(retryBefore.x).toBeLessThan(before.x);
 
   await app.press("id:message-retry");
   await app.waitUntil(() => bubbleCount(app, "Here is the plan.") > 0, { timeout: 10_000 });
@@ -52,12 +56,16 @@ test("a retry that fails again returns to the same failure control and never res
 
   await app.type("label:Message", "refuse always");
   await app.submit("label:Message");
-  await app.waitUntil(() => app.count("text:Not Delivered · Tap to retry") > 0, { timeout: 7000 });
+  await app.waitUntil(() => app.count("label:Retry message") > 0, { timeout: 7000 });
   expect(app.count("id:message-retry")).toBe(1);
+  expect(app.count("id:sms-receipt")).toBe(0);
+  expect(app.count("text:Not Delivered · Tap to retry")).toBe(0);
 
   await app.press("id:message-retry");
-  await app.waitUntil(() => app.count("text:Not Delivered · Tap to retry") > 0 && app.count("id:message-retry") === 1, { timeout: 5000 });
+  await app.waitUntil(() => app.count("label:Retry message") > 0 && app.count("id:message-retry") === 1, { timeout: 5000 });
   expect(bubbleCount(app, "refuse always")).toBe(1);
+  expect(app.count("id:sms-receipt")).toBe(0);
+  expect(app.count("text:Not Delivered · Tap to retry")).toBe(0);
   expect(app.count("text:The message was not sent")).toBe(0);
   expect(app.value("label:Message") ?? "").toBe("");
 });

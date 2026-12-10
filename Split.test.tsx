@@ -111,9 +111,14 @@ test("dragging a sidebar session into the right drop zone opens a live split cha
   // Primary conversation stays intact alongside the split pane.
   expect(app.count(`label:Conversation >> text:${REFACTOR}`)).toBeGreaterThan(0);
 
-  // Both panes share the exact same Composer UI (attach file, send options) with independent drafts.
+  // Both panes share the exact same unified three-island Composer UI (attach button, capsule, engine trigger) with aligned bottom edges and independent drafts.
   expect(app.count("id:split-pane >> label:Attach file")).toBe(1);
-  expect(app.count("id:split-pane >> label:Send options")).toBe(1);
+  expect(app.count("id:split-pane >> id:split-composer-engine")).toBe(1);
+  expect(app.count("id:split-pane >> label:Send options")).toBe(0);
+  const primaryBar = app.layout("id:composer-message-bar >> nth=0")!;
+  const splitBar = app.layout("id:composer-message-bar >> nth=1")!;
+  expect(Math.abs(primaryBar.height - splitBar.height)).toBeLessThanOrEqual(0.5);
+  expect(Math.abs((primaryBar.y + primaryBar.height) - (splitBar.y + splitBar.height))).toBeLessThanOrEqual(0.5);
   await app.type("label:Message", "Draft in primary only");
 
   // Send a message directly inside the split pane's own composer without touching primary's draft.
@@ -159,7 +164,6 @@ test("dragging the session pill downward into the workspace opens split view", a
   await app.waitFor("label:Refactor the transcript reducer");
   await app.rightClick(row(NOTES));
   await app.chooseMenuItem("Open in New Tab");
-  await app.waitFor("id:session-pill-tab-count");
   await app.waitFor("label:Release notes for 0.1");
 
   // Pull the active session pill (Notes) downward into the right half of the workspace.
@@ -416,23 +420,22 @@ test("a personal-agent tab dragged into split keeps iMessage rendering through s
   await app.waitFor("label:Conversation >> text:hello Pip");
   await app.waitFor("label:Conversation >> text:Here is the plan.");
 
-  // Open a fresh coding tab, then drag Pip's open tab out of SessionPill's popover into right split.
+  // Open a fresh coding tab, then drag Pip from the sidebar into right split.
   await app.keyboard.press("mod+t");
   await app.waitFor("id:session-pill");
-  await app.press("id:session-pill");
-  await app.waitFor("id:session-pill-tab-0");
-  await app.dragAndHold("id:session-pill-tab-0", { x: 340, y: 180 });
+  await app.dragAndHold("id:sidebar-pip", { x: 860, y: 160 });
   await app.waitFor("id:split-drop-right");
   await app.drop();
   await app.waitFor("id:split-pane");
 
-  // The split's own transcript, identity, presence and composer are the persona's,
-  // while the replacement primary pane remains an ordinary coding surface.
+  // The split's own transcript, identity and presence are the persona's, while the
+  // replacement primary pane remains an ordinary coding surface — and both share the unified three-island bar aligned flush at the bottom.
   expect(app.count("id:split-pane >> id:pip-sms-bubble")).toBeGreaterThan(0);
   expect(app.count("id:split-pane >> id:persona-header >> text:Pip")).toBe(1);
   expect(app.count("id:split-pane >> id:composer-message-bar")).toBe(1);
   expect(app.count("id:split-pane >> text:Here is the plan.")).toBeGreaterThan(0);
-  expect(app.count("id:composer-message-bar")).toBe(1);
+  expect(app.count("id:composer-message-bar")).toBe(2);
+  expect(app.count("id:persona-header")).toBe(1);
 
   // Moving the pane to the left does not change its rendering mode.
   await app.press("id:split-swap");
@@ -476,8 +479,9 @@ test("dragging an unstarted personal agent from the sidebar starts it in split a
   expect(app.count("id:split-pane >> id:pip-sms-bubble")).toBeGreaterThan(0);
   expect(app.count("id:split-pane >> id:persona-header >> text:Pip")).toBe(1);
 
-  // The ordinary primary surface did not inherit persona presentation.
-  expect(app.count("id:composer-message-bar")).toBe(1);
+  // The ordinary primary surface did not inherit persona presentation, while both share the unified three-island composer.
+  expect(app.count("id:composer-message-bar")).toBe(2);
+  expect(app.count("id:persona-header")).toBe(1);
 
   // Once that same personal agent is open as a primary tab, dragging its sidebar
   // row out again moves the existing conversation cleanly back into the split.
@@ -540,7 +544,7 @@ test("a split personal agent uses its own engine panel without touching the prim
   await app.waitFor("id:split-pane");
   await app.waitFor("id:split-pane >> text:Hey, I'm Pip.");
   await app.waitFor("id:split-persona-welcome-engine");
-  expect(app.count("id:agent-chip >> text:Pi")).toBe(1);
+  expect(app.accessibility("id:composer-engine")?.label).toContain("Pi");
 
   // Same-engine picks in the split apply immediately and stay pane-local.
   await app.press("id:split-persona-welcome-engine");
@@ -549,7 +553,7 @@ test("a split personal agent uses its own engine panel without touching the prim
   await app.waitUntil(() => app.count("id:split-persona-welcome-engine >> text:Pi · GPT-5.1 · Medium") === 1);
   await app.press("id:split-persona-run-thinking-high");
   await app.waitUntil(() => app.count("id:split-persona-welcome-engine >> text:Pi · GPT-5.1 · High") === 1);
-  expect(app.count("id:agent-chip >> text:Pi")).toBe(1);
+  expect(app.accessibility("id:composer-engine")?.label).toContain("Pi");
 
   // A cross-engine preview can still be cancelled with zero side effects.
   await app.press("id:split-persona-run-engine-claude");
@@ -565,7 +569,7 @@ test("a split personal agent uses its own engine panel without touching the prim
   await app.waitFor("id:split-persona-run-apply");
   await app.press("id:split-persona-run-apply");
   await app.waitUntil(() => app.count("id:split-persona-welcome-engine >> text:Claude Code · Default") === 1, { timeout: 5000 });
-  expect(app.count("id:agent-chip >> text:Pi")).toBe(1);
+  expect(app.accessibility("id:composer-engine")?.label).toContain("Pi");
 
   // Once the split conversation exists, the same unified header panel opens inside
   // the narrower pane without being clipped, and switching back preserves rows locally.
@@ -585,7 +589,7 @@ test("a split personal agent uses its own engine panel without touching the prim
   await app.waitFor("id:split-pane >> text:Switched agent from Claude Code to Pi");
   expect(app.count("id:split-pane >> text:hello split persona")).toBeGreaterThan(0);
   expect(app.count("label:Conversation >> text:Switched agent from Claude Code to Pi")).toBe(0);
-  expect(app.count("id:agent-chip >> text:Pi")).toBe(1);
+  expect(app.accessibility("id:composer-engine")?.label).toContain("Pi");
 }, 120000);
 
 test("a coding session split beside a personal agent stays in the coding transcript style", async () => {
@@ -604,9 +608,14 @@ test("a coding session split beside a personal agent stays in the coding transcr
 
   expect(app.count("id:split-pane >> id:pip-sms-bubble")).toBe(0);
   expect(app.count("id:split-pane >> id:persona-header")).toBe(0);
-  expect(app.count("id:split-pane >> id:composer-message-bar")).toBe(0);
+  expect(app.count("id:split-pane >> id:composer-message-bar")).toBe(1);
   expect(app.count("id:split-pane >> label:Attach file")).toBe(1);
   expect(app.count("label:Conversation >> id:pip-sms-bubble")).toBeGreaterThan(0);
+  // Both panes' unified three-island bars sit flush at the bottom with identical height.
+  const primaryBar = app.layout("id:composer-message-bar >> nth=0")!;
+  const splitBar = app.layout("id:composer-message-bar >> nth=1")!;
+  expect(Math.abs(primaryBar.height - splitBar.height)).toBeLessThanOrEqual(0.5);
+  expect(Math.abs((primaryBar.y + primaryBar.height) - (splitBar.y + splitBar.height))).toBeLessThanOrEqual(0.5);
 });
 
 test("a primary persona send never moves the split persona transcript", async () => {
@@ -832,11 +841,13 @@ test("promoting an unstarted split chat preserves agent and draft without errors
   await app.waitFor("id:split-pane");
   await app.waitFor("id:split-composer-input");
 
-  // Switch the split pane's agent and type draft text without sending.
-  await app.press("id:split-pane >> label:Switch split agent");
-  await app.waitFor("text:Claude Code");
-  await app.press("text:Claude Code");
-  await app.waitFor("id:split-pane >> label:Switch split agent >> text:Claude Code");
+  // Switch the split pane's agent via the unified engine panel and type draft text without sending.
+  await app.press("id:split-pane >> id:split-composer-engine");
+  await app.waitFor("id:split-composer-run-engine-panel");
+  await app.press("id:split-composer-run-engine-claude");
+  await app.waitFor("id:split-composer-run-apply");
+  await app.press("id:split-composer-run-apply");
+  await app.waitUntil(() => Boolean(app.accessibility("id:split-composer-engine")?.label?.includes("Claude Code")));
   const draftText = "unstarted split draft";
   await app.type("id:split-composer-input", draftText);
 
@@ -849,7 +860,7 @@ test("promoting an unstarted split chat preserves agent and draft without errors
   // Zero error banners/toasts, split closed, interactive chat landed in primary with draft & agent preserved.
   expect(app.count("id:toast-scale")).toBe(0);
   await app.waitFor("text:What are we building?");
-  await app.waitFor("id:agent-chip >> text:Claude Code");
+  await app.waitUntil(() => Boolean(app.accessibility("id:composer-engine")?.label?.includes("Claude Code")));
   expect(app.value("id:composer-input")).toBe(draftText);
 
   await app.press("id:composer-send");
@@ -858,12 +869,10 @@ test("promoting an unstarted split chat preserves agent and draft without errors
   expect(app.count("id:toast-scale")).toBe(0);
 
   // Promoting a completely empty unstarted split chat via the top-right promote button also succeeds cleanly.
-  await app.press("id:session-pill");
-  await app.waitFor("id:session-pill-open-tabs");
-  await app.press("id:session-pill-tab-close-0");
-  await app.waitUntil(() => app.count("id:session-pill-tab-count") === 0);
-  await app.keyboard.press("escape");
-  await app.waitUntil(() => app.count("id:session-pill-open-tabs") === 0);
+  await app.keyboard.press("mod+shift+[");
+  await app.waitFor(`label:Conversation >> text:${REFACTOR}`);
+  await app.keyboard.press("mod+w");
+  await app.waitFor(`label:Conversation >> text:${draftText}`);
 
   await app.keyboard.press("mod+\\");
   await app.waitFor("id:split-pane");
@@ -877,8 +886,9 @@ test("promoting an unstarted split chat preserves agent and draft without errors
 test("closing the active doc tab exits split cleanly when only the split Super Agent remains", async () => {
   const dir = tempDir("pipi-split-close-doc-persona");
   const researcherCwd = `${dir}/personas/researcher`;
-  const personaMd = `${researcherCwd}/PERSONA.md`;
+  const personaMd = `${dir}/docs/PERSONA.md`;
   const app = await launch("welcome", {
+    "harness.dataDir": dir,
     "harness.daemonSessions": JSON.stringify([{ ...PERSONA_RESEARCHER, cwd: researcherCwd }]),
     "harness.files": JSON.stringify({ [personaMd]: "# Researcher\n\nPersona instructions.\n" }),
   });
@@ -886,12 +896,11 @@ test("closing the active doc tab exits split cleanly when only the split Super A
 
   await app.press("id:sidebar-persona-researcher");
   await app.waitFor("text:Hey, I'm Researcher.");
-  await app.press("id:top-chrome-persona-panel");
-  await app.waitFor("id:persona-drawer-persona-md");
-  await app.press("id:persona-drawer-persona-md");
+  await app.waitFor("id:sidebar-docs >> text:Researcher");
+  await app.rightClick("id:sidebar-docs >> text:Researcher");
+  await app.chooseMenuItem("Open in New Tab");
   await app.waitFor("id:doc-editor");
   await app.waitFor("id:doc-pill");
-  await app.waitFor("id:session-pill-tab-count >> text:2");
 
   // Split View keeps PERSONA.md in the left pane and opens Researcher in the right split pane.
   await app.press("id:top-chrome-split");
@@ -901,20 +910,20 @@ test("closing the active doc tab exits split cleanly when only the split Super A
 
   // Closing PERSONA.md from the left pane's pill popover exits split cleanly to single-pane Researcher.
   await app.press("id:doc-pill");
-  await app.waitFor("id:session-pill-open-tabs");
-  await app.press("id:session-pill-tab-close-1");
+  await app.waitFor("id:session-pill-open-docs");
+  await app.press("id:session-pill-doc-close-0");
   await app.waitUntil(() => app.count("id:split-pane") === 0);
   await app.waitFor("text:Hey, I'm Researcher.");
   expect(app.count("id:doc-editor")).toBe(0);
   expect(app.count("text:Hey, I'm Researcher.")).toBe(1);
-  expect(app.count("id:session-pill-tab-count")).toBe(0);
 }, 30000);
 
 test("closing the active doc tab switches primary to a third distinct tab while keeping split Super Agent open", async () => {
   const dir = tempDir("pipi-split-close-doc-third");
   const researcherCwd = `${dir}/personas/researcher`;
-  const personaMd = `${researcherCwd}/PERSONA.md`;
+  const personaMd = `${dir}/docs/PERSONA.md`;
   const app = await launch("welcome", {
+    "harness.dataDir": dir,
     "harness.daemonSessions": JSON.stringify([{ ...PERSONA_RESEARCHER, cwd: researcherCwd }]),
     "harness.files": JSON.stringify({ [personaMd]: "# Researcher\n\nPersona instructions.\n" }),
   });
@@ -924,19 +933,16 @@ test("closing the active doc tab switches primary to a third distinct tab while 
   await app.press(row(REFACTOR));
   await app.waitFor(`label:Conversation >> text:${REFACTOR}`);
   await app.keyboard.press("mod+t");
-  await app.waitFor("id:session-pill-tab-count >> text:2");
+  await app.waitFor("text:What are we building?");
   await app.press("id:sidebar-persona-researcher");
   await app.waitFor("text:Hey, I'm Researcher.");
-  await app.press("id:top-chrome-persona-panel");
-  await app.waitFor("id:persona-drawer-persona-md");
-  await app.press("id:persona-drawer-persona-md");
+  await app.waitFor("id:sidebar-docs >> text:Researcher");
+  await app.rightClick("id:sidebar-docs >> text:Researcher");
+  await app.chooseMenuItem("Open in New Tab");
   await app.waitFor("id:doc-editor");
-  await app.waitFor("id:session-pill-tab-count >> text:3");
 
   // Drag Researcher (tab 1, the immediate neighbor of PERSONA.md) into the right split pane.
-  await app.press("id:doc-pill");
-  await app.waitFor("id:session-pill-tab-1");
-  await app.dragAndHold("id:session-pill-tab-1", { x: 340, y: 180 });
+  await app.dragAndHold("id:sidebar-persona-researcher", { x: 860, y: 160 });
   await app.waitFor("id:split-drop-right");
   await app.drop();
   await app.waitFor("id:split-pane");
@@ -944,8 +950,8 @@ test("closing the active doc tab switches primary to a third distinct tab while 
 
   // Closing PERSONA.md skips the already-split Researcher tab and switches primary to Refactor.
   await app.press("id:doc-pill");
-  await app.waitFor("id:session-pill-open-tabs");
-  await app.press("id:session-pill-tab-close-2");
+  await app.waitFor("id:session-pill-open-docs");
+  await app.press("id:session-pill-doc-close-0");
   await app.waitUntil(() => app.count("id:doc-editor") === 0);
   await app.waitFor(`label:Conversation >> text:${REFACTOR}`);
   expect(app.count("id:split-pane")).toBe(1);

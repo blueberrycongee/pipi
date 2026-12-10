@@ -1481,7 +1481,7 @@ function DocAgentPicker(props: {
                   props.onChosen();
                   void props.assistant.chooseAgent(agent().id);
                 }}
-                class={`${uiMinHeight(36)} flex-row items-center gap-2.5 rounded-md corner-squircle px-2 py-1 ${PRESS} hover:bg-accent focus:bg-accent active:bg-accent`}
+                class={`${uiMinHeight(36)} flex-row items-center gap-2.5 rounded-md corner-squircle px-2 py-1 ${PRESS} hover:bg-accent focus-visible:bg-accent active:bg-accent`}
               >
                 <AgentLogo
                   id={agent().id}
@@ -1661,7 +1661,7 @@ function DocThinkingPicker(props: {
                   props.onChosen();
                   void props.assistant.chooseThinkingLevel(option());
                 }}
-                class={`${uiHeight(32)} flex-row items-center gap-2 rounded-md corner-squircle px-2 ${PRESS} hover:bg-accent focus:bg-accent active:bg-accent`}
+                class={`${uiHeight(32)} flex-row items-center gap-2 rounded-md corner-squircle px-2 ${PRESS} hover:bg-accent focus-visible:bg-accent active:bg-accent`}
               >
                 <Text class={`${uiType("base")} text-foreground`}>{thinkingText(option()).label}</Text>
                 <Text class={`flex-1 truncate ${uiType("xs")} text-subtle`}>{thinkingText(option()).hint}</Text>
@@ -1726,7 +1726,7 @@ function DocPermissionPicker(props: {
                   props.onChosen();
                   void props.assistant.chooseRuntimeMode(option());
                 }}
-                class={`${uiMinHeight(36)} flex-row items-center gap-2 rounded-md corner-squircle px-2 py-1 ${PRESS} hover:bg-accent focus:bg-accent active:bg-accent disabled:opacity-45`}
+                class={`${uiMinHeight(36)} flex-row items-center gap-2 rounded-md corner-squircle px-2 py-1 ${PRESS} hover:bg-accent focus-visible:bg-accent active:bg-accent disabled:opacity-45`}
               >
                 <Icon name={runtimeModeIcon(option())} size={15} tone={option() === mode() ? "foreground" : "muted-foreground"} />
                 <View class="min-w-0 flex-1">

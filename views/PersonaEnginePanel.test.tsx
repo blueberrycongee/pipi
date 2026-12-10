@@ -8,7 +8,7 @@ import {
 } from "./PersonaEnginePanel";
 
 // Focused headless coverage for the shared engine panel: cold effort inference,
-// prewarm recovery, and the three anti-overflow engine-selector modes.
+// prewarm recovery, and the left icon-rail + focused detail layout.
 //
 //   nsh test views/PersonaEnginePanel.test.tsx
 
@@ -152,68 +152,78 @@ test("the cold-catalog timeout offers Reload and restarting the probe restores t
   expect(app.count("id:persona-thinking-segmented")).toBe(1);
 }, 30000);
 
-test("EngineSelectorBar renders the quiet 32px single-engine badge when N is 1", async () => {
+test("tabs mode hides the left rail and shows the single-engine header when N is 1", async () => {
   const app = await launch({ "harness.agents": JSON.stringify(["pi"]) });
   await app.waitFor("text:What are we building?");
   await openWelcomeRunPanel(app);
 
   await app.waitFor("id:persona-run-engine-single");
-  expect(app.count("id:persona-run-engine-pills")).toBe(0);
-  expect(app.count("id:persona-run-engine-picker-toggle")).toBe(0);
-  expect(Math.round(app.layout("id:persona-run-engine-single")!.height)).toBe(32);
+  expect(app.count("id:persona-run-engine-rail")).toBe(0);
+  expect(app.count("id:persona-run-engine-header >> text:Pi")).toBe(1);
+  expect(app.count("id:persona-run-current-engine")).toBe(0);
+  expect(app.count("id:persona-run-apply")).toBe(0);
+  expect(Math.round(app.layout("id:persona-run-engine-panel")!.width)).toBe(300);
 });
 
-test("EngineSelectorBar renders direct wrap pills when N is 4", async () => {
+test("tabs mode renders a 48px icon-only left rail, headerless right pane, and constant-height footer when N is 4", async () => {
   const app = await launch({ "harness.agents": JSON.stringify(["pi", "claude", "codex", "devin"]) });
   await app.waitFor("text:What are we building?");
   await openWelcomeRunPanel(app);
 
-  await app.waitFor("id:persona-run-engine-pills");
+  await app.waitFor("id:persona-run-engine-rail");
   expect(app.count("id:persona-run-engine-single")).toBe(0);
-  expect(app.count("id:persona-run-engine-picker-toggle")).toBe(0);
+  expect(app.count("id:persona-run-engine-header")).toBe(0);
+
+  const panel = app.layout("id:persona-run-engine-panel")!;
+  const rail = app.layout("id:persona-run-engine-rail")!;
+  const list = app.layout("id:persona-run-model-list")!;
+  const controls = app.layout("id:persona-run-model-controls")!;
+  const currentBtn = app.layout("id:persona-run-current-engine")!;
+
+  expect(Math.round(panel.width)).toBe(368);
+  expect(Math.round(rail.width)).toBe(48);
+  expect(Math.abs(rail.height - panel.height)).toBeLessThanOrEqual(1);
+  expect(list.x).toBeGreaterThanOrEqual(rail.x + rail.width - 1);
+  expect(controls.x).toBeGreaterThanOrEqual(rail.x + rail.width - 1);
+  expect(app.count("id:persona-run-current-engine >> text:Using Pi")).toBe(1);
+  expect(app.count("id:persona-run-apply")).toBe(0);
+
   for (const id of ["pi", "claude", "codex", "devin"]) {
     expect(app.count(`id:persona-run-engine-${id}`)).toBe(1);
-    expect(Math.round(app.layout(`id:persona-run-engine-${id}`)!.height)).toBe(28);
+    const btn = app.layout(`id:persona-run-engine-${id}`)!;
+    expect(Math.round(btn.width)).toBe(36);
+    expect(Math.round(btn.height)).toBe(36);
   }
-  expect(app.layout("id:persona-run-engine-pills")!.height).toBeLessThanOrEqual(64);
+  expect(app.accessibility("id:persona-run-engine-pi")?.selected).toBe(true);
+
+  await app.press("id:persona-run-engine-claude");
+  await app.waitUntil(() => app.accessibility("id:persona-run-engine-claude")?.selected === true);
+  expect(app.count("id:persona-run-current-engine")).toBe(0);
+  expect(app.count("id:persona-run-apply")).toBe(1);
+  expect(app.count("id:persona-run-apply >> text:Switch to Claude Code")).toBe(1);
+  expect(Math.round(app.layout("id:persona-run-apply")!.height)).toBe(Math.round(currentBtn.height));
 });
 
-test("EngineSelectorBar stays constant-height when N is 10, and its searchable grid picks without overflow", async () => {
+test("tabs mode keeps the 48px rail bounded and directly clickable without overflow when N is 10", async () => {
   const ids = ["pi", "claude", "codex", "devin", "cursor", "opencode", "gemini", "copilot", "grok", "goose"];
   const app = await launch({ "harness.agents": JSON.stringify(ids) });
   await app.waitFor("text:What are we building?");
   await openWelcomeRunPanel(app);
 
-  await app.waitFor("id:persona-run-engine-picker-toggle");
+  await app.waitFor("id:persona-run-engine-rail");
   expect(app.count("id:persona-run-engine-single")).toBe(0);
-  expect(app.count("id:persona-run-engine-pills")).toBe(0);
-  expect(Math.round(app.layout("id:persona-run-engine-picker-toggle")!.height)).toBe(36);
-  expect(app.count("id:persona-run-engine-picker-toggle >> text:10 engines")).toBe(1);
-
-  await app.press("id:persona-run-engine-picker-toggle");
-  await app.waitFor("id:persona-run-engine-picker-grid");
-  for (const id of ids) expect(app.count(`id:persona-run-engine-option-${id}`)).toBe(1);
+  expect(app.count("id:persona-run-engine-header")).toBe(0);
 
   const panel = app.layout("id:persona-run-engine-panel")!;
-  const grid = app.layout("id:persona-run-engine-picker-grid")!;
+  const rail = app.layout("id:persona-run-engine-rail")!;
   const controls = app.layout("id:persona-run-model-controls")!;
-  expect(grid.height).toBeLessThanOrEqual(272);
-  expect(grid.y + grid.height).toBeLessThanOrEqual(controls.y + 1);
+  expect(Math.round(rail.width)).toBe(48);
+  expect(Math.abs(rail.height - panel.height)).toBeLessThanOrEqual(1);
   expect(controls.y + controls.height).toBeLessThanOrEqual(panel.y + panel.height + 1);
+  for (const id of ids) expect(app.count(`id:persona-run-engine-${id}`)).toBe(1);
 
-  await app.type("id:persona-run-engine-search", "zzzz");
-  await app.waitFor("id:persona-run-engine-grid-empty");
-  expect(app.count("id:persona-run-engine-option-pi")).toBe(0);
-  expect(app.count("id:persona-run-engine-option-gemini")).toBe(0);
-  await app.press("id:persona-run-engine-search-clear");
-  await app.waitUntil(() => app.count("id:persona-run-engine-option-pi") === 1);
-
-  await app.type("id:persona-run-engine-search", "gem");
-  await app.waitUntil(() => app.count("id:persona-run-engine-option-gemini") === 1 && app.count("id:persona-run-engine-option-pi") === 0);
-  await app.press("id:persona-run-engine-option-gemini");
-
-  await app.waitUntil(() => app.count("id:persona-run-engine-picker-grid") === 0);
-  expect(app.count("id:persona-run-engine-picker-toggle >> text:Gemini CLI")).toBe(1);
-  expect(app.count("id:persona-run-apply")).toBe(1);
-  expect(Math.round(app.layout("id:persona-run-engine-picker-toggle")!.height)).toBe(36);
+  await app.press("id:persona-run-engine-gemini");
+  await app.waitUntil(() => app.accessibility("id:persona-run-engine-gemini")?.selected === true);
+  expect(app.count("id:persona-run-apply >> text:Switch to Gemini CLI")).toBe(1);
+  expect(Math.round(app.layout("id:persona-run-engine-rail")!.width)).toBe(48);
 }, 30000);

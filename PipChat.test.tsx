@@ -7,18 +7,16 @@ afterAll(removeTempDirs);
 import wideImagePicture from "./dev/media-fixture-wide.png";
 import wideVideoUrl from "./dev/media-fixture-wide.mp4";
 
-/** The identity panel (avatar, coat, name, engine, delete): the capsule opens the drawer, the drawer's gear opens the panel. */
+/** The single-page identity details (watching, avatar, coat, name, PERSONA.md, engine, delete). */
 async function openIdentity(app: App) {
-  if (!app.shows("id:persona-info-drawer")) {
+  if (!app.shows("id:agent-space")) {
     await app.waitFor("id:persona-header-capsule");
     await app.press("id:persona-header-capsule");
-    await app.waitUntil(() => app.shows("id:persona-info-drawer"));
+    await app.waitFor("id:agent-space");
   }
-  // Toasts land at the window's top-right, over the docked drawer's own top bar:
-  // dismiss one an engine switch left behind before pressing the gear under it.
   while (app.count("label:Dismiss") > 0) await app.press("label:Dismiss >> nth=0").catch(() => undefined);
   await app.waitUntil(() => app.count("id:toast-scale") === 0, { timeout: 1500 }).catch(() => undefined);
-  await app.press("id:persona-drawer-settings");
+  await app.waitFor("id:agent-settings-tab");
 }
 
 // Pip (Personal Agent, persona: true) non-streaming IM interaction + avatar click-open live status:
@@ -52,7 +50,7 @@ const showsInChat = (app: App, text: string) => app.count(`label:Conversation >>
  * identity panel behind the capsule. Headless checks read the selected row's
  * medium type weight rather than native submenu checkmarks.
  */
-const RUN_PANEL = "persona-run-engine-panel";
+const RUN_PANEL = "agent-settings-run-engine-panel";
 const ENGINE_IDS: Record<string, string> = { Pi: "pi", "Claude Code": "claude", Codex: "codex" };
 const MODEL_IDS: Record<string, string> = {
   Default: "default",
@@ -74,31 +72,38 @@ function pickedWeight(app: App, selector: string): boolean {
 async function openRuns(app: App) {
   if (app.count(`id:${RUN_PANEL}`)) return;
   await openIdentity(app);
+  await app.waitFor("id:agent-settings-engine-trigger");
+  await app.press("id:agent-settings-engine-trigger");
   await app.waitFor(`id:${RUN_PANEL}`);
 }
 
 async function closeRuns(app: App) {
-  if (!app.count(`id:${RUN_PANEL}`)) return;
-  await app.keyboard.press("escape");
-  await app.waitUntil(() => app.count(`id:${RUN_PANEL}`) === 0, { timeout: 1500 }).catch(() => undefined);
+  if (app.count(`id:${RUN_PANEL}`)) {
+    await app.keyboard.press("escape");
+    await app.waitUntil(() => app.count(`id:${RUN_PANEL}`) === 0, { timeout: 1500 }).catch(() => undefined);
+  }
+  if (app.count("id:agent-space")) {
+    await app.keyboard.press("escape");
+    await app.waitUntil(() => app.count("id:agent-space") === 0, { timeout: 1500 }).catch(() => undefined);
+  }
 }
 
 /** The value checked in the shared engine panel: selected rows use the medium weight. */
 function runValue(app: App, key: "engine" | "model" | "thinking"): string | undefined {
   if (key === "engine") {
     for (const [label, id] of Object.entries(ENGINE_IDS)) {
-      if (pickedWeight(app, `id:persona-run-engine-${id} >> text:${label}`)) return label;
+      if (app.accessibility(`id:agent-settings-run-engine-${id}`)?.selected === true) return label;
     }
     return undefined;
   }
   if (key === "model") {
     for (const [label, id] of Object.entries(MODEL_IDS)) {
-      if (pickedWeight(app, `id:persona-run-model-${id} >> text:${label}`)) return label;
+      if (pickedWeight(app, `id:agent-settings-run-model-${id} >> text:${label}`)) return label;
     }
     return undefined;
   }
   for (const label of THINKING_LABELS) {
-    if (pickedWeight(app, `id:persona-run-thinking-${label.toLowerCase()} >> text:${label}`)) return label;
+    if (pickedWeight(app, `id:agent-settings-run-thinking-${label.toLowerCase()} >> text:${label}`)) return label;
   }
   return undefined;
 }
@@ -106,14 +111,15 @@ function runValue(app: App, key: "engine" | "model" | "thinking"): string | unde
 async function chooseRun(app: App, key: "engine" | "model" | "thinking", label: string) {
   await openRuns(app);
   if (key === "engine") {
-    await app.press(`id:persona-run-engine-${ENGINE_IDS[label]}`);
-    await app.waitFor("id:persona-run-apply");
-    await app.press("id:persona-run-apply");
+    await app.press(`id:agent-settings-run-engine-${ENGINE_IDS[label]}`);
+    await app.waitFor("id:agent-settings-run-apply");
+    await app.press("id:agent-settings-run-apply");
+    await app.waitUntil(() => app.count(`id:${RUN_PANEL}`) === 0, { timeout: 1500 }).catch(() => undefined);
     await openRuns(app);
   } else if (key === "model") {
-    await app.press(`id:persona-run-model-${MODEL_IDS[label]}`);
+    await app.press(`id:agent-settings-run-model-${MODEL_IDS[label]}`);
   } else {
-    await app.press(`id:persona-run-thinking-${label.toLowerCase()}`);
+    await app.press(`id:agent-settings-run-thinking-${label.toLowerCase()}`);
   }
   await app.waitUntil(() => runValue(app, key) === label);
 }
@@ -122,6 +128,36 @@ const textVisible = (app: App, text: string) => {
   const box = app.layout(`text:${text}`);
   return Boolean(box && !box.hidden && !box.clipped);
 };
+
+test("the Welcome stage carries one radial StudioMat only until the first message lands", async () => {
+  const app = await launch();
+  await app.waitFor("text:What are we building?");
+  await app.waitFor("id:welcome-studio-mat");
+  expect(app.count("id:welcome-studio-mat")).toBe(1);
+
+  await app.type("label:Message", "welcome mat transcript probe");
+  await app.submit("label:Message");
+  await app.waitFor("text:welcome mat transcript probe");
+  await app.waitUntil(() => app.count("id:welcome-studio-mat") === 0);
+});
+
+test("the Welcome StudioMat yields whenever a wallpaper is active", async () => {
+  const app = await launch({
+    "pipi.prefs.v1": JSON.stringify({
+      wallpaper: {
+        path: "/wallpapers/still.png",
+        name: "still.png",
+        width: 1600,
+        height: 1000,
+        adjustment: { focalX: 0.5, focalY: 0.5, zoom: 1 },
+        kind: "image",
+      },
+    }),
+  });
+  await app.waitFor("text:What are we building?");
+  await app.waitFor("id:composer-hero");
+  expect(app.count("id:welcome-studio-mat")).toBe(0);
+});
 
 test("Pip delivers completed IM messages without streaming jitter, while avatar click reveals live status", async () => {
   const app = await launch();
