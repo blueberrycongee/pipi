@@ -436,3 +436,53 @@ test("AgentSettingsTab PersonaRunPanel popover keeps 0pt height/y delta and stay
     }
   }
 }, 30000);
+
+test("switching an extended model config option in RightInspector updates selection in place without collapsing layout", async () => {
+  const now = Date.now();
+  const app = await launch({
+    "harness.agents": JSON.stringify(["pi", "devin"]),
+    "harness.catalogs": JSON.stringify(diverseCatalogs()),
+    "harness.daemonSessions": JSON.stringify([
+      {
+        id: "s_pip_cfg",
+        title: "Pip",
+        titleLocked: true,
+        persona: true,
+        personaId: "default",
+        cwd: "/tmp/pip-persona",
+        agentId: "devin",
+        agentName: "Devin",
+        driver: "devin",
+        runtimeMode: "full-access",
+        status: "idle",
+        unread: false,
+        loaded: true,
+        depth: 0,
+        createdAt: now - 60_000,
+        lastActive: now - 60_000,
+      },
+    ]),
+  });
+
+  await app.waitFor("id:sidebar-pip");
+  await app.press("id:sidebar-pip");
+  await app.waitFor("id:composer-input");
+  await app.keyboard.press("mod+shift+i");
+  await app.waitFor("id:agent-settings-config-speed");
+
+  const beforeBox = app.layout("id:agent-settings-config-speed")!;
+  expect(app.accessibility("id:agent-settings-config-speed-standard")?.selected).toBe(true);
+  expect(app.accessibility("id:agent-settings-config-speed-fast")?.selected).not.toBe(true);
+
+  await app.press("id:agent-settings-config-speed-fast");
+  await app.waitUntil(() => app.accessibility("id:agent-settings-config-speed-fast")?.selected === true);
+  expect(app.accessibility("id:agent-settings-config-speed-standard")?.selected).not.toBe(true);
+
+  const afterBox = app.layout("id:agent-settings-config-speed")!;
+  expect(Math.round(afterBox.width - beforeBox.width)).toBe(0);
+  expect(Math.round(afterBox.height - beforeBox.height)).toBe(0);
+  expect(Math.round(afterBox.y - beforeBox.y)).toBe(0);
+
+  await app.press("id:agent-settings-config-speed-standard");
+  await app.waitUntil(() => app.accessibility("id:agent-settings-config-speed-standard")?.selected === true);
+}, 30000);

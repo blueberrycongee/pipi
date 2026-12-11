@@ -517,6 +517,7 @@ function SlashMenu(props: {
         offset={8}
         margin={12}
         onPressOutside={props.menu.open() ? () => props.menu.dismiss() : undefined}
+        onCancel={props.menu.open() ? () => props.menu.dismiss() : undefined}
       >
       <View
         class={`overflow-hidden ${POPUP}${props.menu.open() ? "" : " pointer-events-none"}`}
@@ -740,6 +741,7 @@ function DocMentionMenu(props: {
             offset={8}
             margin={12}
             onPressOutside={props.menu.open() ? () => props.menu.dismiss() : undefined}
+            onCancel={props.menu.open() ? () => props.menu.dismiss() : undefined}
           >
             <View
               testID="composer-doc-menu"
@@ -1229,7 +1231,7 @@ export function Composer(props?: {
   const canSend = () => s.canSend();
   const working = () => (props?.working ? props.working() : s.working());
   const displayedRunning = () => (props?.holdPresentation?.() && props?.working ? working() : s.running());
-  const hasText = () => s.draft().trim().length > 0 || s.attachments().length > 0 || s.docs().length > 0 || s.files().length > 0;
+  const hasText = computed(() => s.draft().trim().length > 0 || s.attachments().length > 0 || s.docs().length > 0 || s.files().length > 0);
   const showPlaceholder = computed(
     () => s.draft().length === 0 && !composing() && !isSmsThrowLaunching(throwSurface),
   );
@@ -1319,6 +1321,7 @@ export function Composer(props?: {
   let lastShowStop = untracked(showStop);
 
   effect(() => {
+    if (desktopUnified()) return;
     const stopNow = showStop();
     if (stopNow === lastShowStop) return;
     lastShowStop = stopNow;
@@ -1505,20 +1508,22 @@ export function Composer(props?: {
     ),
   );
 
+  // Queue wording only makes sense while a run is in flight — an idle
+  // composer always sends now, whatever the sendMode preference says.
   const sendLabel = () =>
-    wireMode() === "followUp"
-      ? tr("Queue", "排队发送")
-      : displayedRunning()
-        ? tr("Interrupt & send", "打断发送")
-        : tr("Send", "发送");
+    displayedRunning()
+      ? wireMode() === "followUp"
+        ? tr("Queue", "排队发送")
+        : tr("Interrupt & send", "打断发送")
+      : tr("Send", "发送");
   const sendTipText = () =>
-    wireMode() === "followUp"
-      ? tr("Queue — sends after the run finishes", "排队发送 — 本轮结束后发送")
-      : displayedRunning()
-        ? tr("Interrupt & send — sent at the run's next step", "打断发送 — 在本轮的下一步发送")
-        : isPersonaBar()
-          ? tr("Send", "发送")
-          : tf("Send — {enter} queues a follow-up", "发送 — {enter} 排队追问", {"enter": keymap.label("mod+enter")});
+    displayedRunning()
+      ? wireMode() === "followUp"
+        ? tr("Queue — sends after the run finishes", "排队发送 — 本轮结束后发送")
+        : tr("Interrupt & send — sent at the run's next step", "打断发送 — 在本轮的下一步发送")
+      : isPersonaBar()
+        ? tr("Send", "发送")
+        : tf("Send — {enter} queues a follow-up", "发送 — {enter} 排队追问", {"enter": keymap.label("mod+enter")});
   /** A keyboardless compact layout exposes the run-time choice as two explicit buttons. */
   const compactSendLabel = () => (displayedRunning() ? tr("Queue", "排队发送") : tr("Send", "发送"));
   const compactSteerLabel = () => tr("Interrupt at the next step", "在下一步打断并发送");
@@ -1636,7 +1641,9 @@ export function Composer(props?: {
     if (s.placeholder) return s.placeholder();
     const persona = personaName();
     if (persona) return tf("Message {persona}…", "给 {persona} 发消息…", {"persona": persona});
-    if (displayedRunning()) return tf("Steer {name}…", "引导 {name}…", {"name": name});
+    if (displayedRunning()) {
+      return wireMode() === "followUp" ? tr("Queue a follow-up…", "排队发送后续消息…") : tf("Steer {name}…", "引导 {name}…", {"name": name});
+    }
     return tf("Ask {name}…", "问问 {name}…", {"name": name});
   };
 
@@ -1898,7 +1905,7 @@ export function Composer(props?: {
     return (
       <View testID="composer-trailing-actions" class="shrink-0 flex-row items-center gap-[6px]">
         <If when={showStopCircle()}>
-          <View style={hasText() ? enter("zoomIn") : { opacity: actionOpacity, transform: [{ scale: actionScale }] }}>
+          <View style={enter("zoomIn")}>
             <BaseButton
               testID={s.stopTestID ?? "composer-stop"}
               onPress={() => {
@@ -1916,7 +1923,7 @@ export function Composer(props?: {
           </View>
         </If>
         <If when={showSendCircle()}>
-          <View style={working() ? enter("zoomIn") : { opacity: actionOpacity, transform: [{ scale: actionScale }] }}>
+          <View style={enter("zoomIn")}>
             <BaseButton
               testID={s.sendTestID ?? "composer-send"}
               onPress={() => {

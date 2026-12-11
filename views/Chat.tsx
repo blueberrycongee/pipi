@@ -383,7 +383,8 @@ function Stage(props: {
   const isPersona = () => (props.persona ? props.persona() : isPersonaSession());
   const avatar = () => (props.personaSession ? props.personaSession()?.avatar : personaAvatar());
   const coat = () => (props.personaSession ? personaCoatOf(props.personaSession()) : activePersonaCoat());
-  const stagger = (step: number) => (instant() ? undefined : enterStagger(step));
+  const instantAtMount = untracked(() => instant());
+  const stagger = (step: number) => (instantAtMount ? undefined : enterStagger(step));
   // One Pip in the window listens along at most: with a split open, the focused pane's; under Settings, About's.
   const listening = () => currentView().name !== "settings" && (!isSplitOpen() || focusedPane() === "primary");
   const pip = (

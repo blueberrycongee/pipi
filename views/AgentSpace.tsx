@@ -7,13 +7,15 @@ import {
   closePersonaInspector,
   currentView,
   ensurePersonalAgent,
+  isPersonaSession,
+  isStageView,
   leaveStage,
   openPersonaInspector,
   personaInspector,
   personalAgents,
 } from "../store/app";
 import { ensureDoc, revealDoc } from "../store/docs";
-import { openSplit } from "../store/split";
+import { focusedPane, isSplitOpen, openSplit } from "../store/split";
 import { IconButton } from "../ui/Button";
 import { Icon } from "../ui/Icon";
 import { keepLast } from "../ui/motion";
@@ -22,6 +24,7 @@ import { FOCUS_RING, PRESS } from "../ui/styles";
 import { uiHeight, uiType } from "../ui/typography";
 import { DocEditor } from "./DocEditor";
 import { toggleGroupDrawerHere } from "./GroupChat";
+import { activeSplitPersonaId } from "./SplitPane";
 import { OwnerAvatar, personaOf } from "./persona-meta";
 
 type SpaceRoute = Extract<ReturnType<typeof currentView>, { name: "agent-space" }>;
@@ -33,16 +36,33 @@ export function toggleAgentSpaceHere() {
     leaveStage();
     return;
   }
+  if (isStageView()) return;
+  const insp = personaInspector();
+  if (isSplitOpen() && focusedPane() === "split") {
+    const splitPid = activeSplitPersonaId();
+    if (splitPid) {
+      if (insp.open && insp.targetPane === "split") closePersonaInspector();
+      else openPersonaInspector(splitPid, "split");
+    } else if (insp.open && insp.targetPane === "split") {
+      closePersonaInspector();
+    }
+    return;
+  }
   if (view.name === "group") {
     toggleGroupDrawerHere();
     return;
   }
-  const insp = personaInspector();
-  if (insp.open) {
-    closePersonaInspector();
+  if (view.name === "chat" && isPersonaSession()) {
+    if (insp.open && insp.targetPane === "primary") {
+      closePersonaInspector();
+      return;
+    }
+    openPersonaInspector(activePersonaId() ?? "default", "primary");
     return;
   }
-  openPersonaInspector(activePersonaId() ?? "default", "primary");
+  if (insp.open && insp.targetPane === "primary") {
+    closePersonaInspector();
+  }
 }
 
 /**

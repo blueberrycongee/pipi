@@ -113,7 +113,7 @@ export function RightInspector(props: {
       !streamingOverlay() &&
       props.paneWidth() >= RIGHT_INSPECTOR_DOCK_THRESHOLD,
   );
-  const dockedActive = computed(() => platform.desktop && props.open() && overlayAllowed() && canDock());
+  const dockedActive = computed(() => platform.desktop && props.open() && canDock());
   const overlayActive = computed(() => platform.desktop && props.open() && overlayAllowed() && !canDock());
   const mobileActive = computed(() => !platform.desktop && props.open() && overlayAllowed());
 
@@ -134,10 +134,18 @@ export function RightInspector(props: {
 
   let dockedInitialized = false;
   let prevDocked = initialDocked;
+  let prevOpenForDocked = untracked(props.open);
+  let prevOverlayAllowedForDocked = untracked(overlayAllowed);
   effect(() => {
     const active = dockedActive();
     const reduced = reduceMotion();
+    const nowOpen = props.open();
+    const allowed = overlayAllowed();
     untracked(() => {
+      const wasOpen = prevOpenForDocked;
+      const wasAllowed = prevOverlayAllowedForDocked;
+      prevOpenForDocked = nowOpen;
+      prevOverlayAllowedForDocked = allowed;
       if (!dockedInitialized) {
         dockedInitialized = true;
         prevDocked = active;
@@ -150,8 +158,14 @@ export function RightInspector(props: {
       dockedAnim?.stop();
       dockedAnim = null;
 
-      // Instant handoff when transitioning directly between docked and overlay while still open, or under reduced motion.
-      if (reduced || (!active && props.open() && overlayAllowed())) {
+      // Instant handoff when transitioning directly between docked and overlay while still open,
+      // when hidden behind a full-stage view, or under reduced motion.
+      const instant =
+        reduced ||
+        (wasOpen && nowOpen) ||
+        (!active && (isForcedOverlay() || !wasAllowed || !allowed)) ||
+        (active && !allowed);
+      if (instant) {
         dockedMounted.set(active);
         dockedOpacity.set(active ? 1 : 0);
         dockedSlideX.set(active ? 0 : 16);
@@ -210,10 +224,14 @@ export function RightInspector(props: {
 
   let overlayInitialized = false;
   let prevOverlay = initialOverlay;
+  let prevOpenForOverlay = untracked(props.open);
   effect(() => {
     const active = overlayActive();
     const reduced = reduceMotion();
+    const nowOpen = props.open();
     untracked(() => {
+      const wasOpen = prevOpenForOverlay;
+      prevOpenForOverlay = nowOpen;
       if (!overlayInitialized) {
         overlayInitialized = true;
         prevOverlay = active;
@@ -226,7 +244,7 @@ export function RightInspector(props: {
       overlayAnim?.stop();
       overlayAnim = null;
 
-      if (reduced || (!active && props.open() && overlayAllowed())) {
+      if (reduced || (wasOpen && nowOpen)) {
         overlayMounted.set(active);
         overlaySlideX.set(active ? 0 : RIGHT_INSPECTOR_WIDTH);
         backdropOpacity.set(active ? OVERLAY_SCRIM_OPACITY : 0);
@@ -266,7 +284,7 @@ export function RightInspector(props: {
   const overlayNode = (
     <If when={overlayMounted()}>
       <View class={`absolute inset-0 z-50 ${overlayActive() ? "pointer-events-auto" : "pointer-events-none"}`}>
-        <If when={overlayActive()}>
+        <If when={overlayActive() && !props.escapeBlocked?.()}>
           <Overlay onCancel={props.onClose} class="pointer-events-none" />
         </If>
         <View
@@ -293,10 +311,10 @@ export function RightInspector(props: {
     <If when={dockedActive() || dockedMounted()}>
       <View
         testID={dockedActive() ? props.dockedTestID : undefined}
-        class={`h-full shrink-0 overflow-hidden ${dockedActive() ? "pointer-events-auto" : "pointer-events-none"}`}
+        class={`h-full shrink-0 overflow-hidden ${dockedActive() && overlayAllowed() ? "pointer-events-auto" : "pointer-events-none"}`}
         style={{ width: dockedActive() ? RIGHT_INSPECTOR_WIDTH : 0 }}
       >
-        <If when={dockedActive() && props.closeOnEscape && !props.escapeBlocked?.()}>
+        <If when={dockedActive() && overlayAllowed() && props.closeOnEscape && !props.escapeBlocked?.()}>
           <Overlay onCancel={props.onClose} class="pointer-events-none" />
         </If>
         <If when={dockedMounted()}>

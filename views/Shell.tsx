@@ -57,11 +57,13 @@ import { flushDocs, refreshNotes, revealDoc, syncDocs } from "../store/docs";
 import {
   cancelSplitDrag,
   endSplitDrag,
+  focusedPane,
   focusPane,
   isSplitOpen,
   moveSplitDrag,
   splitDrag,
   splitSide,
+  splitTarget,
   toggleSplitView,
 } from "../store/split";
 import {
@@ -81,7 +83,7 @@ import {
 import { LazyMount } from "../ui/motion";
 import { isZoomOpen, ZoomLayer } from "../ui/Zoom";
 import { CompareDialog } from "./AgentPicker";
-import { AgentSettingsTab } from "./AgentSettingsTab";
+import { AgentSettingsTab, isAgentInspectorEditing } from "./AgentSettingsTab";
 import { AgentSpace, toggleAgentSpaceHere } from "./AgentSpace";
 import { AutomationsStage } from "./AutomationsStage";
 import { Onboarding } from "./Onboarding";
@@ -101,12 +103,15 @@ import { Settings } from "./Settings";
 import { notifySidebarPointerMove, notifySidebarPointerUp } from "./Sidebar";
 import { SidebarSplit, sidebarGlassProbe } from "./SidebarSplit";
 import {
+  canStopSplit,
   isSplitSashDragging,
+  isSplitStopping,
   notifySplitSashMove,
   notifySplitSashUp,
   SplitDropOverlay,
   SplitPane,
   SplitResizeSash,
+  stopSplit,
 } from "./SplitPane";
 import { notifySessionPillPointerMove, notifySessionPillPointerUp } from "./SessionPill";
 import { CompactMobileChrome } from "./TopChrome";
@@ -124,6 +129,37 @@ export { sidebarGlassProbe };
 
 const toggleSettings = () => (currentView().name === "settings" ? leaveSettings() : showSettings());
 
+const splitStopFocused = computed(() => isSplitOpen() && focusedPane() === "split");
+const canStopFocused = computed(() => {
+  if (isStageView()) return false;
+  if (splitStopFocused()) return canStopSplit();
+  return currentView().name === "chat" && canStop();
+});
+const isStoppingFocused = computed(() => {
+  if (isStageView()) return false;
+  if (splitStopFocused()) return isSplitStopping();
+  return currentView().name === "chat" && isStopping();
+});
+function stopFocused() {
+  if (isStageView()) return;
+  if (splitStopFocused()) {
+    if (canStopSplit()) void stopSplit();
+    return;
+  }
+  if (currentView().name === "chat" && canStop()) void stop();
+}
+
+/** True when a Markdown document or `PERSONA.md` editor owns `⌘B` for Bold rather than toggling the sidebar. */
+const editorOwnsModB = computed(() => {
+  const view = currentView().name;
+  if (view === "agent-space") return true;
+  if (isStageView()) return false;
+  if (isSplitOpen() && focusedPane() === "split") {
+    return splitTarget()?.kind === "doc";
+  }
+  return view === "doc";
+});
+
 setEditHistoryEscapeBlocker(() => Boolean(
   splitDrag() || appUpdateVisible() || isOnboardingOpen() || isPaletteOpen() || isCompareOpen() || createSheetOpen() || isZoomOpen() || isWallpaperAdjustOpen() || pendingDialog() || isRenaming() || isStageView() || pipMessageMenu() || pipReplyTarget() || pipLongPressTarget(),
 ));
@@ -138,8 +174,8 @@ function escape() {
     return;
   }
   if (isRenaming()) return cancelRenaming();
-  if (currentView().name === "settings") return leaveSettings();
   if (
+    currentView().name === "settings" ||
     currentView().name === "agent-space" ||
     currentView().name === "automations" ||
     currentView().name === "create" ||
@@ -150,6 +186,10 @@ function escape() {
   if (pipMessageMenu() || pipReplyTarget() || pipLongPressTarget()) return;
   if (personaInspector().open) return;
   if (closeAnyEditHistory()) return;
+  if (splitStopFocused()) {
+    if (canStopSplit()) void stopSplit();
+    return;
+  }
   if (currentView().name === "chat" && canStop()) {
     void stop();
     return;
@@ -278,6 +318,7 @@ export const applicationMenuInstallLog: string[] = [];
 function applicationMenu() {
   applicationMenuInstallCount++;
   const severalTabs = openTabs().length > 1 && activeTabId() !== undefined;
+  const bindModB = !editorOwnsModB();
   Menu.setApplicationMenu([
     {
       label: "pipi",
@@ -405,8 +446,8 @@ function applicationMenu() {
             : sidebarRail()
               ? tr("Expand Sidebar", "展开侧边栏")
               : tr("Compact Sidebar", "收窄侧边栏"),
-          shortcut: "mod+b",
-          onSelect: cycleSidebar,
+          ...(bindModB ? { shortcut: "mod+b" } : {}),
+          onSelect: bindModB ? () => { if (!editorOwnsModB()) cycleSidebar(); } : cycleSidebar,
         },
         {
           label: sidebarOpen() ? tr("Hide Sidebar", "隐藏侧边栏") : tr("Restore Sidebar", "恢复侧边栏"),
@@ -446,7 +487,7 @@ function applicationMenu() {
             setCompareOpen(!isCompareOpen());
           },
         },
-        { label: isStopping() ? tr("Force stop", "强制终止") : tr("Stop", "停止"), shortcut: "mod+.", disabled: !canStop(), onSelect: () => void stop() },
+        { label: isStoppingFocused() ? tr("Force stop", "强制终止") : tr("Stop", "停止"), shortcut: "mod+.", disabled: !canStopFocused(), onSelect: stopFocused },
         { type: "separator" },
         {
           label: isCurrentSessionArchived() ? tr("Unarchive Session", "取消归档会话") : tr("Archive Session", "归档会话"),
@@ -485,8 +526,9 @@ const applicationMenuSignature = computed(() =>
     sidebarOpen(),
     sidebarRail(),
     isSplitOpen(),
-    isStopping(),
-    canStop(),
+    isStoppingFocused(),
+    canStopFocused(),
+    editorOwnsModB(),
     isCurrentSessionArchived(),
     canArchiveCurrentSession(),
   ]),
@@ -504,16 +546,25 @@ export function Shell() {
     // is untracked so the labels' incidental signal reads cannot subscribe it
     // to every session or tab update.
     let installedMenuSignature: string | undefined;
+    let installedEditorModB = untracked(editorOwnsModB);
     let menuInstallTimer: ReturnType<typeof setTimeout> | undefined;
     const installMenu = (signature: string) => {
       installedMenuSignature = signature;
+      installedEditorModB = untracked(editorOwnsModB);
       applicationMenuInstallLog.push(signature);
       untracked(applicationMenu);
     };
     effect(() => {
       const signature = applicationMenuSignature();
+      const editorModB = editorOwnsModB();
       if (signature === installedMenuSignature) return;
       clearTimeout(menuInstallTimer);
+      // Release/reclaim ⌘B immediately when entering or leaving a Markdown editor
+      // after boot so an immediate Bold press is never swallowed by the menu.
+      if (installedMenuSignature !== undefined && editorModB !== installedEditorModB) {
+        installMenu(signature);
+        return;
+      }
       // Boot and session switches often pass through sub-100ms structural
       // states (notably starting → ready) before their destination settles.
       // Coalesce those flickers; a state that really holds for one beat still
@@ -579,11 +630,14 @@ export function Shell() {
       "mod+k": () => setPaletteOpen(!isPaletteOpen()),
       "mod+shift+o": () => setCompareOpen(!isCompareOpen()),
       "mod+shift+i": toggleAgentSpaceHere,
-      "mod+b": cycleSidebar,
+      "mod+b": () => {
+        if (!editorOwnsModB()) cycleSidebar();
+      },
       "mod+shift+b": toggleSidebarHidden,
       "mod+\\": () => toggleSplitView("right"),
       "mod+u": () => void randomWallpaper(),
     });
+    keymap.bind("mod+.", stopFocused, { when: "always" });
   }
   // Focus Message is an app command even from inside the document editor, whose
   // own keymap otherwise takes ⌘L as a text-editing key. Unlike the other
@@ -616,34 +670,35 @@ export function Shell() {
   // - Switching to a coding session, document, or group chat closes it automatically.
   // - Closing split view closes a split-targeted inspector.
   let prevPrimaryPersonaId = untracked(activePersonaId);
-  let prevPrimaryIsPersona = untracked(isPersonaSession);
   effect(() => {
     const view = currentView();
     const isPersona = isPersonaSession();
     const pid = activePersonaId();
     const splitOpen = isSplitOpen();
+    const insp = personaInspector();
     untracked(() => {
-      const insp = personaInspector();
       if (insp.open && insp.targetPane === "split" && !splitOpen) {
         closePersonaInspector();
       } else if (insp.open && insp.targetPane === "primary") {
         if (view.name === "doc" || view.name === "group") {
           closePersonaInspector();
         } else if (view.name === "chat") {
-          if (!isPersona && prevPrimaryIsPersona) {
+          if (!isPersona) {
             closePersonaInspector();
-          } else if (isPersona && pid && pid !== prevPrimaryPersonaId && insp.personaId !== pid) {
+          } else if (pid && pid !== prevPrimaryPersonaId && insp.personaId !== pid) {
             openPersonaInspector(pid, "primary");
           }
         }
       }
       prevPrimaryPersonaId = pid;
-      prevPrimaryIsPersona = isPersona;
     });
   });
 
   const primaryInspectorOpen = computed(
-    () => personaInspector().open && personaInspector().targetPane === "primary",
+    () =>
+      personaInspector().open &&
+      personaInspector().targetPane === "primary" &&
+      (isStageView() || (currentView().name === "chat" && isPersonaSession())),
   );
   const primaryInspectorEscapeBlocked = computed(() =>
     Boolean(
@@ -657,6 +712,7 @@ export function Shell() {
       isWallpaperAdjustOpen() ||
       pendingDialog() ||
       isRenaming() ||
+      isAgentInspectorEditing() ||
       isStageView() ||
       pipMessageMenu() ||
       pipReplyTarget() ||

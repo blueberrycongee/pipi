@@ -959,3 +959,162 @@ test("closing the active doc tab switches primary to a third distinct tab while 
   expect(app.count("id:split-pane >> text:Hey, I'm Researcher.")).toBe(1);
   expect(app.count("label:Conversation >> text:Hey, I'm Researcher.")).toBe(0);
 }, 30000);
+
+test("Escape and Cmd+. stop the focused split pane instead of the unfocused primary pane", async () => {
+  const app = await launch();
+  await app.waitFor("text:What are we building?");
+  await app.press(row(REFACTOR));
+  await app.waitFor(`label:Conversation >> text:${REFACTOR}`);
+
+  // Open a live split chat beside the primary session.
+  await app.rightClick(row(NOTES));
+  await app.chooseMenuItem("Split Right");
+  await app.waitFor("id:split-pane");
+  await app.waitFor(`id:split-pane >> text:${NOTES}`);
+
+  // Start a wedged run in primary first.
+  await app.press("id:composer-input");
+  await app.type("id:composer-input", "never settle");
+  await app.submit("id:composer-input");
+  await app.waitFor("id:composer-stop");
+
+  // Focus split and start a wedged run there too.
+  await app.press("id:split-composer-input");
+  await app.type("id:split-composer-input", "never settle");
+  await app.submit("id:split-composer-input");
+  await app.waitFor("id:split-stop");
+  await app.wait(160);
+
+  // Escape stops the focused split pane while primary keeps running.
+  await app.keyboard.press("escape");
+  await app.waitFor("id:split-pane >> label:Force stop");
+  expect(app.count("id:composer-stop")).toBe(1);
+  await app.keyboard.press("escape");
+  await app.waitFor("id:split-send", { timeout: 5000 });
+  expect(app.count("id:composer-stop")).toBe(1);
+
+  // Start split again and verify Cmd+. also targets the focused split pane, leaving primary untouched.
+  await app.press("id:split-composer-input");
+  await app.type("id:split-composer-input", "never settle");
+  await app.submit("id:split-composer-input");
+  await app.waitFor("id:split-stop");
+  await app.wait(160);
+
+  await app.keyboard.press("mod+.");
+  await app.waitFor("id:split-pane >> label:Force stop");
+  expect(app.count("id:composer-stop")).toBe(1);
+  await app.keyboard.press("mod+.");
+  await app.waitFor("id:split-send", { timeout: 5000 });
+  expect(app.count("id:composer-stop")).toBe(1);
+
+  // Focusing primary lets Escape stop primary cleanly.
+  await app.press("id:composer-input");
+  await app.keyboard.press("escape");
+  await app.waitFor("label:Force stop");
+  await app.keyboard.press("escape");
+  await app.waitFor("label:Send", { timeout: 5000 });
+}, 40000);
+
+test("Cmd+Enter inside Settings or PERSONA.md does not send a focused split composer draft", async () => {
+  const dir = tempDir("pipi-split-stage-cmd-enter");
+  const app = await launch("welcome", {
+    "harness.dataDir": dir,
+    "harness.daemonSessions": JSON.stringify([
+      {
+        id: "s_pip_stage",
+        title: "Pip",
+        titleLocked: true,
+        persona: true,
+        personaId: "default",
+        cwd: `${dir}/persona`,
+        agentId: "pi",
+        agentName: "Pi",
+        driver: "pi",
+        runtimeMode: "full-access",
+        status: "idle",
+        unread: false,
+        loaded: true,
+        depth: 0,
+        createdAt: Date.now() - 80_000,
+        lastActive: Date.now() - 10_000,
+      },
+    ]),
+  });
+  await app.waitFor("text:What are we building?");
+  await app.press("id:sidebar-pip");
+  await app.waitFor("text:Hey, I'm Pip.");
+
+  // Open a coding split pane and type a draft while split is focused.
+  await app.rightClick(row(NOTES));
+  await app.chooseMenuItem("Split Right");
+  await app.waitFor("id:split-pane");
+  await app.press("id:split-composer-input");
+  await app.type("id:split-composer-input", "hold this split draft");
+  expect(app.value("id:split-composer-input")).toBe("hold this split draft");
+
+  // Open Settings and press Cmd+Enter: split draft must remain unsent.
+  await app.press("label:Settings");
+  await app.waitFor("id:settings-nav-general");
+  await app.keyboard.press("mod+enter");
+  await app.wait(150);
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => app.count("id:settings-nav-general") === 0);
+  expect(app.value("id:split-composer-input")).toBe("hold this split draft");
+  expect(app.count("label:Split conversation >> text:hold this split draft")).toBe(0);
+
+  // Open PERSONA.md (agent-space) and press Cmd+Enter: split draft must still remain unsent.
+  await app.press("id:composer-input");
+  await app.keyboard.press("mod+shift+i");
+  await app.waitFor("id:agent-settings-persona-rules");
+  await app.press("id:agent-settings-persona-rules");
+  await app.waitFor("id:agent-space");
+  await app.keyboard.press("mod+enter");
+  await app.wait(150);
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => app.count("id:agent-space") === 0);
+  expect(app.value("id:split-composer-input")).toBe("hold this split draft");
+  expect(app.count("label:Split conversation >> text:hold this split draft")).toBe(0);
+}, 30000);
+
+test("split Super Agent right inspector opens and closes while primary displays a Markdown document", async () => {
+  const dir = tempDir("pipi-split-doc-inspector");
+  const researcherCwd = `${dir}/personas/researcher`;
+  const personaMd = `${dir}/docs/PERSONA.md`;
+  const app = await launch("welcome", {
+    "harness.dataDir": dir,
+    "harness.daemonSessions": JSON.stringify([{ ...PERSONA_RESEARCHER, cwd: researcherCwd }]),
+    "harness.files": JSON.stringify({ [personaMd]: "# Researcher\n\nPersona instructions.\n" }),
+  });
+  await app.waitFor("text:What are we building?");
+
+  await app.press("id:sidebar-persona-researcher");
+  await app.waitFor("text:Hey, I'm Researcher.");
+  await app.type("id:composer-input", "Hello researcher");
+  await app.submit("id:composer-input");
+  await app.waitFor("id:persona-header", { timeout: 10_000 });
+
+  await app.waitFor("id:sidebar-docs >> text:Researcher");
+  await app.rightClick("id:sidebar-docs >> text:Researcher");
+  await app.chooseMenuItem("Open in New Tab");
+  await app.waitFor("id:doc-editor");
+
+  await app.press("id:top-chrome-split");
+  await app.waitFor("id:split-pane");
+  await app.waitFor("id:split-pane >> id:persona-header-capsule");
+  expect(app.count("id:doc-editor")).toBe(1);
+
+  // Clicking the split Super Agent capsule → Open Details opens its RightInspector overlay even though primary is a doc.
+  await app.press("id:split-pane >> id:persona-header-capsule");
+  await app.waitFor("id:persona-open-space");
+  await app.press("id:persona-open-space");
+  await app.waitFor("id:split-pane >> id:persona-inspector-overlay");
+  await app.press("id:persona-inspector-close");
+  await app.waitUntil(() => app.count("id:persona-inspector-overlay") === 0);
+
+  // Focusing the split Super Agent and pressing Cmd+Shift+I also toggles its inspector.
+  await app.press("id:split-composer-input");
+  await app.keyboard.press("mod+shift+i");
+  await app.waitFor("id:split-pane >> id:persona-inspector-overlay");
+  await app.keyboard.press("mod+shift+i");
+  await app.waitUntil(() => app.count("id:persona-inspector-overlay") === 0);
+}, 30000);

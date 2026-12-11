@@ -1,4 +1,4 @@
-import { cleanup, computed, effect, keymap, platform, Scroll, signal, Text, untracked, View, type Signal } from "nsh";
+import { cleanup, computed, effect, keymap, Overlay, platform, Scroll, signal, Text, untracked, View, type Signal } from "nsh";
 import type { InputRef, ScrollEvent, ScrollRef } from "nsh";
 import { Button as BaseButton, Input } from "nsh/base";
 import { Menu, type MenuItem } from "nsh/desktop";
@@ -11,19 +11,21 @@ import { transcriptMask } from "../lib/scroll-mask";
 import type { DaemonSession, GroupMessage, GroupRecord } from "../pi/daemon";
 import {
   currentView,
-  deleteGroupAction,
+  daemonSessionOfId,
   ensurePersonalAgent,
+  isStageView,
   markGroupReadAction,
   personalAgents,
   sendGroupMessageAction,
+  stopDaemonSession,
   updateGroupAction,
   wallpaper,
 } from "../store/app";
 import { backend } from "../store/backend";
-import { groupById } from "../store/groups";
+import { groupById, loadGroupComposerDraft, saveGroupComposerDraft } from "../store/groups";
 import { closeSplit, focusedPane, isSplitOpen, splitSide, toggleSplitView } from "../store/split";
-import { setSidebarOpen, sidebarOpen } from "../store/prefs";
-import { enableLiveRowEntrance, LayerActive, seedRowsSeen } from "../ui/motion";
+import { setSidebarOpen, setSidebarRail, sidebarOpen, sidebarRail } from "../store/prefs";
+import { appForeground, enableLiveRowEntrance, LayerActive, seedRowsSeen } from "../ui/motion";
 import { IconButton } from "../ui/Button";
 import { Icon, type IconName } from "../ui/Icon";
 import { POPUP, PLATFORM_GLASS_REGULAR, GLASS_ISLAND_SURFACE, GLASS_ISLAND_STYLE, GLASS_ISLAND_INTERACTIVE, GLASS_REGULAR, WALLPAPER_FROST, PRESS, PRESS_SCALE, FOCUS_RING, SETTING_CARD_SURFACE } from "../ui/styles";
@@ -555,12 +557,25 @@ function GroupDrawerContent(props: { groupId: string; close: () => void; renameF
   );
 }
 
+/**
+ * Remounts per group: the composer draft, mention state, and drawer locals are
+ * all scoped to one groupId, so switching groups never leaks A's state into B.
+ * The outgoing group's draft is stashed on cleanup and restored on return.
+ */
 export function GroupChat(props: { groupId: string; pane?: "primary" | "split"; isSplit?: boolean }) {
+  return (
+    <Each of={[props.groupId]} key={(id) => id}>
+      {(idRef) => <GroupChatInner groupId={idRef()} pane={props.pane} isSplit={props.isSplit} />}
+    </Each>
+  );
+}
+
+function GroupChatInner(props: { groupId: string; pane?: "primary" | "split"; isSplit?: boolean }) {
   const splitPane = props.isSplit ?? props.pane === "split";
   const group = () => groupById(props.groupId);
   const visibleMessages = computed(() => (group()?.messages ?? []).filter((message) => message.role === "user" || message.role === "assistant"));
   const surfaceVisible = () =>
-    currentView().name !== "settings" &&
+    !isStageView() &&
     (splitPane || (currentView().name === "group" && (currentView() as { groupId?: string }).groupId === props.groupId));
   let frozenMessages = untracked(visibleMessages);
   const renderedMessages = computed(() => {
@@ -603,7 +618,11 @@ export function GroupChat(props: { groupId: string; pane?: "primary" | "split"; 
 
   effect(() => {
     const current = group();
-    if (current && current.unreadCount > 0) void markGroupReadAction(props.groupId).catch(() => {});
+    // Only a group the user can actually see counts as read: not one sitting
+    // behind a stage view, and never while the window itself is unfocused.
+    if (current && current.unreadCount > 0 && surfaceVisible() && appForeground()) {
+      void markGroupReadAction(props.groupId).catch(() => {});
+    }
   });
 
   const sendError = computed(() => {
@@ -612,6 +631,17 @@ export function GroupChat(props: { groupId: string; pane?: "primary" | "split"; 
     return error();
   });
   const responding = computed(() => Boolean(group()?.respondingPersonaId));
+  // The member whose turn is running — its 1:1 daemon session owns the actual
+  // stop button. A persona with no session yet can't be stopped.
+  const respondingMember = computed(() => {
+    const personaId = group()?.respondingPersonaId;
+    if (!personaId) return undefined;
+    return personalAgents().find((agent) => (agent.personaId ?? "default") === personaId);
+  });
+  const respondingMemberStopping = computed(() => {
+    const id = respondingMember()?.id;
+    return Boolean(id && daemonSessionOfId(id)?.stopping);
+  });
   const foot = computed(() => footOf(composerHeight(), true), { equals: (a, b) => a.end === b.end && a.edge === b.edge });
   let settledHeight = 0;
   const settledPaneHeight = computed(
@@ -658,8 +688,9 @@ export function GroupChat(props: { groupId: string; pane?: "primary" | "split"; 
     if (shouldFollow) scrollEnd(true);
   });
 
-  const composerText = signal("");
-  const composerFiles = signal<FileAttachment[]>([]);
+  const savedDraft = loadGroupComposerDraft(props.groupId);
+  const composerText = signal(savedDraft?.text ?? "");
+  const composerFiles = signal<FileAttachment[]>(savedDraft?.files ?? []);
   const focusTick = signal(0);
   const sending = signal(false);
   const removeFileAttachmentLocal = (path: string) => composerFiles.update((list) => list.filter((file) => file.path !== path));
@@ -709,7 +740,16 @@ export function GroupChat(props: { groupId: string; pane?: "primary" | "split"; 
       sending.set(false);
     }
   };
-  const handleSend = async () => doSend(composerText());
+  const handleSend = async () => {
+    // A open @-menu owns Enter: it completes the highlighted member instead of
+    // sending a half-typed "@Res" into the group.
+    if (mentionOpen()) {
+      const candidate = untracked(mentionCandidates)[untracked(mentionIndex)];
+      if (candidate) insertMention(candidate.personaId);
+      return;
+    }
+    return doSend(composerText());
+  };
 
   const composerStore: ComposerStore = {
     isActive: surfaceVisible,
@@ -734,7 +774,8 @@ export function GroupChat(props: { groupId: string; pane?: "primary" | "split"; 
     hasModel: () => true,
     visionSupported: () => false,
     running: sending,
-    working: responding,
+    working: () => Boolean(respondingMember()),
+    stopping: respondingMemberStopping,
     agentName: () => group()?.name ?? "",
     personaName: () => group()?.name,
     placeholder: () => tr("Message group", "给群聊发消息"),
@@ -744,7 +785,10 @@ export function GroupChat(props: { groupId: string; pane?: "primary" | "split"; 
     answerDialog: () => undefined,
     renderPermissionPicker: () => null,
     send: handleSend,
-    stop: async () => undefined,
+    stop: async () => {
+      const member = untracked(respondingMember);
+      if (member?.id) await stopDaemonSession(member.id);
+    },
     inputTestID: "group-composer-input",
     inputLabel: tr("Message group", "给群聊发消息"),
     sendTestID: "group-send",
@@ -762,7 +806,14 @@ export function GroupChat(props: { groupId: string; pane?: "primary" | "split"; 
     const lower = query.toLowerCase();
     return groupMembers(group()).filter((member) => !lower || member.title.toLowerCase().includes(lower) || member.personaId.toLowerCase().includes(lower)).slice(0, 6);
   });
-  const mentionOpen = computed(() => mentionQuery() !== null && mentionCandidates().length > 0);
+  // Esc dismisses without deleting the partial "@xxx" — the dismissed query is
+  // remembered so the menu stays closed until the text changes.
+  const mentionDismissed = signal<string | undefined>(undefined);
+  const mentionOpen = computed(() => mentionQuery() !== null && mentionQuery() !== mentionDismissed() && mentionCandidates().length > 0);
+  effect(() => {
+    if (mentionQuery() !== mentionDismissed()) mentionDismissed.set(undefined);
+  });
+  const dismissMention = () => mentionDismissed.set(untracked(mentionQuery) ?? "");
   effect(() => {
     if (!mentionOpen()) mentionIndex.set(0);
     else if (mentionIndex() >= mentionCandidates().length) mentionIndex.set(0);
@@ -773,9 +824,22 @@ export function GroupChat(props: { groupId: string; pane?: "primary" | "split"; 
     composerText.update((text) => text.replace(/@([^\s@]*)$/, `@${member.title} `));
     composerStore.requestFocus();
   };
+  // The native Input swallows key events, so the menu's keys are bound like the
+  // Composer's own menus: arrows cycle, Tab completes, Esc dismisses. Enter is
+  // intercepted in handleSend before it can send a partial "@xxx".
   effect(() => {
     if (!mentionOpen()) return;
-    cleanup(keymap.bind("escape", () => composerStore.requestFocus(), { when: "always" }));
+    cleanup(keymap.bind("escape", dismissMention, { when: "always" }));
+    const move = (by: number) => {
+      const count = untracked(mentionCandidates).length;
+      if (!count) return;
+      mentionIndex.update((index) => (index + by + count) % count);
+    };
+    cleanup(keymap.bind({ up: () => move(-1), down: () => move(1) }, { when: "always", repeat: true }));
+    cleanup(keymap.bind("tab", () => {
+      const candidate = untracked(mentionCandidates)[untracked(mentionIndex)];
+      if (candidate) insertMention(candidate.personaId);
+    }, { when: "always" }));
   });
 
   const toggleDrawer = () => {
@@ -785,8 +849,25 @@ export function GroupChat(props: { groupId: string; pane?: "primary" | "split"; 
   effect(() => {
     cleanup(keymap.bind("mod+shift+i", toggleDrawer));
   });
+
+  // Escape stops the member's turn, like the composer's stop button advertises.
+  effect(() => {
+    if (!respondingMember() || !surfaceVisible()) return;
+    cleanup(keymap.bind("escape", () => void composerStore.stop(), { when: "always" }));
+  });
+
+  // Same left control as TopChrome: full mode, or the drawer in compact layout.
+  const expandSidebar = () => {
+    if (compactLayout()) {
+      setSidebarOpen(true);
+      return;
+    }
+    setSidebarOpen(true);
+    setSidebarRail(false);
+  };
   cleanup(() => {
-    composerText.set("");
+    // Stash, don't clear: switching groups or leaving the view keeps the draft.
+    saveGroupComposerDraft(props.groupId, { text: untracked(composerText), files: untracked(composerFiles) });
     if (!splitPane) groupDrawerOpen.set(false);
   });
 
@@ -806,9 +887,9 @@ export function GroupChat(props: { groupId: string; pane?: "primary" | "split"; 
         label: tr("Delete Group…", "删除群聊…"),
         destructive: true,
         onSelect: () => {
-          void confirmDeleteGroup(current.id, current.name).then((confirmed) => {
-            if (confirmed) void deleteGroupAction(current.id);
-          });
+          // confirmDeleteGroup runs the delete itself — calling it again here
+          // fired a second delete against an already-gone group.
+          void confirmDeleteGroup(current.id, current.name);
         },
       },
     ];
@@ -942,8 +1023,8 @@ export function GroupChat(props: { groupId: string; pane?: "primary" | "split"; 
           style={{ paddingTop: paneTopInset() + 4, paddingLeft: leftInset(), paddingRight: rightInset() }}
         >
           <View class="w-20 items-start">
-            <If when={!splitPane && isLeftmostPane() && !sidebarOpen()}>
-              <GlassCircle testID="group-sidebar-open" icon="sidebar" label={tr("Show Sidebar", "显示侧边栏")} shortcut="mod+b" onPress={() => setSidebarOpen(true)} />
+            <If when={!splitPane && isLeftmostPane() && (!sidebarOpen() || sidebarRail() || compactLayout())}>
+              <GlassCircle testID="group-sidebar-open" icon="sidebar" label={tr("Show Sidebar", "显示侧边栏")} shortcut="mod+b" onPress={expandSidebar} />
             </If>
           </View>
           <View class="flex-row items-center gap-2">
@@ -970,6 +1051,7 @@ export function GroupChat(props: { groupId: string; pane?: "primary" | "split"; 
 
   const mentionPopup = (
     <If when={mentionOpen()}>
+      <Overlay onCancel={dismissMention} class="pointer-events-none" />
       <View class={`pointer-events-auto absolute bottom-full left-2 right-2 z-30 mb-2 overflow-hidden rounded-xl corner-squircle ${POPUP}`} style={glassDuringResize(PLATFORM_GLASS_REGULAR)}>
         <Each of={mentionCandidates()} key={(member) => member.personaId}>
           {(memberRef, index) => {
@@ -1000,15 +1082,6 @@ export function GroupChat(props: { groupId: string; pane?: "primary" | "split"; 
         <View
           class="pointer-events-auto relative"
           onLayout={(e) => composerHeight.set(e.bounds.size.height)}
-          onKeyDown={(e) => {
-            if (!mentionOpen()) return;
-            const count = untracked(mentionCandidates).length;
-            if (!count) return;
-            if (e.key === "ArrowDown") mentionIndex.update((index) => (index + 1) % count);
-            else if (e.key === "ArrowUp") mentionIndex.update((index) => (index - 1 + count) % count);
-            else if (e.key === "Enter" || e.key === "Tab") insertMention(untracked(mentionCandidates)[untracked(mentionIndex)]?.personaId ?? "");
-            else if (e.key === "Escape") composerText.update((text) => text.replace(/@([^\s@]*)$/, ""));
-          }}
         >
           <Composer store={composerStore} edgePadding={splitPane ? "px-5" : "px-6"} />
           <If when={sendError()}>
@@ -1041,7 +1114,7 @@ export function GroupChat(props: { groupId: string; pane?: "primary" | "split"; 
             onClose={() => drawerOpen.set(false)}
             paneWidth={paneWidth}
             forceOverlay={splitPane}
-            allowOverlay={() => currentView().name === "group" || (splitPane && currentView().name === "chat")}
+            allowOverlay={() => currentView().name === "group" || (splitPane && (currentView().name === "chat" || currentView().name === "doc"))}
             dockedTestID="group-info-drawer-docked"
             overlayTestID="group-info-drawer"
             backdropTestID="group-drawer-backdrop"

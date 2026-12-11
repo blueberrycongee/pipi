@@ -918,3 +918,61 @@ test("Sessions dims Can message in place when Let agents drive sessions is off",
   // Stays mounted in place instead of collapsing height.
   expect(app.texts()).toContain("Can message");
 });
+
+test("narrow Settings Archive page renders a back button that returns to the section list", async () => {
+  const app = await open("./Harness.tsx", {
+    width: 560,
+    height: 780,
+    platform: "macos",
+    locale: "en-US",
+    reducedMotion: true,
+    storage: { "harness.scenario": "welcome" },
+  });
+  await app.waitFor("text:What are we building?");
+  await app.keyboard.press("mod+,");
+  await app.waitFor("id:settings-nav-archive");
+
+  await app.press("id:settings-nav-archive");
+  await app.waitFor("text:Archive inactive conversations");
+  await app.waitFor("id:settings-back");
+  expect(app.count("id:settings-back >> text:Settings")).toBe(1);
+
+  await app.press("id:settings-back");
+  await app.waitFor("id:settings-nav-archive");
+});
+
+test("Escape clears Settings search first and steps back from Pi Providers without closing Settings on a single press", async () => {
+  const app = await open("./Harness.tsx", {
+    width: 1180,
+    height: 780,
+    platform: "macos",
+    locale: "en-US",
+    reducedMotion: true,
+    storage: { "harness.scenario": "welcome" },
+  });
+  await app.waitFor("text:What are we building?");
+  await app.press("label:Settings");
+  await app.waitFor("id:settings-nav-agents");
+
+  await app.press("id:settings-nav-agents");
+  await app.waitFor("text:Coding Agent Harnesses");
+  await app.press("text:Providers");
+  await app.waitFor("text:Anthropic");
+
+  // With both a search term and Pi Providers open: 1st Escape clears search, 2nd leaves Providers, 3rd leaves Settings.
+  await app.type("id:settings-nav-search", "archive");
+  await app.waitFor("id:settings-search-hit-archive");
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => app.value("id:settings-nav-search") === "");
+  await app.wait(220);
+  expect(app.count("id:settings-nav-agents")).toBe(1);
+  expect(app.count("text:Anthropic")).toBe(1);
+
+  await app.keyboard.press("escape");
+  await app.waitFor("text:Coding Agent Harnesses");
+  await app.wait(220);
+  expect(app.count("id:settings-nav-agents")).toBe(1);
+
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => app.count("id:settings-nav-agents") === 0);
+});

@@ -493,6 +493,9 @@ export function CreateSheet() {
   const groupQuery = signal("");
   const groupName = signal("");
   const searchFocused = signal(false);
+  // IME marked text: while a composition is in flight the placeholder hides and
+  // backspace/Enter must not touch chips or trigger group creation.
+  const searchComposing = signal(false);
   let searchInputRef: InputRef | undefined;
   const busy = signal(false);
   const error = signal("");
@@ -578,6 +581,8 @@ export function CreateSheet() {
   };
 
   const onTokenSubmit = () => {
+    // Enter that only confirms an IME composition must not pick a member or create the group.
+    if (untracked(searchComposing)) return;
     if (groupQuery().trim()) {
       const first = filteredAgents()[0];
       if (first) {
@@ -715,12 +720,12 @@ export function CreateSheet() {
 
   // Backspace removes the last selected chip only when the token search input is focused and empty.
   effect(() => {
-    if (!createSheetOpen() || state() !== "group" || !searchFocused() || groupQuery().length > 0 || chips().length === 0) return;
+    if (!createSheetOpen() || state() !== "group" || !searchFocused() || searchComposing() || groupQuery().length > 0 || chips().length === 0) return;
     cleanup(
       keymap.bind(
         "backspace",
         () => {
-          if (groupQuery().length > 0 || chips().length === 0) return;
+          if (searchComposing() || groupQuery().length > 0 || chips().length === 0) return;
           removeChip(chips()[chips().length - 1]!);
           if (chips().length < 2) groupName.set("");
         },
@@ -958,14 +963,18 @@ export function CreateSheet() {
                         accessibilityLabel={tr("Search Super Agents", "搜索 Super Agent")}
                         onChange={({ value }) => groupQuery.set(value)}
                         onFocus={() => searchFocused.set(true)}
-                        onBlur={() => searchFocused.set(false)}
+                        onBlur={() => {
+                          searchFocused.set(false);
+                          searchComposing.set(false);
+                        }}
+                        onCompositionChange={({ composing: now }) => searchComposing.set(now)}
                         onSubmit={onTokenSubmit}
                         scrollbar={false}
                         autoCorrect={false}
                         autoCapitalize="none"
                         class={`h-[26px] w-full px-1 ${uiType("sm")} text-foreground caret-brand`}
                       />
-                      <If when={groupQuery().length === 0}>
+                      <If when={groupQuery().length === 0 && !searchComposing()}>
                         <View class="pointer-events-none absolute inset-y-0 left-1 right-1 justify-center">
                           <Text class={`truncate ${uiType("sm")} text-subtle`}>
                             {chips().length > 0

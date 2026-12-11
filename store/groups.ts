@@ -1,4 +1,5 @@
 import { computed, signal } from "nsh";
+import type { FileAttachment } from "../lib/media";
 import type { GroupMessage, GroupRecord } from "../pi/daemon";
 
 const groupList = signal<GroupRecord[]>([]);
@@ -27,6 +28,36 @@ export function upsertGroup(record: GroupRecord): void {
 
 export function removeGroup(id: string): void {
   groupList.set(groupList().filter((g) => g.id !== id));
+  groupComposerDrafts.delete(id);
+}
+
+/** An unsent group composer draft — the text and its file attachments. */
+export interface GroupComposerDraft {
+  text: string;
+  files: FileAttachment[];
+}
+
+const GROUP_DRAFT_LIMIT = 24;
+const groupComposerDrafts = new Map<string, GroupComposerDraft>();
+
+/**
+ * Stashes a group's unsent composer draft so switching groups and back restores
+ * it; empty drafts are dropped outright. Bounded like `savedComposerDrafts`.
+ */
+export function saveGroupComposerDraft(groupId: string, draft: GroupComposerDraft): void {
+  groupComposerDrafts.delete(groupId);
+  if (!draft.text && draft.files.length === 0) return;
+  groupComposerDrafts.set(groupId, { text: draft.text, files: [...draft.files] });
+  while (groupComposerDrafts.size > GROUP_DRAFT_LIMIT) {
+    const oldest = groupComposerDrafts.keys().next().value;
+    if (oldest === undefined) break;
+    groupComposerDrafts.delete(oldest);
+  }
+}
+
+export function loadGroupComposerDraft(groupId: string): GroupComposerDraft | undefined {
+  const held = groupComposerDrafts.get(groupId);
+  return held ? { text: held.text, files: [...held.files] } : undefined;
 }
 
 export function clearGroupUnread(groupId: string): void {

@@ -135,6 +135,7 @@ import { FOCUS_RING, HOVER_REVEAL, PRESS, WALLPAPER_FROST } from "../ui/styles";
 import { uiHeight, uiIconSize, uiRowHeight, uiType } from "../ui/typography";
 import { PersonaRunningAvatar } from "./PersonaAvatar";
 import { PipRow } from "./PipRow";
+import { nextSidebarWindowStart, sidebarWindowRowsFor } from "./sidebar-window";
 import {
   armMouseDrag,
   cancelSidebarDrag,
@@ -219,7 +220,8 @@ const activeProjectPath = computed(() => {
   const cwd = openFolderPath();
   return isPersonaFolder(cwd) ? "" : cwd;
 });
-const activeViewName = computed(() => (currentView().name === "automations" ? "automations" : underlyingView().name));
+const currentViewName = computed(() => currentView().name);
+const activeViewName = computed(() => (currentViewName() === "automations" ? "automations" : underlyingView().name));
 const activeDocId = computed(() => {
   const v = underlyingView();
   return v.name === "doc" ? v.docId : undefined;
@@ -1151,25 +1153,24 @@ function sidebarFlatFramesForList(list: string) {
  * `sidebarWindowRows` real rows (plus at most those two spacers) own native
  * cells.
  *
- * The window is as tall as the list is: the shortest row the sidebar has is a
- * group heading, so a count that fills the viewport in those fills it in any
- * mix of rows, and `SIDEBAR_WINDOW_OVERSCAN` rows above and below wait for a
- * fast wheel. The floor keeps a standard window's cell budget (`Perf`'s 40
- * mounted cells at 720–900pt) and covers the first frame, before the list has
- * reported its own height; the cap keeps even a 6K window's list finite.
+ * The window is as tall as the list is: a count that fills the viewport in the
+ * sidebar's shortest rows fills it in any mix of them. One extra row covers a
+ * viewport straddling a row boundary, and the moving window's slack covers both
+ * its dead zone and the largest reverse bounce it is built to absorb. The floor
+ * keeps a standard window's cell budget (`Perf`'s 40 mounted cells at 720–900pt)
+ * and covers the first frame, before the list has reported its own height; the
+ * cap keeps even a 6K window's list finite.
  */
 const SIDEBAR_WINDOW_MIN_ROWS = 34;
 const SIDEBAR_WINDOW_MAX_ROWS = 140;
-const SIDEBAR_WINDOW_OVERSCAN = 3;
 /** The list's own viewport height, as it last laid itself out. */
 const sidebarViewportHeight = signal(0);
 
-const sidebarWindowRows = computed(() => {
-  const height = sidebarViewportHeight();
-  if (height <= 0) return SIDEBAR_WINDOW_MIN_ROWS;
-  const needed = Math.ceil(height / sidebarRowHeight("group")) + SIDEBAR_WINDOW_OVERSCAN * 2;
-  return Math.max(SIDEBAR_WINDOW_MIN_ROWS, Math.min(SIDEBAR_WINDOW_MAX_ROWS, needed));
-});
+const sidebarShortestRowHeight = () =>
+  Math.min(sidebarRowHeight("group"), sidebarRowHeight("workspaces-more"), sidebarRowHeight("session"));
+const sidebarWindowRows = computed(() =>
+  sidebarWindowRowsFor(sidebarViewportHeight(), sidebarShortestRowHeight(), SIDEBAR_WINDOW_MIN_ROWS, SIDEBAR_WINDOW_MAX_ROWS),
+);
 
 /** Where the moving window starts, as an index into `sidebarFlatRows`. */
 const sidebarWindowStart = signal(0);
@@ -1225,25 +1226,20 @@ const sidebarListRows = computed<SidebarFlatRow[]>(
 let sidebarScrollOffset = 0;
 
 /**
- * Where the window must start to cover `offsetY`: the first row still on
- * screen and `SIDEBAR_WINDOW_OVERSCAN` above it. Past the end — a rebound, or
- * content that shrank under the reader — the last row is what they see, never
- * the top of the list (a `-1` there used to snap to 0 and flash the foot
- * white). A list that fits the window keeps no start at all: nothing is parked
- * above it, so nothing can come back as a spacer taller than the view.
+ * Where the window must start to cover `offsetY`. The pure window step keeps a
+ * dead zone around both edges, so a one-row crossing — or the small reverse
+ * bounce a native list applies while rows materialize above it — does not flip
+ * the window back and forth. Past the end, the last row is what they see; a
+ * list that fits the window keeps no start at all.
  */
 function sidebarWindowStartFor(layout: readonly SidebarFlatPlacement[], offsetY: number): number {
-  const maxStart = Math.max(0, layout.length - sidebarWindowRows());
-  if (maxStart === 0) return 0;
-  let lo = 0;
-  let hi = layout.length;
-  while (lo < hi) {
-    const mid = (lo + hi) >>> 1;
-    if (layout[mid].outerTop + layout[mid].outerHeight > offsetY) hi = mid;
-    else lo = mid + 1;
-  }
-  const firstVisible = lo < layout.length ? lo : layout.length - 1;
-  return Math.max(0, Math.min(maxStart, firstVisible - SIDEBAR_WINDOW_OVERSCAN));
+  return nextSidebarWindowStart(
+    layout,
+    offsetY,
+    untracked(sidebarWindowStart),
+    untracked(sidebarWindowRows),
+    untracked(sidebarViewportHeight),
+  );
 }
 
 /** The furthest the list can scroll, by the height it last laid itself out at. */
@@ -1948,7 +1944,6 @@ function ProjectRow(props: { cwd: string; first: boolean; allProjects: readonly 
 
   return (
     <View
-      class={props.first ? "" : "pt-1"}
       onContextMenu={(e) =>
         Menu.popup(
           [
@@ -2114,7 +2109,6 @@ function ChatWorkspaceRow(props: { first: boolean }) {
 
   return (
     <View
-      class={props.first ? "" : "pt-1"}
       onContextMenu={(e) =>
         Menu.popup(
           [
@@ -2373,7 +2367,11 @@ function SessionRow(props: { session: SessionSummary; cwd: string; group: GroupI
   /** The daemon session behind this file — structural record; live status subscribes only to its own volatile cell. */
   const daemon = computed(() => daemonTopologyByFile(path()));
   const active = computed(
-    () => !isDraftSession() && path() === openFile() && projectCwdOf(props.cwd, daemon()) === activeProjectPath(),
+    () =>
+      currentViewName() === "chat" &&
+      !isDraftSession() &&
+      path() === openFile() &&
+      projectCwdOf(props.cwd, daemon()) === activeProjectPath(),
   );
   const owns = computed(() => ownsActiveSession(props.group, path(), props.cwd));
   const primary = computed(() => active() && owns());
@@ -2532,7 +2530,9 @@ function DaemonSessionRow(props: { session: DaemonSession; group: GroupId; neste
   const daemonId = () => session().id;
   const file = computed(() => session().file);
   const active = computed(
-    () => daemonId() === openDaemonId() || (file() !== undefined && file() === openFile() && !isDraftSession()),
+    () =>
+      currentViewName() === "chat" &&
+      (daemonId() === openDaemonId() || (file() !== undefined && file() === openFile() && !isDraftSession())),
   );
   const engine = computed(() => engineOf(session().agentId), { equals: sameEngine });
   const liveStatus = computed(() => daemonStatusOf(daemonId()) ?? session().status);
@@ -2553,7 +2553,8 @@ function DaemonSessionRow(props: { session: DaemonSession; group: GroupId; neste
   });
   /** Any settled/failed/interrupted daemon row (or one with a transcript file) can be archived out of the list. */
   const archivable = computed(() => file() !== undefined || !working());
-  const reserveTrailing = computed(() => working() || unread() || failed());
+  const keepCue = computed(() => working() || blocked());
+  const reserveTrailing = computed(() => working() || unread() || blocked() || failed());
   const title = computed(() => daemonSessionTitle(session()));
   /** Only 最近's root rows drag: a nested row's place is its tree's, a 工作区 row's is the daemon's order. */
   const dropList = () => (props.group === "recents" && !nested() ? "recents" : undefined);
@@ -2603,14 +2604,14 @@ function DaemonSessionRow(props: { session: DaemonSession; group: GroupId; neste
             reserveTrailing(),
             archivable(),
             rowDepth(),
-            working(),
+            keepCue(),
           ),
         )}
       >
         <EngineMark id={engine().id} available={engine().available} selected={selected()} />
         <Text class={sessionTitleClass(selected())}>{title()}</Text>
       </View>
-      <View class={working() || !archivable() ? TRAILING_SLOT : `${TRAILING_SLOT} transition-opacity group-hover:opacity-0`} style={{ top: rowTrailingTop() }}>
+      <View class={keepCue() || !archivable() ? TRAILING_SLOT : `${TRAILING_SLOT} transition-opacity group-hover:opacity-0`} style={{ top: rowTrailingTop() }}>
         <Presence
           show={working() && !blocked()}
           testID="sidebar-child-running"
@@ -3073,7 +3074,7 @@ function SidebarTree() {
           contentStyle={{ paddingHorizontal: 8, paddingBottom: footInset() || 8 }}
           accessibilityLabel={tr("Workspaces and sessions", "工作区与会话")}
           each={sidebarListRows()}
-          estimatedItemSize={34}
+          estimatedItemSize={uiRowHeight(28)}
           keyExtractor={(row) => row.id}
           onLayout={(e) => {
             // The window is sized by what the list can show, not by a constant

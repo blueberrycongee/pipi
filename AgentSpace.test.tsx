@@ -200,3 +200,98 @@ test("RightInspector handles adaptive >4-level thinking dropdown, 284px avatar p
   await app.keyboard.press("escape");
   await app.waitUntil(() => app.count("id:persona-inspector") === 0, { timeout: 1500 });
 });
+
+test("Escape while renaming in RightInspector cancels the edit without saving or closing the inspector", async () => {
+  const app = await launch();
+  await openPip(app);
+  await app.press("id:persona-header-capsule");
+  await app.waitFor("id:persona-inspector-docked");
+  await app.waitFor("id:agent-settings-name");
+  expect(app.count("id:agent-settings-name-button >> text:Pip")).toBe(1);
+
+  await app.press("id:agent-settings-edit-toggle");
+  await app.waitFor("id:agent-settings-name-input");
+  await app.type("id:agent-settings-name-input", " Wrong");
+  expect(app.value("id:agent-settings-name-input")).toBe("Pip Wrong");
+
+  // First Escape cancels inline rename, restores original name, and keeps RightInspector open.
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => app.count("id:agent-settings-name-input") === 0, { timeout: 1500 });
+  await app.wait(260);
+  expect(app.count("id:persona-inspector-docked")).toBe(1);
+  expect(app.count("id:agent-settings-name-button >> text:Pip")).toBe(1);
+  expect(app.texts()).not.toContain("Pip Wrong");
+
+  // Second Escape now closes RightInspector cleanly without committing the cancelled draft.
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => app.count("id:persona-inspector") === 0, { timeout: 1500 });
+
+  await app.press("id:persona-header-capsule");
+  await app.waitFor("id:agent-settings-name");
+  expect(app.count("id:agent-settings-name-button >> text:Pip")).toBe(1);
+});
+
+test("entering and leaving PERSONA.md or Settings keeps docked RightInspector settled in place without collapsing", async () => {
+  const app = await launch();
+  await openPip(app);
+  await app.press("id:persona-header-capsule");
+  await app.waitFor("id:persona-inspector-docked");
+  await app.wait(280);
+  expect(Math.round(app.layout("id:persona-inspector-docked")!.width)).toBe(308);
+
+  // Opening PERSONA.md covers the workspace without unmounting or collapsing the 308px docked inspector.
+  await app.press("id:agent-settings-persona-rules");
+  await app.waitFor("id:agent-space");
+  await app.wait(260);
+  expect(app.count("id:persona-inspector-docked")).toBe(1);
+  expect(Math.round(app.layout("id:persona-inspector-docked")!.width)).toBe(308);
+
+  // Returning via Escape reveals the already-settled 308px inspector immediately without collapsing/re-entering.
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => app.count("id:agent-space") === 0);
+  expect(Math.round(app.layout("id:persona-inspector-docked")!.width)).toBe(308);
+});
+
+test("Cmd+Shift+I in a regular coding session does not open Pip's right inspector", async () => {
+  const app = await launch();
+  await app.waitFor("text:What are we building?");
+  expect(app.count("id:persona-inspector")).toBe(0);
+
+  await app.keyboard.press("mod+shift+i");
+  await app.wait(200);
+  expect(app.count("id:persona-inspector")).toBe(0);
+  expect(app.count("id:agent-space")).toBe(0);
+});
+
+test("Cmd+B does not collapse the sidebar inside PERSONA.md or Markdown documents, while still toggling in chat", async () => {
+  const app = await launch();
+  await openPip(app);
+  await app.wait(150);
+
+  // Inside PERSONA.md, Cmd+B yields to the editor for Bold instead of collapsing the sidebar.
+  await app.press("id:persona-header-capsule");
+  await app.waitFor("id:agent-settings-persona-rules");
+  await app.press("id:agent-settings-persona-rules");
+  await app.waitFor("id:agent-space");
+  await app.waitFor("id:doc-editor");
+  await app.keyboard.press("mod+b");
+  await app.wait(150);
+  expect(app.count("id:sidebar-rail")).toBe(0);
+
+  // Leave PERSONA.md and open a new Markdown document tab; Cmd+B still yields to the document editor.
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => app.count("id:agent-space") === 0);
+  await app.keyboard.press("mod+shift+n");
+  await app.waitFor("id:doc-editor");
+  await app.keyboard.press("mod+b");
+  await app.wait(150);
+  expect(app.count("id:sidebar-rail")).toBe(0);
+
+  // Back in chat, Cmd+B collapses and restores the sidebar as expected.
+  await app.press("id:sidebar-pip");
+  await app.waitFor("id:persona-header");
+  await app.keyboard.press("mod+b");
+  await app.waitFor("id:sidebar-rail");
+  await app.keyboard.press("mod+b");
+  await app.waitUntil(() => app.count("id:sidebar-rail") === 0);
+});

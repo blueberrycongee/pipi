@@ -82,6 +82,7 @@ import { topChromeGlassProbe } from "./views/TopChrome";
 import { clearPipReply, pipMessageMenu } from "./store/pip-interactions";
 import { docSyncProbe } from "./store/doc-assistant";
 import { floatingLayerProbe } from "./ui/Reveal";
+import { enterMotionProbe } from "./ui/motion";
 import { enableMotionTrace, recordMotion } from "./ui/motion-trace";
 import { setSmsThrowMeasureDelayForHarness, setSmsThrowScrollSkewForHarness, smsThrowTelemetry } from "./ui/pip-throw";
 
@@ -96,6 +97,7 @@ setInterval(() => {
   void Storage.setItem("harness.timeline", JSON.stringify(harnessTimeline));
   void Storage.setItem("harness.menuInstalls", String(applicationMenuInstalls()));
   void Storage.setItem("harness.composerCaret", JSON.stringify(composerCaretProbe));
+  void Storage.setItem("harness.enterMotions", JSON.stringify(enterMotionProbe));
   void Storage.setItem("harness.docWatch", JSON.stringify(docWatchProbe));
   void Storage.setItem("harness.docSync", JSON.stringify(docSyncProbe));
   void Storage.setItem("harness.sidebarMetrics", JSON.stringify(sidebarMetrics));

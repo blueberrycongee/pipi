@@ -318,3 +318,54 @@ test("a command nothing here answers to says so, and goes to the agent as writte
   await app.waitUntil(() => draft(app) === "");
   await app.waitFor("text:/review-pr");
 });
+
+test("Escape with a menu open closes the menu first, never the docked details panel", async () => {
+  const now = Date.now();
+  const app = await open("./Harness.tsx", {
+    width: 1400,
+    height: 800,
+    platform: "macos",
+    locale: "en-US",
+    storage: {
+      "harness.scenario": "welcome",
+      "harness.daemonSessions": JSON.stringify([
+        {
+          id: "s_pip",
+          title: "Pip",
+          persona: true,
+          personaId: "default",
+          cwd: "/Users/pip/.pipi/persona",
+          agentId: "pi",
+          agentName: "Pi",
+          driver: "pi",
+          runtimeMode: "full-access",
+          status: "idle",
+          unread: false,
+          unreadCount: 0,
+          loaded: true,
+          depth: 0,
+          createdAt: now - 80_000,
+          lastActive: now - 80_000,
+        },
+      ]),
+      "harness.triggers": JSON.stringify({ triggers: [], events: [] }),
+    },
+  });
+  await app.waitFor("id:sidebar-pip");
+  await app.press("id:sidebar-pip");
+  await app.waitFor("id:composer-input");
+  if (app.count("id:persona-welcome-avatar")) {
+    await app.type("id:composer-input", "Hello");
+    await app.submit("id:composer-input");
+  }
+  await app.waitFor("id:persona-header", { timeout: 10_000 });
+  await app.press("id:persona-header-capsule");
+  await app.waitFor("id:persona-inspector-docked");
+
+  await app.type("label:Message", "/");
+  await app.waitFor(MENU);
+  await app.keyboard.press("escape");
+  await closed(app);
+  // The menu took the Esc — the docked inspector is still open.
+  expect(app.count("id:persona-inspector-docked")).toBe(1);
+}, 30000);

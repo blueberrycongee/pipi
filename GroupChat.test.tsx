@@ -4,7 +4,7 @@ import { GroupAvatar } from "./views/GroupAvatar";
 import { closeCreate, createSheetOpen } from "./views/create-sheet";
 import { GroupChat } from "./views/GroupChat";
 import { personaDeleteGroupImpact } from "./views/PersonaDelete";
-import { groups, setGroupList, upsertGroup, appendGroupMessage, removeGroup } from "./store/groups";
+import { groups, setGroupList, upsertGroup, appendGroupMessage, removeGroup, saveGroupComposerDraft, loadGroupComposerDraft } from "./store/groups";
 import type { GroupRecord, GroupMessage } from "./pi/daemon";
 
 test("GroupAvatar renders composite avatars for 1-4+ members", () => {
@@ -86,8 +86,9 @@ test("group chat view renders with valid group", () => {
   expect(() => <GroupChat groupId="g_chat123" />).not.toThrow();
 
   const group = groups()[0];
-  // Opening GroupChat optimistically clears unread count to 0 immediately.
-  expect(group.unreadCount).toBe(0);
+  // A bare mount is not a visible group view — read is only marked when the
+  // group is actually on screen and the window is in the foreground.
+  expect(group.unreadCount).toBe(2);
   expect(group.messages.length).toBe(2);
   expect(group.messages[0].role).toBe("user");
   expect(group.messages[1].role).toBe("assistant");
@@ -646,4 +647,271 @@ test("group top chrome shares the primary 12px grid, reveals its hover bar, and 
 
   await app.press("id:group-split-toggle");
   await app.waitFor("id:split-pane");
+}, 30000);
+
+const launchSeededGroups = (seeded: GroupRecord[], storage: Record<string, string> = {}) => {
+  const now = Date.now();
+  return open("./Harness.tsx", {
+    width: 1180,
+    height: 780,
+    platform: "macos",
+    locale: "en-US",
+    clock: {},
+    storage: {
+      "harness.scenario": "welcome",
+      "harness.runDelay": "1000",
+      "pipi.prefs.v1": JSON.stringify({
+        sidebarOpen: true,
+        onboardingCompleted: true,
+        pinnedPersonalAgentIds: ["default", "researcher", ...seeded.map((group) => `group:${group.id}`)],
+      }),
+      "harness.daemonSessions": JSON.stringify([
+        personaSeed("default", "Pip", now - 80_000),
+        personaSeed("researcher", "Researcher", now - 70_000),
+      ]),
+      "harness.groups": JSON.stringify(seeded),
+      ...storage,
+    },
+  });
+};
+
+test("group composer drafts are stored per group and dropped with the group", () => {
+  saveGroupComposerDraft("g_draft_unit_a", { text: "hello", files: [] });
+  saveGroupComposerDraft("g_draft_unit_b", { text: "", files: [{ path: "/tmp/a.png", name: "a.png", kind: "file" }] });
+  expect(loadGroupComposerDraft("g_draft_unit_a")?.text).toBe("hello");
+  expect(loadGroupComposerDraft("g_draft_unit_b")?.files.length).toBe(1);
+  saveGroupComposerDraft("g_draft_unit_a", { text: "", files: [] });
+  expect(loadGroupComposerDraft("g_draft_unit_a")).toBeUndefined();
+  setGroupList([{ id: "g_draft_unit_b", name: "B", memberPersonaIds: ["default"], defaultPersonaId: "default", createdAt: 0, updatedAt: 0, unreadCount: 0, messages: [] }]);
+  removeGroup("g_draft_unit_b");
+  expect(loadGroupComposerDraft("g_draft_unit_b")).toBeUndefined();
+  setGroupList([]);
+});
+
+test("each group keeps its own composer draft and a half-typed rename never crosses groups", async () => {
+  const now = Date.now();
+  const a = groupSeed("g_draft_a", "Alpha Room", now - 90_000);
+  const b = groupSeed("g_draft_b", "Beta Room", now - 80_000);
+  const app = await launchSeededGroups([a, b]);
+
+  await openSeededGroup(app, a.id);
+  await app.type("id:group-composer-input", "alpha draft");
+  await app.press(`id:sidebar-group-${b.id}`);
+  // B mounts clean: A's draft does not ride along.
+  await app.waitUntil(() => app.value("id:group-composer-input") === "", { timeout: 3000 });
+  await app.type("id:group-composer-input", "beta draft");
+
+  await app.press(`id:sidebar-group-${a.id}`);
+  await app.waitUntil(() => app.value("id:group-composer-input") === "alpha draft", { timeout: 3000 });
+  await app.press(`id:sidebar-group-${b.id}`);
+  await app.waitUntil(() => app.value("id:group-composer-input") === "beta draft", { timeout: 3000 });
+
+  // A rename left half-typed on B stays on B: reopening the drawer on A shows A's name.
+  await app.press("id:group-manage-button");
+  await app.waitFor("id:group-rename-input");
+  await app.clear("id:group-rename-input >> nth=0");
+  await app.type("id:group-rename-input >> nth=0", "Should Not Leak");
+  await app.press(`id:sidebar-group-${a.id}`);
+  await app.press("id:group-manage-button");
+  await app.waitFor("id:group-rename-input");
+  for (let n = 0; n < app.count("id:group-rename-input"); n++) {
+    expect(app.value(`id:group-rename-input >> nth=${n}`)).toBe("Alpha Room");
+  }
+}, 30000);
+
+test("the @-menu takes arrows, Tab and Enter for completion, and Esc only dismisses", async () => {
+  const now = Date.now();
+  const group = groupSeed("g_keys", "Keys Room", now - 80_000);
+  const app = await launchSeededGroup(group);
+  await openSeededGroup(app, group.id);
+  await app.waitFor("id:group-composer-input");
+
+  // A bare "@" lists every member; Down + Enter completes the highlighted row.
+  await app.type("id:group-composer-input", "@");
+  await app.waitFor("id:group-mention-researcher");
+  await app.keyboard.press("down");
+  await app.submit("id:group-composer-input");
+  await app.waitUntil(() => app.value("id:group-composer-input") === "@Researcher ", { timeout: 3000 });
+  // Completing never sends a partial mention into the transcript.
+  expect(app.count("id:group-user-bubble")).toBe(0);
+
+  // Esc closes the menu and keeps the typed query.
+  await app.clear("id:group-composer-input");
+  await app.type("id:group-composer-input", "@Res");
+  await app.waitFor("id:group-mention-researcher");
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => app.count("id:group-mention-researcher") === 0, { timeout: 3000 });
+  expect(app.value("id:group-composer-input")).toBe("@Res");
+  expect(app.count("id:group-user-bubble")).toBe(0);
+
+  // Tab completes too; with the menu gone Enter sends as usual.
+  await app.clear("id:group-composer-input");
+  await app.type("id:group-composer-input", "@Res");
+  await app.waitFor("id:group-mention-researcher");
+  await app.keyboard.press("tab");
+  await app.waitUntil(() => app.value("id:group-composer-input") === "@Researcher ", { timeout: 3000 });
+  await app.submit("id:group-composer-input");
+  await app.waitFor("text:@Researcher");
+}, 30000);
+
+test("the stop button really ends the member's group turn", async () => {
+  const now = Date.now();
+  const group = groupSeed("g_stop", "Stop Room", now - 80_000);
+  const app = await launchSeededGroup(group, { "harness.runDelay": "60000" });
+  await openSeededGroup(app, group.id);
+  await app.waitFor("id:group-composer-input");
+
+  await app.type("id:group-composer-input", "hold on");
+  await app.submit("id:group-composer-input");
+  await app.waitFor("id:group-typing");
+  await app.waitFor("id:composer-stop");
+  await app.press("id:composer-stop");
+  await app.waitUntil(() => app.count("id:group-typing") === 0, { timeout: 4000 });
+  await app.waitUntil(() => app.count("id:composer-stop") === 0, { timeout: 4000 });
+  expect(app.texts()).not.toContain("Pip here — I received “hold on”.");
+}, 30000);
+
+test("a reply that lands while the window is unfocused stays unread until seen", async () => {
+  const now = Date.now();
+  const a = groupSeed("g_unread_a", "Unread Room", now - 90_000);
+  const b = groupSeed("g_unread_b", "Other Room", now - 80_000);
+  const app = await launchSeededGroups([a, b], { "harness.runDelay": "800" });
+  const badge = `id:sidebar-group-${a.id}-unread`;
+  await openSeededGroup(app, a.id);
+  await app.waitFor("id:group-composer-input");
+  expect(app.count(badge)).toBe(0);
+
+  // The reply lands while the window is unfocused: nobody saw it, no read mark.
+  await app.type("id:group-composer-input", "unseen reply");
+  await app.setLifecycle("background");
+  await app.submit("id:group-composer-input");
+  await app.wait(1600);
+
+  // Navigate away while unfocused — A still counts its unseen reply when the
+  // window comes back.
+  await app.press(`id:sidebar-group-${b.id}`);
+  await app.waitFor("id:group-composer-input");
+  await app.setLifecycle("active");
+  await app.waitFor(badge, { timeout: 4000 });
+
+  // Opening A marks it read the moment it is actually visible.
+  await app.press(`id:sidebar-group-${a.id}`);
+  await app.waitUntil(() => app.count(badge) === 0, { timeout: 4000 });
+}, 30000);
+
+test("a reply that lands while a stage view covers the group stays unread until revealed", async () => {
+  const now = Date.now();
+  const group = groupSeed("g_covered", "Covered Room", now - 80_000);
+  const app = await launchSeededGroup(group, { "harness.runDelay": "800" });
+  const badge = `id:sidebar-group-${group.id}-unread`;
+
+  // The group lives in the split pane; its sidebar badge shows the moment a
+  // stage view covers it (it counts as "not being looked at" then).
+  await app.waitFor(`id:sidebar-group-${group.id}`);
+  await app.rightClick(`id:sidebar-group-${group.id}`);
+  await app.chooseMenuItem("Split Right");
+  await app.waitFor("id:split-pane");
+  await app.waitFor("id:group-composer-input");
+
+  await app.type("id:group-composer-input", "covered reply");
+  await app.keyboard.press("mod+,");
+  await app.submit("id:group-composer-input");
+  await app.wait(1600);
+  // The reply arrived behind Settings: the unread badge is there while covered.
+  await app.waitFor(badge, { timeout: 4000 });
+
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => app.count(badge) === 0, { timeout: 4000 });
+}, 30000);
+
+test("the compact group chrome offers the sidebar button and the drawer closes on group switch", async () => {
+  const now = Date.now();
+  const a = groupSeed("g_nav_a", "Nav A", now - 90_000);
+  const b = groupSeed("g_nav_b", "Nav B", now - 80_000);
+  const app = await open("./Harness.tsx", {
+    width: 560,
+    height: 720,
+    platform: "macos",
+    locale: "en-US",
+    clock: {},
+    storage: {
+      "harness.scenario": "welcome",
+      "harness.runDelay": "1000",
+      "pipi.prefs.v1": JSON.stringify({
+        sidebarOpen: true,
+        onboardingCompleted: true,
+        pinnedPersonalAgentIds: ["default", "researcher", "group:g_nav_a", "group:g_nav_b"],
+      }),
+      "harness.daemonSessions": JSON.stringify([personaSeed("default", "Pip", now - 80_000), personaSeed("researcher", "Researcher", now - 70_000)]),
+      "harness.groups": JSON.stringify([a, b]),
+    },
+  });
+
+  // Open A through the narrow drawer first; it closes itself on navigation.
+  await app.waitFor("text:What are we building?");
+  await app.press("label:Show sidebar");
+  await app.waitFor("id:sidebar-drawer");
+  await app.press(`id:sidebar-group-${a.id}`);
+  await app.waitFor("id:group-composer-input");
+  await app.waitUntil(() => app.count("id:sidebar-drawer") === 0, { timeout: 3000 });
+
+  // Compact layout keeps the sidebar entry even though the sidebar pref is open.
+  await app.waitFor("id:group-sidebar-open");
+  await app.press("id:group-sidebar-open");
+  await app.waitFor("id:sidebar-drawer");
+
+  // Picking another group inside the narrow drawer navigates and closes it.
+  await app.press(`id:sidebar-group-${b.id}`);
+  await app.waitUntil(() => app.count("id:sidebar-drawer") === 0, { timeout: 3000 });
+  await app.waitFor("id:group-composer-input");
+}, 30000);
+
+test("disbanding a group from its context menu runs a single delete", async () => {
+  const now = Date.now();
+  const group = groupSeed("g_disband", "Disband Room", now - 80_000);
+  const app = await launchSeededGroup(group);
+  await openSeededGroup(app, group.id);
+
+  // One confirm dialog, answered once — a second delete would be another call,
+  // not another dialog.
+  app.onDialog((dialog) => (dialog.buttons.includes("Disband group") ? "Disband group" : null));
+  await app.rightClick("id:group-chat");
+  await app.chooseMenuItem("Delete Group…");
+  await app.waitUntil(() => app.count(`id:sidebar-group-${group.id}`) === 0, { timeout: 5000 });
+  expect(app.dialogs().length).toBe(1);
+  await app.waitFor("text:Disbanded “Disband Room”", { timeout: 4000 });
+}, 30000);
+
+test("the split group drawer still opens while the primary pane is on a document", async () => {
+  const now = Date.now();
+  const docPath = "/tmp/track1-notes.md";
+  const group = groupSeed("g_docview", "Doc View Room", now - 80_000);
+  const app = await open("./Harness.tsx", {
+    width: 1400,
+    height: 800,
+    platform: "macos",
+    locale: "en-US",
+    clock: {},
+    storage: {
+      "harness.scenario": "welcome",
+      "harness.runDelay": "1000",
+      "harness.files": JSON.stringify({ [docPath]: "# Notes\n\nSome doc content.\n" }),
+      "pipi.prefs.v1": JSON.stringify({
+        sidebarOpen: true,
+        onboardingCompleted: true,
+        pinnedPersonalAgentIds: ["default", "researcher", "group:g_docview"],
+        openTabs: [{ kind: "doc", ref: docPath }],
+      }),
+      "harness.daemonSessions": JSON.stringify([personaSeed("default", "Pip", now - 80_000), personaSeed("researcher", "Researcher", now - 70_000)]),
+      "harness.groups": JSON.stringify([group]),
+    },
+  });
+
+  await app.waitFor(`id:sidebar-group-${group.id}`);
+  // Pull the group into the right split pane while the document stays primary.
+  await app.drag(`id:sidebar-group-${group.id}`, { x: 460, y: 120 });
+  await app.waitFor("id:split-pane");
+  await app.waitFor("id:group-split-close");
+  await app.press("id:group-info-button");
+  await app.waitFor("id:group-info-drawer", { timeout: 4000 });
 }, 30000);

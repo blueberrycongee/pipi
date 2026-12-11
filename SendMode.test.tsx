@@ -2,10 +2,71 @@
 // by side-by-side `[⏹]` + `[↑]` action circles while running with a draft.
 // The global Enter behavior preference (`Interrupt & send` vs `Queue`) lives in
 // Settings → General.
-import { expect, open, test } from "nsh/test";
+import { expect, open, test, type App } from "nsh/test";
 
 const launch = (scenario = "welcome", storage: Record<string, string> = {}) =>
   open("./Harness.tsx", { width: 1180, height: 780, platform: "macos", locale: "en-US", storage: { "harness.scenario": scenario, ...storage } });
+
+const enterMotionCount = (app: App) => (JSON.parse(app.storage()["harness.enterMotions"] ?? "{}") as { enter?: number }).enter ?? 0;
+
+test("typing while running never replays the desktop action-circle entrances", async () => {
+  const app = await launch();
+  await app.waitFor("text:What are we building?");
+  await app.type("label:Message", "never settle");
+  await app.submit("label:Message");
+  await app.waitFor("id:composer-stop", { timeout: 10000 });
+  expect(app.count("id:composer-send")).toBe(0);
+
+  await app.type("label:Message", "比");
+  await app.waitFor("id:composer-send");
+  await app.wait(360);
+  const settledEntrances = enterMotionCount(app);
+  const stopBefore = app.layout("id:composer-stop")!;
+  const sendBefore = app.layout("id:composer-send")!;
+
+  await app.type("label:Message", "如");
+  await app.wait(50);
+  expect(app.count("id:composer-stop")).toBe(1);
+  expect(app.count("id:composer-send")).toBe(1);
+  await app.type("label:Message", "测试");
+  await app.wait(140);
+
+  expect(app.value("label:Message")).toBe("比如测试");
+  expect(app.count("id:composer-stop")).toBe(1);
+  expect(app.count("id:composer-send")).toBe(1);
+  const stopAfterTyping = app.layout("id:composer-stop")!;
+  const sendAfterTyping = app.layout("id:composer-send")!;
+  for (const [before, after] of [
+    [stopBefore, stopAfterTyping],
+    [sendBefore, sendAfterTyping],
+  ] as const) {
+    expect(Math.abs(after.x - before.x)).toBeLessThanOrEqual(0.5);
+    expect(Math.abs(after.y - before.y)).toBeLessThanOrEqual(0.5);
+    expect(after.width).toBe(before.width);
+    expect(after.height).toBe(before.height);
+  }
+  expect(enterMotionCount(app)).toBe(settledEntrances);
+
+  await app.press("id:composer-stop");
+  await app.waitFor("label:Force stop", { timeout: 5000 });
+  await app.wait(120);
+  expect(app.count("id:composer-stop")).toBe(1);
+  expect(app.count("id:composer-send")).toBe(1);
+  expect(enterMotionCount(app)).toBe(settledEntrances);
+
+  await app.clear("label:Message");
+  await app.wait(160);
+  expect(app.count("id:composer-stop")).toBe(1);
+  expect(app.count("id:composer-send")).toBe(0);
+  expect(enterMotionCount(app)).toBe(settledEntrances);
+
+  await app.type("label:Message", "测");
+  await app.waitFor("id:composer-send");
+  await app.wait(160);
+  expect(app.count("id:composer-stop")).toBe(1);
+  expect(app.count("id:composer-send")).toBe(1);
+  expect(enterMotionCount(app)).toBe(settledEntrances + 1);
+}, 30000);
 
 test("Settings → General controls how Enter and Send act during a run, with dual Stop+Send buttons", async () => {
   const app = await launch("slow");
@@ -85,3 +146,29 @@ test("a personal agent has no mode menu, shows Stop+Send side by side while runn
   expect(steered.y).toBeLessThan(answer.y);
   expect(app.count("label:Send options")).toBe(0);
 }, 90000);
+
+test("queue wording only appears while a run is in flight; an idle composer always says Send", async () => {
+  const app = await launch("stream", { "pipi.prefs.v1": JSON.stringify({ sendMode: "queue" }) });
+  await app.waitFor("text:What are we building?");
+
+  // Idle + queue preference: nothing can queue, so the button and tip stay Send.
+  expect(app.count("label:Queue")).toBe(0);
+  await app.waitFor("label:Send");
+
+  await app.type("label:Message", "run for a while");
+  await app.submit("label:Message");
+  await app.waitFor("id:composer-stop", { timeout: 10000 });
+
+  // Running + queue mode: the placeholder follows the preference instead of a hardcoded Steer.
+  await app.waitFor("text:Queue a follow-up…", { timeout: 5000 });
+}, 30000);
+
+test("steer mode keeps the Steer placeholder while running", async () => {
+  const app = await launch("stream", { "pipi.prefs.v1": JSON.stringify({ sendMode: "steer" }) });
+  await app.waitFor("text:What are we building?");
+
+  await app.type("label:Message", "run for a while");
+  await app.submit("label:Message");
+  await app.waitFor("id:composer-stop", { timeout: 10000 });
+  await app.waitUntil(() => app.texts().some((text) => /^Steer .+…$/.test(text)), { timeout: 5000 });
+}, 30000);

@@ -145,6 +145,33 @@ test("session-lineage-core handles chaining, empty middle skip, cycle dedupe, an
     { sessionId: "sA", file: "/tmp/a.jsonl", agentId: "pi", agentName: "Pi", toAgentId: "claude", toAgentName: "Claude Code", switchedAt: 200 },
   ]);
 
+  // Empty A -> B -> A where B never wrote: the round-trip is cancelled — the
+  // trailing hop is removed rather than persisting a fake "pi -> pi" switch.
+  const afterABA = extendSessionLineage({
+    previousLineage: afterAB,
+    previous: { sessionId: "sB", file: "/tmp/b.pipi-agent.jsonl", agentId: "antigravity", agentName: "Antigravity" },
+    next: { agentId: "pi", agentName: "Pi" },
+    now: 250,
+    hasMessages: false,
+  });
+  assert.deepEqual(afterABA, []);
+
+  // A cancelled hop only drops the hop itself: X -> A -> B -> A keeps exactly
+  // the lineage the A session already carried (the X -> A segment untouched).
+  const afterXABA = extendSessionLineage({
+    previousLineage: [
+      { sessionId: "sX", file: "/tmp/x.jsonl", agentId: "claude", agentName: "Claude Code", toAgentId: "pi", toAgentName: "Pi", switchedAt: 50 },
+      ...afterAB,
+    ],
+    previous: { sessionId: "sB", file: "/tmp/b.pipi-agent.jsonl", agentId: "antigravity", agentName: "Antigravity" },
+    next: { agentId: "pi", agentName: "Pi" },
+    now: 300,
+    hasMessages: false,
+  });
+  assert.deepEqual(afterXABA, [
+    { sessionId: "sX", file: "/tmp/x.jsonl", agentId: "claude", agentName: "Claude Code", toAgentId: "pi", toAgentName: "Pi", switchedAt: 50 },
+  ]);
+
   // Deduplication & cycle guard when same file is passed again
   const deduped = extendSessionLineage({
     previousLineage: afterABC,
@@ -267,6 +294,41 @@ test("daemon replacePersona persists lineage across single switch, empty-middle 
   assert.equal(restored.lineage?.length, 2);
   assert.equal(restored.lineage[0].file, fileA);
   assert.equal(restored.lineage[1].file, fileC);
+});
+
+test("empty persona switchback A -> B -> A persists no self-switch lineage on the returned session", async (t) => {
+  const tmp = tempDir("pipi-lineage-roundtrip-");
+  const homeDir = path.join(tmp, "home");
+  const workDir = path.join(tmp, "work");
+  fs.mkdirSync(workDir, { recursive: true });
+  const fileA = path.join(workDir, "seg-a.jsonl");
+  writePiTranscript(fileA, workDir, 2);
+
+  const ctrl = await openControl(homeDir);
+  t.after(() => {
+    ctrl.client.close();
+    killDaemonAt(homeDir);
+  });
+
+  const { session: segA } = await ctrl.call("start_session", {
+    input: { persona: true, agentId: "pi" },
+  });
+  ctrl.client.send({ type: "file", sessionId: segA.id, file: fileA });
+  await new Promise((r) => setTimeout(r, 80));
+
+  const { session: segB } = await ctrl.call("start_session", {
+    input: { persona: true, replacePersona: segA.id, agentId: "antigravity" },
+  });
+  assert.equal(segB.lineage?.length, 1);
+  assert.equal(segB.lineage[0].file, fileA);
+  assert.equal(segB.lineage[0].toAgentId, "antigravity");
+
+  // B never writes a file: folding back onto pi must not persist "pi -> pi".
+  const { session: segA2 } = await ctrl.call("start_session", {
+    input: { persona: true, replacePersona: segB.id, agentId: "pi" },
+  });
+  assert.equal(segA2.agentId, "pi");
+  assert.equal(segA2.lineage?.length ?? 0, 0, "the empty A -> B -> A round-trip leaves no lineage");
 });
 
 test("coding session attach with continueFrom persists lineage and is not reaped as an empty draft on restart", async (t) => {

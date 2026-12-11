@@ -75,6 +75,15 @@ test("expanding workspaces appends hidden folders without reordering the visible
   });
   await app.waitFor("text:What are we building?");
 
+  // Flat row geometry owns the whole gap above a project row: the first two
+  // 28pt rows stand exactly one 32pt outer slot apart, with no second 4pt
+  // padding inside the row itself.
+  const firstProject = app.layout("label:Expand ws-1")!;
+  const secondProject = app.layout("label:Expand ws-2")!;
+  expect(firstProject.height).toBe(28);
+  expect(secondProject.height).toBe(28);
+  expect(secondProject.y - firstProject.y).toBe(32);
+
   const labels = [...names, "Show more…", "Show less", "Chat"];
   const rowOrder = () => {
     const texts = app.texts();
@@ -2408,4 +2417,148 @@ test("singleEmpty stays hidden while viewing a Super Agent when the sole workspa
   const personasBounds = empty.layout("id:sidebar-personas")!;
   const emptyBounds = empty.layout("text:No sessions here yet.")!;
   expect(emptyBounds.y).toBeGreaterThanOrEqual(personasBounds.y + personasBounds.height);
+});
+
+test("coding session sidebar badges stay visible while viewing a document or Settings even when it was the last open chat", async () => {
+  const now = Date.now();
+  const projectCwd = "/Users/pip/code/pipi";
+  const unreadFile = "/sessions/bg-unread.jsonl";
+  const blockedFile = "/sessions/bg-blocked.jsonl";
+  const failedFile = "/sessions/bg-failed.jsonl";
+  const sessions = [
+    { path: unreadFile, id: "bg-unread", name: "Unread coding task", firstMessage: "", messageCount: 4, created: now - 180_000, modified: now - 10_000 },
+    { path: blockedFile, id: "bg-blocked", name: "Blocked coding task", firstMessage: "", messageCount: 4, created: now - 170_000, modified: now - 20_000 },
+    { path: failedFile, id: "bg-failed", name: "Failed coding task", firstMessage: "", messageCount: 4, created: now - 160_000, modified: now - 30_000 },
+  ];
+  const daemonSessions = [
+    {
+      id: "d_bg_unread",
+      title: "Unread coding task",
+      file: unreadFile,
+      cwd: projectCwd,
+      agentId: "pi",
+      agentName: "Pi",
+      driver: "pi",
+      runtimeMode: "full-access",
+      status: "idle",
+      unread: true,
+      loaded: true,
+      depth: 0,
+      createdAt: now - 180_000,
+      lastActive: now - 10_000,
+    },
+    {
+      id: "d_bg_blocked",
+      title: "Blocked coding task",
+      file: blockedFile,
+      cwd: projectCwd,
+      agentId: "pi",
+      agentName: "Pi",
+      driver: "pi",
+      runtimeMode: "full-access",
+      status: "blocked",
+      unread: false,
+      loaded: true,
+      depth: 0,
+      createdAt: now - 170_000,
+      lastActive: now - 20_000,
+    },
+    {
+      id: "d_bg_failed",
+      title: "Failed coding task",
+      file: failedFile,
+      cwd: projectCwd,
+      agentId: "pi",
+      agentName: "Pi",
+      driver: "pi",
+      runtimeMode: "full-access",
+      status: "failed",
+      unread: false,
+      loaded: true,
+      depth: 0,
+      createdAt: now - 160_000,
+      lastActive: now - 30_000,
+    },
+    {
+      id: "d_bg_daemon_only",
+      title: "Daemon-only blocked task",
+      cwd: projectCwd,
+      agentId: "pi",
+      agentName: "Pi",
+      driver: "pi",
+      runtimeMode: "full-access",
+      status: "blocked",
+      unread: false,
+      loaded: false,
+      parentId: "s_pip",
+      initiator: "s_pip",
+      upstreamInitiator: "s_pip",
+      depth: 1,
+      createdAt: now - 150_000,
+      lastActive: now - 5_000,
+      pendingDialogs: [
+        {
+          type: "extension_ui_request",
+          id: "dlg_bg_daemon_only",
+          method: "form",
+          agent: "Pi",
+          title: "",
+          message: "Pick an option.",
+          fields: [{ id: "q1", label: "Choice", required: true, kind: "choice", options: [{ value: "1", label: "Yes" }, { value: "2", label: "No" }] }],
+        },
+      ],
+    },
+  ];
+  const app = await open("./Harness.tsx", {
+    width: 1180,
+    height: 780,
+    platform: "macos",
+    locale: "en-US",
+    reducedMotion: true,
+    storage: {
+      "harness.scenario": "welcome",
+      "harness.sessions": JSON.stringify(sessions),
+      "harness.daemonSessions": JSON.stringify(daemonSessions),
+      "harness.distinct": "1",
+      "pipi.prefs.v1": JSON.stringify({
+        workspaces: [projectCwd],
+        activeWorkspace: projectCwd,
+        collapsedWorkspaces: [],
+        sidebarOpen: true,
+      }),
+    },
+  });
+
+  // Open the blocked coding session so it becomes the active openFile/openDaemonId.
+  await app.waitFor("id:sidebar-recents >> text:Blocked coding task");
+  await app.press("id:sidebar-recents >> text:Blocked coding task");
+  await app.waitUntil(() => app.count("id:sidebar-recents >> id:sidebar-session-blocked") === 0);
+
+  // Switch to a Markdown document: the previously active coding session is no longer on screen,
+  // so its blocked indicator must light up in the sidebar alongside the unread and failed badges.
+  await app.keyboard.press("mod+shift+n");
+  await app.waitFor("id:doc-editor");
+  await app.waitFor("id:sidebar-recents >> id:sidebar-session-blocked");
+  expect(app.count("id:sidebar-recents >> id:sidebar-session-unread")).toBeGreaterThanOrEqual(1);
+  expect(app.count("id:sidebar-recents >> id:sidebar-session-failed")).toBeGreaterThanOrEqual(1);
+
+  // Switch back to the blocked session (hides its own badge while on screen), then open Settings:
+  // its badge must light up while Settings covers the chat, and hide again when returning to chat.
+  await app.press("id:sidebar-recents >> text:Blocked coding task");
+  await app.waitUntil(() => app.count("id:sidebar-recents >> id:sidebar-session-blocked") === 0);
+  await app.press("label:Settings");
+  await app.waitFor("id:settings-nav-general");
+  await app.waitFor("id:sidebar-recents >> id:sidebar-session-blocked");
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => app.count("id:settings-nav-general") === 0);
+  await app.waitUntil(() => app.count("id:sidebar-recents >> id:sidebar-session-blocked") === 0);
+
+  // DaemonSessionRow (file-less daemon task) also lights up its blocked indicator while viewing a document.
+  expect(app.count("id:sidebar-recents >> id:sidebar-child-blocked")).toBe(1);
+  await app.press("id:sidebar-recents >> text:Daemon-only blocked task");
+  await app.waitFor("text:Pick an option.");
+  await app.waitUntil(() => app.count("id:sidebar-recents >> id:sidebar-child-blocked") === 0);
+  await app.keyboard.press("mod+shift+n");
+  await app.waitFor("id:doc-editor");
+  await app.waitFor("id:sidebar-recents >> id:sidebar-child-blocked");
 });

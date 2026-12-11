@@ -4295,7 +4295,8 @@ async function ensureDaemon(): Promise<DaemonClient | undefined> {
             appendGroupMessage(groupId, message);
             if (group) updateGroupActivity(group);
             const shown = view();
-            if (shown.name === "group" && shown.groupId === groupId) void started.markGroupRead(groupId).catch(() => {});
+            // Foreground only: a group that arrived while the window is unfocused stays unread.
+            if (shown.name === "group" && shown.groupId === groupId && appForeground()) void started.markGroupRead(groupId).catch(() => {});
           },
           onGroupDeleted: (groupId) => {
             if (current()) handleGroupRemoved(groupId);
@@ -5887,6 +5888,11 @@ export async function switchAgentHarness(nextAgentId: string, explicitChoice?: {
     return;
   }
 
+  // A coding-session switch honors the picker's explicit engine + model +
+  // thinking + config picks the same way a Super Agent replacement does: they
+  // are remembered before launch so the fresh session boots on them, not on
+  // the engine's defaults.
+  if (explicitChoice) rememberSessionChoice(nextAgentId, explicitChoice);
   const prevDaemon = currentDaemonSession();
   const prevFile = state()?.sessionFile ?? prevDaemon?.file;
   const prevAgentId = currentAgentId();
@@ -6637,13 +6643,14 @@ async function applySessionChoices(initialState?: SessionState, commit = true): 
       }
     }
   }
-  if (isPersonaSession()) {
-    for (const [configId, value] of Object.entries(choice?.modelConfigs ?? {})) {
-      if (!known?.modelConfigs?.some((cfg) => cfg.id === configId && cfg.currentValue !== value)) continue;
-      if (client !== source) return undefined;
-      await source.request("set_model_config", { configId, value });
-      known = await source.request("get_state");
-    }
+  // Engine-advertised model configs (ACP `model_config` knobs) apply the same
+  // on a coding session as on a Super Agent: only ids the session itself
+  // reports, and only when the current value differs.
+  for (const [configId, value] of Object.entries(choice?.modelConfigs ?? {})) {
+    if (!known?.modelConfigs?.some((cfg) => cfg.id === configId && cfg.currentValue !== value)) continue;
+    if (client !== source) return undefined;
+    await source.request("set_model_config", { configId, value });
+    known = await source.request("get_state");
   }
   if (!commit) return known;
   await refreshLevels();
@@ -6657,6 +6664,13 @@ async function applyThinkingChoice(known: SessionState | undefined, commit = tru
   const source = client;
   const wantedLevel = currentSessionChoice()?.thinkingLevel;
   if (!source || !wantedLevel || !known) return known;
+  // `levels()` can predate a model pick applied moments ago: a non-reasoning
+  // default advertises only ["off"] until the new model's levels are read.
+  if (!isPersonaSession() && !levels().includes(wantedLevel)) {
+    const fresh = await source.request("get_available_thinking_levels").catch(() => undefined) as { levels?: ThinkingLevel[] } | undefined;
+    if (client !== source) return undefined;
+    if (fresh?.levels?.length) levels.set(fresh.levels);
+  }
   if ((!isPersonaSession() && !levels().includes(wantedLevel)) || wantedLevel === known.thinkingLevel) return known;
   await source.request("set_thinking_level", { level: wantedLevel }).catch(() => undefined);
   if (client !== source) return undefined;
@@ -7664,6 +7678,26 @@ export async function send(mode: "steer" | "followUp" = "steer") {
   }
 }
 
+/**
+ * Rebuilds a Portable Context Handoff from the session's persisted `lineage`
+ * when the in-memory `pendingHandoff` was lost — a session switch cleared it,
+ * or the app restarted — and the new engine has not exchanged a turn yet.
+ * `exclude` holds staged row ids of the send in flight so they never double as
+ * historical handoff items.
+ */
+function handoffFromPersistedLineage(exclude: ReadonlySet<string>): { fromAgent: string; toAgent: string; context: string } | undefined {
+  const lineage = currentDaemonSession()?.lineage;
+  if (!lineage?.length) return undefined;
+  // The new engine already spoke (or is mid-turn): nothing left to hand off.
+  if ((state()?.messageCount ?? 0) > 0 || running() || state()?.isStreaming) return undefined;
+  const source = rows().filter((row) => !exclude.has(row.id));
+  const lastSeg = lineage[lineage.length - 1]!;
+  const fromName = lastSeg.agentName || lastSeg.agentId;
+  const toName = activeAgent().name;
+  const built = buildPortableHandoff({ rows: source, fromAgentName: fromName, toAgentName: toName });
+  return built.formattedContext ? { fromAgent: fromName, toAgent: toName, context: built.formattedContext } : undefined;
+}
+
 async function dispatchPrompt(
   text: string,
   images: ImageContent[],
@@ -7734,12 +7768,12 @@ async function dispatchPrompt(
   // The handoff waits for the next message instead of going in front of it.
   const line = parseSlashLine(text);
   const agentCommand = Boolean(line && agentCommands().some((command) => command.name === line.name));
-  const handoff = agentCommand ? undefined : pendingHandoff();
+  const stagedIds = preStaged?.ids ?? (preStaged ? [preStaged.id] : []);
+  const handoff = agentCommand ? undefined : (pendingHandoff() ?? handoffFromPersistedLineage(new Set(stagedIds)));
   const wirePrompt = handoff ? prependHandoffToPrompt(handoff.context, text) : text;
 
   const runTranscript = transcript;
   const queued = running() || Boolean(state()?.isStreaming);
-  const stagedIds = preStaged?.ids ?? (preStaged ? [preStaged.id] : []);
   if (preStaged?.burstKey && stagedIds.length) {
     const burst = runTranscript.coalesceStaged(stagedIds, text, images, preStaged.burstKey);
     if (burst) runTranscript.markBurstDispatched(burst);

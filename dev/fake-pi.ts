@@ -1928,6 +1928,9 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
   const cloneGroup = (group: GroupRecord): GroupRecord => JSON.parse(JSON.stringify(group)) as GroupRecord;
   const fakeGroups: GroupRecord[] = (options.groups ?? []).map((group) => cloneGroup(group));
   const fakeGroupById = (id: string) => fakeGroups.find((group) => group.id === id);
+  // A pending member reply, keyed by the member's daemon session id — stopping
+  // that session settles the group turn exactly like the real daemon does.
+  const pendingGroupReplies = new Map<string, { groupId: string; timer: ReturnType<typeof setTimeout> }>();
   const pushGroupActivity = (group: GroupRecord) => daemonCallbacks?.onGroupActivity?.(cloneGroup(group));
   const pushGroupMessage = (group: GroupRecord, message: GroupMessage) => daemonCallbacks?.onGroupMessage?.(group.id, { ...message }, cloneGroup(group));
   const appendFakeGroupMessage = (group: GroupRecord, input: Omit<GroupMessage, "id" | "at"> & { at?: number }): GroupMessage => {
@@ -2530,6 +2533,18 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
           const own = daemonSessions.get(sessionId);
           for (const s of [own, ...daemonTree(sessionId)]) {
             if (!s) continue;
+            const pendingReply = pendingGroupReplies.get(s.id);
+            if (pendingReply) {
+              pendingGroupReplies.delete(s.id);
+              clearTimeout(pendingReply.timer);
+              const pendingGroup = fakeGroupById(pendingReply.groupId);
+              if (pendingGroup) {
+                pendingGroup.respondingPersonaId = undefined;
+                pendingGroup.respondingState = undefined;
+                pendingGroup.updatedAt = Date.now();
+                pushGroupActivity(pendingGroup);
+              }
+            }
             s.pendingQueue = { steering: [], followUp: [] };
             s.pendingDialogs?.clear();
             s.stopRequested = true;
@@ -3096,7 +3111,8 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
           group.respondingState = "working";
           pushGroupActivity(group);
           const replyText = `${target.title} here — I received “${body.length > 140 ? `${body.slice(0, 140)}…` : body}”.`;
-          setTimeout(() => {
+          const replyTimer = setTimeout(() => {
+            pendingGroupReplies.delete(target.id);
             if (!fakeGroupById(group.id)) return;
             const reply = appendFakeGroupMessage(group, {
               role: "assistant",
@@ -3113,6 +3129,7 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
             pushGroupMessage(group, reply);
             pushGroupActivity(group);
           }, options.runDelay || 20);
+          pendingGroupReplies.set(target.id, { groupId: group.id, timer: replyTimer });
           return { targetPersonaId };
         },
         async markGroupRead(id: string) {

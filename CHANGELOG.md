@@ -11,6 +11,16 @@ Format guidelines for contributors and agents are defined in `AGENTS.md` (`## Re
 
 ### Fixed
 
+## v0.3.6 (2026-12-12)
+
+### Fixed
+
+- **Smooth slow scrolling in the expanded sidebar**: Added a hysteresis dead zone and blockwise recentering to the sidebar's visible row window, aligned estimated row heights, and removed duplicate top spacing on project and Chat rows so slow upward scrolling never stalls or oscillates at a row boundary.
+- **Steady stop button & clean entrance motion**: Stopped the desktop message bar's stop and send buttons from replaying entrance animations on every keystroke during a run, kept the docked 308px right-hand inspector steady when moving in and out of Settings or persona rules, and prevented model option segmented bars from flickering when switching presets.
+- **Reliable cold-start wakeups & seamless cross-engine handoffs**: Waited for an agent's advertised model catalog before sending the first prompt after a cold start or idle wake with automatic stale-model recovery; rebuilt cross-engine handoff context from saved history even if you switch chats or restart before sending the first message; preserved full pre-switch history in split panes; honored explicit model, thinking, and option picks when switching engines on coding conversations; and stopped empty round-trip switches (`A → B → A`) from leaving self-switch dividers.
+- **Group chat & New Group polish**: Isolated per-group drafts, attachments, and inspector edit state so switching groups never mixes drafts or renames the wrong group; made the `@` mention popup fully keyboard-drivable (arrows, Tab/Enter to complete, Esc to dismiss without sending partial text); wired the group stop button to interrupt the responding member; fixed Chinese IME composition in New Group member search so Backspace and Enter never delete selected chips or submit mid-pinyin; prevented duplicate group-delete actions; restored the sidebar toggle and drawer auto-collapse in narrow/rail layouts; and stopped covered or unfocused group chats from silently clearing unread badges.
+- **Predictable Escape, shortcuts, split-pane focus, and sidebar badges**: Pressing `Esc` while renaming a Super Agent now cancels the edit without saving or closing the inspector; `Esc` in Settings clears search or steps back from Pi Providers before closing Settings; `Esc` with a `/` or `@` menu open closes the menu before a docked inspector; `Esc` and `⌘.` stop the focused split pane instead of the primary pane; `⌘↵` no longer fires into a covered split pane from Settings or persona rules; failed split-pane sends roll back staged bubbles and restore drafts and attachments; `⌘⇧I` no longer opens Pip's inspector on ordinary coding chats; split-pane inspectors work while the primary pane shows a document; `⌘B` passes through for bold formatting in document and persona editors; sidebar unread, blocked, and failure cues now stay visible while viewing docs, groups, or Settings; narrow Settings → Archive regained its back button; and message-bar queue vs. steer labels now match actual behavior in both idle and running states.
+
 ## v0.3.5 (2026-12-11)
 
 ### New

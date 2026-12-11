@@ -22,6 +22,7 @@ import {
   daemonSessionOfId,
   hasProbedAgents,
   isAgentNotInstalledFailure,
+  isStageView,
   openAgentSpace,
   openPersonaInspector,
   personaInspector,
@@ -77,7 +78,7 @@ import { GroupChat } from "./GroupChat";
 import { isKnownMissingPath, MediaStreamContext } from "./Media";
 import { allocateProseConversation, evictProseConversation, pipBubbleRows, ProseBlock, proseRows, type ProseRow } from "./Prose";
 import { TranscriptRow, type ChatRow } from "./Rows";
-import { AgentSettingsTab } from "./AgentSettingsTab";
+import { AgentSettingsTab, isAgentInspectorEditing } from "./AgentSettingsTab";
 import { PersonaHeader } from "./PersonaHeader";
 import { PersonaQuestionBubble } from "./PersonaQuestion";
 import { PersonaAvatar } from "./PersonaAvatar";
@@ -119,6 +120,36 @@ export function splitThrowSurfaceFor(key: string) {
 export function releaseSplitThrowSurface(key: string) {
   splitThrowSurfaces.delete(key);
 }
+
+const activeSplitController = signal<SplitChatController | undefined>(undefined);
+
+/** Whether the mounted split chat pane currently has a stoppable run. */
+export const canStopSplit = computed(() => {
+  const c = activeSplitController();
+  return Boolean(isSplitOpen() && c && (c.running() || c.stopping()));
+});
+
+/** Whether the mounted split chat pane has a graceful stop in flight (next press forces). */
+export const isSplitStopping = computed(() => {
+  const c = activeSplitController();
+  return Boolean(isSplitOpen() && c && c.stopping());
+});
+
+/** Stops the mounted split chat pane's active run, if any. */
+export async function stopSplit(): Promise<void> {
+  const c = untracked(activeSplitController);
+  if (c && (untracked(c.running) || untracked(c.stopping))) await c.stop();
+}
+
+/** Personal-agent ID for the mounted split chat pane when it is a Super Agent conversation. */
+export const activeSplitPersonaId = computed<string | undefined>(() => {
+  if (!isSplitOpen()) return undefined;
+  const c = activeSplitController();
+  if (c && c.isPersona()) return c.personaId() ?? "default";
+  const target = splitTarget();
+  if (target?.kind === "chat" && target.personaId) return target.personaId;
+  return undefined;
+});
 
 const RUNTIME_MODES: readonly RuntimeMode[] = ["approval-required", "auto-accept-edits", "full-access"];
 
@@ -1215,8 +1246,8 @@ function SplitChatView(props: { chat: () => SplitChatController; proseBucket: ()
   });
 
   const persona = () => c().isPersona();
-  // The window's one listening Pip, when this pane has the focus and Settings is not over it.
-  const splitListening = () => focusedPane() === "split" && currentView().name !== "settings";
+  // The window's one listening Pip, when this pane has the focus and no full-stage view covers it.
+  const splitListening = () => focusedPane() === "split" && !isStageView();
   const personaRecord = () => {
     if (!persona()) return undefined;
     const byId = daemonSessionOfId(c().daemonId());
@@ -1418,8 +1449,8 @@ function SplitChatView(props: { chat: () => SplitChatController; proseBucket: ()
   };
 
   const composerStore: ComposerStore = {
-    isActive: () => isSplitOpen(),
-    isFocused: () => isSplitOpen() && focusedPane() === "split",
+    isActive: () => isSplitOpen() && !isStageView(),
+    isFocused: () => isSplitOpen() && !isStageView() && focusedPane() === "split",
     onFocusPane: () => focusPane("split"),
     draft: () => c().draft(),
     setDraft: (v) => c().setDraft(v),
@@ -1618,7 +1649,7 @@ function SplitChatView(props: { chat: () => SplitChatController; proseBucket: ()
                         )}
                       </If>
                       <If when={streamForm()}>
-                        {(dialog) => <PersonaQuestionBubble request={dialog()} onAnswer={(id, ans) => c().answerDialog(id, ans)} presence={presence} shortcuts={focusedPane() === "split"} />}
+                        {(dialog) => <PersonaQuestionBubble request={dialog()} onAnswer={(id, ans) => c().answerDialog(id, ans)} presence={presence} shortcuts={!isStageView() && focusedPane() === "split"} />}
                       </If>
                       {persona() ? (
                         <PipWorkingFooter
@@ -1743,14 +1774,15 @@ function SplitChatView(props: { chat: () => SplitChatController; proseBucket: ()
         paneWidth={personaPanelWidth}
         forceOverlay
         overlayOnly
-        allowOverlay={() => currentView().name === "chat" || currentView().name === "group"}
+        allowOverlay={() => !isStageView()}
+        escapeBlocked={isAgentInspectorEditing}
         overlayTestID="persona-inspector-overlay"
         backdropTestID="persona-inspector-backdrop"
         mobileTitle={() => tr("Super Agent Details", "Super Agent 详情")}
         inspector={() => (
           <AgentSettingsTab
             personaId={() => personaInspector().personaId}
-            active={() => personaInspector().open && personaInspector().targetPane === "split" && (currentView().name === "chat" || currentView().name === "group")}
+            active={() => personaInspector().open && personaInspector().targetPane === "split" && !isStageView()}
             engineAdapter={engineAdapter}
             onClose={closePersonaInspector}
             onOpenPersonaRules={() => {
@@ -1790,6 +1822,7 @@ export function SplitPane() {
         if (personaInspector().open && personaInspector().targetPane === "split") closePersonaInspector();
         controller()?.dispose();
         controller.set(undefined);
+        activeSplitController.set(undefined);
         proseBucket.set(undefined);
         releaseLastProse();
         releaseSplitThrowSurface(SPLIT_PANE_THROW_KEY);
@@ -1807,6 +1840,7 @@ export function SplitPane() {
       proseBucket.set(lastProseBucket);
       const next = createSplitChatController(target, { throwSurface: splitThrowSurfaceFor(SPLIT_PANE_THROW_KEY) });
       controller.set(next);
+      activeSplitController.set(next);
       setSplitLiveSession({
         key: nextKey,
         file: next.sessionFile,
@@ -1824,6 +1858,7 @@ export function SplitPane() {
   cleanup(() => {
     controller()?.dispose();
     controller.set(undefined);
+    activeSplitController.set(undefined);
     proseBucket.set(undefined);
     releaseLastProse();
     releaseSplitThrowSurface(SPLIT_PANE_THROW_KEY);

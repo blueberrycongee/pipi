@@ -46,6 +46,10 @@ export function sanitizeSessionLineage(raw, excludeFile) {
  * - When `previous` has no saved messages (e.g. rapid A → B → C where B never
  *   exchanged a turn), inherits `previousLineage` losslessly without inserting B,
  *   updating the trailing transition target to `next`.
+ * - When that empty hop folds straight back onto the engine the last real
+ *   segment ran (A → B → A with B untouched), it is no switch at all: the
+ *   round-trip is cancelled by removing the trailing hop instead of persisting
+ *   a fake "A → A" self-switch divider.
  */
 export function extendSessionLineage({ previousLineage, previous, next, now = Date.now(), hasMessages = false }) {
   const nextFile = typeof next?.file === "string" && next.file ? next.file : undefined;
@@ -83,12 +87,19 @@ export function extendSessionLineage({ previousLineage, previous, next, now = Da
 
   if (base.length > 0) {
     const last = base[base.length - 1];
-    base[base.length - 1] = {
-      ...last,
-      toAgentId: nextAgentId,
-      toAgentName: nextAgentName,
-      switchedAt,
-    };
+    // A → B → A where B never exchanged a turn collapses back onto A: dropping
+    // the trailing hop restores the chain as it stood before the empty detour
+    // rather than recording an "A → A" self-switch.
+    if (nextAgentId === last.agentId) {
+      base.pop();
+    } else {
+      base[base.length - 1] = {
+        ...last,
+        toAgentId: nextAgentId,
+        toAgentName: nextAgentName,
+        switchedAt,
+      };
+    }
   }
   return base;
 }

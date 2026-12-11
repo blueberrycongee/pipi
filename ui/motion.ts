@@ -88,11 +88,14 @@ export function delayedFade(delay: number = PATIENCE_MS, duration: number = DURA
   return opacity;
 }
 
+export const enterMotionProbe = { enter: 0 };
+
 /** Plays a named motion preset once when the host view mounts.
  * Call in a component body and spread/pass `.style`. Use only for top-level
  * cold stages — never inside a `FloatingLayer` (which already animates as one
  * surface) or on panes that swap inside an already-open surface (`ViewDeck`). */
 export function enter(preset: MotionName = "fadeInUp", delay = 0) {
+  enterMotionProbe.enter++;
   return untracked(() => createMotion({ enter: preset, delay }).style);
 }
 

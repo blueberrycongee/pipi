@@ -359,6 +359,32 @@ test("New Group modal combines search + chips without list jump, keeps autoGroup
   await app.waitFor("text:Pip and Researcher");
 });
 
+test("IME composition in the member search never drops a chip, shows no placeholder, and cannot submit", async () => {
+  const app = await launch();
+  await openGroupModal(app);
+  await app.press("id:create-option-agent-default");
+  await app.press("id:create-option-agent-researcher");
+  await app.waitFor("id:create-chip-remove-researcher");
+  expect(app.texts()).toContain("Add another…");
+
+  // Marked text hides the placeholder and holds chips and submits off.
+  await app.compose("id:create-group-search", "xie");
+  await app.waitUntil(() => !app.texts().includes("Add another…"), { timeout: 3000 });
+  await app.keyboard.press("backspace");
+  expect(app.count("id:create-chip-remove-researcher")).toBe(1);
+  await app.keyboard.press("enter");
+  await app.wait(200);
+  expect(app.count("id:group-chat")).toBe(0);
+  expect(app.count("id:create-group-view")).toBe(1);
+
+  // Composition over: placeholder returns and backspace deletes the last chip again.
+  await app.compose("id:create-group-search", "");
+  await app.waitUntil(() => app.texts().includes("Add another…"), { timeout: 3000 });
+  await app.keyboard.press("backspace");
+  await app.waitUntil(() => app.count("id:create-chip-remove-researcher") === 0, { timeout: 3000 });
+  expect(app.count("id:create-chip-remove-default")).toBe(1);
+}, 30000);
+
 test("New Group shows a calm empty state with an in-place Create a Super Agent button when fewer than 2 agents exist", async () => {
   const app = await open("./Harness.tsx", {
     width: 1180,

@@ -309,7 +309,8 @@ export function SidebarSplit(props: { children: JSX.Element }) {
   // picking a session, starting one, landing in settings — it leaves.
   let navKey: string | undefined;
   effect(() => {
-    const key = `${currentView().name}:${conversationKey()}`;
+    const v = currentView();
+    const key = `${v.name}:${conversationKey()}:${v.name === "group" ? v.groupId : ""}`;
     untracked(() => {
       if (navKey !== undefined && key !== navKey && sidebarDrawerOpen()) setSidebarDrawerOpen(false);
       navKey = key;

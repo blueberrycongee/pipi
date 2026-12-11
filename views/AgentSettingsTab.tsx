@@ -1,4 +1,4 @@
-import { cleanup, effect, platform, Scroll, signal, Text, untracked, View } from "nsh";
+import { batch, cleanup, computed, effect, Overlay, platform, Scroll, signal, Text, untracked, View } from "nsh";
 import { Button as BaseButton, Popover } from "nsh/base";
 import { runsSummary, standing, triggersForPersona } from "../lib/automation";
 import { thinkingShortLabel, thinkingText, tr, tf } from "../lib/i18n";
@@ -59,6 +59,18 @@ import {
   thinkingLevelsForSelection,
   type PersonaEngineAdapter,
 } from "./PersonaEnginePanel";
+
+const editingInspectorCount = signal(0);
+
+/** True while any active Super Agent right inspector is inline-renaming its name. */
+export const isAgentInspectorEditing = () => editingInspectorCount() > 0;
+
+function sameConfigOptions(
+  a: readonly { value: string; label: string }[],
+  b: readonly { value: string; label: string }[],
+): boolean {
+  return a.length === b.length && a.every((item, i) => item.value === b[i]!.value && item.label === b[i]!.label);
+}
 
 /** Compact full-width dropdown fallback when an inspector control has > 4 options. */
 function CompactInspectorSelect<T extends string>(props: {
@@ -364,11 +376,11 @@ export function AgentSettingsTab(props: {
       storedPersonaAgentChoice(props.personaId() || "default", activeEngineId())?.thinkingLevel,
     );
   };
-  const visibleModelConfigs = () => {
+  const visibleModelConfigs = computed(() => {
     const live = adapter.modelConfigs?.() ?? [];
     const list = live.length > 0 ? live : cachedModelConfigsForAgent(activeEngineId());
     return list.filter((cfg) => configChoices(cfg).length >= 2);
-  };
+  });
   const activeSelectedConfigs = () => adapter.selectedConfigs?.() ?? {};
 
   const normalizedName = () => name().replace(/\s+/g, " ").trim();
@@ -391,9 +403,27 @@ export function AgentSettingsTab(props: {
   };
 
   const cancelEditing = () => {
-    name.set(title());
-    editing.set(false);
+    batch(() => {
+      name.set(title());
+      editing.set(false);
+    });
   };
+
+  let registeredEditing = false;
+  effect(() => {
+    const activeEdit = isActive() && editing();
+    untracked(() => {
+      if (activeEdit === registeredEditing) return;
+      registeredEditing = activeEdit;
+      editingInspectorCount.update((n) => Math.max(0, n + (activeEdit ? 1 : -1)));
+    });
+  });
+  cleanup(() => {
+    if (registeredEditing) {
+      registeredEditing = false;
+      editingInspectorCount.update((n) => Math.max(0, n - 1));
+    }
+  });
 
   let wasActive = false;
   let seededFor: string | undefined;
@@ -467,6 +497,9 @@ export function AgentSettingsTab(props: {
 
   return (
     <View testID="persona-inspector" class="min-h-0 flex-1 flex-col">
+      <If when={isActive() && editing()}>
+        <Overlay onCancel={cancelEditing} class="pointer-events-none" />
+      </If>
       {/* Top chrome row: circular × on the left, calm Edit/Done pill on the right, aligned with TopChrome's stripLine (29pt). */}
       <View
         desktop={{ windowDrag: true }}
@@ -581,9 +614,8 @@ export function AgentSettingsTab(props: {
                   value={name()}
                   onChange={(value) => name.set(value)}
                   onSubmit={finishEditing}
-                  onBlur={commitName}
-                  onKeyDown={(e) => {
-                    if (e.key === "Escape") cancelEditing();
+                  onBlur={() => {
+                    if (untracked(editing)) commitName();
                   }}
                   placeholder={tr("Name", "名称")}
                   label={tr("Super Agent name", "Super Agent 名称")}
@@ -693,50 +725,58 @@ export function AgentSettingsTab(props: {
               </>
             </If>
 
-            {visibleModelConfigs().map((cfg) => {
-              const choices = configChoices(cfg);
-              const raw = activeSelectedConfigs()[cfg.id] ?? cfg.currentValue;
-              const currentVal = choices.some((choice) => choice.value === raw) ? raw : choices[0]!.value;
-              return (
-                <>
-                  <View class="my-3 h-[0.5px] bg-border/80" />
-                  <View class="gap-2">
-                    <Text class="text-[13px] font-medium text-foreground">{cfg.name}</Text>
-                    <If
-                      when={choices.length <= 4}
-                      else={
-                        <CompactInspectorSelect<string>
-                          testID={`agent-settings-config-${cfg.id}`}
-                          optionTestID={(value) => `agent-settings-config-${cfg.id}-${value}`}
-                          label={cfg.name}
-                          value={String(currentVal)}
-                          options={choices.map((choice) => ({ value: String(choice.value), label: choice.name }))}
-                          resetTick={resetTick}
-                          onChange={(value) => {
-                            const matched = choices.find((choice) => String(choice.value) === value);
-                            if (matched) void adapter.chooseModelConfig(cfg.id, matched.value);
-                          }}
+            <Each of={visibleModelConfigs()} key={(cfg) => cfg.id}>
+              {(cfg) => {
+                const choices = computed(() => configChoices(cfg()));
+                const options = computed(
+                  () => choices().map((choice) => ({ value: String(choice.value), label: choice.name })),
+                  { equals: sameConfigOptions },
+                );
+                const currentVal = () => {
+                  const list = choices();
+                  const item = cfg();
+                  const raw = activeSelectedConfigs()[item.id] ?? item.currentValue;
+                  return list.some((choice) => choice.value === raw) ? raw : list[0]!.value;
+                };
+                const onSelect = (value: string) => {
+                  const matched = choices().find((choice) => String(choice.value) === value);
+                  if (matched) void adapter.chooseModelConfig(cfg().id, matched.value);
+                };
+                return (
+                  <View>
+                    <View class="my-3 h-[0.5px] bg-border/80" />
+                    <View class="gap-2">
+                      <Text class="text-[13px] font-medium text-foreground">{cfg().name}</Text>
+                      <If
+                        when={choices().length <= 4}
+                        else={
+                          <CompactInspectorSelect<string>
+                            testID={`agent-settings-config-${cfg().id}`}
+                            optionTestID={(value) => `agent-settings-config-${cfg().id}-${value}`}
+                            label={cfg().name}
+                            value={String(currentVal())}
+                            options={options()}
+                            resetTick={resetTick}
+                            onChange={onSelect}
+                          />
+                        }
+                      >
+                        <Segmented<string>
+                          compact
+                          fullWidth
+                          testID={`agent-settings-config-${cfg().id}`}
+                          optionTestID={(value) => `agent-settings-config-${cfg().id}-${value}`}
+                          label={cfg().name}
+                          value={String(currentVal())}
+                          options={options()}
+                          onChange={onSelect}
                         />
-                      }
-                    >
-                      <Segmented<string>
-                        compact
-                        fullWidth
-                        testID={`agent-settings-config-${cfg.id}`}
-                        optionTestID={(value) => `agent-settings-config-${cfg.id}-${value}`}
-                        label={cfg.name}
-                        value={String(currentVal)}
-                        options={choices.map((choice) => ({ value: String(choice.value), label: choice.name }))}
-                        onChange={(value) => {
-                          const matched = choices.find((choice) => String(choice.value) === value);
-                          if (matched) void adapter.chooseModelConfig(cfg.id, matched.value);
-                        }}
-                      />
-                    </If>
+                      </If>
+                    </View>
                   </View>
-                </>
-              );
-            })}
+                );
+              }}
+            </Each>
           </View>
 
           {/* Card 2 · Persona & Rules */}

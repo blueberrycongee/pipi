@@ -2246,6 +2246,16 @@ function ArchivePage() {
         <View class="w-full max-w-[700px] gap-6">
           <View class="flex-row items-start justify-between gap-4">
             <View class="min-w-0 flex-1 gap-1">
+              <If when={compactLayout()}>
+                <BaseButton
+                  testID="settings-back"
+                  onPress={() => settingsNavOpen.set(true)}
+                  class={`-ml-1.5 mb-1 ${uiHeight(24)} flex-row items-center gap-1 self-start rounded-md corner-squircle px-1.5 ${PRESS} ${FOCUS_RING} hover:bg-accent`}
+                >
+                  <Icon name="arrowLeft" size={12} tone="muted-foreground" />
+                  <Text class={`${uiType("sm")} text-muted-foreground`}>{tr("Settings", "设置")}</Text>
+                </BaseButton>
+              </If>
               <Text class={`${uiType("2xl")} font-semibold tracking-tight text-foreground`} role="header">
                 {tr("Archive", "归档")}
               </Text>
@@ -3554,7 +3564,7 @@ export function Settings() {
   });
 
   const escapeSettings = () => {
-    if (navSearchQuery().trim().length > 0) {
+    if (navSearchQuery().length > 0) {
       navSearchQuery.set("");
       return;
     }

@@ -30,12 +30,12 @@ import { Transcript, withoutImageNotes, withoutPreamble, type Row } from "../pi/
 import { displayRowIds } from "../pi/turns";
 import { buildPortableHandoff, prependHandoffToPrompt } from "../agents/handoff";
 import {
-  countCanonicalTurns,
   engineSwitchDividerTitle,
   loadLineageTailPrefix,
   makeLineageDividerRow,
+  setLineageCursor,
+  type LoadedLineageTail,
 } from "../lib/lineage-history";
-import { DEFAULT_TAIL_TURNS } from "../sidecar/session-heal-core.mjs";
 import type { SessionLineageSegment } from "../pi/daemon";
 import { hardBreakLines, roughUserLines, USER_FOLD_LINES, USER_PREFOLD_LINES } from "../lib/user-lines";
 import { appForeground, enableLiveRowEntrance, markRowsSeen } from "../ui/motion";
@@ -88,6 +88,8 @@ import { isSplitOpen, type SplitTarget } from "./split";
 
 const IMAGE_WIRE_MIMES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
 const MAX_WIRE_IMAGE_BYTES = 20 * 1024 * 1024;
+/** Per-segment read ceiling for the split pane's whole-chain lineage stitch. */
+const SPLIT_LINEAGE_SEGMENT_MAX_BYTES = 4 * 1024 * 1024;
 
 export type SplitChatActivity =
   | { kind: "idle" }
@@ -594,6 +596,9 @@ export function createSplitChatController(target: Extract<SplitTarget, { kind: "
     return clampModeForAgent(s.runtimeMode() ?? appRuntimeMode(), ag);
   };
 
+  /** An engine picker's explicit model/thinking/config picks, consumed by the very next attach. */
+  let pendingExplicitChoice: AgentSessionChoice | undefined;
+
   const choiceFor = (agentId: string) =>
     personaPane()
       ? storedPersonaAgentChoice(personaForPane()?.personaId ?? target.personaId ?? "default", agentId)
@@ -700,10 +705,12 @@ export function createSplitChatController(target: Extract<SplitTarget, { kind: "
       registerInlineDaemon(attached.session.id, () => isSplitOpen() && currentView().name !== "settings");
 
       const hasExisting = Boolean(file || id);
+      const explicitPrefs = pendingExplicitChoice;
+      pendingExplicitChoice = undefined;
       const personaChoice = personaPane() ? storedPersonaAgentChoice(personaForPane()?.personaId ?? target.personaId ?? "default", attached.agentId) : undefined;
       const sameAsMain = attached.agentId === activeAgentId();
-      const mainModel = personaChoice?.model ?? (sameAsMain ? (untracked(draftModel) ?? untracked(sessionState)?.model) : undefined);
-      const mainThinking = personaChoice?.thinkingLevel ?? (sameAsMain ? (untracked(draftThinkingLevel) ?? untracked(sessionState)?.thinkingLevel) : undefined);
+      const mainModel = explicitPrefs?.model ?? personaChoice?.model ?? (sameAsMain ? (untracked(draftModel) ?? untracked(sessionState)?.model) : undefined);
+      const mainThinking = explicitPrefs?.thinkingLevel ?? personaChoice?.thinkingLevel ?? (sameAsMain ? (untracked(draftThinkingLevel) ?? untracked(sessionState)?.thinkingLevel) : undefined);
 
       let historyPromise: Promise<void> = Promise.resolve();
       if (replay) {
@@ -713,11 +720,16 @@ export function createSplitChatController(target: Extract<SplitTarget, { kind: "
             if (s.disposed || s.gen !== mine || started !== s.client) return;
             const lineage = attached.session.lineage;
             let lineageRows: Row[] = [];
-            const remainingTurns = Math.max(0, DEFAULT_TAIL_TURNS - countCanonicalTurns(messages));
-            if (lineage?.length && remainingTurns > 0) {
-              const loaded = await loadLineageTailPrefix({
+            let lineageTail: LoadedLineageTail | undefined;
+            if (lineage?.length) {
+              // The whole predecessor chain is stitched at once: with no pager
+              // in this pane, a turn cap would strand pre-switch history behind
+              // a boundary it can never cross.
+              lineageTail = await loadLineageTailPrefix({
                 lineage,
-                remainingTurns,
+                remainingTurns: Number.POSITIVE_INFINITY,
+                maxSegments: lineage.length,
+                maxBytesPerSegment: SPLIT_LINEAGE_SEGMENT_MAX_BYTES,
                 currentAgentId: attached.agentId,
                 currentAgentName: attached.agentName,
                 persona: personaPane(),
@@ -730,7 +742,7 @@ export function createSplitChatController(target: Extract<SplitTarget, { kind: "
                 },
               });
               if (s.disposed || s.gen !== mine || started !== s.client) return;
-              lineageRows = loaded.rows;
+              lineageRows = lineageTail.rows;
             }
             batch(() => {
               const working =
@@ -740,6 +752,10 @@ export function createSplitChatController(target: Extract<SplitTarget, { kind: "
               const next = newTranscript();
               next.load(messages, working);
               if (lineageRows.length) next.prependRows(lineageRows);
+              if (lineageTail) {
+                setLineageCursor(next, lineageTail.cursor);
+                next.earlierAvailable = lineageTail.hasMore;
+              }
               const before = s.transcript;
               before.carryStagedTo(next);
               s.transcript = next;
@@ -771,7 +787,7 @@ export function createSplitChatController(target: Extract<SplitTarget, { kind: "
               ? { provider: mainModel.provider, id: mainModel.id }
               : attached.preferredModel,
           preferredThinking: mainThinking ?? attached.preferredThinking,
-          preferredConfigs: personaPane() ? personaChoice?.modelConfigs : undefined,
+          preferredConfigs: explicitPrefs?.modelConfigs ?? (personaPane() ? personaChoice?.modelConfigs : storedSessionChoice(attached.agentId)?.modelConfigs),
         }),
         historyPromise,
       ]);
@@ -937,6 +953,27 @@ export function createSplitChatController(target: Extract<SplitTarget, { kind: "
     s.docs.update((list) => list.filter((held) => held.path !== path));
   }
 
+  /**
+   * Rebuilds a Portable Context Handoff from the session's persisted `lineage`
+   * when the in-memory `pendingHandoff` was lost — a pane was closed and
+   * reopened, or the app restarted — and the new engine has not exchanged a
+   * turn yet. `stagedRowId` is the bubble of the send in flight so it never
+   * doubles as a historical handoff item.
+   */
+  function rebuildHandoffFromPersistedLineage(stagedRowId?: string): { fromAgent: string; toAgent: string; context: string } | undefined {
+    const lineage = daemonSessionOfId(untracked(s.daemonId))?.lineage;
+    if (!lineage?.length) return undefined;
+    // The new engine already spoke (or is mid-turn): nothing left to hand off.
+    if (untracked(s.running) || (untracked(s.stats)?.totalMessages ?? 0) > 0) return undefined;
+    const source = untracked(s.rows).filter((row) => row.id !== stagedRowId);
+    if (source.some((row) => (row.kind === "user" || row.kind === "text") && !row.id.startsWith("lin:"))) return undefined;
+    const lastSeg = lineage[lineage.length - 1]!;
+    const fromName = lastSeg.agentName || lastSeg.agentId;
+    const toName = untracked(agentName);
+    const built = buildPortableHandoff({ rows: source, fromAgentName: fromName, toAgentName: toName });
+    return built.formattedContext ? { fromAgent: fromName, toAgent: toName, context: built.formattedContext } : undefined;
+  }
+
   async function send(modeOverride?: "steer" | "followUp", textOverride?: string) {
     if (s.disposed) return;
     const raw = (textOverride ?? untracked(s.draft)).trim();
@@ -969,7 +1006,6 @@ export function createSplitChatController(target: Extract<SplitTarget, { kind: "
     const withDocs = docParts.length > 0 ? composeDocMessage(raw, docParts) : raw;
     const visibleWire = heldFiles.length > 0 ? composeFileMessage(withDocs, heldFiles) : withDocs;
     const handoff = untracked(s.pendingHandoff);
-    const wire = handoff ? prependHandoffToPrompt(handoff.context, visibleWire) : visibleWire;
     const images: ImageContent[] = heldImages.map(({ type, data, mimeType }) => ({ type, data, mimeType }));
 
     if (!untracked(s.title)) {
@@ -1018,8 +1054,15 @@ export function createSplitChatController(target: Extract<SplitTarget, { kind: "
       }
       return;
     }
+    // Session switches and restarts drop the in-memory `pendingHandoff` signal,
+    // but the daemon still holds this session's persisted `lineage`: while the
+    // new engine has exchanged no turn of its own, the first send rebuilds the
+    // context it would otherwise arrive without.
+    const effectiveHandoff = handoff ?? rebuildHandoffFromPersistedLineage(stagedId);
+    const wire = effectiveHandoff ? prependHandoffToPrompt(effectiveHandoff.context, visibleWire) : visibleWire;
+    const wasRunning = untracked(s.running);
     try {
-      if (untracked(s.running)) {
+      if (wasRunning) {
         const mode = modeOverride ?? (untracked(sendMode) === "queue" ? "followUp" : "steer");
         if (mode === "steer") await client.request("steer", { message: wire, ...(images.length ? { images } : {}) });
         else await client.request("follow_up", { message: wire, ...(images.length ? { images } : {}) });
@@ -1031,15 +1074,37 @@ export function createSplitChatController(target: Extract<SplitTarget, { kind: "
         });
         await client.request("prompt", { message: wire, ...(images.length ? { images } : {}) });
       }
-      if (handoff) s.pendingHandoff.set(undefined);
+      if (effectiveHandoff) s.pendingHandoff.set(undefined);
     } catch (error) {
       if (s.disposed || s.gen !== mine) return;
       const detail = errorMessage(error);
-      s.transcript.note("error", tr("Could not send message", "无法发送消息"), detail);
+      // Roll the send back exactly: the staged bubble leaves, whatever the
+      // composer held goes back, and a session that was not running before
+      // this send reads as stopped again.
+      if (stagedId) s.transcript.dropStagedUser(stagedId);
+      else s.transcript.note("error", tr("Could not send message", "无法发送消息"), detail);
       flushNow(s);
       batch(() => {
-        s.running.set(false);
-        s.activity.set({ kind: "idle" });
+        s.stagedUser.set(undefined);
+        if (!wasRunning) {
+          s.running.set(false);
+          s.activity.set({ kind: "idle" });
+        }
+        if (textOverride === undefined) {
+          if (raw) s.draft.set(untracked(s.draft) ? `${untracked(s.draft)}\n\n${raw}` : raw);
+          if (heldDocs.length) {
+            s.docs.update((list) => [...list, ...heldDocs.filter((ref) => !list.some((held) => held.path === ref.path))]);
+          }
+          if (heldFiles.length) {
+            s.files.update((list) => [...list, ...heldFiles.filter((f) => !list.some((held) => held.path === f.path))]);
+          }
+          if (heldImages.length) {
+            s.attachments.update((list) => [
+              ...list,
+              ...heldImages.filter((att) => !list.some((held) => held.data === att.data && held.mimeType === att.mimeType)),
+            ]);
+          }
+        }
       });
       triggerErrorFlash(s);
       toast("error", detail);
@@ -1135,6 +1200,11 @@ export function createSplitChatController(target: Extract<SplitTarget, { kind: "
       await ensureClient(false);
       return;
     }
+    // The picker's explicit engine + model + thinking + config picks ride the
+    // remembered session choice, so the fresh session boots on them rather
+    // than on the engine's defaults.
+    pendingExplicitChoice = explicitChoice;
+    if (explicitChoice) rememberSessionChoice(agentId, explicitChoice);
     const prevDaemon = daemonSessionOfId(untracked(s.daemonId));
     const prevFile = untracked(s.sessionFile) ?? prevDaemon?.file;
     const prevAgentId = untracked(s.selectedAgentId);

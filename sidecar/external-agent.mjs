@@ -1990,6 +1990,7 @@ function signalAgent(signal) {
 function interruptActiveTurn() {
   abortRequested = true;
   acpWakeSleepWake?.();
+  wakeAcpModelReadyWaiters();
   bumpAcpDeferred();
   if (driver === "acp") {
     // Antigravity's `session/cancel` kills running background commands and
@@ -4126,6 +4127,7 @@ let acpErrBuf = "";
 let acpLastOutAt = 0;
 // Negotiated capabilities & catalogs, filled from initialize/session responses:
 let acpSpecModels = false; // agent advertised `models.availableModels` (ACP spec)
+let acpSpecModelValues = undefined; // Set of model ids advertised via `models.availableModels`
 let acpSpecModelCurrent = undefined; // session.models.currentModelId last advertised by the peer
 let acpModelConfigId = undefined; // configOptions select carrying the model list (Devin dialect)
 let acpModeConfigId = undefined; // configOptions select carrying modes
@@ -4134,6 +4136,14 @@ let acpSessionCaps = undefined; // agentCapabilities.sessionCapabilities ({resum
 let acpLoadingSessionId = undefined; // native thread whose load/resume replay is in flight
 let acpModelValues = undefined; // `${provider}/${modelId}` → opaque config-option value
 let acpModelConfigCurrent = undefined; // last-known currentValue of the model select
+let acpModelCatalogRevision = 0; // monotonic counter incremented whenever live ACP models arrive
+let acpSessionModelsSynced = false; // true once current session's model binding was verified/pushed
+let acpModelWaitAttempted = false; // true once bounded readiness gate ran without abort on this session
+let acpSessionExpectsModels = false; // true when this session is expected to advertise a model catalog
+let acpSessionPromptCount = 0; // prompts dispatched since cold session negotiation (0 = cold first turn)
+let acpLateSyncInFlight = false; // re-entrancy guard for idle late `config_option_update` sync
+let acpLastDropMessage = undefined; // most recent peer exit/drop detail for waking negotiation waiters
+const acpModelReadyWaiters = new Set(); // event-driven waiters for model catalog arrival / abort / peer drop
 let acpEffortConfig = undefined; // advertised `reasoning_effort`/`thought_level` select {id, values, hasProviderDefault, currentValue}
 let sessionModelConfigs = []; // engine-advertised model-adjacent selectors (speed and siblings), sanitized for SessionState
 let acpThinkingWanted = undefined; // the user's abstract pick, kept even when a model clamps it (max → high)
@@ -4227,6 +4237,18 @@ let acpSwarmWatchTimer = undefined; // slow idle poll to release daemon backgrou
 // Calls a turn left running (daemons, or tools surviving a steer), by id → {name, startedAt, ...}:
 // a later turn or wake says when they end — wherever in the conversation.
 const acpBackgroundTools = new Map();
+function acpEnvMs(name, fallback) {
+  const raw = process.env[name];
+  if (raw === undefined || raw === "") return fallback;
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 0 ? n : fallback;
+}
+// Bounded event-driven gate waiting for asynchronous `config_option_update` on cold ACP start.
+const ACP_MODEL_READY_WAIT_MS = acpEnvMs("PIPI_ACP_MODEL_READY_WAIT_MS", 6_000);
+// Brief window on a cold zero-work first turn to catch a late `config_option_update` before retrying once.
+const ACP_COLD_RETRY_WAIT_MS = acpEnvMs("PIPI_ACP_COLD_RETRY_WAIT_MS", 1_500);
+// Maximum duration of a zero-work cold first turn eligible for the 1-shot safety net.
+const ACP_COLD_FAIL_MAX_MS = acpEnvMs("PIPI_ACP_COLD_FAIL_MAX_MS", 5_000);
 // Post-`usage_update` debounce once no deferred background work remains.
 const ACP_DEFERRED_FINALIZE_DEBOUNCE_MS = Number(process.env.PIPI_ACP_DEFERRED_FINALIZE_MS) || 3_000;
 // Max silence while an open Antigravity wake reply has not yet emitted its closing `usage_update`.
@@ -5650,15 +5672,75 @@ function acpRequest(method, params, timeoutMs = 60_000) {
 
 const acpNotify = (method, params) => acpWrite({ jsonrpc: "2.0", method, params });
 
+function wakeAcpModelReadyWaiters() {
+  for (const wake of [...acpModelReadyWaiters]) wake();
+}
+
+/** True once the peer has advertised a non-empty live model catalog on either ACP channel. */
+function acpModelsReady() {
+  return Boolean((acpModelConfigId && acpModelValues && acpModelValues.size > 0) || (acpSpecModels && acpSpecModelValues && acpSpecModelValues.size > 0));
+}
+
+/**
+ * Pure protocol-fact check for whether a session is expected to advertise a model catalog
+ * (so cold-start negotiation waits for async `config_option_update` without slowing down
+ * simple custom ACP agents that never announce models).
+ */
+function expectsAcpModelCatalog(sess, restoredModel) {
+  if (catalogSeededFromCache) return true;
+  if (pendingInitialModel) return true;
+  if (restoredModel && restoredModel.id !== "default") return true;
+  if (availableModels.some((m) => m && m.id !== "default")) return true;
+  if (Array.isArray(sess?.configOptions) && sess.configOptions.some((o) => o && (o.category === "model" || o.id === "model"))) return true;
+  if (sess?.models && typeof sess.models === "object") return true;
+  const info = `${acpAgentInfo?.name || ""} ${acpAgentInfo?.title || ""}`;
+  if (/antigravity/i.test(info)) return true;
+  if (agentId === "antigravity" && Boolean(acpAgentInfo?.name || acpLoadSession || acpSessionCaps)) return true;
+  return false;
+}
+
+/**
+ * Event-driven wait for a live ACP model catalog (or a newer catalog revision).
+ * Wakes immediately on catalog arrival, abort, session epoch change, or peer exit.
+ */
+function waitForAcpModelsReady({ timeoutMs = ACP_MODEL_READY_WAIT_MS, epoch = sessionEpoch, minRevision = undefined } = {}) {
+  const isReady = () => acpModelsReady() && (minRevision === undefined || acpModelCatalogRevision > minRevision);
+  const isCancelled = () => closed || abortRequested || !acpChild || (epoch !== undefined && sessionEpoch !== epoch);
+  if (isReady()) return Promise.resolve(true);
+  if (isCancelled() || timeoutMs <= 0) return Promise.resolve(false);
+  return new Promise((resolve) => {
+    let settled = false;
+    let timer;
+    const finish = (ready) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      acpModelReadyWaiters.delete(check);
+      resolve(ready);
+    };
+    const check = () => {
+      if (isReady()) finish(true);
+      else if (isCancelled()) finish(false);
+    };
+    acpModelReadyWaiters.add(check);
+    timer = setTimeout(() => finish(isReady()), timeoutMs);
+    timer.unref?.();
+    check();
+  });
+}
+
 /** Replaces the picker's placeholder list with models the agent actually offers. */
 function adoptModels(list, currentId) {
   const discovered = [];
+  const specIds = new Set();
   for (const m of list || []) {
     const id = m?.modelId ?? m?.id ?? m?.value;
     if (id === undefined || id === null || id === "") continue;
+    const strId = String(id);
+    specIds.add(strId);
     const image = m?._meta?.["cognition.ai/supportsImages"] ?? m?.supportsImages ?? true;
     discovered.push({
-      id: String(id),
+      id: strId,
       name: String(m?.name || m?.label || id),
       api: "acp",
       provider: agentId,
@@ -5671,12 +5753,15 @@ function adoptModels(list, currentId) {
     });
   }
   if (!discovered.length) return;
+  if (acpSpecModels) acpSpecModelValues = specIds;
+  acpModelCatalogRevision++;
   const wanted = takeInitialModel(discovered);
   const kept = wanted || (currentModel && currentModel.id !== "default" ? discovered.find((m) => m.id === currentModel.id) : undefined);
   availableModels.splice(0, availableModels.length, ...discovered);
   currentModel = kept || discovered.find((m) => m.id === currentId) || discovered[0];
   emit({ type: "models_changed" });
   emitCatalogSnapshot();
+  wakeAcpModelReadyWaiters();
 }
 
 /** ACP v1 allows config-option selects to be grouped: entries may carry `{group, name, options: [...]}`. */
@@ -5798,7 +5883,6 @@ function adoptAcpModelConfigs(options) {
  * for DeepSeek Harness — and keeps the opaque option values for `set_config_option`.
  */
 function adoptModelConfigOption(modelOpt) {
-  acpModelConfigId = modelOpt.id || "model";
   const choices = acpSelectChoices(modelOpt);
   const discovered = [];
   const values = new Map();
@@ -5823,13 +5907,19 @@ function adoptModelConfigOption(modelOpt) {
     });
   }
   if (!discovered.length) return;
+  acpModelConfigId = modelOpt.id || "model";
   acpModelValues = values;
   acpModelConfigCurrent = String(modelOpt.currentValue ?? "");
+  acpSpecModels = false;
+  acpSpecModelValues = undefined;
+  acpSpecModelCurrent = undefined;
+  acpModelCatalogRevision++;
   const wanted = takeInitialModel(discovered);
   availableModels.splice(0, availableModels.length, ...discovered);
   const cur = acpModelValueParts(acpModelConfigCurrent);
   currentModel = wanted || discovered.find((m) => m.id === cur.model && (!cur.provider || m.provider === cur.provider)) || discovered.find((m) => m.id === cur.model) || discovered[0];
   emit({ type: "models_changed" });
+  wakeAcpModelReadyWaiters();
 }
 
 /** Devin's dialect / DeepSeek Harness: models, effort and modes are `configOptions` selects, not `models`/`modes`. */
@@ -5880,7 +5970,7 @@ function adoptSessionInfo(sess) {
   if (Array.isArray(sess.modes?.availableModes) && sess.modes.availableModes.length) {
     acpModes = sess.modes;
   }
-  if (Array.isArray(sess.configOptions)) adoptConfigOptions(sess.configOptions);
+  if (Array.isArray(sess.configOptions) && sess.configOptions.length > 0) adoptConfigOptions(sess.configOptions);
   const specList = Array.isArray(sess.models?.availableModels) ? sess.models.availableModels : Array.isArray(sess.models) ? sess.models : [];
   if (specList.length && !acpModelConfigId) {
     acpSpecModels = true;
@@ -5889,28 +5979,141 @@ function adoptSessionInfo(sess) {
   }
 }
 
-/** Pushes the selected model through whichever channel the agent advertised. */
-async function pushAcpModel() {
+/** True when the peer's currently reported model is non-empty and in the advertised whitelist. */
+function isAcpServerModelValid() {
+  if (acpModelConfigId && acpModelValues && acpModelValues.size > 0) {
+    if (!acpModelConfigCurrent) return false;
+    for (const v of acpModelValues.values()) {
+      if (v === acpModelConfigCurrent) return true;
+    }
+    return false;
+  }
+  if (acpSpecModels && acpSpecModelValues && acpSpecModelValues.size > 0) {
+    return Boolean(acpSpecModelCurrent && acpSpecModelValues.has(acpSpecModelCurrent));
+  }
+  return true;
+}
+
+/**
+ * Picks the valid target model from the peer's advertised whitelist.
+ * If `currentModel` is `"default"`, missing, or retired from the catalog, falls
+ * back to the peer's valid current value or the first advertised model.
+ */
+function resolveValidAcpModelTarget() {
+  if (acpModelConfigId && acpModelValues && acpModelValues.size > 0) {
+    const valueOf = (model) =>
+      model && model.id !== "default"
+        ? acpModelValues.get(`${model.provider}/${model.id}`) ?? acpModelValues.get(`${agentId}/${model.id}`)
+        : undefined;
+    const validValues = new Set(acpModelValues.values());
+    let model = currentModel;
+    let value = valueOf(model);
+    if (!value && model && model.id !== "default") {
+      const matched = resolveModelReference(availableModels, model, { devin: isDevinAcp() })?.model;
+      const matchedVal = valueOf(matched);
+      if (matched && matchedVal) {
+        model = matched;
+        value = matchedVal;
+      }
+    }
+    if (!value && acpModelConfigCurrent && validValues.has(acpModelConfigCurrent)) {
+      const cur = acpModelValueParts(acpModelConfigCurrent);
+      const curModel =
+        availableModels.find((m) => valueOf(m) === acpModelConfigCurrent) ||
+        availableModels.find((m) => m.id === cur.model && (!cur.provider || m.provider === cur.provider)) ||
+        availableModels.find((m) => m.id === cur.model);
+      if (curModel) {
+        model = curModel;
+        value = acpModelConfigCurrent;
+      }
+    }
+    if (!value) {
+      const fallback = availableModels.find((m) => Boolean(valueOf(m)));
+      if (fallback) {
+        model = fallback;
+        value = valueOf(fallback);
+      }
+    }
+    return model && value ? { kind: "config", model, value } : undefined;
+  }
+  if (acpSpecModels && acpSpecModelValues && acpSpecModelValues.size > 0) {
+    let model = currentModel && currentModel.id !== "default" && acpSpecModelValues.has(currentModel.id) ? currentModel : undefined;
+    if (!model && currentModel && currentModel.id !== "default") {
+      const matched = resolveModelReference(availableModels, currentModel, { devin: isDevinAcp() })?.model;
+      if (matched && acpSpecModelValues.has(matched.id)) model = matched;
+    }
+    if (!model && acpSpecModelCurrent && acpSpecModelValues.has(acpSpecModelCurrent)) {
+      model = availableModels.find((m) => m.id === acpSpecModelCurrent);
+    }
+    if (!model) {
+      model = availableModels.find((m) => acpSpecModelValues.has(m.id));
+    }
+    return model ? { kind: "spec", model, value: model.id } : undefined;
+  }
+  return undefined;
+}
+
+/** True when the peer's model selection is blank, retired, or out of sync with pipi's valid pick. */
+function acpModelNeedsPush() {
+  if (!acpSessionId || acpReset || !acpModelsReady()) return false;
+  const target = resolveValidAcpModelTarget();
+  if (!target) return false;
+  if (!isAcpServerModelValid()) return true;
+  return target.kind === "config" ? target.value !== acpModelConfigCurrent : target.value !== acpSpecModelCurrent;
+}
+
+/** Reconciles a restored/cached model choice against the live ACP model catalog once it arrives. */
+function reconcileRestoredAcpModel(restoredModel, hadInitialModel) {
+  if (!acpModelsReady() || hadInitialModel || !restoredModel || restoredModel.id === "default") return;
+  const matched =
+    availableModels.find((m) => m.id === restoredModel.id && m.provider === restoredModel.provider) ||
+    resolveModelReference(availableModels, restoredModel, { devin: isDevinAcp() })?.model;
+  if (matched && (matched.id !== currentModel?.id || matched.provider !== currentModel?.provider)) {
+    currentModel = matched;
+    syncAcpModelReasoning();
+    emit({ type: "models_changed" });
+  }
+}
+
+/** Pushes the selected valid model through whichever channel the agent advertised. Returns true if an RPC ran. */
+async function pushAcpModel({ force = false } = {}) {
   // `acpReset` marks the session id as stale (new/switch/clone): the pick is
   // re-applied after the next negotiation, never on the session being left.
-  if (!acpSessionId || acpReset || !currentModel || currentModel.id === "default") return;
-  if (acpModelConfigId) {
-    // DeepSeek validates the opaque `["provider","model"]` value strictly; a bare id is
-    // only the right form for agents whose option values are bare ids (Devin dialect).
-    const value = acpModelValues?.get(`${currentModel.provider}/${currentModel.id}`) ?? acpModelValues?.get(`${agentId}/${currentModel.id}`) ?? currentModel.id;
-    if (value !== acpModelConfigCurrent) {
-      const res = await acpRequest("session/set_config_option", { sessionId: acpSessionId, configId: acpModelConfigId, value }, 10_000);
-      if (res?.configOptions) adoptConfigOptions(res.configOptions);
+  if (!acpSessionId || acpReset || !acpModelsReady()) return false;
+  const target = resolveValidAcpModelTarget();
+  if (!target) return false;
+  if (currentModel?.id !== target.model.id || currentModel?.provider !== target.model.provider) {
+    currentModel = target.model;
+    syncAcpModelReasoning();
+    emit({ type: "models_changed" });
+  }
+  const serverValid = isAcpServerModelValid();
+  if (target.kind === "config") {
+    if (force || !serverValid || target.value !== acpModelConfigCurrent) {
+      const res = await acpRequest("session/set_config_option", { sessionId: acpSessionId, configId: acpModelConfigId, value: target.value }, 10_000);
+      if (Array.isArray(res?.configOptions) && res.configOptions.length > 0) adoptConfigOptions(res.configOptions);
+      else acpModelConfigCurrent = target.value;
       // Devin resets thought_level to the newly selected model's default. Put the
       // user's abstract pick back (clamped to what this model advertises).
       await pushAcpEffort();
+      acpSessionModelsSynced = true;
+      return true;
     }
-  } else if (acpSpecModels) {
-    if (currentModel.id !== acpSpecModelCurrent) {
-      await acpRequest("session/set_model", { sessionId: acpSessionId, modelId: currentModel.id }, 10_000);
-      acpSpecModelCurrent = currentModel.id;
-    }
+    acpSessionModelsSynced = true;
+    return false;
   }
+  if (target.kind === "spec") {
+    if (force || !serverValid || target.value !== acpSpecModelCurrent) {
+      await acpRequest("session/set_model", { sessionId: acpSessionId, modelId: target.value }, 10_000);
+      acpSpecModelCurrent = target.value;
+      await pushAcpEffort();
+      acpSessionModelsSynced = true;
+      return true;
+    }
+    acpSessionModelsSynced = true;
+    return false;
+  }
+  return false;
 }
 
 /** Maps a pipi thinking level onto the session's advertised `reasoning_effort` choices. */
@@ -5934,6 +6137,38 @@ function acpEffortValueFor(level) {
     if (!best || distance < best.distance || (distance === best.distance && rank > best.rank)) best = { raw, rank, distance };
   }
   return best?.raw;
+}
+
+function acpEffortNeedsPush() {
+  const cfg = acpEffortConfig;
+  if (!acpSessionId || acpReset || !cfg) return false;
+  const wanted = acpThinkingWanted ?? (thinkingLevelSet ? thinkingLevel : undefined);
+  if (!wanted) return false;
+  const value = acpEffortValueFor(wanted);
+  return value !== undefined && value !== cfg.currentValue;
+}
+
+/** Syncs model & effort once when a late `config_option_update` lands while the session is idle. */
+function maybeScheduleLateAcpConfigSync() {
+  if (acpLateSyncInFlight || !acpChild || !acpSessionId || acpReset || acpAttaching) return;
+  if (acpEnsurePromise || acpRoundEpoch !== undefined || sessionChange) return;
+  if (isStreaming || acpStream || acpWakeTurn || abortRequested) return;
+  if (!acpModelNeedsPush() && !acpEffortNeedsPush()) return;
+  const syncEpoch = sessionEpoch;
+  const syncSessionId = acpSessionId;
+  acpLateSyncInFlight = true;
+  void (async () => {
+    try {
+      if (sessionEpoch !== syncEpoch || acpSessionId !== syncSessionId || acpReset || isStreaming || abortRequested) return;
+      if (acpModelNeedsPush()) await pushAcpModel();
+      if (sessionEpoch !== syncEpoch || acpSessionId !== syncSessionId || acpReset || isStreaming || abortRequested) return;
+      if (acpEffortNeedsPush()) await pushAcpEffort();
+    } catch {
+      // Background sync is best-effort; the next turn's negotiation re-checks strictly.
+    } finally {
+      acpLateSyncInFlight = false;
+    }
+  })();
 }
 
 async function pushAcpEffort() {
@@ -6367,7 +6602,12 @@ function handleAcpUpdate(u, params = undefined) {
       }
     }
   } else if (kind === "config_option_update") {
+    const prevModelReady = acpModelsReady();
+    const prevModel = currentModel;
+    const hadInitial = Boolean(pendingInitialModel);
     adoptConfigOptions(u.configOptions);
+    if (!prevModelReady && acpModelsReady()) reconcileRestoredAcpModel(prevModel, hadInitial);
+    maybeScheduleLateAcpConfigSync();
   } else if (kind === "available_commands_update") {
     adoptCommands(u.availableCommands);
   } else if (kind === "current_mode_update" && acpModes) {
@@ -6391,6 +6631,7 @@ function spawnAcp(bin) {
   activeChild = child;
   acpOutBuf = "";
   acpErrBuf = "";
+  acpLastDropMessage = undefined;
   child.stdout.setEncoding("utf8");
   child.stderr.setEncoding("utf8");
   child.stderr.on("data", (c) => {
@@ -6449,12 +6690,23 @@ function spawnAcp(bin) {
     acpSessionId = undefined;
     acpStream = undefined;
     acpWakeTurn = undefined;
+    acpSpecModels = false;
+    acpSpecModelValues = undefined;
+    acpSpecModelCurrent = undefined;
+    acpModelConfigId = undefined;
+    acpModelValues = undefined;
+    acpModelConfigCurrent = undefined;
+    acpSessionModelsSynced = false;
+    acpModelWaitAttempted = false;
+    acpSessionExpectsModels = false;
+    acpSessionPromptCount = 0;
     if (activeChild === child) activeChild = undefined;
     const detail = cause instanceof Error ? cause.message : signal ? `killed with ${signal}` : `code ${cause}`;
     const stderr = acpStderrTail();
     acpOutBuf = "";
     acpErrBuf = "";
     const message = `ACP agent exited (${detail})${stderr ? `:\n${stderr}` : ""}`;
+    acpLastDropMessage = message;
     if (acpDeferred) {
       acpDeferred.peerDead = true;
       acpDeferred.peerDeadMessage = message;
@@ -6467,6 +6719,7 @@ function spawnAcp(bin) {
     }
     acpPending.clear();
     cancelAcpDialogs(false);
+    wakeAcpModelReadyWaiters();
   };
   child.on("error", drop);
   child.on("close", drop);
@@ -6487,11 +6740,22 @@ function dropAcpPeer(reason = "ACP agent reset") {
   acpSessionId = undefined;
   acpStream = undefined;
   acpWakeTurn = undefined;
+  acpSpecModels = false;
+  acpSpecModelValues = undefined;
+  acpSpecModelCurrent = undefined;
+  acpModelConfigId = undefined;
+  acpModelValues = undefined;
+  acpModelConfigCurrent = undefined;
+  acpSessionModelsSynced = false;
+  acpModelWaitAttempted = false;
+  acpSessionExpectsModels = false;
+  acpSessionPromptCount = 0;
   if (activeChild === child) activeChild = undefined;
   const stderr = acpStderrTail();
   acpOutBuf = "";
   acpErrBuf = "";
   const detail = stderr ? `${reason}:\n${stderr}` : reason;
+  acpLastDropMessage = detail;
   if (acpDeferred) {
     acpDeferred.peerDead = true;
     acpDeferred.peerDeadMessage = detail;
@@ -6504,6 +6768,7 @@ function dropAcpPeer(reason = "ACP agent reset") {
   }
   acpPending.clear();
   cancelAcpDialogs(false);
+  wakeAcpModelReadyWaiters();
   if (child) killProcessTree(child, "SIGKILL");
 }
 
@@ -6601,9 +6866,16 @@ function ensureAcpInitialized(bin) {
       reconcileImageInputs();
       acpModes = undefined;
       acpModelConfigId = undefined;
+      acpModelValues = undefined;
+      acpModelConfigCurrent = undefined;
       acpModeConfigId = undefined;
       acpSpecModels = false;
+      acpSpecModelValues = undefined;
       acpSpecModelCurrent = undefined;
+      acpSessionModelsSynced = false;
+      acpModelWaitAttempted = false;
+      acpSessionExpectsModels = false;
+      acpSessionPromptCount = 0;
       acpReset = true;
     })().finally(() => {
       acpInitPromise = undefined;
@@ -6656,7 +6928,12 @@ async function negotiateAcpRound(bin, epoch) {
     acpModelConfigId = undefined;
     acpModeConfigId = undefined;
     acpSpecModels = false;
+    acpSpecModelValues = undefined;
     acpSpecModelCurrent = undefined;
+    acpSessionModelsSynced = false;
+    acpModelWaitAttempted = false;
+    acpSessionExpectsModels = false;
+    acpSessionPromptCount = 0;
     acpRecentTools.clear();
     resetQoderAcpState();
     clearAcpBackground();
@@ -6710,9 +6987,17 @@ async function negotiateAcpRound(bin, epoch) {
       const restoredModel = currentModel;
       const hadInitialModel = Boolean(pendingInitialModel);
       adoptSessionInfo(sess);
-      if (!hadInitialModel && restoredModel && restoredModel.id !== "default") {
-        currentModel = availableModels.find((m) => m.id === restoredModel.id && m.provider === restoredModel.provider) ?? currentModel;
+      acpSessionExpectsModels = expectsAcpModelCatalog(sess, restoredModel);
+      // Layer 1: when a model-capable peer returns from session/new|load|resume
+      // before its async `config_option_update` finishes loading remote models,
+      // wait event-driven (bounded) before binding model/effort and releasing prompt.
+      if (!acpModelsReady() && acpSessionExpectsModels && !abortRequested && !stale()) {
+        await waitForAcpModelsReady({ timeoutMs: ACP_MODEL_READY_WAIT_MS, epoch });
+        if (stale()) return undefined;
+        if (!acpChild) throw new Error(acpLastDropMessage || "ACP agent exited during session negotiation");
+        if (!abortRequested) acpModelWaitAttempted = true;
       }
+      reconcileRestoredAcpModel(restoredModel, hadInitialModel);
       if (!begun && isAntigravityAcp()) {
         const swarm = agySwarmWorkerStatus(acpSessionId);
         if (swarm && swarm.activeWorkers > 0) {
@@ -6723,6 +7008,7 @@ async function negotiateAcpRound(bin, epoch) {
       if (learnedNativeId && sessionFile) {
         await saveExternalSession().catch(() => undefined);
       }
+      if (abortRequested) return acpSessionId;
       await pushAcpModel();
       await Promise.all([pushAcpMode(), pushAcpEffort()]);
       if (stale()) return undefined;
@@ -6733,6 +7019,24 @@ async function negotiateAcpRound(bin, epoch) {
       dropAcpPeer("ACP session negotiation failed");
       throw err;
     }
+  } else if (!abortRequested && sessionEpoch === epoch && acpSessionId) {
+    // Re-check readiness/binding for an already-open session (e.g. a previous
+    // negotiation was aborted during the model wait, or a late catalog arrived).
+    const stale = () => sessionEpoch !== epoch;
+    if (!acpModelsReady() && !acpModelWaitAttempted && (acpSessionExpectsModels || expectsAcpModelCatalog(undefined, currentModel))) {
+      const restoredModel = currentModel;
+      const hadInitialModel = Boolean(pendingInitialModel);
+      await waitForAcpModelsReady({ timeoutMs: ACP_MODEL_READY_WAIT_MS, epoch });
+      if (stale()) return undefined;
+      if (!acpChild) throw new Error(acpLastDropMessage || "ACP agent exited during session negotiation");
+      if (!abortRequested) acpModelWaitAttempted = true;
+      reconcileRestoredAcpModel(restoredModel, hadInitialModel);
+    }
+    if (!abortRequested && !stale() && acpModelsReady() && (!acpSessionModelsSynced || acpModelNeedsPush())) {
+      await pushAcpModel();
+      await Promise.all([pushAcpMode(), pushAcpEffort()]);
+    }
+    if (stale()) return undefined;
   }
   return acpSessionId;
 }
@@ -6818,6 +7122,193 @@ async function acpPromptWatched(acpId, params, isSuperseded = () => false) {
   }
 }
 
+/**
+ * Pure structural check for Layer 3: blank or a single-line warning banner (`⚠ ...`).
+ * Never matches engine-specific error prose or internal model codes.
+ */
+function isSingleLineWarningOrBlank(text) {
+  const trimmed = String(text || "").trim();
+  if (!trimmed) return true;
+  if (!trimmed.startsWith("⚠")) return false;
+  return !trimmed.includes("\n");
+}
+
+function acpUsageHasTokens(usage) {
+  if (!usage || typeof usage !== "object") return false;
+  const total = Number(usage.totalTokens ?? 0);
+  if (Number.isFinite(total) && total > 0) return true;
+  for (const v of [
+    usage.inputTokens,
+    usage.outputTokens,
+    usage.cachedReadTokens,
+    usage.cachedWriteTokens,
+    usage.thoughtTokens,
+    usage.input,
+    usage.output,
+    usage.cacheRead,
+    usage.cacheWrite,
+  ]) {
+    const n = Number(v);
+    if (Number.isFinite(n) && n > 0) return true;
+  }
+  return false;
+}
+
+/**
+ * Provisionally buffers at most a single-line `⚠` warning on the very first
+ * prompt after cold ACP negotiation. Any real content (thought, tool, media,
+ * normal prose, or multi-line text) flushes immediately with zero delay.
+ */
+function makeColdFirstTurnGuard(stream) {
+  let holding = true;
+  let heldText = "";
+  let sawThought = false;
+  let sawTool = false;
+  let sawMedia = false;
+  let sawRetry = false;
+  let sawTokens = false;
+  let streamedNonHeldText = "";
+
+  const flushHold = () => {
+    if (!holding) return;
+    holding = false;
+    if (heldText) {
+      const text = heldText;
+      heldText = "";
+      stream.textDelta(text);
+    }
+  };
+
+  return {
+    flushHold,
+    discardAndDisable() {
+      holding = false;
+      heldText = "";
+      sawThought = false;
+      sawTool = false;
+      sawMedia = false;
+      sawRetry = false;
+      sawTokens = false;
+      streamedNonHeldText = "";
+    },
+    isZeroWorkColdFailure(promptUsage, elapsedMs) {
+      if (elapsedMs > ACP_COLD_FAIL_MAX_MS) return false;
+      if (sawTool || sawThought || sawMedia || sawRetry || sawTokens) return false;
+      if (acpUsageHasTokens(promptUsage)) return false;
+      if (streamedNonHeldText.trim().length > 0 || stream.hasBlocks) return false;
+      return isSingleLineWarningOrBlank(heldText);
+    },
+    textDelta(delta) {
+      if (!delta) return;
+      if (holding) {
+        const next = heldText + delta;
+        if (isSingleLineWarningOrBlank(next)) {
+          heldText = next;
+          return;
+        }
+        holding = false;
+        heldText = "";
+        streamedNonHeldText += next;
+        stream.textDelta(next);
+        return;
+      }
+      streamedNonHeldText += delta;
+      stream.textDelta(delta);
+    },
+    thinkDelta(delta) {
+      if (!delta) return;
+      sawThought = true;
+      flushHold();
+      stream.thinkDelta(delta);
+    },
+    toolStart(id, rawName, args, meta) {
+      sawTool = true;
+      flushHold();
+      stream.toolStart(id, rawName, args, meta);
+    },
+    toolMeta(id, patch) {
+      stream.toolMeta(id, patch);
+    },
+    toolUpdate(id, outputText) {
+      stream.toolUpdate(id, outputText);
+    },
+    toolEnd(id, output, isError, known) {
+      stream.toolEnd(id, output, isError, known);
+    },
+    mediaBlock(block) {
+      sawMedia = true;
+      flushHold();
+      stream.mediaBlock(block);
+    },
+    retry(attempt, maxAttempts, errorMessage) {
+      sawRetry = true;
+      flushHold();
+      stream.retry(attempt, maxAttempts, errorMessage);
+    },
+    usage(part) {
+      if (acpUsageHasTokens(part)) sawTokens = true;
+      stream.usage(part);
+    },
+    usageSample(sample) {
+      if (acpUsageHasTokens(sample)) sawTokens = true;
+      stream.usageSample(sample);
+    },
+    usageSummary(part) {
+      if (acpUsageHasTokens(part)) sawTokens = true;
+      stream.usageSummary(part);
+    },
+    split() {
+      if (heldText) flushHold();
+      stream.split();
+    },
+    hasTrailingText() {
+      return stream.hasTrailingText();
+    },
+    checkpoint(opts) {
+      flushHold();
+      return stream.checkpoint(opts);
+    },
+    seen() {
+      return stream.seen();
+    },
+    snapshotMessages() {
+      return stream.snapshotMessages();
+    },
+    finish(stopReason, errorMessage, opts) {
+      flushHold();
+      return stream.finish(stopReason, errorMessage, opts);
+    },
+  };
+}
+
+/**
+ * Layer 3 recovery probe: runs only after a zero-work cold first turn.
+ * Waits briefly for a late `config_option_update` and re-runs Layer 2 model
+ * binding; returns true only if concrete protocol state changed (a newly
+ * arrived model catalog or a completed model-binding RPC).
+ */
+async function tryColdFirstTurnRecovery({ turnEpoch, revBeforePrompt, readyBeforePrompt, syncedBeforePrompt, restoredModel, hadInitialModel }) {
+  if (abortRequested || sessionEpoch !== turnEpoch || !acpChild || !acpSessionId || acpReset) return false;
+  if (!acpModelsReady() && !acpSessionExpectsModels && !expectsAcpModelCatalog(undefined, currentModel)) return false;
+  let sawNewCatalog = acpModelCatalogRevision > revBeforePrompt || (!readyBeforePrompt && acpModelsReady());
+  if (!sawNewCatalog && ACP_COLD_RETRY_WAIT_MS > 0) {
+    sawNewCatalog = await waitForAcpModelsReady({
+      timeoutMs: ACP_COLD_RETRY_WAIT_MS,
+      epoch: turnEpoch,
+      minRevision: revBeforePrompt,
+    });
+  }
+  if (abortRequested || sessionEpoch !== turnEpoch || !acpChild || !acpSessionId || acpReset) return false;
+  if (!acpModelsReady()) return false;
+  if (sawNewCatalog) reconcileRestoredAcpModel(restoredModel, hadInitialModel);
+  const needsBinding = !syncedBeforePrompt || !isAcpServerModelValid() || acpModelNeedsPush();
+  if (!sawNewCatalog && !needsBinding) return false;
+  const pushed = await pushAcpModel({ force: true }).catch(() => false);
+  if (abortRequested || sessionEpoch !== turnEpoch || !acpChild) return false;
+  if (pushed) await pushAcpEffort().catch(() => undefined);
+  return Boolean(pushed || (sawNewCatalog && isAcpServerModelValid()));
+}
+
 // ACP (Agent Client Protocol) JSON-RPC 2.0 over stdio — one prompt per call on
 // the persistent session; peer lifetime managed by ensureAcp/spawnAcp above.
 async function runAcpTurn(bin, promptText, images = [], turnEpoch = sessionEpoch) {
@@ -6837,6 +7328,16 @@ async function runAcpTurn(bin, promptText, images = [], turnEpoch = sessionEpoch
     if (sessionEpoch === turnEpoch) emit(record);
   };
   const stream = makeTurnStreamHelper(turnEpoch);
+  const isColdFirstTurn = acpSessionPromptCount === 0;
+  acpSessionPromptCount++;
+  let coldRetryDone = false;
+  const coldRestoredModel = currentModel;
+  const coldHadInitialModel = Boolean(pendingInitialModel);
+  const revBeforePrompt = acpModelCatalogRevision;
+  const readyBeforePrompt = acpModelsReady();
+  const syncedBeforePrompt = acpSessionModelsSynced && isAcpServerModelValid() && !acpModelNeedsPush();
+  const coldGuard = isColdFirstTurn ? makeColdFirstTurnGuard(stream) : undefined;
+  const activeStream = coldGuard || stream;
   primeQoderAcpTranscript(acpId);
   const deferred = {
     epoch: turnEpoch,
@@ -6857,12 +7358,14 @@ async function runAcpTurn(bin, promptText, images = [], turnEpoch = sessionEpoch
     trailingFlushTimer: undefined,
   };
   acpDeferred = deferred;
-  acpStream = stream;
+  acpStream = activeStream;
   try {
     let res;
     let activeSeq = ++deferred.promptSeq;
     let currentPromptText = promptText;
+    let currentPromptImages = effectiveImages;
     let currentPromptImageCount = effectiveImages.length;
+    let promptStartedAt = Date.now();
     let currentPrompt = acpPromptWatched(
       acpId,
       { sessionId: acpId, prompt: [{ type: "text", text: promptText }, ...effectiveImages] },
@@ -6894,6 +7397,9 @@ async function runAcpTurn(bin, promptText, images = [], turnEpoch = sessionEpoch
         if (abortRequested || sessionEpoch !== turnEpoch || !acpChild || pendingUiRequests.size > 0) continue;
         const nextSteer = dequeueNextTurn();
         if (!nextSteer) continue;
+        coldGuard?.flushHold();
+        acpStream = stream;
+        coldRetryDone = true;
         emitTurn({
           type: "queue_update",
           steering: queuedSteering.map((q) => q.text),
@@ -6914,7 +7420,9 @@ async function runAcpTurn(bin, promptText, images = [], turnEpoch = sessionEpoch
         deferred.replyOpen = true;
         const steerImages = outboundImageBlocks(nextSteer.images);
         currentPromptText = nextSteer.text;
+        currentPromptImages = steerImages;
         currentPromptImageCount = steerImages.length;
+        promptStartedAt = Date.now();
         currentPrompt = acpPromptWatched(
           acpId,
           { sessionId: acpId, prompt: [{ type: "text", text: nextSteer.text }, ...steerImages] },
@@ -6927,8 +7435,13 @@ async function runAcpTurn(bin, promptText, images = [], turnEpoch = sessionEpoch
         // Retry the same user turn without image blocks; the daemon's message
         // text already carries the authoritative local paths, so no context dies.
         if (currentPromptImageCount > 0 && isImageUnsupportedError(step.err)) {
+          coldGuard?.flushHold();
+          acpStream = stream;
+          coldRetryDone = true;
+          currentPromptImages = [];
           currentPromptImageCount = 0;
           activeSeq = ++deferred.promptSeq;
+          promptStartedAt = Date.now();
           currentPrompt = acpPromptWatched(
             acpId,
             { sessionId: acpId, prompt: [{ type: "text", text: currentPromptText }] },
@@ -6936,8 +7449,76 @@ async function runAcpTurn(bin, promptText, images = [], turnEpoch = sessionEpoch
           );
           continue;
         }
+        if (
+          isColdFirstTurn &&
+          !coldRetryDone &&
+          !abortRequested &&
+          sessionEpoch === turnEpoch &&
+          acpChild &&
+          coldGuard?.isZeroWorkColdFailure(undefined, Date.now() - promptStartedAt)
+        ) {
+          const recovered = await tryColdFirstTurnRecovery({
+            turnEpoch,
+            revBeforePrompt,
+            readyBeforePrompt,
+            syncedBeforePrompt,
+            restoredModel: coldRestoredModel,
+            hadInitialModel: coldHadInitialModel,
+          });
+          if (recovered) {
+            coldRetryDone = true;
+            coldGuard.discardAndDisable();
+            acpStream = stream;
+            deferred.replyOpen = false;
+            activeSeq = ++deferred.promptSeq;
+            promptStartedAt = Date.now();
+            currentPrompt = acpPromptWatched(
+              acpId,
+              { sessionId: acpId, prompt: [{ type: "text", text: currentPromptText }, ...currentPromptImages] },
+              () => deferred.promptSeq !== activeSeq,
+            );
+            continue;
+          }
+        }
+        coldGuard?.flushHold();
+        acpStream = stream;
         throw step.err;
       }
+      const attemptStop = abortRequested ? "aborted" : ACP_STOP_REASONS[step.result?.stopReason] || "stop";
+      if (
+        isColdFirstTurn &&
+        !coldRetryDone &&
+        !abortRequested &&
+        attemptStop === "stop" &&
+        sessionEpoch === turnEpoch &&
+        acpChild &&
+        coldGuard?.isZeroWorkColdFailure(step.result?.usage, Date.now() - promptStartedAt)
+      ) {
+        const recovered = await tryColdFirstTurnRecovery({
+          turnEpoch,
+          revBeforePrompt,
+          readyBeforePrompt,
+          syncedBeforePrompt,
+          restoredModel: coldRestoredModel,
+          hadInitialModel: coldHadInitialModel,
+        });
+        if (recovered) {
+          coldRetryDone = true;
+          coldGuard.discardAndDisable();
+          acpStream = stream;
+          deferred.replyOpen = false;
+          activeSeq = ++deferred.promptSeq;
+          promptStartedAt = Date.now();
+          currentPrompt = acpPromptWatched(
+            acpId,
+            { sessionId: acpId, prompt: [{ type: "text", text: currentPromptText }, ...currentPromptImages] },
+            () => deferred.promptSeq !== activeSeq,
+          );
+          continue;
+        }
+      }
+      coldGuard?.flushHold();
+      acpStream = stream;
       res = step.result;
       break;
     }
@@ -6984,6 +7565,7 @@ async function runAcpTurn(bin, promptText, images = [], turnEpoch = sessionEpoch
     if (aborted) clearAcpBackground();
     syncBackgroundWatch();
   } catch (err) {
+    coldGuard?.flushHold();
     const aborted = abortRequested && !steerInterrupt;
     if (pendingUiRequests.size > 0 && !abortRequested) acpNotify("session/cancel", { sessionId: acpId });
     clearAcpBackground();
@@ -6992,7 +7574,7 @@ async function runAcpTurn(bin, promptText, images = [], turnEpoch = sessionEpoch
     clearAcpTrailingFlush(deferred);
     cancelAcpDialogs();
     if (acpDeferred === deferred) acpDeferred = undefined;
-    if (acpStream === stream) acpStream = undefined;
+    if (acpStream === activeStream || acpStream === stream) acpStream = undefined;
     syncBackgroundWatch();
   }
 }
@@ -7098,6 +7680,7 @@ async function changeSession(apply) {
     // switch must not replace its messages (or its file) mid-write.
     await saveChain.catch(() => undefined);
     sessionEpoch++;
+    wakeAcpModelReadyWaiters();
     const changedAt = sessionEpoch;
     acpReset = true;
     codexThreadId = undefined;
