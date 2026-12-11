@@ -1685,6 +1685,8 @@ export const messages: Record<string, string> = {
   "The model could not be switched right now.": "現在モデルを切り替えられません。",
   "The model providers {name} can call, and how its runs behave.": "{name} が呼び出せるモデルプロバイダーと、その実行時の動作。",
   "The model returned an error": "モデルがエラーを返しました",
+  "This session contains encrypted reasoning the current model cannot verify. Switch back to the previous model or start a new session to continue.": "このセッションには、現在のモデルが検証できない暗号化された推論が含まれています。前のモデルに戻すか、新しいセッションを開始してください。",
+  "The model rejected part of this conversation history and it could not be repaired automatically. Refresh the underlying session or start a new session to continue.": "モデルがこの会話履歴の一部を拒否し、自動修復できませんでした。基礎となるセッションを再読み込みするか、新しいセッションを開始してください。",
   "The note could not be saved. Try again.": "メモを保存できませんでした。もう一度お試しください。",
   "The permission setting was not saved. Try again.": "権限設定を保存できませんでした。もう一度お試しください。",
   "The photo picker is not available.": "フォトピッカーは利用できません。",

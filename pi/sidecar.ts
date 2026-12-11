@@ -27,6 +27,7 @@ import errorEchoAsset from "../sidecar/error-echo.mjs?url";
 import externalAgentAsset from "../sidecar/external-agent.mjs?url";
 import sessionHealAsset from "../sidecar/session-heal.mjs?url";
 import sessionHealCoreAsset from "../sidecar/session-heal-core.mjs?url";
+import sessionLineageCoreAsset from "../sidecar/session-lineage-core.mjs?url";
 import externalBridgeHostAsset from "../sidecar/external-bridge-host.mjs?url";
 import launchPiAsset from "../sidecar/launch-pi.mjs?url";
 import listSessionsAsset from "../sidecar/list-sessions.mjs?url";
@@ -38,6 +39,7 @@ import messageEditsAsset from "../sidecar/message-edits.mjs?url";
 import messageEditsCoreAsset from "../sidecar/message-edits-core.mjs?url";
 import meshClientAsset from "../sidecar/mesh-client.mjs?url";
 import mobileBetaAsset from "../sidecar/mobile-beta.mjs?url";
+import piSessionRepairAsset from "../sidecar/pi-session-repair.mjs?url";
 import pipiCapabilitiesAsset from "../sidecar/pipi-capabilities.mjs?url";
 import pipiCliAsset from "../sidecar/pipi-cli.mjs?url";
 import pipiDaemonAsset from "../sidecar/pipi-daemon.mjs?url";
@@ -86,6 +88,7 @@ export const SIDECAR_ASSETS: Record<string, string> = {
   "external-agent.mjs": externalAgentAsset,
   "session-heal.mjs": sessionHealAsset,
   "session-heal-core.mjs": sessionHealCoreAsset,
+  "session-lineage-core.mjs": sessionLineageCoreAsset,
   "external-bridge-host.mjs": externalBridgeHostAsset,
   "launch-pi.mjs": launchPiAsset,
   "list-sessions.mjs": listSessionsAsset,
@@ -97,6 +100,7 @@ export const SIDECAR_ASSETS: Record<string, string> = {
   "message-edits-core.mjs": messageEditsCoreAsset,
   "mesh-client.mjs": meshClientAsset,
   "mobile-beta.mjs": mobileBetaAsset,
+  "pi-session-repair.mjs": piSessionRepairAsset,
   "pipi-capabilities.mjs": pipiCapabilitiesAsset,
   "pipi-cli.mjs": pipiCliAsset,
   "pipi-daemon.mjs": pipiDaemonAsset,
@@ -527,6 +531,7 @@ export async function daemonHome(dataDir: string): Promise<string> {
 /** The sidecar files whose bytes form the daemon fingerprint, in `daemon-client.mjs`'s exact order. */
 export const SIDECAR_FINGERPRINT_FILES = [
   "pipi-daemon.mjs",
+  "pi-session-repair.mjs",
   "pipi-capabilities.mjs",
   "preview-text.mjs",
   "memory-db.mjs",
@@ -545,6 +550,7 @@ export const SIDECAR_FINGERPRINT_FILES = [
   "external-agent.mjs",
   "session-heal.mjs",
   "session-heal-core.mjs",
+  "session-lineage-core.mjs",
   "codex-app-server.mjs",
   "external-bridge-host.mjs",
   "launch-pi.mjs",

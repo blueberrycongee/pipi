@@ -640,7 +640,6 @@ export function PresetConfig(props: {
               onSelectThinking={(level) => selectedThinking.set(level)}
               onSelectConfig={chooseConfig}
               panelWidth={() => (engines().length >= 2 ? 396 : 348)}
-              listMaxHeight={() => 280}
               testIDPrefix="preset"
             />
           </Popover>

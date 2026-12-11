@@ -53,6 +53,8 @@ export interface SessionTailRead {
   /** Byte offset at which the window's first whole line begins: below it is the one partial line the window cut. */
   lineStartBytes?: number;
   lineBytes?: number[];
+  /** Optional companion `.pipi-edits.jsonl` entries returned by the daemon when `includeEdits` is requested. */
+  edits?: SessionMessageEdit[];
 }
 
 export interface SessionSnapshotOptions {

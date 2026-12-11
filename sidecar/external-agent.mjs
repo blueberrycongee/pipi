@@ -188,6 +188,69 @@ function collectBulkLoadGarbage() {
   }
 }
 
+export const PERSISTED_TOOL_RESULT_TEXT_MAX_BYTES = 256 * 1024;
+
+function utf8Prefix(buffer, maxBytes) {
+  let end = Math.min(buffer.length, Math.max(0, Math.floor(maxBytes)));
+  while (end > 0 && end < buffer.length && (buffer[end] & 0xc0) === 0x80) end--;
+  return buffer.subarray(0, end);
+}
+
+function utf8Suffix(buffer, maxBytes) {
+  let start = Math.max(0, buffer.length - Math.max(0, Math.floor(maxBytes)));
+  while (start < buffer.length && (buffer[start] & 0xc0) === 0x80) start++;
+  return buffer.subarray(start);
+}
+
+function persistedOmissionNotice(omittedBytes) {
+  return `\n… [${omittedBytes} bytes of tool output omitted from the persisted session] …\n`;
+}
+
+/**
+ * Caps one tool-result text payload before it becomes a JSONL row, preserving
+ * both edges of the log (the command/error context is usually at one of them)
+ * without ever cutting through a UTF-8 code point. The live message object is
+ * not mutated; only `serializedMessageLine` uses this bounded copy.
+ */
+export function truncateToolResultTextForPersistence(text, maxBytes = PERSISTED_TOOL_RESULT_TEXT_MAX_BYTES) {
+  if (typeof text !== "string") return text;
+  const limit = Math.max(0, Math.floor(Number(maxBytes) || PERSISTED_TOOL_RESULT_TEXT_MAX_BYTES));
+  const bytes = Buffer.from(text, "utf8");
+  if (bytes.length <= limit) return text;
+  let notice = persistedOmissionNotice(bytes.length);
+  let head = Buffer.alloc(0);
+  let tail = Buffer.alloc(0);
+  let omitted = bytes.length;
+  for (let pass = 0; pass < 8; pass++) {
+    const bodyBudget = Math.max(0, limit - Buffer.byteLength(notice, "utf8"));
+    head = utf8Prefix(bytes, Math.ceil(bodyBudget / 2));
+    tail = utf8Suffix(bytes, Math.floor(bodyBudget / 2));
+    omitted = bytes.length - head.length - tail.length;
+    const nextNotice = persistedOmissionNotice(omitted);
+    if (nextNotice === notice) break;
+    notice = nextNotice;
+  }
+  return `${head.toString("utf8")}${notice}${tail.toString("utf8")}`;
+}
+
+function toolResultMessageForPersistence(message) {
+  if (message?.role !== "toolResult") return message;
+  if (typeof message.content === "string") {
+    const text = truncateToolResultTextForPersistence(message.content);
+    return text === message.content ? message : { ...message, content: text };
+  }
+  if (!Array.isArray(message.content)) return message;
+  let changed = false;
+  const content = message.content.map((block) => {
+    if (block?.type !== "text" || typeof block.text !== "string") return block;
+    const text = truncateToolResultTextForPersistence(block.text);
+    if (text === block.text) return block;
+    changed = true;
+    return { ...block, text };
+  });
+  return changed ? { ...message, content } : message;
+}
+
 export function createExternalAgentSession(config = {}, { emit: emitHookOption, onExit: onExitHook, onStderr: onStderrHook } = {}) {
   const emitHook = typeof emitHookOption === "function" ? emitHookOption : () => {};
   const reportStderr = (text) => {
@@ -1236,7 +1299,7 @@ async function saveExternalSessionNow() {
     const newUsage = sessionUsageEntries.slice(baseUsage);
     for (const message of newMsgs) await materializeMessageMediaForPersistence(message);
     if (stale()) return;
-    const messageLines = newMsgs.map((m) => JSON.stringify({ type: "message", message: m }));
+    const messageLines = newMsgs.map((m) => serializedMessageLine(m));
     const tail = [...messageLines, ...newUsage.map((entry) => JSON.stringify(entry))];
     if (tail.length) {
       const chunk = `${tail.join("\n")}\n`;
@@ -1418,7 +1481,7 @@ function flushExternalSessionSync() {
     if (appendable) {
       const newMsgs = messages.slice(Math.max(0, baseMessages - droppedHeadCount));
       const newUsage = sessionUsageEntries.slice(baseUsage);
-      const messageLines = newMsgs.map((m) => JSON.stringify({ type: "message", message: m }));
+      const messageLines = newMsgs.map((m) => serializedMessageLine(m));
       const tail = [...messageLines, ...newUsage.map((entry) => JSON.stringify(entry))];
       if (tail.length) {
         const chunk = `${tail.join("\n")}\n`;
@@ -1532,7 +1595,7 @@ async function readSessionJsonlStream(targetPath, onLine) {
 }
 
 function serializedMessageLine(message) {
-  return JSON.stringify({ type: "message", message });
+  return JSON.stringify({ type: "message", message: toolResultMessageForPersistence(message) });
 }
 
 function rewriteMessageLine(line, message, index, flushedCount) {

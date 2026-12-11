@@ -10,6 +10,7 @@ import { promisify } from "node:util";
 import { connectDaemon } from "./daemon-client.mjs";
 import { CAPABILITIES_VERSION } from "./pipi-capabilities.mjs";
 import { applySnapshotByteBudget, ControlWebSocketConnection, conversationStarted, createWsFrameReader, splitFrameChunkBounds } from "./pipi-daemon.mjs";
+import { closeMemoryDb, openMemoryDb } from "./memory-db.mjs";
 
 /** A boot-time agent probe can still be writing its cache while a daemon test
  *  tears down; remove once it has settled instead of racing the child. */
@@ -67,6 +68,11 @@ const MOCK_LEAF_ID = ${mockLeafId};
 const DYNAMIC_ENTRIES = ${dynamicEntries};
 const COMMAND_LOG = ${JSON.stringify(options.commandLog || "")};
 const PI_STYLE_ENTRIES = ${JSON.stringify(Boolean(options.piStyleEntries))};
+const POISON_ENTRIES = ${JSON.stringify(options.poisonEntries ?? [])};
+const FAIL_STRUCTURAL_ONCE = ${JSON.stringify(Boolean(options.failStructuralOnce))};
+const FAIL_STRUCTURAL_ALWAYS = ${JSON.stringify(Boolean(options.failStructuralAlways))};
+let structuralFailures = 0;
+let poisonEnabled = true;
 if (process.env.PIPI_MOCK_BOOTLOG) {
   try { fs.appendFileSync(process.env.PIPI_MOCK_BOOTLOG, String(process.pid) + "\\n"); } catch {}
 }
@@ -102,6 +108,7 @@ function saveMessages() {
   };
   if (modelSelectionChanged) appendEntry({ type: "model_change", id: "mock-model", timestamp: new Date().toISOString(), provider: currentModel.provider, modelId: currentModel.id });
   if (thinkingSelectionChanged) appendEntry({ type: "thinking_level_change", id: "mock-thinking", timestamp: new Date().toISOString(), thinkingLevel });
+  if (poisonEnabled) for (const entry of POISON_ENTRIES) appendEntry(entry);
   messages.forEach((message, index) => appendEntry({ type: "message", id: \`mock-message-\${index}\`, timestamp: new Date().toISOString(), message }));
   fs.writeFileSync(sessionFile, entries.map((entry) => JSON.stringify(entry)).join("\\n") + (entries.length ? "\\n" : ""));
 }
@@ -225,6 +232,25 @@ async function runSingleTurn(promptText, promptImages = []) {
     const asst = { role: "assistant", content: [{ type: "text", text: reply }], stopReason: "stop", timestamp: Date.now() };
     messages.push(asst);
     saveMessages();
+    emit({ type: "message_start", message: asst });
+    emit({ type: "message_end", message: asst });
+    emit({ type: "turn_end" });
+    emit({ type: "agent_end", willRetry: false });
+    return false;
+  }
+
+  if ((FAIL_STRUCTURAL_ONCE && structuralFailures === 0 && cmdText.startsWith("l2-structural")) || (FAIL_STRUCTURAL_ALWAYS && cmdText.startsWith("l2-structural"))) {
+    structuralFailures += 1;
+    const asst = {
+      role: "assistant",
+      content: [],
+      stopReason: "error",
+      errorMessage: "400 Missing text in content",
+      timestamp: Date.now(),
+    };
+    messages.push(asst);
+    saveMessages();
+    poisonEnabled = false;
     emit({ type: "message_start", message: asst });
     emit({ type: "message_end", message: asst });
     emit({ type: "turn_end" });
@@ -907,6 +933,178 @@ async function configureMockAgents(ctrl, mockBin, extra = {}, extraAgents = []) 
     ...extra,
   });
 }
+
+test("L1 rejects empty prompts at control, attach, MCP, and group entry points before anything reaches Pi", async (t) => {
+  const tmp = tempDir("pipi-daemon-l1-empty-");
+  const homeDir = path.join(tmp, "home");
+  const workDir = path.join(tmp, "work");
+  fs.mkdirSync(workDir, { recursive: true });
+  const commandLog = path.join(tmp, "commands.jsonl");
+  const mockBin = writeMockAgent(tmp, { commandLog });
+  const ctrl = await openControl(homeDir, { HOME: tmp, PIPI_DAEMON_POOL: "0" });
+  t.after(async () => {
+    ctrl.client.close();
+    try { process.kill(JSON.parse(fs.readFileSync(path.join(homeDir, "daemon.json"), "utf8")).pid, "SIGTERM"); } catch {}
+  });
+  await configureMockAgents(ctrl, mockBin);
+  const started = await ctrl.call("start_session", { input: { agentId: "pi", cwd: workDir, message: "seed" } });
+  const sid = started.session.id;
+  await ctrl.waitUntil(() => ctrl.sessions.get(sid)?.status === "idle");
+  const promptCount = () => readCommandLog(commandLog).filter((cmd) => cmd.type === "prompt").length;
+  const baseline = promptCount();
+  assert.equal(baseline, 1);
+
+  await assert.rejects(ctrl.call("send", { sessionId: sid, message: "  \n\t " }), /message is empty/);
+  for (const type of ["prompt", "steer", "follow_up"]) {
+    await assert.rejects(
+      ctrl.call("in", { sessionId: sid, line: JSON.stringify({ id: `empty-${type}`, type, message: "" }) }),
+      /message is empty/,
+      `${type} is rejected`,
+    );
+  }
+  assert.equal(promptCount(), baseline, "control and attach empties never reach the engine");
+
+  const extMcp = await ctrl.call("external_token");
+  const mcpTool = async (name, args = {}) => {
+    const res = await fetch(extMcp.url, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${extMcp.token}` },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }),
+    });
+    return (await res.json()).result;
+  };
+  for (const [name, args] of [
+    ["session_send", { session: sid, message: "" }],
+    ["session_start", { agent: "pi", cwd: workDir, message: "  ", worktree: false }],
+  ]) {
+    const result = await mcpTool(name, args);
+    assert.equal(result.isError, true, `${name} empty message is an MCP error`);
+    assert.match(result.content?.[0]?.text || "", /message/);
+  }
+  assert.equal(promptCount(), baseline, "MCP empties never reach the engine");
+
+  fs.mkdirSync(path.join(homeDir, "personas", "second"), { recursive: true });
+  fs.writeFileSync(path.join(homeDir, "personas", "second", "PERSONA.md"), "# Second\n");
+  const group = (await ctrl.call("group_create", { name: "empty probe", memberPersonaIds: ["default", "second"], defaultPersonaId: "default" })).group;
+  await assert.rejects(ctrl.call("group_send", { groupId: group.id, message: "" }), /message is empty/);
+  assert.equal(promptCount(), baseline, "group empties never reach the engine");
+
+  const attachmentFile = path.join(workDir, "note.txt");
+  fs.writeFileSync(attachmentFile, "attachment content");
+  await ctrl.call("send", { sessionId: sid, message: "", attachments: [attachmentFile] });
+  await ctrl.waitUntil(() => promptCount() === baseline + 1, 5000);
+});
+
+test("daemon idle maintenance prunes bounded media cache files and orphan memory indexes", async () => {
+  const tmp = tempDir("pipi-daemon-storage-maintenance-");
+  const homeDir = path.join(tmp, "home");
+  fs.mkdirSync(homeDir, { recursive: true });
+  const mediaDir = path.join(homeDir, "media-cache");
+  fs.mkdirSync(mediaDir, { recursive: true });
+  const now = Date.now();
+  const day = 24 * 60 * 60_000;
+  const writeCacheFile = (name, ageMs) => {
+    const file = path.join(mediaDir, name);
+    fs.writeFileSync(file, Buffer.alloc(80, 0x61));
+    const when = new Date(now - ageMs);
+    fs.utimesSync(file, when, when);
+    return file;
+  };
+  const oldest = writeCacheFile(`${"a".repeat(64)}.png`, 90 * day);
+  const middle = writeCacheFile(`${"b".repeat(64)}.png`, 60 * day);
+  const newest = writeCacheFile(`${"c".repeat(64)}.png`, 31 * day);
+
+  const db = openMemoryDb(homeDir);
+  db.prepare("INSERT INTO indexed_sessions (session_id, file_path) VALUES ('daemon-orphan', ?)").run(path.join(tmp, "deleted-transcript.jsonl"));
+  db.prepare("INSERT INTO indexed_messages (id, session_id, role, text, at) VALUES ('daemon-orphan-message', 'daemon-orphan', 'user', 'DaemonOrphanToken', 1)").run();
+
+  const ctrl = await openControl(homeDir, {
+    PIPI_STORAGE_MAINTENANCE_INITIAL_MS: "25",
+    PIPI_STORAGE_MAINTENANCE_INTERVAL_MS: "600000",
+    PIPI_MEDIA_CACHE_MAX_BYTES: "100",
+  });
+  try {
+    await ctrl.waitUntil(() => !fs.existsSync(oldest) && !fs.existsSync(middle) && fs.existsSync(newest), 8000);
+    await ctrl.waitUntil(() => db.prepare("SELECT COUNT(*) AS count FROM indexed_sessions WHERE session_id = 'daemon-orphan'").get().count === 0, 8000);
+    assert.equal(db.prepare("SELECT COUNT(*) AS count FROM indexed_messages WHERE session_id = 'daemon-orphan'").get().count, 0);
+  } finally {
+    ctrl.client.close();
+    closeMemoryDb(db);
+  }
+});
+
+test("L2 surgically repairs a poisoned Pi session, reloads it, silently replays once, and preserves healthy history", async (t) => {
+  const tmp = tempDir("pipi-daemon-l2-repair-");
+  const homeDir = path.join(tmp, "home");
+  const workDir = path.join(tmp, "work");
+  fs.mkdirSync(workDir, { recursive: true });
+  const commandLog = path.join(tmp, "commands.jsonl");
+  const poisonedEmptyUser = {
+    type: "message",
+    id: "bad-empty",
+    timestamp: new Date().toISOString(),
+    message: { role: "user", content: [{ type: "text", text: "" }], timestamp: 1 },
+  };
+  const mockBin = writeMockAgent(tmp, { commandLog, piStyleEntries: true, poisonEntries: [poisonedEmptyUser], failStructuralOnce: true });
+  const ctrl = await openControl(homeDir, { HOME: tmp, PIPI_DAEMON_POOL: "0" });
+  t.after(async () => {
+    ctrl.client.close();
+    try { process.kill(JSON.parse(fs.readFileSync(path.join(homeDir, "daemon.json"), "utf8")).pid, "SIGTERM"); } catch {}
+  });
+  await configureMockAgents(ctrl, mockBin);
+  const started = await ctrl.call("start_session", { input: { agentId: "pi", cwd: workDir } });
+  const sid = started.session.id;
+  await ctrl.waitUntil(() => ctrl.sessions.get(sid)?.loaded === true, 20000);
+  await ctrl.call("attach", { session: { id: sid, cwd: workDir, agentId: "pi", driver: "pi" } });
+  await ctrl.call("send", { sessionId: sid, message: "l2-structural recover" });
+  await ctrl.waitUntil(() => ctrl.sessions.get(sid)?.status === "idle", 20000);
+
+  const prompts = readCommandLog(commandLog).filter((cmd) => cmd.type === "prompt");
+  assert.equal(prompts.length, 2, "the failed prompt is replayed exactly once");
+  const file = ctrl.sessions.get(sid)?.file;
+  assert.ok(file && fs.existsSync(file), "the session file is known");
+  const repairBackupExists = fs.readdirSync(path.dirname(file)).some((name) => name.startsWith(`${path.basename(file)}.repair-`) && name.endsWith(".bak"));
+  assert.equal(repairBackupExists, true, "the pre-repair backup exists");
+  const entries = fs.readFileSync(file, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line));
+  assert.ok(!entries.some((entry) => entry.id === "bad-empty"), "the empty user node is removed");
+  const users = entries.filter((entry) => entry.type === "message" && entry.message?.role === "user");
+  assert.equal(users.filter((entry) => String(entry.message?.content || "").includes("l2-structural recover")).length, 1, "the replayed user prompt is not duplicated");
+  const assistants = entries.filter((entry) => entry.type === "message" && entry.message?.role === "assistant");
+  assert.ok(assistants.some((entry) => entry.message?.stopReason === "stop"), "the replayed answer lands");
+  assert.ok(!assistants.some((entry) => entry.message?.stopReason === "error"), "the first failed error record does not remain as poison debris");
+  assert.ok(ctrl.events.some((event) => event.type === "out" && event.sessionId === sid && event.line?.includes('"auto_retry_start"')), "clients see one calm retry marker");
+});
+
+test("L2 never loops: a repeated structural failure is repaired at most once per user turn", async (t) => {
+  const tmp = tempDir("pipi-daemon-l2-once-");
+  const homeDir = path.join(tmp, "home");
+  const workDir = path.join(tmp, "work");
+  fs.mkdirSync(workDir, { recursive: true });
+  const commandLog = path.join(tmp, "commands.jsonl");
+  const poisonedEmptyUser = {
+    type: "message",
+    id: "bad-empty",
+    timestamp: new Date().toISOString(),
+    message: { role: "user", content: "", timestamp: 1 },
+  };
+  const mockBin = writeMockAgent(tmp, { commandLog, piStyleEntries: true, poisonEntries: [poisonedEmptyUser], failStructuralAlways: true });
+  const ctrl = await openControl(homeDir, { HOME: tmp, PIPI_DAEMON_POOL: "0" });
+  t.after(async () => {
+    ctrl.client.close();
+    try { process.kill(JSON.parse(fs.readFileSync(path.join(homeDir, "daemon.json"), "utf8")).pid, "SIGTERM"); } catch {}
+  });
+  await configureMockAgents(ctrl, mockBin);
+  const started = await ctrl.call("start_session", { input: { agentId: "pi", cwd: workDir } });
+  const sid = started.session.id;
+  await ctrl.waitUntil(() => ctrl.sessions.get(sid)?.loaded === true, 20000);
+  await ctrl.call("attach", { session: { id: sid, cwd: workDir, agentId: "pi", driver: "pi" } });
+  await ctrl.call("send", { sessionId: sid, message: "l2-structural always" });
+  await ctrl.waitUntil(() => ctrl.sessions.get(sid)?.status === "failed", 20000);
+  const prompts = readCommandLog(commandLog).filter((cmd) => cmd.type === "prompt");
+  assert.equal(prompts.length, 2, "first attempt plus exactly one replay, never a loop");
+  const retryStarts = ctrl.events.filter((event) => event.type === "out" && event.sessionId === sid && event.line?.includes('"auto_retry_start"'));
+  assert.equal(retryStarts.length, 1, "only one L2 retry is surfaced");
+});
 
 test("a Pi too old for pipi's RPC fails its session with what to do, instead of hanging on a message", async (t) => {
   const tmp = tempDir("pipi-daemon-old-pi-");

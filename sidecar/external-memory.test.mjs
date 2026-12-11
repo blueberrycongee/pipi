@@ -6,6 +6,7 @@ import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { tempDir } from "../tests/node-temp.mjs";
+import { PERSISTED_TOOL_RESULT_TEXT_MAX_BYTES, truncateToolResultTextForPersistence } from "./external-agent.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const BRIDGE = path.join(__dirname, "external-agent.mjs");
@@ -566,4 +567,68 @@ test("a 1 MiB prompt screenshot adds under 4 KiB to JSONL and reloads through it
   assert.equal(loadedImage?.data, undefined);
   assert.equal(loadedImage?.cachePath, diskImage.cachePath);
   assert.deepEqual(fs.readFileSync(loadedImage.cachePath), imageBytes);
+});
+
+test("persisted toolResult text is byte-capped head-and-tail while user and assistant text stay intact", async (t) => {
+  const home = tempDir("pipi-external-tool-cap-");
+  const bin = path.join(home, "mock-claude-tool-cap.mjs");
+  fs.writeFileSync(
+    bin,
+    `#!/usr/bin/env node
+const big = "HEAD" + "x".repeat(300000) + "TAIL";
+console.log(JSON.stringify({ type: "assistant", message: { id: "m1", content: [{ type: "tool_use", id: "c1", name: "read", input: {} }] } }));
+console.log(JSON.stringify({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: "c1", content: [{ type: "text", text: big }] }] } }));
+console.log(JSON.stringify({ type: "assistant", message: { id: "m2", content: [{ type: "text", text: "Done." }] } }));
+console.log(JSON.stringify({ type: "result", is_error: false }));
+`,
+    { mode: 0o755 },
+  );
+  const bridge = startBridge(t, home, bin);
+  const imageData = "a".repeat(70_000);
+  void bridge.request("prompt", { message: "normal user prompt", images: [{ type: "image", data: imageData, mimeType: "image/png" }] });
+  await bridge.waitFor((r) => r.type === "agent_settled");
+  await new Promise((resolve) => setTimeout(resolve, 80));
+
+  const file = bridge.records.find((r) => r.type === "pipi_session_file")?.file;
+  assert.ok(file, "bridge did not report its session file");
+  const rows = fs.readFileSync(file, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line));
+  const messages = rows.filter((row) => row.type === "message").map((row) => row.message);
+  const tool = messages.find((message) => message.role === "toolResult");
+  assert.ok(tool, "the tool result was not persisted");
+  const toolText = tool.content.find((block) => block.type === "text")?.text || "";
+  assert.ok(Buffer.byteLength(toolText, "utf8") <= PERSISTED_TOOL_RESULT_TEXT_MAX_BYTES, `persisted tool text is ${Buffer.byteLength(toolText)} bytes`);
+  assert.match(toolText, /\[\d+ bytes of tool output omitted from the persisted session\]/);
+  assert.equal(toolText.startsWith("HEAD"), true);
+  assert.equal(toolText.endsWith("TAIL"), true);
+  assert.equal(fs.readFileSync(file, "utf8").includes("x".repeat(300_000)), false, "the oversized middle never reached the JSONL");
+
+  const user = messages.find((message) => message.role === "user");
+  const assistant = messages.find((message) => message.role === "assistant" && message.content?.some((block) => block.type === "text"));
+  assert.equal(user.content.find((block) => block.type === "text")?.text, "normal user prompt");
+  assert.equal(assistant.content.find((block) => block.type === "text")?.text, "Done.");
+  const image = user.content.find((block) => block.type === "image");
+  assert.equal(image?.data, undefined, "inline image base64 is not persisted");
+  assert.ok(typeof image?.cachePath === "string" && fs.existsSync(image.cachePath), "the image is materialized in media-cache");
+  assert.equal(fs.readFileSync(image.cachePath).toString("base64"), imageData);
+
+  const renamed = await bridge.request("set_session_name", { name: "truncation survives rewrite" });
+  assert.equal(renamed.success, true);
+  const rewritten = fs.readFileSync(file, "utf8");
+  assert.equal(rewritten.includes("x".repeat(300_000)), false, "a structural rewrite does not resurrect the omitted middle");
+  assert.equal(rewritten.includes("normal user prompt"), true);
+  assert.equal(rewritten.includes("Done."), true);
+});
+
+test("toolResult truncation is UTF-8 boundary safe and leaves normal-sized text untouched", () => {
+  const small = "ordinary tool output";
+  assert.equal(truncateToolResultTextForPersistence(small), small);
+
+  const maxBytes = 2048;
+  const oversized = ` zač ${"界".repeat(1200)} KONIEC`;
+  const truncated = truncateToolResultTextForPersistence(oversized, maxBytes);
+  assert.ok(Buffer.byteLength(truncated, "utf8") <= maxBytes);
+  assert.equal(truncated.includes("\ufffd"), false, "truncation never splits a UTF-8 code point");
+  assert.match(truncated, /\[\d+ bytes of tool output omitted from the persisted session\]/);
+  assert.equal(truncated.startsWith(" zač "), true);
+  assert.equal(truncated.endsWith("KONIEC"), true);
 });

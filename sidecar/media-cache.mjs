@@ -13,6 +13,10 @@ import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
 
+export const DEFAULT_MEDIA_CACHE_MAX_BYTES = 512 * 1024 * 1024;
+export const DEFAULT_MEDIA_CACHE_PROTECT_MS = 30 * 24 * 60 * 60 * 1000;
+export const DEFAULT_MEDIA_CACHE_PRUNE_MAX_FILES = 256;
+
 function sha256FileStream(file) {
   return new Promise((resolve, reject) => {
     const hash = crypto.createHash("sha256");
@@ -258,4 +262,98 @@ export function materializeMediaCacheSync(dir, data, mimeType) {
   const raw = String(data || "");
   const base64 = raw.startsWith("data:") ? raw.slice(raw.indexOf(",") + 1) : raw;
   return materializeMediaCacheBufferSync(dir, Buffer.from(base64, "base64"), mimeType);
+}
+
+function nonnegativeOption(value, fallback) {
+  if (value === undefined) return fallback;
+  const number = Number(value);
+  return Number.isFinite(number) && number >= 0 ? number : fallback;
+}
+
+function cacheEntrySort(left, right) {
+  return left.lastUsedMs - right.lastUsedMs || left.mtimeMs - right.mtimeMs || left.file.localeCompare(right.file);
+}
+
+/**
+ * Bounded idle-time eviction for the flat content-addressed cache. Files whose
+ * modification or access time is inside `protectMs` are normally left alone —
+ * an image an open history can still draw is worth more than a byte budget —
+ * but once the directory passes `2 * maxBytes` even those entries compete by
+ * oldest use. Entries ending in `.tmp` are materialization in-flight writes and
+ * are counted but never unlinked. All filesystem work is awaited in small
+ * steps, making the sweep safe to run behind the daemon's idle timer.
+ */
+export async function pruneMediaCache(dir, options = {}) {
+  const maxBytes = nonnegativeOption(options.maxBytes, DEFAULT_MEDIA_CACHE_MAX_BYTES);
+  const protectMs = nonnegativeOption(options.protectMs, DEFAULT_MEDIA_CACHE_PROTECT_MS);
+  const maxFiles = Math.floor(nonnegativeOption(options.maxFiles, DEFAULT_MEDIA_CACHE_PRUNE_MAX_FILES));
+  const clock = typeof options.now === "function" ? options.now : () => options.now;
+  const nowValue = Number(clock() ?? Date.now());
+  const now = Number.isFinite(nowValue) ? nowValue : Date.now();
+  const result = {
+    scannedFiles: 0,
+    initialBytes: 0,
+    totalBytes: 0,
+    deletedFiles: 0,
+    deletedBytes: 0,
+    protectedFiles: 0,
+    protectedBytes: 0,
+    skippedTmpFiles: 0,
+    errors: 0,
+    reachedCap: true,
+  };
+  let entries;
+  try {
+    entries = await fsp.readdir(dir, { withFileTypes: true });
+  } catch {
+    return result;
+  }
+  const files = [];
+  for (const entry of entries) {
+    const file = path.join(dir, entry.name);
+    let stat;
+    try {
+      stat = await fsp.lstat(file);
+    } catch {
+      result.errors++;
+      continue;
+    }
+    if (!stat.isFile()) continue;
+    const lastUsedMs = Math.max(stat.mtimeMs, stat.atimeMs);
+    const tmp = entry.name.endsWith(".tmp");
+    const protectedByAge = now - lastUsedMs < protectMs;
+    const item = { file, size: stat.size, mtimeMs: stat.mtimeMs, lastUsedMs, tmp, protectedByAge };
+    files.push(item);
+    result.scannedFiles++;
+    result.initialBytes += stat.size;
+    if (tmp) result.skippedTmpFiles++;
+    if (protectedByAge) {
+      result.protectedFiles++;
+      result.protectedBytes += stat.size;
+    }
+  }
+  result.totalBytes = result.initialBytes;
+  if (result.totalBytes <= maxBytes) return result;
+
+  const forceEvictProtected = result.totalBytes > maxBytes * 2;
+  const candidates = files
+    .filter((entry) => !entry.tmp && (forceEvictProtected || !entry.protectedByAge))
+    .sort(cacheEntrySort);
+  for (const entry of candidates) {
+    if (result.totalBytes <= maxBytes) break;
+    if (result.deletedFiles >= maxFiles) break;
+    try {
+      await fsp.unlink(entry.file);
+      result.deletedFiles++;
+      result.deletedBytes += entry.size;
+    } catch (error) {
+      if (error?.code !== "ENOENT") {
+        result.errors++;
+        continue;
+      }
+    }
+    result.totalBytes = Math.max(0, result.totalBytes - entry.size);
+  }
+  result.reachedCap = result.totalBytes <= maxBytes;
+  return result;
 }

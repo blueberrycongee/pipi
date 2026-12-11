@@ -11,7 +11,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { createFileFactsCache, materializeMediaCache, materializeMediaCacheBuffer, mediaExtensionForMime } from "./media-cache.mjs";
+import { createFileFactsCache, DEFAULT_MEDIA_CACHE_MAX_BYTES, materializeMediaCache, materializeMediaCacheBuffer, mediaExtensionForMime, pruneMediaCache } from "./media-cache.mjs";
 
 const sha256 = (bytes) => crypto.createHash("sha256").update(bytes).digest("hex");
 
@@ -270,4 +270,103 @@ test("media cache keeps base64 compatibility and writes byte buffers under real 
   assert.equal(mediaExtensionForMime("audio/mpeg"), "mp3");
   assert.equal(mediaExtensionForMime("text/csv"), "csv");
   assert.equal(mediaExtensionForMime("application/zip"), "zip");
+});
+
+function writeSizedFile(dir, name, size, ageMs, now) {
+  const file = path.join(dir, name);
+  fs.writeFileSync(file, Buffer.alloc(size, 0x61));
+  const when = new Date(now - ageMs);
+  fs.utimesSync(file, when, when);
+  return file;
+}
+
+test("media cache pruning is a no-op while total bytes are under the configured cap", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-media-prune-under-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const now = Date.UTC(2026, 0, 31);
+  const files = [
+    writeSizedFile(tmp, "a.png", 300, 40 * 24 * 60 * 60_000, now),
+    writeSizedFile(tmp, "b.png", 400, 41 * 24 * 60 * 60_000, now),
+  ];
+  const result = await pruneMediaCache(tmp, { maxBytes: 1000, now });
+  assert.equal(result.deletedFiles, 0);
+  assert.equal(result.totalBytes, 700);
+  assert.equal(result.totalBytes, 700);
+  for (const file of files) assert.equal(fs.existsSync(file), true);
+  assert.equal(DEFAULT_MEDIA_CACHE_MAX_BYTES, 512 * 1024 * 1024);
+});
+
+test("media cache pruning evicts oldest unprotected files first until the cap is met", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-media-prune-lru-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const now = Date.UTC(2026, 0, 31);
+  const day = 24 * 60 * 60_000;
+  const oldest = writeSizedFile(tmp, "oldest.png", 500, 90 * day, now);
+  const middle = writeSizedFile(tmp, "middle.png", 500, 60 * day, now);
+  const newest = writeSizedFile(tmp, "newest.png", 600, 31 * day, now);
+
+  const result = await pruneMediaCache(tmp, { maxBytes: 1000, now });
+  assert.equal(result.deletedFiles, 2);
+  assert.equal(fs.existsSync(oldest), false);
+  assert.equal(fs.existsSync(middle), false);
+  assert.equal(fs.existsSync(newest), true);
+  assert.equal(result.totalBytes, 600);
+});
+
+test("media cache pruning protects files younger than thirty days below the red line", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-media-prune-young-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const now = Date.UTC(2026, 0, 31);
+  const day = 24 * 60 * 60_000;
+  const files = [
+    writeSizedFile(tmp, "young-a.png", 700, day, now),
+    writeSizedFile(tmp, "young-b.png", 700, 2 * day, now),
+  ];
+  const result = await pruneMediaCache(tmp, { maxBytes: 1000, now });
+  assert.equal(result.totalBytes, 1400);
+  assert.equal(result.deletedFiles, 0);
+  assert.equal(result.protectedFiles, 2);
+  for (const file of files) assert.equal(fs.existsSync(file), true);
+});
+
+test("media cache red line forces oldest-first eviction even for recent files", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-media-prune-redline-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const now = Date.UTC(2026, 0, 31);
+  const day = 24 * 60 * 60_000;
+  const oldest = writeSizedFile(tmp, "recent-oldest.png", 700, 3 * day, now);
+  const middle = writeSizedFile(tmp, "recent-middle.png", 700, 2 * day, now);
+  const newest = writeSizedFile(tmp, "recent-newest.png", 701, day, now);
+
+  const result = await pruneMediaCache(tmp, { maxBytes: 1000, now });
+  assert.ok(result.initialBytes > 2 * 1000);
+  assert.equal(result.deletedFiles, 2);
+  assert.equal(fs.existsSync(oldest), false);
+  assert.equal(fs.existsSync(middle), false);
+  assert.equal(fs.existsSync(newest), true);
+  assert.equal(result.totalBytes, 701);
+});
+
+test("media cache pruning never deletes in-flight tmp files and honors the per-pass step limit", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-media-prune-tmp-step-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const now = Date.UTC(2026, 0, 31);
+  const day = 24 * 60 * 60_000;
+  const inFlight = writeSizedFile(tmp, `${"f".repeat(64)}.png.123.abcd.tmp`, 1500, 100 * day, now);
+  const victims = [0, 1, 2, 3].map((index) => writeSizedFile(tmp, `victim-${index}.png`, 400, (100 - index) * day, now));
+
+  const first = await pruneMediaCache(tmp, { maxBytes: 100, now, maxFiles: 2 });
+  assert.equal(first.deletedFiles, 2);
+  assert.equal(fs.existsSync(inFlight), true);
+  assert.equal(fs.existsSync(victims[0]), false);
+  assert.equal(fs.existsSync(victims[1]), false);
+  assert.equal(fs.existsSync(victims[2]), true);
+  assert.equal(fs.existsSync(victims[3]), true);
+  assert.ok(first.totalBytes > 100, "the step limit may stop before the cap is reached");
+
+  const second = await pruneMediaCache(tmp, { maxBytes: 100, now });
+  assert.equal(fs.existsSync(inFlight), true);
+  assert.equal(fs.existsSync(victims[2]), false);
+  assert.equal(fs.existsSync(victims[3]), false);
+  assert.equal(second.deletedFiles, 2);
 });

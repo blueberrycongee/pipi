@@ -38,15 +38,24 @@ import { spawn } from "node:child_process";
 import { StringDecoder } from "node:string_decoder";
 import { EventEmitter } from "node:events";
 import { fileURLToPath } from "node:url";
-import { childEnv, detachRemainder, detachSlice, detachString, freshLoginShellPath, resolveBinary, sidecarHandoffEnv, spawnBinary, pipiNodeExecutable } from "./env-paths.mjs";
+import { agentDirPath, childEnv, detachRemainder, detachSlice, detachString, externalSessionsBase, freshLoginShellPath, legacyExternalSessionsBase, resolveBinary, sidecarHandoffEnv, spawnBinary, pipiNodeExecutable } from "./env-paths.mjs";
 import { installPipiCli } from "./cli-install.mjs";
 import { normalizeLocalPathInput } from "./local-path.mjs";
-import { createFileFactsCache, materializeMediaCache as materializeCachedMedia, materializeMediaCacheSync as materializeCachedMediaSync, mediaCacheDirFor } from "./media-cache.mjs";
+import { createFileFactsCache, DEFAULT_MEDIA_CACHE_MAX_BYTES, materializeMediaCache as materializeCachedMedia, materializeMediaCacheSync as materializeCachedMediaSync, mediaCacheDirFor, pruneMediaCache } from "./media-cache.mjs";
 import { pipiProjectListPath, pipiWorktreeBaseCwd } from "./worktree-path.mjs";
 import { isEphemeralWorkspacePath, normalizeWorkspaceDir, workspaceListPath } from "./workspace-path.mjs";
 import { daemonHome, sidecarFingerprint } from "./daemon-client.mjs";
 import { cursorOffset, indexEntry, loadIndex, readIndexedAnswer, readSessionFileFull, readSessionFromIndex, saveIndex, titleWords } from "./session-index.mjs";
 import { isCanonicalTurnBoundary, tailMessagesByTurns } from "./session-heal-core.mjs";
+import {
+  classifyPiSessionError,
+  humanizePiSessionError,
+  isPromptCommandRecord,
+  repairPiSessionFile,
+  sanitizeWireImages,
+  validatePromptPayload,
+} from "./pi-session-repair.mjs";
+import { extendSessionLineage, isSessionTranscriptPath, sanitizeSessionLineage } from "./session-lineage-core.mjs";
 import { listSessionsForCwds } from "./list-sessions-core.mjs";
 import { probeAgents, versionFor } from "./probe-agents-core.mjs";
 import { loadAcpRegistry } from "./acp-registry.mjs";
@@ -1032,6 +1041,160 @@ function hasSavedConversation(file) {
   }
 }
 
+/** True when `file` holds at least one persisted `type: "message"` entry (not merely a header or model line). */
+function sessionFileHasMessages(file) {
+  if (!isSessionTranscriptPath(file)) return false;
+  let fd;
+  try {
+    const stat = fs.statSync(file);
+    if (!stat.isFile() || stat.size <= 0) return false;
+    fd = fs.openSync(file, "r");
+    const hasMessageChunk = (start, length) => {
+      if (length <= 0) return false;
+      const buf = Buffer.allocUnsafe(length);
+      const got = fs.readSync(fd, buf, 0, length, start);
+      if (got <= 0) return false;
+      const text = buf.toString("utf8", 0, got);
+      for (const rawLine of text.split("\n")) {
+        const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+        if (!line || !line.includes('"message"')) continue;
+        try {
+          const obj = JSON.parse(line);
+          if (obj && typeof obj === "object" && obj.type === "message" && obj.message && typeof obj.message === "object") {
+            return true;
+          }
+        } catch {}
+      }
+      return false;
+    };
+    const headLen = Math.min(stat.size, 64 * 1024);
+    if (hasMessageChunk(0, headLen)) return true;
+    if (stat.size > headLen) {
+      const tailLen = Math.min(stat.size - headLen, 64 * 1024);
+      if (hasMessageChunk(stat.size - tailLen, tailLen)) return true;
+      // Large transcript with >64KiB of non-message metadata at both ends: still real saved history.
+      return stat.size > 128 * 1024;
+    }
+    return false;
+  } catch {
+    return false;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {}
+    }
+  }
+}
+
+function realpathSafe(target) {
+  try {
+    return fs.realpathSync(target);
+  } catch {
+    return path.resolve(target);
+  }
+}
+
+function pathWithinDir(candidate, root) {
+  if (!candidate || !root) return false;
+  const rel = path.relative(root, candidate);
+  return rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel);
+}
+
+function isRegistryFilePath(file) {
+  const resolved = path.resolve(file);
+  const real = realpathSafe(resolved);
+  for (const forbidden of [REGISTRY_FILE, REGISTRY_BACKUP_FILE]) {
+    const fResolved = path.resolve(forbidden);
+    if (resolved === fResolved || real === realpathSafe(fResolved)) return true;
+  }
+  return false;
+}
+
+function allowedDeviceSessionRoots() {
+  const piBase = process.env.PI_CODING_AGENT_SESSION_DIR?.trim() || path.join(agentDirPath(), "sessions");
+  const roots = [piBase, externalSessionsBase(), legacyExternalSessionsBase(), path.join(home, "external-sessions")];
+  const unique = new Set();
+  for (const dir of roots) {
+    if (!dir) continue;
+    unique.add(path.resolve(dir));
+    unique.add(realpathSafe(dir));
+  }
+  return [...unique];
+}
+
+/**
+ * Security boundary for `read_file_tail` from remote/mobile devices:
+ * only registered session/lineage transcript files or files under canonical
+ * Pi / external session roots (with symlink escape prevention) may be read.
+ */
+function isAllowedDeviceTranscriptPath(file) {
+  if (!isSessionTranscriptPath(file) || isRegistryFilePath(file)) return false;
+  const resolved = path.resolve(file);
+  const real = realpathSafe(resolved);
+  for (const session of sessions.values()) {
+    if (session.file) {
+      const sResolved = path.resolve(session.file);
+      if (resolved === sResolved || real === realpathSafe(sResolved)) return true;
+    }
+    if (Array.isArray(session.lineage)) {
+      for (const seg of session.lineage) {
+        if (!seg?.file) continue;
+        const lResolved = path.resolve(seg.file);
+        if (resolved === lResolved || real === realpathSafe(lResolved)) return true;
+      }
+    }
+  }
+  const roots = allowedDeviceSessionRoots();
+  return roots.some((root) => pathWithinDir(real, root));
+}
+
+async function resolveRequestedLineage({ replacedPersona, continueFrom, lineage, nextFile, nextAgentId, nextAgentName }) {
+  if (replacedPersona) {
+    if (replacedPersona.file) await flushExternalFile(replacedPersona.file);
+    const hasMessages = sessionFileHasMessages(replacedPersona.file);
+    return extendSessionLineage({
+      previousLineage: replacedPersona.lineage,
+      previous: {
+        sessionId: replacedPersona.id,
+        file: replacedPersona.file,
+        agentId: replacedPersona.agentId,
+        agentName: replacedPersona.agentName,
+      },
+      next: { file: nextFile, agentId: nextAgentId, agentName: nextAgentName },
+      now: now(),
+      hasMessages,
+    });
+  }
+  if (continueFrom && typeof continueFrom === "object") {
+    const prevById = typeof continueFrom.sessionId === "string" && continueFrom.sessionId ? sessions.get(continueFrom.sessionId) : undefined;
+    const prevByFile =
+      !prevById && typeof continueFrom.file === "string" && continueFrom.file && sessionsByFile.has(continueFrom.file)
+        ? sessions.get(sessionsByFile.get(continueFrom.file))
+        : undefined;
+    const prev = prevById ?? prevByFile;
+    const prevFile = prev?.file || (typeof continueFrom.file === "string" ? continueFrom.file : undefined);
+    if (prevFile) await flushExternalFile(prevFile);
+    const hasMessages = sessionFileHasMessages(prevFile);
+    const previousLineage = prev?.lineage?.length ? prev.lineage : sanitizeSessionLineage(lineage, nextFile);
+    const prevAgentId = prev?.agentId || (typeof continueFrom.agentId === "string" && continueFrom.agentId ? continueFrom.agentId : "pi");
+    const prevAgentName = prev?.agentName || (typeof continueFrom.agentName === "string" && continueFrom.agentName ? continueFrom.agentName : prevAgentId);
+    return extendSessionLineage({
+      previousLineage,
+      previous: {
+        sessionId: prev?.id || (typeof continueFrom.sessionId === "string" ? continueFrom.sessionId : ""),
+        file: prevFile,
+        agentId: prevAgentId,
+        agentName: prevAgentName,
+      },
+      next: { file: nextFile, agentId: nextAgentId, agentName: nextAgentName },
+      now: now(),
+      hasMessages,
+    });
+  }
+  return sanitizeSessionLineage(lineage, nextFile);
+}
+
 function sessionInfo(session) {
   const initiator = session.initiator ?? session.upstreamInitiator;
   // A registry written by an older daemon (or a mistaken agent) never puts
@@ -1044,6 +1207,7 @@ function sessionInfo(session) {
     ...(session.titleLocked ? { titleLocked: true } : {}),
     cwd: session.cwd,
     file: session.file,
+    ...(Array.isArray(session.lineage) && session.lineage.length ? { lineage: session.lineage } : {}),
     agentId: session.agentId,
     agentName: session.agentName,
     driver: session.driver,
@@ -1987,6 +2151,7 @@ function buildSession(spec) {
   const rawMode = isRuntimeMode(spec.runtimeMode) ? spec.runtimeMode : parent?.runtimeMode || "full-access";
   const runtimeMode = parent ? minMode(minMode(ancestorCeiling({ parentId: parent.id }), parent.runtimeMode), rawMode) : rawMode;
   const initialInitiator = spec.initiator ?? (parent ? parent.id : "user");
+  const initialLineage = sanitizeSessionLineage(spec.lineage, spec.file);
   const session = {
     id: `s_${(++seq).toString(36)}${crypto.randomBytes(3).toString("hex")}`,
     token: newToken(),
@@ -1996,6 +2161,7 @@ function buildSession(spec) {
     titleLocked: spec.titleLocked === true,
     cwd: spec.cwd || process.cwd(),
     file: spec.file,
+    lineage: initialLineage.length ? initialLineage : undefined,
     agentId: spec.agentId || "pi",
     agentName: spec.agentName || spec.agentId || "Pi",
     driver: spec.driver || (spec.agentId === "pi" || !spec.agentId ? "pi" : spec.agentId),
@@ -2094,7 +2260,13 @@ function setFile(session, file) {
   if (session.file && sessionsByFile.get(session.file) === session.id) sessionsByFile.delete(session.file);
   session.file = next;
   if (next) sessionsByFile.set(next, session.id);
-  persist({ type: "session_update", id: session.id, info: { file: next ?? null } });
+  const updateInfo = { file: next ?? null };
+  if (next && Array.isArray(session.lineage) && session.lineage.some((seg) => seg.file === next)) {
+    const cleaned = sanitizeSessionLineage(session.lineage, next);
+    session.lineage = cleaned.length ? cleaned : undefined;
+    updateInfo.lineage = session.lineage ?? null;
+  }
+  persist({ type: "session_update", id: session.id, info: updateInfo });
   syncTitle(session);
   pushSession(session);
 }
@@ -3075,6 +3247,10 @@ function withPersona(session, line) {
   if (record?.type !== "prompt" || typeof record.message !== "string") return line;
   session.personaDue ??= !conversationStarted(session.file);
   if (record.message.startsWith("/")) return line;
+  if (record.message.startsWith("<pipi-persona") || record.message.startsWith("<pipi-capabilities-update")) {
+    session.personaDue = false;
+    return line;
+  }
   if (session.personaDue) {
     session.personaDue = false;
     recordCapabilitiesVersion(session);
@@ -3098,13 +3274,52 @@ function withPersona(session, line) {
   return line;
 }
 
-function writeLine(session, rawLine) {
+function writeLine(session, rawLine, options = {}) {
   const proc = session.proc;
   if (!proc || proc.killed || session.exitExpected || !proc.stdin || proc.stdin.writableEnded || proc.stdin.destroyed) return false;
-  const line = withPersona(session, clampModeLine(session, rawLine));
+  // L1 runs on the caller's payload before any persona/capabilities preamble is
+  // prepended. Otherwise the injected envelope itself would make an empty user
+  // prompt look non-empty and the poison would reach Pi's `.jsonl`.
+  let line = clampModeLine(session, rawLine);
+  let promptRecord;
+  try {
+    const parsed = JSON.parse(line);
+    if (isPromptCommandRecord(parsed)) {
+      const check = validatePromptPayload({ text: parsed.message, images: parsed.images, attachments: parsed.attachments });
+      if (!check.ok) return false;
+      if (Array.isArray(parsed.images) && check.validImages.length !== parsed.images.length) {
+        if (check.validImages.length) parsed.images = check.validImages;
+        else delete parsed.images;
+        line = JSON.stringify(parsed);
+      }
+      promptRecord = { validImages: check.validImages };
+    }
+  } catch {}
+  line = withPersona(session, line);
+  if (promptRecord) {
+    try {
+      const wireParsed = JSON.parse(line);
+      promptRecord = { parsed: wireParsed, validImages: sanitizeWireImages(wireParsed.images) };
+    } catch {
+      promptRecord = undefined;
+    }
+  }
   try {
     proc.stdin.write(`${line}\n`);
     emitInputSync(session, line);
+    if (promptRecord && session.driver === "pi" && promptRecord.parsed.type === "prompt" && !promptRecord.parsed.streamingBehavior) {
+      session.lastTurnPrompt = {
+        text: typeof promptRecord.parsed.message === "string" ? promptRecord.parsed.message : "",
+        images: promptRecord.validImages,
+        initiator: options.initiator ?? session.initiator ?? "user",
+        causes: options.causes ?? (session.turnTriggers ? [...session.turnTriggers] : []),
+      };
+      if (!options.isL2Replay) {
+        session.l2RepairAttemptedThisTurn = false;
+        session.l2SuppressNextUserEcho = false;
+        session.l2SuppressingUserEchoEnd = false;
+      }
+    }
     return true;
   } catch {
     return false;
@@ -3120,7 +3335,10 @@ function blockMessageEdit(session, text) {
   persist({ type: "session_update", id: session.id, info: { editBlocked: true } });
 }
 
-function writePrompt(session, text, initiator, images = [], causes) {
+function writePrompt(session, text, initiator, images = [], causes, options = {}) {
+  const validImages = sanitizeWireImages(images);
+  const check = validatePromptPayload({ text, images: validImages });
+  if (!check.ok) return false;
   if (initiator === "user" && !backgroundDelivery({ content: text }) && !session.editBlocked) blockMessageEdit(session, text);
   session.turnTriggers = new Set(causes ?? causesIn(text));
   session.turnEvents = eventIdsIn(text);
@@ -3140,6 +3358,7 @@ function writePrompt(session, text, initiator, images = [], causes) {
   session.turnAnswer = "";
   session.lastPromptText = text;
   session.turnFailed = false;
+  session.turnErrorMessage = "";
   session.turnRelaySeen = false;
   session.turnPresentedFiles = false;
   session.turnPresentedMedia = undefined;
@@ -3150,8 +3369,9 @@ function writePrompt(session, text, initiator, images = [], causes) {
       id: promptId,
       type: "prompt",
       message: text,
-      ...(Array.isArray(images) && images.length ? { images } : {}),
+      ...(validImages.length ? { images: validImages } : {}),
     }),
+    { isL2Replay: options?.isL2Replay === true, initiator, causes: [...session.turnTriggers] },
   );
   if (sent) {
     session.pendingPrompts?.add(promptId);
@@ -3486,6 +3706,20 @@ async function startProcess(session) {
       // now — applying it would blank the live process's state and resurrect or
       // fail a run it never belonged to.
       if (session.proc !== child) return;
+      if (session.l2RepairRestarting) {
+        session.proc = undefined;
+        session.loaded = false;
+        session.outBuf = "";
+        session.errBuf = "";
+        session.exitExpected = false;
+        session.pendingPrompts?.clear();
+        for (const entry of session.internalPending.values()) {
+          clearTimeout(entry.timer);
+          entry.resolve(undefined);
+        }
+        session.internalPending.clear();
+        return;
+      }
       session.proc = undefined;
       session.loaded = false;
       session.outBuf = "";
@@ -3711,6 +3945,10 @@ function takePooled(spec) {
     session.title = spec.title;
     session.titleLocked = spec.titleLocked === true;
   }
+  if (Array.isArray(spec.lineage) && spec.lineage.length) {
+    const cleaned = sanitizeSessionLineage(spec.lineage, session.file);
+    if (cleaned.length) session.lineage = cleaned;
+  }
   registerSession(session);
   return session;
 }
@@ -3856,6 +4094,7 @@ function isBlankDraftSession(session) {
   if (session.status !== "idle" || session.unread) return false;
   if (session.deliverQueue.length > 0) return false;
   if (descendantsOf(session).length > 0) return false;
+  if (Array.isArray(session.lineage) && session.lineage.length > 0) return false;
   if (hasSavedConversation(session.file)) return false;
   return true;
 }
@@ -3950,6 +4189,11 @@ function clearIdleSessionTurnBuffers(session) {
   session.turnRawAnswer = "";
   session.turnProtocolSilent = false;
   session.lastPromptText = "";
+  session.turnErrorMessage = "";
+  session.turnUserEchoed = false;
+  session.lastTurnPrompt = undefined;
+  session.l2SuppressNextUserEcho = false;
+  session.l2SuppressingUserEchoEnd = false;
   session.turnEvents = [];
   session.turnPresentedMedia = undefined;
   session.toolCallArgs?.clear();
@@ -4684,11 +4928,27 @@ function handleChildRecord(session, line) {
     if (applySnapshotByteBudget(record.command, record.data)) lineRewritten = true;
   }
   if (lineRewritten) line = JSON.stringify(record);
-  const syncEvent = record ? emitOutputSync(session, record, line) : undefined;
+  if (record?.type === "agent_settled" && shouldAttemptPiL2Repair(session, record)) {
+    void attemptPiL2Repair(session, record, line);
+    return;
+  }
+  let suppressClientForward = false;
+  if (session.driver === "pi" && record && !routedCommandRecord) {
+    if (record.type === "message_start" && record.message?.role === "user" && session.l2SuppressNextUserEcho) {
+      session.l2SuppressNextUserEcho = false;
+      session.l2SuppressingUserEchoEnd = true;
+      suppressClientForward = true;
+    } else if (record.type === "message_end" && record.message?.role === "user" && session.l2SuppressingUserEchoEnd) {
+      session.l2SuppressingUserEchoEnd = false;
+      suppressClientForward = true;
+    }
+  }
+  const syncEvent = record && !suppressClientForward ? emitOutputSync(session, record, line) : undefined;
   if (record) {
     observeRecord(session, record);
     rememberLiveRecord(session, line, record);
   }
+  if (suppressClientForward) return;
   const scopedAttach = routedCommandRecord ? commandRoute.streamId : undefined;
   const outFrame = annotateSync({ type: "out", sessionId: session.id, line, ...(scopedAttach ? { attachId: scopedAttach } : {}) }, syncEvent);
   const outText = frameText(outFrame);
@@ -4698,6 +4958,143 @@ function handleChildRecord(session, line) {
     if (!commandRoute.detached && !commandRoute.conn.destroyed) deliverOutLine(commandRoute.conn, session.id, line, { delta, meta, text: outText });
   } else {
     for (const conn of session.attached) deliverOutLine(conn, session.id, line, { delta, meta, text: outText });
+  }
+}
+
+function emitSyntheticSessionRecord(session, syntheticRecord) {
+  const syntheticLine = JSON.stringify(syntheticRecord);
+  const syncEvent = emitOutputSync(session, syntheticRecord, syntheticLine);
+  rememberLiveRecord(session, syntheticLine, syntheticRecord);
+  const outFrame = annotateSync({ type: "out", sessionId: session.id, line: syntheticLine }, syncEvent);
+  const outText = frameText(outFrame);
+  const meta = syncEvent ? { epoch: syncEvent.epoch, seq: syncEvent.seq, eventId: syncEvent.id } : undefined;
+  for (const conn of session.attached) deliverOutLine(conn, session.id, syntheticLine, { delta: false, meta, text: outText });
+}
+
+function shouldAttemptPiL2Repair(session, record) {
+  if (session.driver !== "pi") return false;
+  if (session.removed || session.stopping || session.stopRequested) return false;
+  if (record.aborted === true || record.outcome === "aborted") return false;
+  const failed = session.turnFailed === true || record.outcome === "error" || Boolean(record.errorMessage);
+  if (!failed) return false;
+  if (session.l2RepairAttemptedThisTurn || session.l2RepairInFlight) return false;
+  const errorText = session.turnErrorMessage || (typeof record.errorMessage === "string" ? record.errorMessage : "") || session.pendingAnswer || "";
+  if (classifyPiSessionError(errorText).kind !== "structural") return false;
+  const prompt = session.lastTurnPrompt;
+  if (!prompt || !validatePromptPayload({ text: prompt.text, images: prompt.images }).ok) return false;
+  return true;
+}
+
+async function attemptPiL2Repair(session, settledRecord, settledLine) {
+  session.l2RepairInFlight = true;
+  session.l2RepairAttemptedThisTurn = true;
+  const generation = session.stopGeneration || 0;
+  const prompt = session.lastTurnPrompt;
+  const savedInitiator = session.initiator ?? session.upstreamInitiator ?? prompt.initiator;
+  const wasUserEchoed = session.turnUserEchoed === true;
+  const errorText = session.turnErrorMessage || (typeof settledRecord.errorMessage === "string" ? settledRecord.errorMessage : "") || session.pendingAnswer || "";
+
+  const finishNormalSettle = () => {
+    session.l2RepairInFlight = false;
+    if (session.removed || (session.stopGeneration || 0) !== generation) return;
+    const syncEvent = emitOutputSync(session, settledRecord, settledLine);
+    observeRecord(session, settledRecord);
+    rememberLiveRecord(session, settledLine, settledRecord);
+    const outFrame = annotateSync({ type: "out", sessionId: session.id, line: settledLine }, syncEvent);
+    const outText = frameText(outFrame);
+    const meta = syncEvent ? { epoch: syncEvent.epoch, seq: syncEvent.seq, eventId: syncEvent.id } : undefined;
+    for (const conn of session.attached) deliverOutLine(conn, session.id, settledLine, { delta: false, meta, text: outText });
+  };
+
+  try {
+    if (!session.file) {
+      const state = await daemonCommand(session, "get_state", {}, 3000);
+      if (state?.sessionFile) setFile(session, state.sessionFile);
+    }
+    if (session.removed || (session.stopGeneration || 0) !== generation) {
+      session.l2RepairInFlight = false;
+      return;
+    }
+    if (!session.file) {
+      finishNormalSettle();
+      return;
+    }
+    const repair = repairPiSessionFile(session.file, {
+      errorMessage: errorText,
+      stripTrailingUserForReplay: { text: prompt.text },
+    });
+    if (!repair.repaired) {
+      finishNormalSettle();
+      return;
+    }
+    fs.writeSync(
+      2,
+      `pipi-daemon: L2 repaired Pi session ${session.id} (${repair.actions.map((a) => a.kind).join(", ")}; backup=${repair.backupPath})\n`,
+    );
+    // Notify live clients that a single recovery retry is underway so the first
+    // attempt's error never flashes as a notice while the clean `.jsonl` reloads.
+    emitSyntheticSessionRecord(session, {
+      type: "auto_retry_start",
+      attempt: 1,
+      maxAttempts: 1,
+      delayMs: 0,
+      errorMessage: "",
+    });
+
+    let reloaded = false;
+    if (session.proc && !session.proc.killed) {
+      const switched = await daemonCommand(session, "switch_session", { sessionPath: session.file }, 15_000);
+      reloaded = switched !== undefined && switched?.cancelled !== true;
+    }
+    if (session.removed || (session.stopGeneration || 0) !== generation) {
+      session.l2RepairInFlight = false;
+      return;
+    }
+    if (!reloaded) {
+      session.l2RepairRestarting = true;
+      try {
+        if (session.proc) {
+          const oldProc = session.proc;
+          killProcess(session);
+          await waitForProcessExit(oldProc, 3000);
+        }
+      } finally {
+        session.l2RepairRestarting = false;
+      }
+      if (session.removed || (session.stopGeneration || 0) !== generation) {
+        session.l2RepairInFlight = false;
+        return;
+      }
+      reloaded = await startProcess(session);
+    }
+    if (session.removed || (session.stopGeneration || 0) !== generation) {
+      session.l2RepairInFlight = false;
+      return;
+    }
+    if (!reloaded) {
+      emitSyntheticSessionRecord(session, { type: "auto_retry_end", success: false, attempt: 1, finalError: errorText });
+      finishNormalSettle();
+      return;
+    }
+
+    session.l2RepairInFlight = false;
+    session.l2SuppressNextUserEcho = wasUserEchoed;
+    session.l2SuppressingUserEchoEnd = false;
+    if (session.persona && (prompt.text.startsWith("<pipi-persona") || conversationStarted(session.file))) {
+      session.personaDue = false;
+    }
+    emitSyntheticSessionRecord(session, { type: "auto_retry_end", success: true, attempt: 1 });
+    const replayed = writePrompt(session, prompt.text, savedInitiator, prompt.images, prompt.causes, { isL2Replay: true });
+    if (!replayed) {
+      session.l2SuppressNextUserEcho = false;
+      finishNormalSettle();
+    }
+  } catch (error) {
+    fs.writeSync(
+      2,
+      `pipi-daemon: L2 repair failed for ${session.id}: ${error instanceof Error ? error.message : String(error)}\n`,
+    );
+    finishNormalSettle();
   }
 }
 
@@ -4711,6 +5108,8 @@ function observeRecord(session, record) {
       session.turnProtocolSilent = false;
       session.turnRawAnswer = "";
       session.turnFailed = false;
+      session.turnErrorMessage = "";
+      session.turnUserEchoed = false;
       session.turnRelaySeen = false;
       session.turnPresentedFiles = false;
       session.turnPresentedMedia = undefined;
@@ -4726,6 +5125,9 @@ function observeRecord(session, record) {
       session.activity = "thinking";
       setStatus(session, "working");
       if (!session.file) void discoverFile(session);
+      break;
+    case "message_start":
+      if (record.message?.role === "user") session.turnUserEchoed = true;
       break;
     case "turn_start":
       if (session.turnUnseenReply) session.unseenTurns = (session.unseenTurns || 0) + 1;
@@ -4771,6 +5173,19 @@ function observeRecord(session, record) {
     case "message_end": {
       const message = record.message;
       if (message?.role === "user") {
+        session.turnUserEchoed = true;
+        if (session.driver === "pi") {
+          const echoedText = messageText(message);
+          const echoedImages = Array.isArray(message.content) ? sanitizeWireImages(message.content) : [];
+          if (validatePromptPayload({ text: echoedText, images: echoedImages }).ok) {
+            session.lastTurnPrompt = {
+              text: echoedText,
+              images: echoedImages,
+              initiator: session.lastTurnPrompt?.initiator ?? session.initiator ?? session.upstreamInitiator ?? "user",
+              causes: session.lastTurnPrompt?.causes ?? (session.turnTriggers ? [...session.turnTriggers] : []),
+            };
+          }
+        }
         // Echo comparison must see through the daemon's persona prefix, a portable-handoff
         // preamble, and insignificant whitespace folding. The raw substring check used to
         // miss exactly those wrapped echoes and left message editing blocked forever.
@@ -4790,8 +5205,12 @@ function observeRecord(session, record) {
       }
       if (message?.role === "assistant") {
         session.turnFailed = message.stopReason === "error";
-        if (message.stopReason === "error" && typeof message.errorMessage === "string" && message.errorMessage.trim()) {
-          session.pendingAnswer = message.errorMessage.trim();
+        if (message.stopReason === "error") {
+          const err = typeof message.errorMessage === "string" ? message.errorMessage.trim() : "";
+          session.turnErrorMessage = err;
+          if (err) session.pendingAnswer = err;
+        } else {
+          session.turnErrorMessage = "";
         }
       }
       if (message?.role === "assistant") {
@@ -5585,12 +6004,21 @@ function onSettled(session, record) {
   setStopping(session, false);
   clearPendingDialogs(session, { notify: true });
   session.pendingQueue = { steering: [], followUp: [] };
+  session.l2RepairAttemptedThisTurn = false;
+  session.l2RepairInFlight = false;
+  session.l2SuppressNextUserEcho = false;
+  session.l2SuppressingUserEchoEnd = false;
   const aborted = record.aborted === true || record.outcome === "aborted";
   const failed = !aborted && (session.turnFailed === true || record.outcome === "error" || Boolean(record.errorMessage));
   session.turnFailed = false;
   const suppress = session.suppressStopDelivery;
   session.suppressStopDelivery = false;
-  const answer = session.pendingAnswer || session.turnAnswer || (typeof record.errorMessage === "string" ? record.errorMessage : "") || "";
+  const rawAnswer = session.pendingAnswer || session.turnAnswer || (typeof record.errorMessage === "string" ? record.errorMessage : "") || "";
+  const humanizedError = failed ? humanizePiSessionError(rawAnswer) : undefined;
+  if (humanizedError) {
+    fs.writeSync(2, `pipi-daemon: session ${session.id} unrepairable context error: ${clip(rawAnswer, 400)}\n`);
+  }
+  const answer = humanizedError || rawAnswer;
   const deliveryAnswer = answer || session.turnRawAnswer || "";
   const groupTurn = settleGroupTurn(session, answer, { failed, aborted });
   session.lastAnswer = retainLastAnswer(answer);
@@ -5877,10 +6305,18 @@ function deliverToInitiator(from, text, status, explicitTarget) {
 }
 
 /** Puts a `<pipi-message>` into `target`: false when written now, otherwise why it could not be written (`queued` or `reviving`). */
-function deliverMessage(target, text, initiator, attachments, imageSupport, extraCauses) {
+function deliverMessage(target, text, initiator, attachments, imageSupport, extraCauses, extraImages) {
+  const validImages = sanitizeWireImages(extraImages);
+  if (!validatePromptPayload({ text, images: validImages, attachments }).ok) return false;
   if (initiator === "user" && !backgroundDelivery({ content: text })) blockMessageEdit(target, text);
   const causes = [...new Set([...causesIn(text), ...(extraCauses ?? [])])];
-  const item = { text, initiator, ...(causes.length ? { causes } : {}), ...(attachments ? { attachments, imageSupport } : {}) };
+  const item = {
+    text,
+    initiator,
+    ...(causes.length ? { causes } : {}),
+    ...(attachments ? { attachments, imageSupport } : {}),
+    ...(validImages.length ? { images: validImages } : {}),
+  };
   if (target.exitExpected) {
     target.deliverQueue.push(item);
     persistDeliveries(target);
@@ -5915,7 +6351,8 @@ function deliverMessage(target, text, initiator, attachments, imageSupport, extr
     return target.deliverQueue.length > 0 ? "queued" : false;
   }
   const outgoing = composeMessageWithAttachments(text, attachments, imageSupport);
-  if (!writePrompt(target, outgoing.text, initiator, outgoing.images, causes)) {
+  const wireImages = [...outgoing.images, ...validImages];
+  if (!writePrompt(target, outgoing.text, initiator, wireImages, causes)) {
     // The pipe died between the check and the write — queue it for the revive.
     target.deliverQueue.push(item);
     persistDeliveries(target);
@@ -5959,11 +6396,17 @@ function flushDeliveries(session) {
   const initiator = explicit ? explicit.initiator : batch[batch.length - 1].initiator;
   const outgoingParts = batch.map((item) => {
     const composed = composeMessageWithAttachments(item.text, item.attachments, item.imageSupport);
-    return { text: composed.text, images: [...composed.images, ...deliveryWireImages(item)] };
+    return { text: composed.text, images: sanitizeWireImages([...composed.images, ...deliveryWireImages(item)]) };
   });
-  const text = outgoingParts.map((part) => part.text).join("\n\n");
+  const text = outgoingParts.map((part) => part.text).filter((part) => typeof part === "string" && part.trim()).join("\n\n");
   const images = outgoingParts.flatMap((part) => part.images);
   const causes = [...new Set(batch.flatMap((item) => item.causes ?? causesIn(item.text)))];
+  if (!validatePromptPayload({ text, images }).ok) {
+    if (rest.length) session.deliverQueue.unshift(...rest);
+    persistDeliveries(session);
+    if (session.deliverQueue.length) flushDeliveries(session);
+    return;
+  }
   if (!writePrompt(session, text, initiator, images, causes)) {
     // Restore — the exit's revive or a later delivery retries instead of losing it.
     session.deliverQueue.push(...batch, ...rest);
@@ -6250,6 +6693,7 @@ async function spawnForEvent(trigger, event, text, causes) {
   const running = [...sessions.values()].filter((s) => s.triggerId === trigger.id && (s.status === "working" || s.status === "blocked")).length;
   if (running >= config.maxRunning) throw new Error(`${running} sessions this trigger started are still running (limit ${config.maxRunning})`);
   const attachments = await eventAttachments(event, target.cwd);
+  if (!validatePromptPayload({ text, attachments }).ok) throw new Error("message is empty");
   const session = createSession({
     title: target.title || trigger.name,
     titleLocked: true,
@@ -6308,6 +6752,7 @@ async function deliverEvent(trigger, event, text) {
     session = personaSessionFor(personaId) ?? startPersonaForEvent(trigger, personaId);
   }
   const attachments = await eventAttachments(event, session.cwd);
+  if (!validatePromptPayload({ text, attachments }).ok) throw new Error("message is empty");
   const imageSupport = attachments ? await resolveImageSupport(session) : undefined;
   const delivery = deliverMessage(session, text, "user", attachments, imageSupport, causes);
   return { sessionId: session.id, queued: delivery !== false };
@@ -6413,6 +6858,7 @@ function initializeWeixinChannel() {
       );
       if (!target || typeof message.peerId !== "string" || !message.peerId) return;
       const attachments = wechatAttachmentPlan(message.attachments);
+      if (!validatePromptPayload({ text: message.text, attachments }).ok) return;
       const imageSupport = attachments?.images?.length ? await resolveImageSupport(target) : undefined;
       await deliverMessage(target, message.text, `wechat:${message.peerId}`, attachments, imageSupport);
     },
@@ -7978,8 +8424,9 @@ async function callSessionTool(caller, name, args = {}, options = {}) {
       if (dialogId) return answerPendingDialogFromTool(caller, target, args, dialogId);
       if (args.answer !== undefined || args.cancelled !== undefined) throw new Error("answer and cancelled require dialogId");
       const attachments = await prepareAttachments(args.attachments, caller?.cwd || target.cwd);
-      const hasAttachments = !!(attachments?.images?.length || attachments?.files?.length);
-      if (!args.message?.trim() && !hasAttachments) throw new Error("message or dialogId is required");
+      const payloadCheck = validatePromptPayload({ text: args.message, attachments });
+      const hasAttachments = payloadCheck.hasAttachments;
+      if (!payloadCheck.ok) throw new Error("message or dialogId is required");
       const imageSupport = hasAttachments ? await resolveImageSupport(target) : undefined;
       if (caller) {
         const pairError = pairExchangeError(caller, target);
@@ -8014,6 +8461,8 @@ async function callSessionTool(caller, name, args = {}, options = {}) {
       };
       if (args.steer && (target.status === "working" || target.status === "blocked") && steeringContextMatches(target, deliveryInitiator)) {
         const outgoing = composeMessageWithAttachments(text, attachments, imageSupport);
+        const wireImages = sanitizeWireImages(outgoing.images);
+        if (!validatePromptPayload({ text: outgoing.text, images: wireImages }).ok) throw new Error("message or dialogId is required");
         const promptId = `${INTERNAL_PREFIX}p${++internalSeq}`;
         const sent = writeLine(
           target,
@@ -8022,7 +8471,7 @@ async function callSessionTool(caller, name, args = {}, options = {}) {
             type: "prompt",
             message: outgoing.text,
             streamingBehavior: "steer",
-            ...(outgoing.images.length ? { images: outgoing.images } : {}),
+            ...(wireImages.length ? { images: wireImages } : {}),
           }),
         );
         if (!sent) throw new Error(`${target.title} is not loaded`);
@@ -8059,8 +8508,9 @@ async function callSessionTool(caller, name, args = {}, options = {}) {
       const workspaceFreePersonaChild = !args.cwd && caller?.persona === true;
       const cwd = args.cwd || (workspaceFreePersonaChild ? CHAT_DIR : caller?.cwd || process.cwd());
       const attachments = await prepareAttachments(args.attachments, caller?.cwd || cwd);
-      const hasAttachments = !!(attachments?.images?.length || attachments?.files?.length);
-      if (!String(args.message || "").trim() && !hasAttachments) throw new Error("message is empty");
+      const payloadCheck = validatePromptPayload({ text: args.message, attachments });
+      const hasAttachments = payloadCheck.hasAttachments;
+      if (!payloadCheck.ok) throw new Error("message is empty");
       if (workspaceFreePersonaChild) ensureChatDir();
       const wantWorktree = args.worktree === true || (args.worktree === undefined && config.worktreeDefault === true);
       const session = createSession({
@@ -9932,10 +10382,15 @@ async function controlOp(conn, msg) {
     }
     case "read_file_tail": {
       const file = typeof msg.path === "string" ? msg.path : "";
-      if (!file || (!file.endsWith(".jsonl") && !file.endsWith(".pipi-agent.jsonl"))) {
+      if (!isSessionTranscriptPath(file) || isRegistryFilePath(file)) {
         respondError(conn, id, "not a session file");
         return;
       }
+      if (conn.kind === "device" && !isAllowedDeviceTranscriptPath(file)) {
+        respondError(conn, id, "not an allowed session file");
+        return;
+      }
+      const includeEdits = msg.includeEdits === true;
       const maxBytes = Math.max(4096, Math.min(Number(msg.maxBytes) || 256 * 1024, MAX_TAIL_BYTES));
       const minTurns = Math.max(1, Math.min(Number(msg.minTurns) || 1, 200));
       await flushExternalFile(file);
@@ -9951,13 +10406,23 @@ async function controlOp(conn, msg) {
           if (TAIL_TEST_HOLD_MARKER) await fsp.writeFile(TAIL_TEST_HOLD_MARKER, `${stat.size}\n`).catch(() => {});
           await new Promise((resolve) => setTimeout(resolve, TAIL_TEST_HOLD_MS));
         }
+        const edits = includeEdits ? readEdits(file) : undefined;
         const headCap = Math.min(stat.size, 64 * 1024);
         const headBuf = Buffer.allocUnsafe(headCap);
         const headBytes = headCap ? await readFull(handle, headBuf, headCap, 0) : 0;
         const headRaw = headBuf.toString("utf8", 0, headBytes);
         const headNl = headRaw.indexOf("\n");
         if (headNl < 0) {
-          respond(conn, id, "read_file_tail", { headLine: headRaw, tailText: "", tailOffsetBytes: stat.size, totalBytes: stat.size, mtimeMs: stat.mtimeMs, headEndBytes: stat.size, lineStartBytes: stat.size });
+          respond(conn, id, "read_file_tail", {
+            headLine: headRaw,
+            tailText: "",
+            tailOffsetBytes: stat.size,
+            totalBytes: stat.size,
+            mtimeMs: stat.mtimeMs,
+            headEndBytes: stat.size,
+            lineStartBytes: stat.size,
+            ...(edits ? { edits } : {}),
+          });
           return;
         }
         const headLine = headRaw.slice(0, headNl);
@@ -9976,6 +10441,7 @@ async function controlOp(conn, msg) {
           headEndBytes: headEnd,
           lineStartBytes: page.lineStartBytes,
           ...(page.shortened ? { lineBytes: page.ranges.map((line) => line.bytes) } : {}),
+          ...(edits ? { edits } : {}),
         });
       } catch (error) {
         respondError(conn, id, error instanceof Error ? error.message : String(error));
@@ -10010,8 +10476,16 @@ async function controlOp(conn, msg) {
           // `session` push carries it, as the old synchronous read did.
           spec.title = (await titleOfFile(spec.file)) || undefined;
         }
+        const requestedLineage = await resolveRequestedLineage({
+          continueFrom: spec.continueFrom,
+          lineage: spec.lineage,
+          nextFile: spec.file,
+          nextAgentId: spec.agentId || "pi",
+          nextAgentName: spec.agentName || spec.agentId || "Pi",
+        });
         const initialChoice = !spec.file ? (spec.initialChoice ?? config.sessionChoices?.[spec.agentId || "pi"]) : undefined;
-        session = takePooled(spec) ?? createSession({ ...spec, initialChoice, initiator: "user" });
+        const specWithLineage = requestedLineage.length ? { ...spec, lineage: requestedLineage } : spec;
+        session = takePooled(specWithLineage) ?? createSession({ ...specWithLineage, initialChoice, initiator: "user" });
         created = true;
       }
       // An explicit fresh attach reuses the record's identity but not its old transcript file.
@@ -10019,6 +10493,19 @@ async function controlOp(conn, msg) {
       // Re-key fileless sessions the moment a file is named for them.
       if (spec.file && !session.file) setFile(session, spec.file);
       let metaChanged = false;
+      if (!created && (!Array.isArray(session.lineage) || !session.lineage.length) && (spec.continueFrom || Array.isArray(spec.lineage))) {
+        const adoptedLineage = await resolveRequestedLineage({
+          continueFrom: spec.continueFrom,
+          lineage: spec.lineage,
+          nextFile: session.file,
+          nextAgentId: session.agentId,
+          nextAgentName: session.agentName,
+        });
+        if (adoptedLineage.length) {
+          session.lineage = adoptedLineage;
+          metaChanged = true;
+        }
+      }
       if (spec.title && session.title === "New session" && spec.title !== session.title) {
         session.title = spec.title;
         metaChanged = true;
@@ -10141,7 +10628,41 @@ async function controlOp(conn, msg) {
       const session = sessions.get(msg.sessionId);
       if (session && typeof msg.line === "string") {
         const streamId = typeof msg.streamId === "string" ? msg.streamId : undefined;
-        const clientLine = clampModeLine(session, msg.line);
+        let clientLine = clampModeLine(session, msg.line);
+        let parsedIn;
+        try {
+          parsedIn = JSON.parse(clientLine);
+        } catch {}
+        if (isPromptCommandRecord(parsedIn)) {
+          const check = validatePromptPayload({
+            text: parsedIn.message,
+            images: parsedIn.images,
+            attachments: parsedIn.attachments,
+          });
+          if (!check.ok) {
+            if (typeof parsedIn.id === "string" && parsedIn.id) {
+              send(conn, {
+                type: "out",
+                sessionId: session.id,
+                ...(streamId ? { attachId: streamId } : {}),
+                line: JSON.stringify({
+                  id: parsedIn.id,
+                  type: "response",
+                  command: parsedIn.type,
+                  success: false,
+                  error: "Message cannot be empty.",
+                }),
+              });
+            }
+            if (id) respondError(conn, id, "message is empty");
+            return;
+          }
+          if (Array.isArray(parsedIn.images) && check.validImages.length !== parsedIn.images.length) {
+            if (check.validImages.length) parsedIn.images = check.validImages;
+            else delete parsedIn.images;
+            clientLine = JSON.stringify(parsedIn);
+          }
+        }
         if (await deferClientPromptBehindGroup(session, conn, clientLine, streamId)) return;
         const line = routeClientCommand(session, conn, streamId, clientLine);
         observeWrite(session, line, conn);
@@ -10554,7 +11075,12 @@ async function controlOp(conn, msg) {
           delete input.extraArgs;
           delete input.customAgent;
         }
-        const initialSender = input.message ? resolveControlSender(msg) : { kind: "user", senderId: "user" };
+        const initialRawMessage = input.message === undefined || input.message === null ? "" : String(input.message);
+        if (input.message !== undefined && input.message !== null && initialRawMessage !== "" && !initialRawMessage.trim()) {
+          throw new Error("message is empty");
+        }
+        const hasInitialMessage = initialRawMessage.trim().length > 0;
+        const initialSender = hasInitialMessage ? resolveControlSender(msg) : { kind: "user", senderId: "user" };
         if (initialSender.error) throw new Error(initialSender.error);
         if (initialSender.kind === "session" && config.sendScope === "children" && input.parentId !== initialSender.caller.id) {
           throw new Error(`session_send is limited to sessions you started (sendScope: children)`);
@@ -10573,6 +11099,7 @@ async function controlOp(conn, msg) {
           };
         }
         let replacedPersona;
+        let resolvedLineage = [];
         const personaId = input.persona === true ? normalizePersonaId(input.personaId) : undefined;
         const personaDir = personaId ? personaDirFor(personaId) : undefined;
         if (input.persona === true) {
@@ -10583,7 +11110,28 @@ async function controlOp(conn, msg) {
           if (input.worktree) throw new Error("the Super Agent cannot use a worktree");
           ensurePersonaDir(personaDir, { name: input.personaName, description: input.personaDescription });
           replacedPersona = held;
-          if (held) removeSessionRecord(held);
+          if (held) {
+            resolvedLineage = await resolveRequestedLineage({
+              replacedPersona: held,
+              nextAgentId: agent.id,
+              nextAgentName: agent.name,
+            });
+            removeSessionRecord(held);
+          } else {
+            resolvedLineage = await resolveRequestedLineage({
+              continueFrom: input.continueFrom,
+              lineage: input.lineage,
+              nextAgentId: agent.id,
+              nextAgentName: agent.name,
+            });
+          }
+        } else {
+          resolvedLineage = await resolveRequestedLineage({
+            continueFrom: input.continueFrom,
+            lineage: input.lineage,
+            nextAgentId: agent.id,
+            nextAgentName: agent.name,
+          });
         }
         const cwd = input.persona === true ? personaDir : input.cwd || parent?.cwd || process.cwd();
         // A child's mode never exceeds its parent's — the same clamp agents get.
@@ -10617,6 +11165,7 @@ async function controlOp(conn, msg) {
           agentName: agent.name,
           driver: agent.driver,
           cwd,
+          ...(resolvedLineage.length ? { lineage: resolvedLineage } : {}),
           parentId: parent?.id,
           initiator: "user",
           runtimeMode,
@@ -10645,7 +11194,7 @@ async function controlOp(conn, msg) {
           }
           pushCriticalSessions(rehomed);
         }
-        if (input.message) setStatus(session, "working");
+        if (hasInitialMessage) setStatus(session, "working");
         // Answer at once; worktree, spawn, model picks and the first prompt run in the background.
         respond(conn, id, "session", { session: sessionInfo(session) });
         void (async () => {
@@ -10661,10 +11210,10 @@ async function controlOp(conn, msg) {
             }
           }
           if (!(await startProcess(session))) return;
-          if (input.message && session.status !== "working") return;
+          if (hasInitialMessage && session.status !== "working") return;
           if (!piLaunchChoiceApplied(session, session.initialChoice) && !(await applyLaunchChoices(session, input))) return;
-          if (input.message) {
-            writePrompt(session, controlMessageText(initialSender, input.message), initialSender.senderId);
+          if (hasInitialMessage) {
+            writePrompt(session, controlMessageText(initialSender, initialRawMessage), initialSender.senderId);
           }
         })();
       } catch (error) {
@@ -10695,7 +11244,21 @@ async function controlOp(conn, msg) {
           return;
         }
       }
-      const body = String(msg.message ?? "");
+      const body = typeof msg.message === "string" ? msg.message : (msg.message == null ? "" : String(msg.message));
+      let attachments;
+      try {
+        attachments = msg.attachments !== undefined ? await prepareAttachments(msg.attachments, session.cwd) : undefined;
+      } catch (error) {
+        respondError(conn, id, error instanceof Error ? error.message : String(error));
+        return;
+      }
+      const validImages = sanitizeWireImages(msg.images);
+      const payloadCheck = validatePromptPayload({ text: body, images: validImages, attachments });
+      if (!payloadCheck.ok) {
+        respondError(conn, id, "message is empty");
+        return;
+      }
+      const imageSupport = attachments ? await resolveImageSupport(session) : undefined;
       const status = session.status;
       const deliveryInitiator = sender.kind === "session" && isDescendant(sender.caller, session.id) ? returnInitiatorFor(session, sender.caller.id) : sender.senderId;
       if (isRootPersonaSession(session)) session.upstreamInitiator = "user";
@@ -10705,7 +11268,7 @@ async function controlOp(conn, msg) {
           if (key.endsWith(`->${session.id}`) || key.startsWith(`${session.id}->`)) pairCounts.delete(key);
         });
       }
-      const delivery = deliverMessage(session, controlMessageText(sender, body), deliveryInitiator);
+      const delivery = deliverMessage(session, controlMessageText(sender, body), deliveryInitiator, attachments, imageSupport, undefined, validImages);
       const queued = delivery !== false;
       if (id) {
         respond(conn, id, "ok", {
@@ -11067,7 +11630,8 @@ async function controlOp(conn, msg) {
         const group = getGroup(groupStore, groupId);
         if (!group) { respondError(conn, id, "group not found"); return; }
         const body = typeof msg.message === "string" ? msg.message : "";
-        if (!body.trim() && !Array.isArray(msg.attachments)) throw new Error("message is empty");
+        const hasRawAttachments = Array.isArray(msg.attachments) && msg.attachments.length > 0;
+        if (!body.trim() && !hasRawAttachments) throw new Error("message is empty");
         const mentions = Array.isArray(msg.mentions) ? normalizeGroupPersonaIds(msg.mentions) : undefined;
         const personaStatus = (personaId) => personaSessionFor(personaId)?.status;
         const { targetPersonaId } = resolveRouteTarget(groupStore, group.id, mentions, {
@@ -11077,6 +11641,7 @@ async function controlOp(conn, msg) {
         const resolved = ensurePersonaSession(targetPersonaId, { runtimeMode: "full-access" });
         const target = resolved.session;
         const attachments = await prepareAttachments(msg.attachments, target.cwd || home);
+        if (!validatePromptPayload({ text: body, attachments }).ok) throw new Error("message is empty");
         const enrichedText = buildGroupRosterContext(group, 0, body);
         trackGroupTurn(target, group.id, targetPersonaId, 0);
         publishGroupMessage(group.id, {
@@ -11620,6 +12185,7 @@ function writePersonaManifest(session) {
     ...(choice && typeof choice === "object" ? { choice } : {}),
     ...(isRuntimeMode(session.runtimeMode) ? { runtimeMode: session.runtimeMode } : {}),
     ...(session.file ? { file: session.file } : {}),
+    ...(Array.isArray(session.lineage) && session.lineage.length ? { lineage: session.lineage } : {}),
     importedFrom: session.importedFrom ?? null,
     ...(typeof session.presetId === "string" && PRESET_IDS.includes(session.presetId) ? { presetId: session.presetId } : {}),
     ...(typeof session.rosterCapability === "string" && session.rosterCapability ? { rosterCapability: session.rosterCapability } : {}),
@@ -11713,6 +12279,7 @@ async function rediscoverPersonasFromDisk() {
       driver: typeof manifest?.driver === "string" && manifest.driver ? manifest.driver : "pi",
       cwd: dir,
       file,
+      ...(Array.isArray(manifest?.lineage) && manifest.lineage.length ? { lineage: sanitizeSessionLineage(manifest.lineage, file) } : {}),
       initiator: "user",
       upstreamInitiator: "user",
       initialChoice: manifest?.choice && typeof manifest.choice === "object" ? manifest.choice : undefined,
@@ -11762,6 +12329,10 @@ async function loadRegistry() {
         const session = {
           ...info,
           file: info.file || undefined,
+          lineage: (() => {
+            const cleaned = sanitizeSessionLineage(info.lineage, info.file || undefined);
+            return cleaned.length ? cleaned : undefined;
+          })(),
           // Legacy/partial records may lack a clock (a daemon build that dropped
           // it on shutdown): never let an undefined/NaN reach a sort or the
           // idle-unload comparison.
@@ -11824,6 +12395,10 @@ async function loadRegistry() {
           Object.assign(session, rest);
           if (rest.choice && typeof rest.choice === "object") session.initialChoice = rest.choice;
           if (!session.file) session.file = undefined;
+          if (rest.lineage !== undefined || prevFile !== session.file) {
+            const cleaned = sanitizeSessionLineage(session.lineage, session.file);
+            session.lineage = cleaned.length ? cleaned : undefined;
+          }
           if (prevFile && prevFile !== session.file && sessionsByFile.get(prevFile) === session.id) {
             sessionsByFile.delete(prevFile);
           }
@@ -11912,6 +12487,7 @@ async function loadRegistry() {
       (!session.title || session.title === "New session") &&
       !session.deliverQueue.length &&
       descendantsOf(session).length === 0 &&
+      !(Array.isArray(session.lineage) && session.lineage.length > 0) &&
       !hasSavedConversation(session.file) &&
       (session.status === "idle" || session.status === "interrupted")
     ) {
@@ -11993,6 +12569,47 @@ setInterval(() => {
   }
 }, 60_000).unref();
 
+// ── Idle storage maintenance ────────────────────────────────────────────────
+
+const STORAGE_MAINTENANCE_INITIAL_MS = positiveEnvNumber("PIPI_STORAGE_MAINTENANCE_INITIAL_MS", 60_000);
+const STORAGE_MAINTENANCE_INTERVAL_MS = positiveEnvNumber("PIPI_STORAGE_MAINTENANCE_INTERVAL_MS", 24 * 60 * 60_000);
+const MEDIA_CACHE_MAX_BYTES = Math.floor(positiveEnvNumber("PIPI_MEDIA_CACHE_MAX_BYTES", DEFAULT_MEDIA_CACHE_MAX_BYTES));
+let storageMaintenanceTimer;
+let storageMaintenanceRunning = false;
+let storageMaintenanceStopped = false;
+
+async function runStorageMaintenance() {
+  if (storageMaintenanceRunning) return;
+  storageMaintenanceRunning = true;
+  try {
+    await pruneMediaCache(MEDIA_CACHE_DIR, { maxBytes: MEDIA_CACHE_MAX_BYTES }).catch(() => undefined);
+    if (!fs.existsSync(path.join(home, "memory.sqlite"))) return;
+    await enqueueMemoryWork("prune orphan session indexes", () =>
+      withMemoryDb((db, mod) => mod.pruneOrphanSessionIndexes(db)),
+    );
+  } catch {
+    // Storage hygiene is deliberately best-effort: a cache or index maintenance
+    // failure must never surface as a daemon failure.
+  } finally {
+    storageMaintenanceRunning = false;
+  }
+}
+
+function scheduleStorageMaintenance(delay) {
+  if (storageMaintenanceTimer) clearTimeout(storageMaintenanceTimer);
+  storageMaintenanceTimer = setTimeout(() => {
+    storageMaintenanceTimer = undefined;
+    void runStorageMaintenance().finally(() => {
+      if (!storageMaintenanceStopped) scheduleStorageMaintenance(STORAGE_MAINTENANCE_INTERVAL_MS);
+    });
+  }, delay);
+  storageMaintenanceTimer.unref?.();
+}
+
+function startStorageMaintenance() {
+  scheduleStorageMaintenance(STORAGE_MAINTENANCE_INITIAL_MS);
+}
+
 // ── Boot ─────────────────────────────────────────────────────────────────────
 
 async function main() {
@@ -12064,6 +12681,11 @@ async function main() {
     stopWebhookServer();
     void (async () => {
       clearWindowlessTimer();
+      storageMaintenanceStopped = true;
+      if (storageMaintenanceTimer) {
+        clearTimeout(storageMaintenanceTimer);
+        storageMaintenanceTimer = undefined;
+      }
       if (homeWatchdogTimer) {
         clearInterval(homeWatchdogTimer);
         homeWatchdogTimer = undefined;
@@ -12127,6 +12749,7 @@ async function main() {
     void probeAgentsRpc({ overrides: {}, customAgents: [] }).catch(() => {});
   }, 25);
   probeWarmup.unref?.();
+  startStorageMaintenance();
 
   // Wake any sessions holding queued deliveries from before or across the restart.
   for (const session of sessions.values()) {

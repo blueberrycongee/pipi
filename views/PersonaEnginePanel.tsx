@@ -36,6 +36,9 @@ import { dedupeModelLabel } from "./ModelPicker";
 const CLOUD_NO_PREWARM_AGENTS = new Set(["devin"]);
 /** Show an inline search bar above the model list once an engine lists more than this many models. */
 const SEARCH_LIST_THRESHOLD = 8;
+/** Constant standalone popover heights so switching engines never changes height or flips placement. */
+const DEFAULT_RAIL_POPUP_HEIGHT = 380;
+const DEFAULT_SINGLE_POPUP_HEIGHT = 320;
 /** How long cold-cache skeleton rows wait for a local prewarm catalog before settling on the quiet fallback hint. */
 const PREWARM_TIMEOUT_MS = 8_000;
 const DEFAULT_PI_LEVELS: ThinkingLevel[] = ["off", "minimal", "low", "medium", "high", "xhigh"];
@@ -315,8 +318,8 @@ export function PersonaEnginePanel(props: {
   headerAccessory?: JSX.Element;
   /** Host-controlled exact width for anchored dual-wing panels; omitted keeps the popup's window-derived measure. */
   panelWidth?: Read<number | undefined>;
-  /** Host-controlled cap on the model list's height for vertically stacked narrow panels. */
-  listMaxHeight?: Read<number | undefined>;
+  /** Host-controlled exact height for standalone popups; omitted uses a constant window-clamped height so switching engines never jumps or flips placement. */
+  panelHeight?: Read<number | undefined>;
   testIDPrefix?: string;
 }) {
   const tid = props.testIDPrefix ?? "persona";
@@ -430,10 +433,18 @@ export function PersonaEnginePanel(props: {
   const hasEngineRail = () => tabs && agents().length >= 2;
   const railFlushTop = () => hasEngineRail() && !props.headerAccessory;
   const fill = () => readProp(props.fillHeight, false);
-  const stretches = () => (!compact && !popup) || fill();
+  const fillsParent = () => (!compact && !popup) || fill();
+  const fixedPopupHeight = () => popup && !fill();
+  const stretches = () => fillsParent() || fixedPopupHeight();
   const popupWidth = () =>
     readOptional(props.panelWidth) ?? Math.max(240, Math.min(hasEngineRail() ? 368 : 300, windowSize().width - 24));
-  const popupListHeight = () => readOptional(props.listMaxHeight) ?? Math.max(132, Math.min(272, windowSize().height - 260));
+  const popupHeight = () => {
+    const explicit = readOptional(props.panelHeight);
+    if (explicit !== undefined) return explicit;
+    const target = hasEngineRail() ? DEFAULT_RAIL_POPUP_HEIGHT : DEFAULT_SINGLE_POPUP_HEIGHT;
+    const floor = hasEngineRail() ? 260 : 240;
+    return Math.min(target, Math.max(floor, windowSize().height - 140));
+  };
   const fallbackText = () =>
     readProp(props.fallbackText, undefined as string | undefined) ??
     tr("Starts with the default model. Switch anytime from the top menu.", "默认模型启动，创建后可在顶部菜单切换");
@@ -477,14 +488,24 @@ export function PersonaEnginePanel(props: {
       testID={`${tid}-engine-panel`}
       class={
         hasEngineRail()
-          ? stretches()
+          ? fillsParent()
             ? "min-h-0 flex-1 flex-row items-stretch w-full"
             : "flex-row items-stretch w-full"
-          : stretches()
+          : fillsParent()
             ? "min-h-0 flex-1 flex-col w-full"
-            : "w-full"
+            : fixedPopupHeight()
+              ? "flex-col w-full"
+              : "w-full"
       }
-      style={popup ? { width: popupWidth(), maxWidth: windowSize().width - 24 } : undefined}
+      style={
+        popup
+          ? {
+              width: popupWidth(),
+              maxWidth: windowSize().width - 24,
+              ...(fixedPopupHeight() ? { height: popupHeight() } : {}),
+            }
+          : undefined
+      }
     >
       <If when={hasEngineRail()}>{engineRail()}</If>
 
@@ -500,7 +521,7 @@ export function PersonaEnginePanel(props: {
         }
       >
         <If when={props.headerMode === "wing"}>
-          <View class="flex-row items-center justify-between gap-2 px-4 pb-2.5 pt-4">
+          <View class="shrink-0 flex-row items-center justify-between gap-2 px-4 pb-2.5 pt-4">
             <View class="min-w-0 flex-1 flex-row items-center gap-2">
               <AgentLogo id={engine()} size={15} />
               <Text class={`truncate ${uiType("sm")} font-medium text-foreground`}>{currentEngine()?.name ?? ""}</Text>
@@ -520,7 +541,7 @@ export function PersonaEnginePanel(props: {
         <If when={hasEngineRail() && Boolean(props.headerAccessory)}>
           <View
             testID={`${tid}-engine-header`}
-            class="flex-row items-center justify-end gap-2 px-3 pb-1 pt-2.5"
+            class="shrink-0 flex-row items-center justify-end gap-2 px-3 pb-1 pt-2.5"
           >
             {props.headerAccessory}
           </View>
@@ -529,7 +550,7 @@ export function PersonaEnginePanel(props: {
         <If when={tabs && !hasEngineRail()}>
           <View
             testID={`${tid}-engine-header`}
-            class="flex-row items-center justify-between gap-2 px-3.5 pb-1.5 pt-3"
+            class="shrink-0 flex-row items-center justify-between gap-2 px-3.5 pb-1.5 pt-3"
           >
             <View testID={`${tid}-engine-single`} class="min-w-0 flex-1 flex-row items-center gap-1.5">
               <AgentLogo id={currentEngine()?.id ?? ""} size={14} />
@@ -542,7 +563,7 @@ export function PersonaEnginePanel(props: {
         </If>
 
         <If when={titled}>
-          <View testID={`${tid}-engine-title`} class="flex-row items-center justify-between gap-2 pb-2 pl-4 pr-3 pt-3">
+          <View testID={`${tid}-engine-title`} class="shrink-0 flex-row items-center justify-between gap-2 pb-2 pl-4 pr-3 pt-3">
             <View class="min-w-0 flex-1 flex-row items-center gap-2">
               <AgentLogo id={engine()} size={15} />
               <Text class={`truncate ${uiType("sm")} font-medium text-foreground`}>{currentEngine()?.name ?? ""}</Text>
@@ -552,7 +573,7 @@ export function PersonaEnginePanel(props: {
         </If>
 
         <If when={showSearch()}>
-          <View class={`mx-3 mb-1.5 ${railFlushTop() ? "mt-2.5" : ""} flex-row items-center gap-1.5 rounded-lg corner-squircle border-[0.5px] border-hairline bg-card/85 px-2.5 shadow-field dark:bg-card/70`}>
+          <View class={`shrink-0 mx-3 mb-1.5 ${railFlushTop() ? "mt-2.5" : ""} flex-row items-center gap-1.5 rounded-lg corner-squircle border-[0.5px] border-hairline bg-card/85 px-2.5 shadow-field dark:bg-card/70`}>
             <Icon name="search" size={12} tone="subtle" />
             <Input
               testID={`${tid}-model-search`}
@@ -578,7 +599,7 @@ export function PersonaEnginePanel(props: {
         </If>
 
         <If when={modelMode() === "skeleton"}>
-          <View class={stretches() ? `min-h-0 flex-1 justify-start ${railFlushTop() ? "pt-1.5" : "pt-0.5"}` : `w-full ${railFlushTop() ? "pb-1 pt-1.5" : "py-1"}`}>
+          <View class={stretches() ? `min-h-0 flex-1 overflow-hidden justify-start ${railFlushTop() ? "pt-1.5" : "pt-0.5"}` : `w-full ${railFlushTop() ? "pb-1 pt-1.5" : "py-1"}`}>
             <SkeletonModelRows active={() => active() && showSkeleton()} testIDPrefix={tid} />
           </View>
         </If>
@@ -605,8 +626,7 @@ export function PersonaEnginePanel(props: {
         <If when={modelMode() === "list"}>
           <Scroll
             testID={`${tid}-model-list`}
-            class={stretches() ? "min-h-0 flex-1 w-full" : compact ? "max-h-52 w-full" : "w-full"}
-            style={popup && !stretches() ? { maxHeight: popupListHeight() } : undefined}
+            class={stretches() ? "min-h-0 flex-1 w-full" : "max-h-52 w-full"}
             contentClass={railFlushTop() && !showSearch() ? "px-2.5 pb-2.5 pt-2.5 gap-0.5" : "px-2.5 pb-2.5 pt-0.5 gap-0.5"}
           >
             <If when={groupedModels().length === 0}>
@@ -980,7 +1000,7 @@ export function PersonaRunPanel(props: {
   onClose?: () => void;
   footerSlot?: JSX.Element;
   panelWidth?: Read<number | undefined>;
-  listMaxHeight?: Read<number | undefined>;
+  panelHeight?: Read<number | undefined>;
   testIDPrefix?: string;
 }) {
   const tid = props.testIDPrefix ?? "persona-run";
@@ -1047,7 +1067,7 @@ export function PersonaRunPanel(props: {
         </View>
       }
       panelWidth={props.panelWidth}
-      listMaxHeight={props.listMaxHeight}
+      panelHeight={props.panelHeight}
       testIDPrefix={tid}
     />
   );

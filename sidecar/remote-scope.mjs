@@ -37,6 +37,7 @@ export const READ_ONLY_CONTROL_OPS = new Set([
   // itself (`prune_stale`) mutates state and needs full control.
   "workspace_health",
   "read",
+  "read_file_tail",
   // Automations: what is set up and what it saw (secrets are withheld from this scope).
   "list_triggers",
   "recent_events",

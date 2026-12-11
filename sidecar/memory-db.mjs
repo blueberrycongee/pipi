@@ -30,6 +30,8 @@ const DEFAULT_MAX_AGE_DAYS = 90;
 const PRUNE_WRITE_THRESHOLD = 200;
 const SCAN_BATCH_ROWS = 200;
 const DETACH_PARENT_MIN_CHARS = 4096;
+export const DEFAULT_ORPHAN_SESSION_INDEX_BATCH_SIZE = 100;
+export const DEFAULT_ORPHAN_SESSION_INDEX_MAX_SESSIONS = 1_000;
 
 const MEMORY_SCOPES = new Set(["global", "persona", "project"]);
 const MEMORY_KINDS = new Set(["preference", "decision", "fact", "thread", "person"]);
@@ -1253,6 +1255,102 @@ export function importLegacyMemoryMd(db, personaId, markdownText) {
 }
 
 // ── Indexed-message retention ───────────────────────────────────────────────
+
+async function transcriptFileExists(file) {
+  try {
+    await fs.promises.stat(file);
+    return true;
+  } catch (error) {
+    return !(error?.code === "ENOENT" || error?.code === "ENOTDIR");
+  }
+}
+
+function orphanScanLimit(value, fallback, maximum) {
+  const number = Number(value);
+  if (!Number.isFinite(number)) return fallback;
+  return Math.max(0, Math.min(maximum, Math.floor(number)));
+}
+
+/**
+ * Removes conversation-index rows whose transcript file is gone. This touches
+ * only the rebuildable cache tables (`indexed_sessions`, `indexed_messages`
+ * and, through their delete triggers, `messages_fts`); the durable `memories`
+ * table is deliberately neither read nor written here. Rows are statted in
+ * small awaited batches so a large index cannot monopolize the daemon's event
+ * loop, and deletion is conservative: an empty path is a broken cache row,
+ * while an unexpected filesystem error is treated as "still there".
+ */
+export async function pruneOrphanSessionIndexes(db, options = {}) {
+  const batchSize = Math.max(1, orphanScanLimit(options.batchSize, DEFAULT_ORPHAN_SESSION_INDEX_BATCH_SIZE, 1_000));
+  const maxSessions = orphanScanLimit(options.maxSessions, DEFAULT_ORPHAN_SESSION_INDEX_MAX_SESSIONS, 1_000_000);
+  const fileExists = typeof options.fileExists === "function" ? options.fileExists : transcriptFileExists;
+  const result = {
+    scannedSessions: 0,
+    missingSessions: 0,
+    deletedSessions: 0,
+    deletedMessages: 0,
+    remainingSessions: 0,
+    optimized: false,
+    complete: true,
+  };
+  if (!maxSessions) {
+    result.complete = false;
+    result.remainingSessions = Number(prepareCached(db, "countIndexedSessionRows", "SELECT COUNT(*) AS count FROM indexed_sessions").get()?.count) || 0;
+    return result;
+  }
+
+  const scan = prepareCached(
+    db,
+    "scanIndexedSessionRowsForOrphans",
+    `SELECT rowid, session_id, file_path FROM indexed_sessions
+     WHERE rowid > ?
+     ORDER BY rowid ASC
+     LIMIT ?`,
+  );
+  const missing = [];
+  let afterRowid = 0;
+  while (result.scannedSessions < maxSessions) {
+    const rows = scan.all(afterRowid, Math.min(batchSize, maxSessions - result.scannedSessions));
+    if (!rows.length) break;
+    afterRowid = Number(rows[rows.length - 1].rowid) || afterRowid;
+    const existence = await Promise.all(
+      rows.map(async (row) => {
+        const file = typeof row.file_path === "string" ? row.file_path : "";
+        if (!file) return false;
+        try {
+          return (await fileExists(file)) !== false;
+        } catch {
+          return true;
+        }
+      }),
+    );
+    for (let index = 0; index < rows.length; index++) {
+      result.scannedSessions++;
+      if (!existence[index]) missing.push(String(rows[index].session_id));
+    }
+    if (rows.length === batchSize) await new Promise((resolve) => setImmediate(resolve));
+  }
+  const unscanned = prepareCached(db, "countLaterIndexedSessionRows", "SELECT COUNT(*) AS count FROM indexed_sessions WHERE rowid > ?").get(afterRowid);
+  result.complete = (Number(unscanned?.count) || 0) === 0;
+  result.missingSessions = missing.length;
+
+  if (missing.length) {
+    transact(db, () => {
+      const deleteMessages = prepareCached(db, "deleteOrphanIndexedMessages", "DELETE FROM indexed_messages WHERE session_id = ?");
+      const deleteSession = prepareCached(db, "deleteOrphanIndexedSession", "DELETE FROM indexed_sessions WHERE session_id = ?");
+      for (const sessionId of missing) {
+        result.deletedMessages += Number(deleteMessages.run(sessionId).changes) || 0;
+        result.deletedSessions += Number(deleteSession.run(sessionId).changes) || 0;
+      }
+    });
+    if (options.optimize !== false) {
+      db.exec("PRAGMA optimize");
+      result.optimized = true;
+    }
+  }
+  result.remainingSessions = Number(prepareCached(db, "countIndexedSessionRows", "SELECT COUNT(*) AS count FROM indexed_sessions").get()?.count) || 0;
+  return result;
+}
 
 /**
  * Applies the hard retention ceiling for indexed messages. Oldest rows (by

@@ -165,6 +165,25 @@ const COMPACTION_AFTER_ZH = /，压缩至约 [\d.]+[kM]?$/;
 const normalizeSummaryTitle = (title: string) =>
   title.replace(COMPACTION_AFTER_EN, "").replace(COMPACTION_AFTER_ZH, "");
 
+function humanizedProviderError(raw: string, irreversibleCopy: string, structuralCopy: string): string | undefined {
+  let text = raw.trim();
+  let code = "";
+  if (text.startsWith("{") || /^\d{3}\s*\{/.test(text)) {
+    try {
+      const parsed = JSON.parse(text.replace(/^\d{3}\s+/, "")) as { error?: { message?: unknown; type?: unknown }; message?: unknown; type?: unknown };
+      const inner = parsed?.error && typeof parsed.error === "object" ? parsed.error : parsed;
+      if (typeof inner?.message === "string" && inner.message.trim()) text = inner.message.trim();
+      if (typeof inner?.type === "string") code = inner.type;
+    } catch {}
+  }
+  const haystack = `${text}\n${code}`;
+  if (/invalid_encrypted_content|encrypted\s+(?:thinking|reasoning)[\s\S]{0,240}(?:not\s+valid|invalid|signature)/i.test(haystack)) return irreversibleCopy;
+  if (/missing\s+text\s+in\s+content|input\s+text\s+(?:is|was)\s+empty|content\s+block[\s\S]{0,120}(?:empty|missing\s+text)|text\s+(?:must not|cannot be)\s+be?\s*empty/i.test(haystack)) return structuralCopy;
+  if (/tool_use[^\n]{0,240}(?:without|missing|no)[^\n]{0,120}tool_result|orphan(?:ed)?\s+tool_use|unexpected\s+tool_result|tool_result[^\n]{0,240}(?:without|missing|no)[^\n]{0,120}tool_use/i.test(haystack)) return structuralCopy;
+  if (/image\/[\w.+-]+[^\n]{0,160}base64|base64[^\n]{0,160}(?:image|decode|invalid)|could not process image|invalid image data/i.test(haystack)) return structuralCopy;
+  return undefined;
+}
+
 function formatProviderError(raw: string): string {
   const trimmed = raw.trim();
   const brace = trimmed.indexOf("{");
@@ -3238,7 +3257,18 @@ export class Transcript {
       id: this.#id("notice"),
       tone: "error",
       title: this.#tr("The model returned an error", "模型返回了错误"),
-      text: formatProviderError(text),
+      text:
+        humanizedProviderError(
+          text,
+          this.#tr(
+            "This session contains encrypted reasoning the current model cannot verify. Switch back to the previous model or start a new session to continue.",
+            "此会话包含当前模型无法验证的加密推理。请切回上一个模型，或新开一个会话继续。",
+          ),
+          this.#tr(
+            "The model rejected part of this conversation history and it could not be repaired automatically. Refresh the underlying session or start a new session to continue.",
+            "模型拒绝了这段对话历史的一部分，且无法自动修复。请刷新底层会话，或新开一个会话继续。",
+          ),
+        ) || formatProviderError(text),
     });
   }
 

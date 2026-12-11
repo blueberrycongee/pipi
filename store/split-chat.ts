@@ -28,7 +28,15 @@ import type {
 import { sessionTitle } from "../pi/sessions";
 import { Transcript, withoutImageNotes, withoutPreamble, type Row } from "../pi/transcript";
 import { displayRowIds } from "../pi/turns";
-import { prependHandoffToPrompt } from "../agents/handoff";
+import { buildPortableHandoff, prependHandoffToPrompt } from "../agents/handoff";
+import {
+  countCanonicalTurns,
+  engineSwitchDividerTitle,
+  loadLineageTailPrefix,
+  makeLineageDividerRow,
+} from "../lib/lineage-history";
+import { DEFAULT_TAIL_TURNS } from "../sidecar/session-heal-core.mjs";
+import type { SessionLineageSegment } from "../pi/daemon";
 import { hardBreakLines, roughUserLines, USER_FOLD_LINES, USER_PREFOLD_LINES } from "../lib/user-lines";
 import { appForeground, enableLiveRowEntrance, markRowsSeen } from "../ui/motion";
 import { currentSmsBubbleInnerWidth, launchSmsThrow, type SmsThrowSurface } from "../ui/pip-throw";
@@ -596,7 +604,13 @@ export function createSplitChatController(target: Extract<SplitTarget, { kind: "
     else rememberSessionChoice(agentId, patch);
   };
 
-  async function ensureClient(loadHistory: boolean): Promise<PiClient | undefined> {
+  async function ensureClient(
+    loadHistory: boolean,
+    lineageOptions?: {
+      continueFrom?: { sessionId?: string; file?: string; agentId?: string; agentName?: string };
+      lineage?: SessionLineageSegment[];
+    },
+  ): Promise<PiClient | undefined> {
     if (s.client && !s.client.closed) return s.client;
     if (s.connectingPromise) return s.connectingPromise;
     const mine = s.gen;
@@ -626,6 +640,8 @@ export function createSplitChatController(target: Extract<SplitTarget, { kind: "
         title: untracked(s.title) || undefined,
         runtimeMode: wantedMode,
         viewing: isSplitOpen() && currentView().name !== "settings",
+        ...(lineageOptions?.continueFrom ? { continueFrom: lineageOptions.continueFrom } : {}),
+        ...(lineageOptions?.lineage?.length ? { lineage: lineageOptions.lineage } : {}),
       });
       if (s.disposed || s.gen !== mine) {
         attached.transport.end();
@@ -693,8 +709,29 @@ export function createSplitChatController(target: Extract<SplitTarget, { kind: "
       if (replay) {
         // No "load earlier" UI bounds this pane: a tail cap would hide earlier messages.
         historyPromise = readDisplayHistory(started, attached.agentId, replay)
-          .then(({ messages }) => {
+          .then(async ({ messages }) => {
             if (s.disposed || s.gen !== mine || started !== s.client) return;
+            const lineage = attached.session.lineage;
+            let lineageRows: Row[] = [];
+            const remainingTurns = Math.max(0, DEFAULT_TAIL_TURNS - countCanonicalTurns(messages));
+            if (lineage?.length && remainingTurns > 0) {
+              const loaded = await loadLineageTailPrefix({
+                lineage,
+                remainingTurns,
+                currentAgentId: attached.agentId,
+                currentAgentName: attached.agentName,
+                persona: personaPane(),
+                lang: () => activeLanguage(),
+                reader: {
+                  ...(typeof attached.daemon.readFileTail === "function"
+                    ? { readFileTail: attached.daemon.readFileTail.bind(attached.daemon) }
+                    : {}),
+                  readFallbackSnapshot: (path, persona) => backend().readSessionSnapshot(path, { keepBackgroundTools: false, persona }),
+                },
+              });
+              if (s.disposed || s.gen !== mine || started !== s.client) return;
+              lineageRows = loaded.rows;
+            }
             batch(() => {
               const working =
                 attached.session.status === "working" ||
@@ -702,6 +739,7 @@ export function createSplitChatController(target: Extract<SplitTarget, { kind: "
                 messages.some((message) => message.role === "assistant" && message.stopReason === "pending");
               const next = newTranscript();
               next.load(messages, working);
+              if (lineageRows.length) next.prependRows(lineageRows);
               const before = s.transcript;
               before.carryStagedTo(next);
               s.transcript = next;
@@ -1067,7 +1105,7 @@ export function createSplitChatController(target: Extract<SplitTarget, { kind: "
         s.selectedAgentId.set(agentId);
         s.attachedAgentName.set(targetAgent.name);
         s.daemonId.set(replacement.session.id);
-        if (replacement.session.file) s.sessionFile.set(replacement.session.file);
+        s.sessionFile.set(replacement.session.file);
         s.cwd.set(replacement.session.cwd);
         s.models.set(undefined);
         s.model.set(undefined);
@@ -1081,13 +1119,29 @@ export function createSplitChatController(target: Extract<SplitTarget, { kind: "
         s.pendingHandoff.set(replacement.handoff);
       });
       if (previousRows.length) {
-        s.transcript.seedRows(previousRows);
-        s.transcript.summary(tf("Switched agent from {previousName} to {name}", "已从 {previousName} 切换至 {name}", {"previousName": previousName, "name": targetAgent.name}), "");
+        const lastRow = previousRows.at(-1);
+        const trailingDivider = Boolean(
+          lastRow && lastRow.kind === "summary" && lastRow.text === "" && (lastRow.id.startsWith("lin-div:") || lastRow.id.startsWith("handoff")),
+        );
+        const baseRows = trailingDivider ? previousRows.slice(0, -1) : previousRows;
+        const lastSeg = replacement.session.lineage?.at(-1);
+        const segIdx = replacement.session.lineage?.length ? replacement.session.lineage.length - 1 : 0;
+        const fromId = (trailingDivider ? lastSeg?.agentId : undefined) ?? shell.agentId;
+        const fromName = (trailingDivider ? lastSeg?.agentName : undefined) ?? previousName;
+        const dividerRow = makeLineageDividerRow(segIdx, fromId, fromName, agentId, targetAgent.name);
+        s.transcript.seedRows([...baseRows, dividerRow]);
         flushNow(s);
       }
       await ensureClient(false);
       return;
     }
+    const prevDaemon = daemonSessionOfId(untracked(s.daemonId));
+    const prevFile = untracked(s.sessionFile) ?? prevDaemon?.file;
+    const prevAgentId = untracked(s.selectedAgentId);
+    const prevName = untracked(agentName);
+    const previousRows = untracked(s.rows);
+    const hasConversation = previousRows.some((r) => r.kind === "user" || r.kind === "text") || Boolean(prevDaemon?.lineage?.length);
+    const handoff = hasConversation ? buildPortableHandoff({ rows: previousRows, fromAgentName: prevName, toAgentName: targetAgent.name }) : undefined;
     s.gen++;
     detachClient(s);
     batch(() => {
@@ -1104,9 +1158,36 @@ export function createSplitChatController(target: Extract<SplitTarget, { kind: "
       s.activity.set({ kind: "idle" });
       s.dialogs.set([]);
       s.loading.set(false);
-      s.pendingHandoff.set(undefined);
+      s.pendingHandoff.set(handoff?.formattedContext ? { fromAgent: prevName, toAgent: targetAgent.name, context: handoff.formattedContext } : undefined);
     });
-    await ensureClient(false);
+    if (hasConversation && previousRows.length) {
+      const lastRow = previousRows.at(-1);
+      const trailingDivider = Boolean(
+        lastRow && lastRow.kind === "summary" && lastRow.text === "" && (lastRow.id.startsWith("lin-div:") || lastRow.id.startsWith("handoff")),
+      );
+      const baseRows = trailingDivider ? previousRows.slice(0, -1) : previousRows;
+      const lastSeg = prevDaemon?.lineage?.at(-1);
+      const segIdx = prevDaemon?.lineage?.length ? (trailingDivider ? prevDaemon.lineage.length - 1 : prevDaemon.lineage.length) : 0;
+      const fromId = (trailingDivider ? lastSeg?.agentId : undefined) ?? prevAgentId;
+      const fromName = (trailingDivider ? lastSeg?.agentName : undefined) ?? prevName;
+      const dividerRow: Extract<Row, { kind: "summary" }> = {
+        kind: "summary",
+        id: `lin-div:${segIdx}:${fromId}->${agentId}`,
+        title: engineSwitchDividerTitle(fromName, targetAgent.name),
+        text: "",
+      };
+      s.transcript.seedRows([...baseRows, dividerRow]);
+      flushNow(s);
+    }
+    await ensureClient(
+      false,
+      hasConversation
+        ? {
+            continueFrom: { sessionId: prevDaemon?.id, file: prevFile, agentId: prevAgentId, agentName: prevName },
+            lineage: prevDaemon?.lineage,
+          }
+        : undefined,
+    );
   }
 
   async function chooseModel(model: Model) {

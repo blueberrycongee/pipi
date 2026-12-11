@@ -22,7 +22,9 @@ import type {
   MemoryRememberResult,
   PersonaImportInput,
   PersonaPresetAdoptInput,
+  SessionLineageSegment,
 } from "../pi/daemon";
+import { extendSessionLineage, sanitizeSessionLineage } from "../sidecar/session-lineage-core.mjs";
 import { RADAR_TOPIC_PACKS, SOURCE_FILE_EXTENSIONS, visiblePersonaPresets, type PresetProbeResult } from "../lib/persona-presets";
 import type { AgentMessage, ExtensionUiForm, HistoryWatermark, ImageContent, Model, SessionModelConfig, SessionState } from "../pi/protocol";
 import type { SessionSummary } from "../pi/sessions";
@@ -2003,6 +2005,7 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
     if (s.parentId || s.worktree || s.titleLocked || s.initiator === "external") return;
     if (s.title && s.title !== "New session") return;
     if (s.status !== "idle" || s.unread || s.file) return;
+    if (s.lineage?.length) return;
     if (daemonTree(s.id).length > 0) return;
     removeFakeDaemon(s);
   };
@@ -2346,11 +2349,39 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
         async attach(spec: DaemonAttachSpec) {
           let s = (spec.id ? daemonSessions.get(spec.id) : undefined) ?? (spec.file ? [...daemonSessions.values()].find((k) => k.file === spec.file) : undefined);
           if (!s) {
+            const resolveFakeLineage = (): SessionLineageSegment[] => {
+              if (spec.continueFrom) {
+                const prev =
+                  (spec.continueFrom.sessionId ? daemonSessions.get(spec.continueFrom.sessionId) : undefined) ??
+                  (spec.continueFrom.file ? [...daemonSessions.values()].find((k) => k.file === spec.continueFrom!.file) : undefined);
+                const prevFile = prev?.file ?? spec.continueFrom.file;
+                const hasMsgs = Boolean(prevFile && ((sessionMessages.get(prevFile)?.length ?? 0) > 0 || historyOf(prevFile).length > 0));
+                return extendSessionLineage({
+                  previousLineage: prev?.lineage ?? spec.lineage,
+                  previous: {
+                    sessionId: prev?.id ?? spec.continueFrom.sessionId ?? "",
+                    file: prevFile,
+                    agentId: prev?.agentId ?? spec.continueFrom.agentId ?? "pi",
+                    agentName: prev?.agentName ?? spec.continueFrom.agentName ?? prev?.agentId ?? spec.continueFrom.agentId ?? "Pi",
+                  },
+                  next: {
+                    file: spec.file,
+                    agentId: spec.agentId,
+                    agentName: spec.agentName ?? agentNameOf(spec.agentId),
+                  },
+                  now: Date.now(),
+                  hasMessages: hasMsgs,
+                });
+              }
+              return sanitizeSessionLineage(spec.lineage, spec.file);
+            };
+            const initialLineage = resolveFakeLineage();
             s = {
               id: `s_fake_${++daemonSeq}`,
               title: spec.title || "New session",
               cwd: spec.cwd,
               file: spec.file,
+              ...(initialLineage.length ? { lineage: initialLineage } : {}),
               agentId: spec.agentId,
               agentName: spec.agentName ?? agentNameOf(spec.agentId),
               driver: spec.driver ?? driverOf(spec.agentId),
@@ -2851,6 +2882,34 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
             : undefined;
           if (held && input.replacePersona !== held.id) throw new Error(`${legacy ? "the" : "this"} Super Agent already runs as ${held.id}`);
           if (input.replacePersona && !held) throw new Error("the Super Agent changed; refresh before switching");
+          const nextLineage = held
+            ? extendSessionLineage({
+                previousLineage: held.lineage,
+                previous: { sessionId: held.id, file: held.file, agentId: held.agentId, agentName: held.agentName },
+                next: { agentId: input.agentId, agentName: agentNameOf(input.agentId) },
+                now: Date.now(),
+                hasMessages: Boolean(held.file && ((sessionMessages.get(held.file)?.length ?? 0) > 0 || historyOf(held.file).length > 0)),
+              })
+            : input.continueFrom
+              ? (() => {
+                  const prev =
+                    (input.continueFrom.sessionId ? daemonSessions.get(input.continueFrom.sessionId) : undefined) ??
+                    (input.continueFrom.file ? [...daemonSessions.values()].find((k) => k.file === input.continueFrom!.file) : undefined);
+                  const prevFile = prev?.file ?? input.continueFrom.file;
+                  return extendSessionLineage({
+                    previousLineage: prev?.lineage ?? input.lineage,
+                    previous: {
+                      sessionId: prev?.id ?? input.continueFrom.sessionId ?? "",
+                      file: prevFile,
+                      agentId: prev?.agentId ?? input.continueFrom.agentId ?? "pi",
+                      agentName: prev?.agentName ?? input.continueFrom.agentName ?? prev?.agentId ?? input.continueFrom.agentId ?? "Pi",
+                    },
+                    next: { agentId: input.agentId, agentName: agentNameOf(input.agentId) },
+                    now: Date.now(),
+                    hasMessages: Boolean(prevFile && ((sessionMessages.get(prevFile)?.length ?? 0) > 0 || historyOf(prevFile).length > 0)),
+                  });
+                })()
+              : sanitizeSessionLineage(input.lineage);
           if (held) removeFakeDaemon(held);
           const cwd = input.persona ? fakePersonaDir(personaId) : (input.cwd ?? "");
           const wt = input.worktree && api.createWorktree ? await api.createWorktree(cwd, input.agentId) : undefined;
@@ -2860,6 +2919,7 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
             ...(input.title || input.persona ? { titleLocked: true } : {}),
             ...(input.persona ? { persona: true, ...(legacy ? {} : { personaId }), ...(input.personaCoat || held?.coat ? { coat: input.personaCoat ?? held?.coat } : {}), ...(input.personaDescription || held?.description ? { description: input.personaDescription ?? held?.description } : {}) } : {}),
             cwd: wt?.path ?? cwd,
+            ...(nextLineage.length ? { lineage: nextLineage } : {}),
             agentId: input.agentId,
             agentName: agentNameOf(input.agentId),
             driver: driverOf(input.agentId),

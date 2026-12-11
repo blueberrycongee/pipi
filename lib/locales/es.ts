@@ -1685,6 +1685,8 @@ export const messages: Record<string, string> = {
   "The model could not be switched right now.": "No se puede cambiar de modelo ahora mismo.",
   "The model providers {name} can call, and how its runs behave.": "Los proveedores de modelos que {name} puede usar y cómo se comportan sus ejecuciones.",
   "The model returned an error": "El modelo devolvió un error",
+  "This session contains encrypted reasoning the current model cannot verify. Switch back to the previous model or start a new session to continue.": "Esta sesión contiene razonamiento cifrado que el modelo actual no puede verificar. Vuelve al modelo anterior o abre una nueva sesión para continuar.",
+  "The model rejected part of this conversation history and it could not be repaired automatically. Refresh the underlying session or start a new session to continue.": "El modelo rechazó parte del historial de esta conversación y no se pudo reparar automáticamente. Actualiza la sesión subyacente o abre una nueva sesión para continuar.",
   "The note could not be saved. Try again.": "No se pudo guardar la nota. Inténtalo de nuevo.",
   "The permission setting was not saved. Try again.": "No se guardó el ajuste de permisos. Inténtalo de nuevo.",
   "The photo picker is not available.": "La fotocopiadora no está disponible.",

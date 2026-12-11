@@ -25,15 +25,54 @@ const mkModel = (provider: string, id: string, name: string, extra: Record<strin
   ...extra,
 });
 
-const launch = (storage: Record<string, string> = {}) =>
+const launch = (storage: Record<string, string> = {}, size?: { width?: number; height?: number }) =>
   open("../Harness.tsx", {
-    width: 1180,
-    height: 920,
+    width: size?.width ?? 1180,
+    height: size?.height ?? 920,
     platform: "macos",
     locale: "en-US",
     clock: {},
     storage: { "harness.scenario": "multi", ...storage },
   });
+
+const makeModels = (provider: string, count: number, extra: Record<string, unknown> = {}): Model[] =>
+  Array.from({ length: count }, (_, i) => mkModel(provider, `${provider}-model-${i + 1}`, `${provider} Model ${i + 1}`, extra));
+
+function diverseCatalogs() {
+  return {
+    devin: {
+      models: makeModels("devin", 24, { effortLevels: ["low", "medium", "high"] }),
+      thinkingLevels: ["low", "medium", "high"] as ThinkingLevel[],
+      modelConfigs: [
+        {
+          id: "speed",
+          name: "Speed",
+          type: "select" as const,
+          currentValue: "standard",
+          options: [
+            { value: "standard", name: "Standard" },
+            { value: "fast", name: "Fast" },
+          ],
+        },
+      ],
+    },
+    pi: {
+      models: [
+        ...makeModels("anthropic", 10),
+        mkModel("openai", "plain-fast", "Plain Fast", { reasoning: false }),
+        ...makeModels("openai", 5),
+      ],
+      thinkingLevels: ["off", "minimal", "low", "medium", "high", "xhigh"] as ThinkingLevel[],
+    },
+    qoder: {
+      models: [
+        mkModel("qoder", "qoder-lite", "Qoder Lite", { reasoning: false }),
+        mkModel("qoder", "qoder-pro", "Qoder Pro", { reasoning: false }),
+      ],
+      thinkingLevels: ["off"] as ThinkingLevel[],
+    },
+  };
+}
 
 async function openBlankCreate(app: any) {
   await app.press("id:sidebar-create");
@@ -226,4 +265,174 @@ test("tabs mode keeps the 48px rail bounded and directly clickable without overf
   await app.waitUntil(() => app.accessibility("id:composer-run-engine-gemini")?.selected === true);
   expect(app.count("id:composer-run-apply >> text:Switch to Gemini CLI")).toBe(1);
   expect(Math.round(app.layout("id:composer-run-engine-rail")!.width)).toBe(48);
+}, 30000);
+
+test("PersonaRunPanel popover keeps 0pt height delta, 0pt y delta, and fixed rail icon coordinates across wildly different engines", async () => {
+  const engineIds = ["pi", "devin", "qoder", "antigravity"];
+  const app = await launch(
+    {
+      "harness.agents": JSON.stringify(engineIds),
+      "harness.catalogs": JSON.stringify(diverseCatalogs()),
+    },
+    { width: 1180, height: 780 },
+  );
+  await app.waitFor("text:What are we building?");
+  await openWelcomeRunPanel(app);
+  await app.waitFor("id:composer-run-engine-rail");
+
+  const trigger = app.layout("id:composer-engine")!;
+  const initialPanel = app.layout("id:composer-run-engine-panel")!;
+  const initialFooter = app.layout("id:composer-run-current-engine")!;
+  const initialIconYs = Object.fromEntries(engineIds.map((id) => [id, app.layout(`id:composer-run-engine-${id}`)!.y]));
+
+  expect(Math.round(initialPanel.height)).toBe(380);
+  expect(initialPanel.y + initialPanel.height).toBeLessThanOrEqual(trigger.y);
+
+  const assertRockSolid = (footerId: string) => {
+    const panel = app.layout("id:composer-run-engine-panel")!;
+    const rail = app.layout("id:composer-run-engine-rail")!;
+    const footer = app.layout(footerId)!;
+    expect(Math.round(panel.height - initialPanel.height)).toBe(0);
+    expect(Math.round(panel.y - initialPanel.y)).toBe(0);
+    expect(Math.round(rail.height - initialPanel.height)).toBe(0);
+    expect(panel.y + panel.height).toBeLessThanOrEqual(trigger.y);
+    expect(Math.round(footer.y - initialFooter.y)).toBe(0);
+    for (const id of engineIds) {
+      const icon = app.layout(`id:composer-run-engine-${id}`)!;
+      expect(Math.round(icon.y - initialIconYs[id]!)).toBe(0);
+    }
+  };
+
+  // 1. Devin: 24 models + Search + Effort + Speed
+  await app.press("id:composer-run-engine-devin");
+  await app.waitFor("id:composer-run-config-speed");
+  expect(app.count("id:composer-run-model-search")).toBe(1);
+  expect(app.count("id:composer-run-thinking-segmented")).toBe(1);
+  assertRockSolid("id:composer-run-apply");
+
+  // Search down to 0 matches inside Devin — height and y must still not budge.
+  await app.type("id:composer-run-model-search", "no-such-model-xyz");
+  await app.waitFor("text:No models match “no-such-model-xyz”.");
+  assertRockSolid("id:composer-run-apply");
+
+  // 2. Qoder: 2 models, no search, no effort, no speed
+  await app.press("id:composer-run-engine-qoder");
+  await app.waitFor("id:composer-run-model-qoder-lite");
+  expect(app.count("id:composer-run-model-search")).toBe(0);
+  expect(app.count("id:composer-run-thinking-segmented")).toBe(0);
+  expect(app.count("id:composer-run-config-speed")).toBe(0);
+  assertRockSolid("id:composer-run-apply");
+
+  // 3. Antigravity: cold skeleton catalog + inferred effort
+  await app.press("id:composer-run-engine-antigravity");
+  await app.waitFor("id:composer-run-model-skeleton");
+  assertRockSolid("id:composer-run-apply");
+
+  // 4. Back to Pi: 16 models + Search + Effort (active engine footer)
+  await app.press("id:composer-run-engine-pi");
+  await app.waitFor("id:composer-run-current-engine");
+  expect(app.count("id:composer-run-model-search")).toBe(1);
+  expect(app.count("id:composer-run-thinking-segmented")).toBe(1);
+  assertRockSolid("id:composer-run-current-engine");
+}, 30000);
+
+test("CreateSheet PersonaEnginePanel popover clamps cleanly in short windows and keeps 0pt height/y delta across engines", async () => {
+  const engineIds = ["pi", "devin", "qoder"];
+  const app = await launch(
+    {
+      "harness.agents": JSON.stringify(engineIds),
+      "harness.catalogs": JSON.stringify(diverseCatalogs()),
+    },
+    { width: 1180, height: 480 },
+  );
+  await app.waitFor("text:What are we building?");
+  await openBlankCreate(app);
+  await app.waitFor("id:persona-engine-rail");
+
+  const initialPanel = app.layout("id:persona-engine-panel")!;
+  const initialIconYs = Object.fromEntries(engineIds.map((id) => [id, app.layout(`id:persona-engine-${id}`)!.y]));
+
+  // Clamped to Math.min(380, Math.max(260, 480 - 140)) === 340 and stays inside viewport.
+  expect(Math.round(initialPanel.height)).toBe(340);
+  expect(initialPanel.y).toBeGreaterThanOrEqual(0);
+  expect(initialPanel.y + initialPanel.height).toBeLessThanOrEqual(480);
+
+  for (const id of ["devin", "qoder", "pi"] as const) {
+    await app.press(`id:persona-engine-${id}`);
+    await app.waitUntil(() => app.accessibility(`id:persona-engine-${id}`)?.selected === true);
+    const panel = app.layout("id:persona-engine-panel")!;
+    expect(Math.round(panel.height - initialPanel.height)).toBe(0);
+    expect(Math.round(panel.y - initialPanel.y)).toBe(0);
+    for (const iconId of engineIds) {
+      const icon = app.layout(`id:persona-engine-${iconId}`)!;
+      expect(Math.round(icon.y - initialIconYs[iconId]!)).toBe(0);
+    }
+  }
+}, 30000);
+
+test("single-engine popover stays rock-solid when filtering search or picking a non-reasoning model", async () => {
+  const app = await launch(
+    {
+      "harness.agents": JSON.stringify(["pi"]),
+      "harness.catalogs": JSON.stringify({ pi: diverseCatalogs().pi }),
+    },
+    { width: 1180, height: 780 },
+  );
+  await app.waitFor("text:What are we building?");
+  await openWelcomeRunPanel(app);
+  await app.waitFor("id:composer-run-engine-single");
+
+  const initialPanel = app.layout("id:composer-run-engine-panel")!;
+  expect(Math.round(initialPanel.width)).toBe(300);
+  expect(Math.round(initialPanel.height)).toBe(320);
+
+  await app.type("id:composer-run-model-search", "Plain Fast");
+  await app.waitFor("id:composer-run-model-plain-fast");
+  const afterSearch = app.layout("id:composer-run-engine-panel")!;
+  expect(Math.round(afterSearch.height - initialPanel.height)).toBe(0);
+  expect(Math.round(afterSearch.y - initialPanel.y)).toBe(0);
+
+  await app.press("id:composer-run-model-plain-fast");
+  await app.waitUntil(() => app.count("id:composer-run-thinking-segmented") === 0);
+  const afterNonReasoning = app.layout("id:composer-run-engine-panel")!;
+  expect(Math.round(afterNonReasoning.height - initialPanel.height)).toBe(0);
+  expect(Math.round(afterNonReasoning.y - initialPanel.y)).toBe(0);
+}, 30000);
+
+test("AgentSettingsTab PersonaRunPanel popover keeps 0pt height/y delta and stays anchored without flipping", async () => {
+  const engineIds = ["pi", "devin", "qoder"];
+  const app = await launch(
+    {
+      "harness.agents": JSON.stringify(engineIds),
+      "harness.catalogs": JSON.stringify(diverseCatalogs()),
+    },
+    { width: 1180, height: 860 },
+  );
+  await app.waitFor("text:What are we building?");
+  await app.press("id:sidebar-pip");
+  await app.waitFor("id:composer-input");
+  await app.keyboard.press("mod+shift+i");
+  await app.waitFor("id:agent-settings-engine-trigger");
+  await app.press("id:agent-settings-engine-trigger");
+  await app.waitFor("id:agent-settings-run-engine-rail");
+
+  const trigger = app.layout("id:agent-settings-engine-trigger")!;
+  const initialPanel = app.layout("id:agent-settings-run-engine-panel")!;
+  const initialBelow = initialPanel.y >= trigger.y + trigger.height;
+  const initialIconYs = Object.fromEntries(engineIds.map((id) => [id, app.layout(`id:agent-settings-run-engine-${id}`)!.y]));
+
+  expect(Math.round(initialPanel.height)).toBe(380);
+
+  for (const id of ["devin", "qoder", "pi"] as const) {
+    await app.press(`id:agent-settings-run-engine-${id}`);
+    await app.waitUntil(() => app.accessibility(`id:agent-settings-run-engine-${id}`)?.selected === true);
+    const panel = app.layout("id:agent-settings-run-engine-panel")!;
+    expect(Math.round(panel.height - initialPanel.height)).toBe(0);
+    expect(Math.round(panel.y - initialPanel.y)).toBe(0);
+    expect(panel.y >= trigger.y + trigger.height).toBe(initialBelow);
+    for (const iconId of engineIds) {
+      const icon = app.layout(`id:agent-settings-run-engine-${iconId}`)!;
+      expect(Math.round(icon.y - initialIconYs[iconId]!)).toBe(0);
+    }
+  }
 }, 30000);

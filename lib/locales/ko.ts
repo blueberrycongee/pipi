@@ -1685,6 +1685,8 @@ export const messages: Record<string, string> = {
   "The model could not be switched right now.": "지금은 모델을 전환할 수 없습니다.",
   "The model providers {name} can call, and how its runs behave.": "{name}에서 호출할 수 있는 모델 제공업체와 실행 동작입니다.",
   "The model returned an error": "모델이 오류를 반환했습니다",
+  "This session contains encrypted reasoning the current model cannot verify. Switch back to the previous model or start a new session to continue.": "이 세션에는 현재 모델이 확인할 수 없는 암호화된 추론이 포함되어 있습니다. 이전 모델로 되돌리거나 새 세션을 시작해 계속하세요.",
+  "The model rejected part of this conversation history and it could not be repaired automatically. Refresh the underlying session or start a new session to continue.": "모델이 이 대화 기록의 일부를 거부했고 자동으로 복구할 수 없습니다. 기본 세션을 새로 고치거나 새 세션을 시작해 계속하세요.",
   "The note could not be saved. Try again.": "메모를 저장하지 못했습니다. 다시 시도하세요.",
   "The permission setting was not saved. Try again.": "권한 설정을 저장하지 못했습니다. 다시 시도하세요.",
   "The photo picker is not available.": "사진 픽업은 사용할 수 없습니다.",

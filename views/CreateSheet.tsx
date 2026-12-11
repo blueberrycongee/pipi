@@ -466,7 +466,6 @@ function BlankAgentBody(props: {
               onSelectThinking={(level) => selectedThinking.set(level)}
               onSelectConfig={chooseConfig}
               panelWidth={() => (engines().length >= 2 ? 396 : 348)}
-              listMaxHeight={() => 280}
               testIDPrefix="persona"
             />
           </Popover>
@@ -481,8 +480,8 @@ function BlankAgentBody(props: {
  * - New Super Agent (`480px`): top 32px template strip (Blank + presets in place),
  *   compact 56px avatar + Name/Description header, single Engine & Model row,
  *   and right-aligned Cancel / Create footer.
- * - New Group (`480px`): combined token/search bar with `N / 32` counter, 44px
- *   contact rows with right 18px circular checkmarks, on-demand live GroupAvatar
+ * - New Group (`480px`): combined token/search bar, 44px contact rows with
+ *   right 18px circular checkmarks, on-demand live GroupAvatar
  *   + placeholder-driven group name bar, and `Create group (N)` footer.
  * - Import (`520px`): discovered local bots grid with clean import footer.
  */
@@ -922,7 +921,7 @@ export function CreateSheet() {
                 </View>
               }
             >
-              {/* Combined Token + Search bar (min-h 40px, up to 2 rows scroll, right N / 32 counter) */}
+              {/* Combined Token + Search bar (min-h 40px, up to 2 rows scroll) */}
               <View class="shrink-0 flex-row items-center gap-2 border-b-[0.5px] border-hairline px-3.5 py-2">
                 <Icon name="search" size={14} tone="subtle" class="shrink-0" />
                 <Scroll class="min-w-0 flex-1 max-h-[60px]" scrollbar={false}>
@@ -978,9 +977,6 @@ export function CreateSheet() {
                     </View>
                   </View>
                 </Scroll>
-                <Text testID="create-group-counter" class={`shrink-0 ${uiType("2xs")} tabular-nums text-subtle`}>
-                  {`${chips().length} / ${MAX_GROUP_MEMBERS}`}
-                </Text>
               </View>
 
               {/* Contact checklist: 44px rows with 32px avatar + Name/Blurb + right 18px circular checkbox */}

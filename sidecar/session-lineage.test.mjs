@@ -1,0 +1,379 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import test from "node:test";
+import { tempDir } from "../tests/node-temp.mjs";
+import { connectDaemon } from "./daemon-client.mjs";
+import { CLIENT_SCOPE_FULL_CONTROL, CLIENT_SCOPE_READ_ONLY } from "./remote-scope.mjs";
+import { extendSessionLineage, MAX_LINEAGE_SEGMENTS, sanitizeSessionLineage } from "./session-lineage-core.mjs";
+
+function writePiTranscript(file, cwd, turns) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const lines = [JSON.stringify({ type: "session", version: 3, id: path.basename(file, ".jsonl"), timestamp: "2026-01-01T00:00:00.000Z", cwd })];
+  let parentId = null;
+  for (let i = 0; i < turns; i++) {
+    const uId = `u_${i}`;
+    lines.push(
+      JSON.stringify({
+        type: "message",
+        id: uId,
+        parentId,
+        message: { role: "user", content: [{ type: "text", text: `pi user ${i}` }], timestamp: 1000 + i * 10 },
+      }),
+    );
+    const aId = `a_${i}`;
+    lines.push(
+      JSON.stringify({
+        type: "message",
+        id: aId,
+        parentId: uId,
+        message: {
+          role: "assistant",
+          content: [{ type: "text", text: `pi answer ${i}` }],
+          provider: "anthropic",
+          model: "claude-sonnet-4-5",
+          stopReason: "stop",
+          timestamp: 1001 + i * 10,
+        },
+      }),
+    );
+    parentId = aId;
+  }
+  fs.writeFileSync(file, `${lines.join("\n")}\n`);
+}
+
+function writeExternalTranscript(file, cwd, agentId, turns) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const lines = [
+    JSON.stringify({
+      type: "pipi_external_session",
+      version: 2,
+      id: path.basename(file, ".pipi-agent.jsonl"),
+      agentId,
+      driver: agentId,
+      cwd,
+      createdAt: "2026-01-01T00:00:00.000Z",
+    }),
+  ];
+  for (let i = 0; i < turns; i++) {
+    lines.push(
+      JSON.stringify({
+        type: "message",
+        message: { role: "user", content: [{ type: "text", text: `${agentId} user ${i}` }], timestamp: 2000 + i * 10 },
+      }),
+    );
+    lines.push(
+      JSON.stringify({
+        type: "message",
+        message: {
+          role: "assistant",
+          content: [{ type: "text", text: `${agentId} answer ${i}` }],
+          provider: agentId,
+          model: `${agentId}-model`,
+          stopReason: "stop",
+          timestamp: 2001 + i * 10,
+        },
+      }),
+    );
+  }
+  fs.writeFileSync(file, `${lines.join("\n")}\n`);
+}
+
+function writeHeaderOnlyPiFile(file, cwd) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const lines = [
+    JSON.stringify({ type: "session", version: 3, id: "empty-pi", timestamp: "2026-01-01T00:00:00.000Z", cwd }),
+    JSON.stringify({ type: "model_change", id: "mc1", parentId: null, provider: "anthropic", modelId: "claude-sonnet-4-5" }),
+  ];
+  fs.writeFileSync(file, `${lines.join("\n")}\n`);
+}
+
+async function openControl(homeDir, opts = {}) {
+  const client = await connectDaemon({ home: homeDir, ...opts });
+  let seq = 0;
+  const pending = new Map();
+  client.onLine((msg) => {
+    if (msg.id && pending.has(msg.id)) {
+      const { resolve, reject } = pending.get(msg.id);
+      pending.delete(msg.id);
+      if (msg.type === "error") reject(new Error(msg.error || "daemon error"));
+      else resolve(msg);
+    }
+  });
+  const call = (type, args = {}) => {
+    const id = `lin_${++seq}`;
+    return new Promise((resolve, reject) => {
+      pending.set(id, { resolve, reject });
+      client.send({ id, type, ...args });
+    });
+  };
+  return { client, call };
+}
+
+function killDaemonAt(homeDir) {
+  try {
+    const inst = JSON.parse(fs.readFileSync(path.join(homeDir, "daemon.json"), "utf8"));
+    process.kill(inst.pid, "SIGTERM");
+  } catch {}
+}
+
+test("session-lineage-core handles chaining, empty middle skip, cycle dedupe, and legacy inputs", () => {
+  assert.deepEqual(sanitizeSessionLineage(undefined), []);
+  assert.deepEqual(sanitizeSessionLineage([{ file: "/tmp/not-jsonl.txt" }, { file: "/tmp/a.jsonl.pipi-edits.jsonl" }]), []);
+
+  // A -> B (A has messages)
+  const afterAB = extendSessionLineage({
+    previousLineage: [],
+    previous: { sessionId: "sA", file: "/tmp/a.jsonl", agentId: "pi", agentName: "Pi" },
+    next: { agentId: "antigravity", agentName: "Antigravity" },
+    now: 100,
+    hasMessages: true,
+  });
+  assert.deepEqual(afterAB, [
+    { sessionId: "sA", file: "/tmp/a.jsonl", agentId: "pi", agentName: "Pi", toAgentId: "antigravity", toAgentName: "Antigravity", switchedAt: 100 },
+  ]);
+
+  // Rapid B -> C where B has NO messages: B is NOT inserted, A is NOT lost, transition target updates to C.
+  const afterABC = extendSessionLineage({
+    previousLineage: afterAB,
+    previous: { sessionId: "sB", file: "/tmp/b.pipi-agent.jsonl", agentId: "antigravity", agentName: "Antigravity" },
+    next: { agentId: "claude", agentName: "Claude Code" },
+    now: 200,
+    hasMessages: false,
+  });
+  assert.deepEqual(afterABC, [
+    { sessionId: "sA", file: "/tmp/a.jsonl", agentId: "pi", agentName: "Pi", toAgentId: "claude", toAgentName: "Claude Code", switchedAt: 200 },
+  ]);
+
+  // Deduplication & cycle guard when same file is passed again
+  const deduped = extendSessionLineage({
+    previousLineage: afterABC,
+    previous: { sessionId: "sA2", file: "/tmp/a.jsonl", agentId: "pi", agentName: "Pi" },
+    next: { agentId: "devin", agentName: "Devin" },
+    now: 300,
+    hasMessages: true,
+  });
+  assert.equal(deduped.length, 1);
+  assert.equal(deduped[0].file, "/tmp/a.jsonl");
+  assert.equal(deduped[0].toAgentId, "devin");
+
+  // Excluding current next file prevents self-cycle
+  assert.deepEqual(sanitizeSessionLineage(deduped, "/tmp/a.jsonl"), []);
+
+  // Hard cap MAX_LINEAGE_SEGMENTS = 32 retains only the newest 32 pointers and strips any non-metadata fields
+  assert.equal(MAX_LINEAGE_SEGMENTS, 32);
+  let chain = [];
+  for (let i = 0; i < 40; i++) {
+    chain = extendSessionLineage({
+      previousLineage: chain,
+      previous: {
+        sessionId: `s_${i}`,
+        file: `/tmp/seg-${i}.jsonl`,
+        agentId: i % 2 === 0 ? "pi" : "antigravity",
+        agentName: i % 2 === 0 ? "Pi" : "Antigravity",
+        preview: "should never persist",
+        messages: [{ role: "user", content: "secret body" }],
+      },
+      next: { agentId: "claude", agentName: "Claude Code" },
+      now: 1000 + i,
+      hasMessages: true,
+    });
+  }
+  assert.equal(chain.length, 32);
+  assert.equal(chain[0].file, "/tmp/seg-8.jsonl");
+  assert.equal(chain[31].file, "/tmp/seg-39.jsonl");
+  const allowedKeys = ["agentId", "agentName", "file", "sessionId", "switchedAt", "toAgentId", "toAgentName"];
+  for (const seg of chain) {
+    assert.deepEqual(Object.keys(seg).sort(), allowedKeys);
+  }
+});
+
+test("daemon replacePersona persists lineage across single switch, empty-middle A->B->C, multi-hop, and restart", async (t) => {
+  const tmp = tempDir("pipi-lineage-daemon-");
+  const homeDir = path.join(tmp, "home");
+  const workDir = path.join(tmp, "work");
+  fs.mkdirSync(workDir, { recursive: true });
+
+  const fileA = path.join(workDir, "seg-a.jsonl");
+  const fileBEmpty = path.join(workDir, "seg-b-empty.jsonl");
+  const fileC = path.join(workDir, "seg-c.pipi-agent.jsonl");
+  writePiTranscript(fileA, workDir, 2);
+  writeHeaderOnlyPiFile(fileBEmpty, workDir);
+  writeExternalTranscript(fileC, workDir, "claude", 2);
+
+  let ctrl = await openControl(homeDir);
+  t.after(() => {
+    ctrl.client.close();
+    killDaemonAt(homeDir);
+  });
+
+  // Start initial Super Agent (A: Pi) and give it a saved transcript with real messages.
+  const { session: segA } = await ctrl.call("start_session", {
+    input: { persona: true, agentId: "pi" },
+  });
+  ctrl.client.send({ type: "file", sessionId: segA.id, file: fileA });
+  await new Promise((r) => setTimeout(r, 80));
+
+  // Switch A -> B (Antigravity)
+  const { session: segB } = await ctrl.call("start_session", {
+    input: { persona: true, replacePersona: segA.id, agentId: "antigravity" },
+  });
+  assert.equal(segB.lineage?.length, 1);
+  assert.equal(segB.lineage[0].sessionId, segA.id);
+  assert.equal(segB.lineage[0].file, fileA);
+  assert.equal(segB.lineage[0].agentId, "pi");
+  assert.equal(segB.lineage[0].toAgentId, "antigravity");
+
+  // Give B a header-only file (zero messages!) and immediately switch B -> C (Claude)
+  ctrl.client.send({ type: "file", sessionId: segB.id, file: fileBEmpty });
+  await new Promise((r) => setTimeout(r, 80));
+  const { session: segC } = await ctrl.call("start_session", {
+    input: { persona: true, replacePersona: segB.id, agentId: "claude" },
+  });
+  // B must NOT be inserted; A must be preserved with transition updated to Claude!
+  assert.equal(segC.lineage?.length, 1);
+  assert.equal(segC.lineage[0].file, fileA);
+  assert.equal(segC.lineage[0].agentId, "pi");
+  assert.equal(segC.lineage[0].toAgentId, "claude");
+
+  // Now C writes real messages, and we switch C -> D (Devin)
+  ctrl.client.send({ type: "file", sessionId: segC.id, file: fileC });
+  await new Promise((r) => setTimeout(r, 80));
+  const { session: segD } = await ctrl.call("start_session", {
+    input: { persona: true, replacePersona: segC.id, agentId: "devin" },
+  });
+  assert.equal(segD.lineage?.length, 2);
+  assert.equal(segD.lineage[0].file, fileA);
+  assert.equal(segD.lineage[0].toAgentId, "claude");
+  assert.equal(segD.lineage[1].file, fileC);
+  assert.equal(segD.lineage[1].agentId, "claude");
+  assert.equal(segD.lineage[1].toAgentId, "devin");
+
+  // Verify persona.json manifest also persisted lineage
+  const manifest = JSON.parse(fs.readFileSync(path.join(homeDir, "persona", "persona.json"), "utf8"));
+  assert.equal(manifest.lineage?.length, 2);
+  assert.equal(manifest.lineage[0].file, fileA);
+  assert.equal(manifest.lineage[1].file, fileC);
+
+  // Restart the daemon cleanly and confirm lineage survives from sessions.jsonl
+  await ctrl.call("shutdown_now", {}).catch(() => {});
+  ctrl.client.close();
+  await new Promise((r) => setTimeout(r, 250));
+
+  ctrl = await openControl(homeDir);
+  const listed = await ctrl.call("list", {});
+  const restored = listed.sessions.find((s) => s.id === segD.id);
+  assert.ok(restored, "replaced Super Agent should survive daemon restart");
+  assert.equal(restored.lineage?.length, 2);
+  assert.equal(restored.lineage[0].file, fileA);
+  assert.equal(restored.lineage[1].file, fileC);
+});
+
+test("coding session attach with continueFrom persists lineage and is not reaped as an empty draft on restart", async (t) => {
+  const tmp = tempDir("pipi-lineage-coding-");
+  const homeDir = path.join(tmp, "home");
+  const workDir = path.join(tmp, "work");
+  fs.mkdirSync(workDir, { recursive: true });
+  const prevFile = path.join(workDir, "coding-pi.jsonl");
+  writePiTranscript(prevFile, workDir, 2);
+
+  let ctrl = await openControl(homeDir);
+  t.after(() => {
+    ctrl.client.close();
+    killDaemonAt(homeDir);
+  });
+
+  const { session: next } = await ctrl.call("start_session", {
+    input: {
+      cwd: workDir,
+      agentId: "claude",
+      continueFrom: { sessionId: "s_prev_coding", file: prevFile, agentId: "pi", agentName: "Pi" },
+    },
+  });
+  assert.equal(next.lineage?.length, 1);
+  assert.equal(next.lineage[0].file, prevFile);
+  assert.equal(next.lineage[0].agentId, "pi");
+  assert.equal(next.lineage[0].toAgentId, "claude");
+
+  // Even without a file on `next`, restart must NOT sweep it as an untouched draft!
+  await ctrl.call("shutdown_now", {}).catch(() => {});
+  ctrl.client.close();
+  await new Promise((r) => setTimeout(r, 250));
+
+  ctrl = await openControl(homeDir);
+  const listed = await ctrl.call("list", {});
+  const restored = listed.sessions.find((s) => s.id === next.id);
+  assert.ok(restored, "coding session with lineage should not be reaped as an empty draft");
+  assert.equal(restored.lineage?.length, 1);
+  assert.equal(restored.lineage[0].file, prevFile);
+});
+
+test("read_file_tail enforces remote device security boundary while allowing registered Pi & external lineage files plus edits", async (t) => {
+  const tmp = tempDir("pipi-lineage-remote-");
+  const homeDir = path.join(tmp, "home");
+  const workDir = path.join(tmp, "work");
+  const outsideDir = path.join(tmp, "outside");
+  fs.mkdirSync(workDir, { recursive: true });
+  fs.mkdirSync(outsideDir, { recursive: true });
+
+  const piLineageFile = path.join(workDir, "lineage-pi.jsonl");
+  const extLineageFile = path.join(workDir, "lineage-ext.pipi-agent.jsonl");
+  const forbiddenFile = path.join(outsideDir, "secret.jsonl");
+  writePiTranscript(piLineageFile, workDir, 2);
+  writeExternalTranscript(extLineageFile, workDir, "claude", 2);
+  fs.writeFileSync(forbiddenFile, `${JSON.stringify({ secret: "do-not-leak" })}\n`);
+  fs.writeFileSync(
+    `${extLineageFile}.pipi-edits.jsonl`,
+    `${JSON.stringify({ type: "message_edit", key: "k1", original: "claude answer 1", originalAt: 2011, content: "edited answer 1", at: 3000 })}\n`,
+  );
+
+  // Start daemon and register a session holding both lineage files
+  const uiCtrl = await openControl(homeDir);
+  t.after(() => {
+    uiCtrl.client.close();
+    killDaemonAt(homeDir);
+  });
+
+  const { session } = await uiCtrl.call("start_session", {
+    input: {
+      cwd: workDir,
+      agentId: "devin",
+      lineage: [
+        { sessionId: "s1", file: piLineageFile, agentId: "pi", agentName: "Pi", toAgentId: "claude", toAgentName: "Claude Code", switchedAt: 100 },
+        { sessionId: "s2", file: extLineageFile, agentId: "claude", agentName: "Claude Code", toAgentId: "devin", toAgentName: "Devin", switchedAt: 200 },
+      ],
+    },
+  });
+  assert.equal(session.lineage?.length, 2);
+
+  // Connect as a remote read-only device (the phone/remote client boundary!)
+  const roDevice = await openControl(homeDir, { kind: "device", clientScope: CLIENT_SCOPE_READ_ONLY });
+  t.after(() => roDevice.client.close());
+
+  // Both Pi and external lineage files are safely readable, including edits overlay!
+  const piTail = await roDevice.call("read_file_tail", { path: piLineageFile, maxBytes: 64 * 1024 });
+  assert.ok(piTail.tailText.includes("pi answer 1"));
+
+  const extTail = await roDevice.call("read_file_tail", { path: extLineageFile, maxBytes: 64 * 1024, includeEdits: true });
+  assert.ok(extTail.tailText.includes("claude answer 1"));
+  assert.equal(extTail.edits?.length, 1);
+  assert.equal(extTail.edits[0].content, "edited answer 1");
+
+  // Arbitrary outside .jsonl MUST be rejected for device connections!
+  await assert.rejects(
+    roDevice.call("read_file_tail", { path: forbiddenFile, maxBytes: 64 * 1024 }),
+    /not an allowed session file/,
+  );
+
+  // Daemon's own sessions.jsonl registry MUST be rejected even for full-control device!
+  const fcDevice = await openControl(homeDir, { kind: "device", clientScope: CLIENT_SCOPE_FULL_CONTROL });
+  t.after(() => fcDevice.client.close());
+  await assert.rejects(
+    fcDevice.call("read_file_tail", { path: path.join(homeDir, "sessions.jsonl"), maxBytes: 64 * 1024 }),
+    /not a session file/,
+  );
+  await assert.rejects(
+    fcDevice.call("read_file_tail", { path: forbiddenFile, maxBytes: 64 * 1024 }),
+    /not an allowed session file/,
+  );
+});

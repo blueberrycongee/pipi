@@ -52,7 +52,7 @@ import {
 import type { CoatId, Mood } from "../mascot/geometry";
 import { type Exit, PiClient, PiError, type Transport } from "../pi/client";
 import type { CredentialKind } from "../pi/credentials";
-import { DaemonClient, DaemonError, daemonSessionHasLiveWork, type DaemonSession, type PersonaImportInput, type PersonaPresetAdoptInput, type PersonaPresetAdoptResult } from "../pi/daemon";
+import { DaemonClient, DaemonError, daemonSessionHasLiveWork, type DaemonSession, type PersonaImportInput, type PersonaPresetAdoptInput, type PersonaPresetAdoptResult, type SessionLineageSegment } from "../pi/daemon";
 import type { TriggerSourceType } from "../pi/triggers";
 import type { CreateSheetView } from "../views/create-sheet";
 import { groups, setGroupList, upsertGroup, removeGroup, clearGroupUnread, appendGroupMessage, updateGroupActivity } from "./groups";
@@ -77,6 +77,21 @@ import type {
 } from "../pi/protocol";
 import { AttachReplay, readDisplayHistory } from "./attach-replay";
 import { DEFAULT_TAIL_TURNS, isCanonicalTurnBoundary, tailMessagesByTurns } from "../sidecar/session-heal-core.mjs";
+import {
+  copyLineageCursor,
+  countCanonicalTurns,
+  engineSwitchDividerTitle,
+  extractReusableLineagePrefix,
+  getLineageCursor,
+  lineageCursorHasMore,
+  loadEarlierLineageBatch,
+  loadLineageTailPrefix,
+  makeLineageDividerRow,
+  setLineageCursor,
+  type LineageCursor,
+  type LineageFileReader,
+  type LoadedLineageTail,
+} from "../lib/lineage-history";
 import { messageAnchorKey, olderCutoff, copyTailHead, rememberTailHead, tailHeadOffset } from "../lib/tail-window";
 import { applySessionEdits, parseSessionTailSnapshot, readSessionEdits, tailReadHeadEnd } from "../pi/session-file";
 import { type SessionSnapshot, type SessionSummary, sessionTitle } from "../pi/sessions";
@@ -1115,6 +1130,68 @@ export function isPersonaCwdPath(cwd: string | undefined): boolean {
  * the daemon's fixed-position tail read so the multi-megabyte head never enters
  * the QuickJS heap. Both paths start on the same canonical turn boundary.
  */
+function lineageFileReader(): LineageFileReader {
+  const daemonTail = daemonClient && typeof daemonClient.readFileTail === "function" ? daemonClient : undefined;
+  return {
+    ...(daemonTail ? { readFileTail: daemonTail.readFileTail.bind(daemonTail) } : {}),
+    readFallbackSnapshot: (path, persona) => backend().readSessionSnapshot(path, { keepBackgroundTools: false, persona }),
+  };
+}
+
+/**
+ * Resolves the lineage tail prefix (or deferred paging cursor) for a session whose
+ * daemon record carries `lineage`. Returns `undefined` when the session has no
+ * lineage or when `before` already holds a reusable hydrated lineage prefix.
+ */
+async function prepareLineageForHistory(
+  held: DaemonSession | undefined,
+  messages: readonly AgentMessage[],
+  truncatedHead: boolean,
+  before?: Transcript,
+): Promise<LoadedLineageTail | undefined> {
+  if (!held?.lineage?.length) return undefined;
+  const lineage = held.lineage;
+  if (truncatedHead) {
+    return {
+      rows: [],
+      cursor: {
+        lineage: lineage.map((seg) => ({ ...seg })),
+        oldestSegmentIndex: lineage.length,
+        segmentHeadOffset: 0,
+        currentFileExhausted: false,
+        oldestVisibleAgentId: held.agentId,
+        oldestVisibleAgentName: held.agentName,
+      },
+      hasMore: true,
+    };
+  }
+  if (before && extractReusableLineagePrefix(before, lineage)) return undefined;
+  const currentTurns = countCanonicalTurns(messages);
+  if (currentTurns >= DEFAULT_TAIL_TURNS) {
+    return {
+      rows: [],
+      cursor: {
+        lineage: lineage.map((seg) => ({ ...seg })),
+        oldestSegmentIndex: lineage.length,
+        segmentHeadOffset: 0,
+        currentFileExhausted: true,
+        oldestVisibleAgentId: held.agentId,
+        oldestVisibleAgentName: held.agentName,
+      },
+      hasMore: true,
+    };
+  }
+  return loadLineageTailPrefix({
+    lineage,
+    remainingTurns: DEFAULT_TAIL_TURNS - currentTurns,
+    currentAgentId: held.agentId,
+    currentAgentName: held.agentName,
+    persona: Boolean(held.persona),
+    lang: () => activeLanguage(),
+    reader: lineageFileReader(),
+  });
+}
+
 async function readSwitchSnapshot(
   path: string,
   keepBackgroundTools: boolean,
@@ -1122,14 +1199,19 @@ async function readSwitchSnapshot(
 ): Promise<SessionSnapshot | undefined> {
   const daemonTail = daemonClient && typeof daemonClient.readFileTail === "function" ? daemonClient : undefined;
   if (daemonTail) {
-    const [tail, edits] = await Promise.all([
-      daemonTail.readFileTail(path, TAIL_SNAPSHOT_BYTES, undefined, DEFAULT_TAIL_TURNS),
-      (persona ?? isPersonaSessionPath(path)) ? readSessionEdits(path) : Promise.resolve([]),
+    const requestPersonaEdits = persona ?? isPersonaSessionPath(path);
+    const [tail, localEdits] = await Promise.all([
+      daemonTail.readFileTail(path, TAIL_SNAPSHOT_BYTES, undefined, DEFAULT_TAIL_TURNS, { includeEdits: requestPersonaEdits }),
+      requestPersonaEdits ? readSessionEdits(path) : Promise.resolve([]),
     ]);
     const snap = parseSessionTailSnapshot(tail, { keepBackgroundTools, minTurns: DEFAULT_TAIL_TURNS });
     const effectivePersona = persona ?? (isPersonaCwdPath(snap?.cwd) || isPersonaSessionPath(path));
     if (!snap || !effectivePersona) return snap;
-    const overlaid = (persona ?? isPersonaSessionPath(path)) ? edits : await readSessionEdits(path);
+    const overlaid = Array.isArray(tail.edits)
+      ? tail.edits
+      : requestPersonaEdits
+        ? localEdits
+        : await readSessionEdits(path);
     return { ...snap, messages: applySessionEdits(snap.messages, overlaid, true) };
   }
   const stat = await fs.stat(path).catch(() => undefined);
@@ -1174,6 +1256,7 @@ async function headFor<T>(goal: Heading, work: () => Promise<T>): Promise<T> {
       Boolean(goal.daemonId) &&
       !seenFile &&
       seenDaemon !== undefined &&
+      !(seenDaemon.lineage?.length) &&
       seenDaemon.status !== "working" &&
       seenDaemon.status !== "blocked";
     const welcome = !goal.file && (!goal.daemonId || emptyDaemon) && warm && agentHasModel(goal.agentId ?? currentAgentId());
@@ -1259,20 +1342,29 @@ async function headFor<T>(goal: Heading, work: () => Promise<T>): Promise<T> {
         });
       }, SWITCH_PATIENCE_MS);
     }
-    // Nothing cached or fresh to show — the saved file still can be: it reads
-    // in milliseconds while the agent attaches and confirms with its own.
-    if (snapFile) {
-      const snapHeld = (goal.daemonId ? daemonSessionOfId(goal.daemonId) : undefined) ?? daemonSessionByFile(snapFile);
-      const prefetched = prefetchedSnapshots.get(snapFile);
-      if (prefetched) prefetchedSnapshots.delete(snapFile);
-      const snapPromise = prefetched
-        ? Promise.resolve(prefetched)
-        : readSwitchSnapshot(snapFile, Boolean(snapHeld?.loaded), snapHeld ? Boolean(snapHeld.persona) : undefined);
+    // Nothing cached or fresh to show — the saved file (or persisted lineage) still
+    // can be: it reads in milliseconds while the agent attaches and confirms with its own.
+    const snapHeld = !shown ? ((goal.daemonId ? daemonSessionOfId(goal.daemonId) : undefined) ?? (snapFile ? daemonSessionByFile(snapFile) : undefined)) : undefined;
+    if (snapFile || snapHeld?.lineage?.length) {
+      const prefetched = snapFile ? prefetchedSnapshots.get(snapFile) : undefined;
+      if (snapFile && prefetched) prefetchedSnapshots.delete(snapFile);
+      const snapPromise = snapFile
+        ? prefetched
+          ? Promise.resolve(prefetched)
+          : readSwitchSnapshot(snapFile, Boolean(snapHeld?.loaded), snapHeld ? Boolean(snapHeld.persona) : undefined)
+        : Promise.resolve(undefined);
       void snapPromise
-        .then((snap) => {
+        .then(async (snap) => {
           if (snapshotEpoch !== epoch || heading() !== target || ahead) return;
-          if (!snap?.messages.length) return;
-          landSnapshot(snapFile, goal.daemonId, snap);
+          const lineageTail = await prepareLineageForHistory(snapHeld, snap?.messages ?? [], snap?.truncatedHead === true);
+          if (snapshotEpoch !== epoch || heading() !== target || ahead) return;
+          if (!snap?.messages.length && !lineageTail?.rows.length) return;
+          landSnapshot(
+            snapFile,
+            goal.daemonId,
+            snap ?? { kind: "external", cwd: snapHeld?.cwd, agentId: snapHeld?.agentId, messages: [], truncatedHead: false },
+            lineageTail,
+          );
         })
         .catch(() => undefined);
     }
@@ -2400,6 +2492,7 @@ export function preserveHydratedHistory(before: Transcript, fresh: Transcript): 
   const anchor = tailWindowAnchors.get(before);
   if (anchor) tailWindowAnchors.set(fresh, anchor);
   copyTailHead(before, fresh);
+  copyLineageCursor(before, fresh);
   fresh.adopt(beforeRows);
   return { ...overlap, preserved: true };
 }
@@ -3047,11 +3140,17 @@ export async function hydrateEarlierRows(turnBatch = 20, options?: { manual?: bo
   const target = transcript;
   if (!options?.manual && (earlierHistoryStates.get(target) ?? "idle") === "error") return false;
   const epoch = snapshotEpoch;
+  const cursor = getLineageCursor(target);
   const represented = tailWindowMessageCounts.get(target);
   // A tail shown ahead owns the paging cursor; the previous daemon can still
   // be attached while the new transcript is already interactive.
   const file = ahead?.transcript === target ? ahead.file : state()?.sessionFile ?? currentDaemonSession()?.file;
-  if (represented === undefined || !file || !daemonClient) return false;
+  const canPageLineage = Boolean(
+    cursor &&
+      cursor.lineage.length > 0 &&
+      (cursor.oldestSegmentIndex < cursor.lineage.length || cursor.currentFileExhausted || !file || represented === undefined),
+  );
+  if (!canPageLineage && (represented === undefined || !file || !daemonClient)) return false;
   hydratingEarlier = true;
   setEarlierHistoryState(target, "loading");
   let outcome: EarlierHistoryState = "idle";
@@ -3066,23 +3165,56 @@ export async function hydrateEarlierRows(turnBatch = 20, options?: { manual?: bo
     });
     return grew;
   };
-  /** Nothing older can be read: retire the button so it cannot be pressed forever. */
-  const exhausted = () => {
+  const pageLineageNow = async (persona: boolean): Promise<boolean> => {
+    if (!cursor || !cursor.lineage.length) {
+      target.earlierAvailable = false;
+      return publish(false);
+    }
+    cursor.currentFileExhausted = true;
+    const existingIds = new Set(target.rows().map((r) => r.id));
+    const batchResult = await loadEarlierLineageBatch({
+      cursor,
+      turnBatch,
+      persona,
+      lang: () => activeLanguage(),
+      reader: lineageFileReader(),
+      existingIds,
+    });
+    if (target !== transcript || epoch !== snapshotEpoch) return false;
+    if (batchResult.rows.length) {
+      target.prependRows(batchResult.rows);
+      target.earlierAvailable = batchResult.hasMore;
+      return publish(true);
+    }
+    target.earlierAvailable = false;
+    return publish(false);
+  };
+  /** Nothing older in the current file: cross into persisted lineage if present, else retire the button. */
+  const exhausted = async (persona: boolean) => {
+    if (cursor && cursor.lineage.length > 0 && cursor.oldestSegmentIndex > 0) {
+      return pageLineageNow(persona);
+    }
     target.earlierAvailable = false;
     return publish(false);
   };
   const windows = [512 * 1024, 1024 * 1024, 2 * 1024 * 1024, 4 * 1024 * 1024];
   try {
     const persona = personaOf.get(target) ?? isPersonaSession();
-    const edits = persona ? await readSessionEdits(file) : [];
+    if (canPageLineage) {
+      return await pageLineageNow(persona);
+    }
+    if (!file || !daemonClient || represented === undefined) return false;
+    const localEdits = persona ? await readSessionEdits(file) : [];
     // A transcript loaded from a file tail knows where its window begins. Read
     // the window ending exactly there: no overlap with what is on screen, no
     // 4MB ceiling (each batch moves the head back), and whole turns throughout.
     const headOffset = tailHeadOffset(target);
     if (headOffset !== undefined && headOffset > 0) {
       let snap: SessionSnapshot | undefined;
+      let readEditsList = localEdits;
       for (const bytes of windows) {
-        const read = await daemonClient.readFileTail(file, bytes, headOffset);
+        const read = await daemonClient.readFileTail(file, bytes, headOffset, undefined, { includeEdits: persona });
+        if (Array.isArray(read.edits)) readEditsList = read.edits;
         if (tailHeadOffset(target, { size: read.totalBytes, mtimeMs: read.mtimeMs }) === undefined) break;
         snap = parseSessionTailSnapshot(read, { keepBackgroundTools: true, minTurns: turnBatch });
         if (snap && snap.messages.length) break;
@@ -3092,8 +3224,11 @@ export async function hydrateEarlierRows(turnBatch = 20, options?: { manual?: bo
       }
       if (target !== transcript || epoch !== snapshotEpoch) return false;
       if (snap?.messages.length) {
-        const pageMessages = persona ? applySessionEdits(snap.messages, edits, true) : snap.messages;
-        target.prependHistory(pageMessages, snap.truncatedHead === true);
+        const pageMessages = persona ? applySessionEdits(snap.messages, readEditsList, true) : snap.messages;
+        const moreInCurrentFile = snap.truncatedHead === true;
+        if (!moreInCurrentFile && cursor) cursor.currentFileExhausted = true;
+        const moreOverall = moreInCurrentFile || Boolean(cursor && cursor.lineage.length > 0 && cursor.oldestSegmentIndex > 0);
+        target.prependHistory(pageMessages, moreOverall);
         tailWindowMessageCounts.set(target, represented + pageMessages.length);
         anchorTailWindow(target, pageMessages);
         rememberSnapshotHead(target, snap);
@@ -3111,16 +3246,18 @@ export async function hydrateEarlierRows(turnBatch = 20, options?: { manual?: bo
     let end: number | undefined;
     let precedingAnchor = false;
     let revision: Pick<SessionSnapshot, "totalBytes" | "mtimeMs"> | undefined;
+    let readEditsList = localEdits;
     for (;;) {
       for (const bytes of windows) {
-        const read = await daemonClient.readFileTail(file, bytes, end);
+        const read = await daemonClient.readFileTail(file, bytes, end, undefined, { includeEdits: persona });
+        if (Array.isArray(read.edits)) readEditsList = read.edits;
         snap = parseSessionTailSnapshot(read, { keepBackgroundTools: true, minTurns: Infinity });
         if (snap || read.tailOffsetBytes <= tailReadHeadEnd(read)) break;
       }
       if (!snap || target !== transcript || epoch !== snapshotEpoch) return false;
       if (revision && (revision.totalBytes !== snap.totalBytes || revision.mtimeMs !== snap.mtimeMs)) return false;
       revision = snap;
-      wideMessages = persona ? applySessionEdits(snap.messages, edits, true) : snap.messages;
+      wideMessages = persona ? applySessionEdits(snap.messages, readEditsList, true) : snap.messages;
       if (precedingAnchor) {
         cutoff = wideMessages.length;
         break;
@@ -3129,11 +3266,11 @@ export async function hydrateEarlierRows(turnBatch = 20, options?: { manual?: bo
       if (cutoff < wideMessages.length && messageAnchorKey(wideMessages[cutoff]) === anchor) {
         if (cutoff > 0) break;
         // The anchor starts this window. The preceding window can be prepended whole.
-        if (!snap.truncatedHead) return exhausted();
+        if (!snap.truncatedHead) return await exhausted(persona);
         precedingAnchor = true;
       }
       end = snap.headOffsetBytes;
-      if (!end) return false;
+      if (!end) return await exhausted(persona);
     }
     let start = 0;
     let turns = 0;
@@ -3146,10 +3283,13 @@ export async function hydrateEarlierRows(turnBatch = 20, options?: { manual?: bo
       }
     }
     const batchMessages = wideMessages.slice(start, cutoff);
-    if (!batchMessages.length) return exhausted();
+    if (!batchMessages.length) return await exhausted(persona);
     // Older history may still sit beyond this window: `truncatedHead` is the
     // whole file's answer, not whether this batch reached index 0.
-    target.prependHistory(batchMessages, start > 0 || snap.truncatedHead === true);
+    const moreInCurrentFile = start > 0 || snap.truncatedHead === true;
+    if (!moreInCurrentFile && cursor) cursor.currentFileExhausted = true;
+    const moreOverall = moreInCurrentFile || Boolean(cursor && cursor.lineage.length > 0 && cursor.oldestSegmentIndex > 0);
+    target.prependHistory(batchMessages, moreOverall);
     tailWindowMessageCounts.set(target, represented + batchMessages.length);
     anchorTailWindow(target, batchMessages);
     if (start === 0) rememberSnapshotHead(target, snap);
@@ -3205,7 +3345,13 @@ function confirmWarmHistory(watermark?: HistoryWatermark) {
 
 let lastLandedOverlapPreserved = false;
 
-function landHistory(messages: AgentMessage[], tailWindowOrBaseline: boolean | Transcript = false, watermark?: HistoryWatermark, explicitBaseline?: Transcript) {
+function landHistory(
+  messages: AgentMessage[],
+  tailWindowOrBaseline: boolean | Transcript = false,
+  watermark?: HistoryWatermark,
+  explicitBaseline?: Transcript,
+  lineageTail?: LoadedLineageTail,
+) {
   const tailWindow = tailWindowOrBaseline === true;
   const baseline = tailWindowOrBaseline instanceof Transcript ? tailWindowOrBaseline : explicitBaseline;
   withHydration(() => {
@@ -3241,10 +3387,44 @@ function landHistory(messages: AgentMessage[], tailWindowOrBaseline: boolean | T
     }
     if (file) dirtyVisitedFiles.delete(file);
     if (did) dirtyVisitedDaemons.delete(did);
-    const overlap = before ? preserveHydratedHistory(before, fresh) : { start: -1, count: 0, preserved: false };
+    const reusableLineage = !tailWindow && before ? extractReusableLineagePrefix(before, held?.lineage) : undefined;
+    let overlap: { start: number; count: number; preserved: boolean };
+    if (reusableLineage) {
+      fresh.prependRows(reusableLineage.prefixRows);
+      setLineageCursor(fresh, reusableLineage.cursor);
+      fresh.earlierAvailable = lineageCursorHasMore(reusableLineage.cursor);
+      noteEarlierHistoryChanged(fresh);
+      if (before) fresh.adopt(before.rows());
+      overlap = { start: reusableLineage.prefixRows.length, count: Math.max(0, fresh.rows().length - reusableLineage.prefixRows.length), preserved: true };
+    } else {
+      overlap = before ? preserveHydratedHistory(before, fresh) : { start: -1, count: 0, preserved: false };
+      if (!overlap.preserved && lineageTail) {
+        if (lineageTail.rows.length) {
+          fresh.prependRows(lineageTail.rows);
+          if (before) fresh.adopt(before.rows());
+        }
+        setLineageCursor(fresh, lineageTail.cursor);
+        if (lineageTail.hasMore || tailWindow) {
+          fresh.earlierAvailable = true;
+          noteEarlierHistoryChanged(fresh);
+        }
+      } else if (held?.lineage?.length && !getLineageCursor(fresh)) {
+        setLineageCursor(fresh, {
+          lineage: held.lineage.map((seg) => ({ ...seg })),
+          oldestSegmentIndex: held.lineage.length,
+          segmentHeadOffset: 0,
+          currentFileExhausted: !tailWindow,
+          oldestVisibleAgentId: held.agentId,
+          oldestVisibleAgentName: held.agentName,
+        });
+        fresh.earlierAvailable = true;
+        noteEarlierHistoryChanged(fresh);
+      }
+    }
     lastLandedOverlapPreserved = overlap.preserved;
     if (
       messages.length === 0 &&
+      fresh.rows().length === 0 &&
       transcript.rows().length === 0 &&
       rows().length === 0 &&
       shownVersion === transcript.version &&
@@ -3324,7 +3504,7 @@ function markTranscriptSeen(reseed = false) {
  * lands (`landHistory`). The daemon's registry still says whether a run is
  * going on there: the file may lag it, so its turn stays open.
  */
-function landSnapshot(file: string | undefined, daemonId: string | undefined, snap: SessionSnapshot) {
+function landSnapshot(file: string | undefined, daemonId: string | undefined, snap: SessionSnapshot, lineageTail?: LoadedLineageTail) {
   withHydration(() => {
     snapshotEpoch++;
     clearLeavingGrace();
@@ -3337,6 +3517,14 @@ function landSnapshot(file: string | undefined, daemonId: string | undefined, sn
     fresh.load(snap.messages, working);
     setHistoryWindow(fresh, snap.messages, snap.truncatedHead);
     rememberSnapshotHead(fresh, snap);
+    if (lineageTail) {
+      if (lineageTail.rows.length) fresh.prependRows(lineageTail.rows);
+      setLineageCursor(fresh, lineageTail.cursor);
+      if (lineageTail.hasMore || snap.truncatedHead) {
+        fresh.earlierAvailable = true;
+        noteEarlierHistoryChanged(fresh);
+      }
+    }
     restoreBurstMemories(fresh, file, daemonId);
     let prior = (file ? visited.get(file) : undefined) ?? (daemonId ? visitedByDaemon.get(daemonId) : undefined);
     if (prior && personaOf.get(prior) !== undefined && personaOf.get(prior) !== targetPersona) {
@@ -3393,10 +3581,12 @@ export async function reconcileOpenSessionSnapshot(): Promise<boolean> {
   if (!snap?.messages.length) return false;
   if (snapshotEpoch !== epoch || heading() || openDaemonId() !== daemonId) return false;
   if ((state()?.sessionFile ?? currentDaemonSession()?.file) !== file) return false;
+  const lineageTail = await prepareLineageForHistory(currentDaemonSession(), snap.messages, snap.truncatedHead === true, transcript);
+  if (snapshotEpoch !== epoch || heading() || openDaemonId() !== daemonId) return false;
   // `landHistory` only preserves newer in-progress rows when it can compare against the
   // warm transcript. The rows on screen are not in `visited` merely by being open, so
   // pass them as the baseline for this one reconciliation without changing sessions.
-  landHistory(snap.messages, snap.truncatedHead === true, undefined, transcript);
+  landHistory(snap.messages, snap.truncatedHead === true, undefined, transcript, lineageTail);
   if (!lastLandedOverlapPreserved && tailHeadOffset(transcript) === undefined) rememberSnapshotHead(transcript, snap);
   return true;
 }
@@ -3597,7 +3787,8 @@ function sameDaemonStructure(a: DaemonSession, b: DaemonSession): boolean {
     daemonVolatileNeedsAttention(a) === daemonVolatileNeedsAttention(b) &&
     sameSemanticValue(a.choice, b.choice) &&
     sameSemanticValue(a.importedFrom, b.importedFrom) &&
-    sameSemanticValue(a.worktree, b.worktree)
+    sameSemanticValue(a.worktree, b.worktree) &&
+    sameSemanticValue(a.lineage, b.lineage)
   );
 }
 
@@ -3928,6 +4119,8 @@ export async function attachInlineSession(options: {
   title?: string;
   runtimeMode?: RuntimeMode;
   viewing?: boolean;
+  continueFrom?: { sessionId?: string; file?: string; agentId?: string; agentName?: string };
+  lineage?: SessionLineageSegment[];
 }): Promise<{
   transport: Transport;
   session: DaemonSession;
@@ -3960,6 +4153,8 @@ export async function attachInlineSession(options: {
     extraArgs: override?.extraArgs,
     customAgent: customCfg,
     viewing: options.viewing,
+    ...(options.continueFrom ? { continueFrom: options.continueFrom } : {}),
+    ...(options.lineage?.length ? { lineage: options.lineage } : {}),
   });
   const choice = storedSessionChoice(effectiveId);
   return {
@@ -4905,11 +5100,28 @@ export async function refreshGitWorkspace(cwd = workspace()) {
  * When `preserveRows` is supplied (Portable Context Handoff when switching agents
  * mid-session), existing visible rows remain on screen with a handoff divider!
  */
+interface PreserveRowsSpec {
+  previousRows: Row[];
+  handoffTitle: string;
+  handoffDetail: string;
+  previousTranscript?: Transcript;
+  previousAgentId?: string;
+  previousAgentName?: string;
+  nextAgentId?: string;
+  nextAgentName?: string;
+  continueFrom?: { sessionId?: string; file?: string; agentId?: string; agentName?: string };
+  lineage?: SessionLineageSegment[];
+}
+
+function isEngineSwitchDividerRow(row: Row | undefined): row is Extract<Row, { kind: "summary" }> {
+  return Boolean(row && row.kind === "summary" && row.text === "" && (row.id.startsWith("lin-div:") || row.id.startsWith("handoff")));
+}
+
 function start(
   cwd: string,
   reopen?: string,
   targetAgentId = currentAgentId(),
-  preserveRows?: { previousRows: Row[]; handoffTitle: string; handoffDetail: string },
+  preserveRows?: PreserveRowsSpec,
   daemonId?: string,
   freshDaemonRecord = false,
   registerWorkspace = false,
@@ -4923,7 +5135,7 @@ async function launch(
   cwd: string,
   reopen: string | undefined,
   targetAgentId: string,
-  preserveRows?: { previousRows: Row[]; handoffTitle: string; handoffDetail: string },
+  preserveRows?: PreserveRowsSpec,
   daemonId?: string,
   freshDaemonRecord = false,
   registerWorkspace = false,
@@ -4978,9 +5190,27 @@ async function launch(
     bashRunning.set(false);
   });
 
+  let preservedDividerId: string | undefined;
   if (preserveRows) {
-    transcript.seedRows(preserveRows.previousRows);
-    transcript.summary(preserveRows.handoffTitle, preserveRows.handoffDetail);
+    const prevRows = preserveRows.previousRows;
+    const trailingDivider = isEngineSwitchDividerRow(prevRows.at(-1));
+    const baseRows = trailingDivider ? prevRows.slice(0, -1) : prevRows;
+    const lastSeg = preserveRows.lineage?.at(-1);
+    const segIdx = preserveRows.lineage?.length ? preserveRows.lineage.length - 1 : 0;
+    const fromId = (trailingDivider ? lastSeg?.agentId : undefined) ?? preserveRows.previousAgentId ?? "pi";
+    const fromName = (trailingDivider ? lastSeg?.agentName : undefined) ?? preserveRows.previousAgentName ?? fromId;
+    const toId = preserveRows.nextAgentId ?? effectiveAgentId;
+    const toName = preserveRows.nextAgentName ?? spec?.name ?? toId;
+    const dividerRow: Extract<Row, { kind: "summary" }> = trailingDivider
+      ? makeLineageDividerRow(segIdx, fromId, fromName, toId, toName)
+      : {
+          kind: "summary",
+          id: `lin-div:${segIdx}:${fromId}->${toId}`,
+          title: preserveRows.handoffTitle || engineSwitchDividerTitle(fromName, toName),
+          text: preserveRows.handoffDetail,
+        };
+    preservedDividerId = dividerRow.id;
+    transcript.seedRows([...baseRows, dividerRow]);
     flush();
     markTranscriptSeen();
   } else if (!ahead && !leaving() && !snapPending() && !isDraftAhead()) {
@@ -4993,9 +5223,57 @@ async function launch(
   try {
     const agentLabel = spec?.name ?? "Pi";
     markBoot("launch:beforeConnect");
-    const started = await connect(cwd, effectiveAgentId, mine, reopen, daemonId, freshDaemonRecord);
+    const started = await connect(
+      cwd,
+      effectiveAgentId,
+      mine,
+      reopen,
+      daemonId,
+      freshDaemonRecord,
+      preserveRows ? { continueFrom: preserveRows.continueFrom, lineage: preserveRows.lineage } : undefined,
+    );
     markBoot("launch:afterConnect");
     if (!started) return;
+    if (preserveRows) {
+      const nextSession = currentDaemonSession();
+      const nextLineage = nextSession?.lineage;
+      if (nextLineage?.length) {
+        const prevTr = preserveRows.previousTranscript;
+        const prevCursor = prevTr ? getLineageCursor(prevTr) : undefined;
+        let cursor: LineageCursor;
+        if (prevCursor && prevCursor.oldestSegmentIndex < prevCursor.lineage.length) {
+          cursor = {
+            ...prevCursor,
+            lineage: nextLineage.map((seg) => ({ ...seg })),
+            currentFileExhausted: true,
+            ...(preservedDividerId ? { boundaryDividerId: preservedDividerId } : {}),
+          };
+        } else {
+          const lastIdx = nextLineage.length - 1;
+          const prevOffset = prevTr ? tailHeadOffset(prevTr) : undefined;
+          const prevHasEarlier = Boolean(prevTr?.earlierAvailable);
+          const hasByteOffset = prevHasEarlier && prevOffset !== undefined && prevOffset > 0;
+          cursor = {
+            lineage: nextLineage.map((seg) => ({ ...seg })),
+            oldestSegmentIndex: lastIdx,
+            segmentHeadOffset: hasByteOffset ? prevOffset : 0,
+            ...(!hasByteOffset && prevHasEarlier && prevTr
+              ? {
+                  segmentAnchor: tailWindowAnchors.get(prevTr),
+                  segmentRepresented: tailWindowMessageCounts.get(prevTr),
+                }
+              : {}),
+            currentFileExhausted: true,
+            oldestVisibleAgentId: nextLineage[lastIdx]!.agentId,
+            oldestVisibleAgentName: nextLineage[lastIdx]!.agentName,
+            ...(preservedDividerId ? { boundaryDividerId: preservedDividerId } : {}),
+          };
+        }
+        setLineageCursor(transcript, cursor);
+        transcript.earlierAvailable = lineageCursorHasMore(cursor);
+        noteEarlierHistoryChanged(transcript);
+      }
+    }
     if ((reopen || daemonId) && !preserveRows) {
       trackPendingAttachHistoryRequest(started);
       let first = await withStartupTimeout(started.request("get_state"), agentLabel);
@@ -5033,9 +5311,10 @@ async function launch(
       ]);
       if (mine !== generation) return;
       const current = state() ?? first;
-      const heldStatus = currentDaemonSession()?.status;
+      const heldSession = currentDaemonSession();
+      const heldStatus = heldSession?.status;
       const activeRun = Boolean(current.isStreaming) || heldStatus === "working" || heldStatus === "blocked";
-      if (!watermarkHit && history && history.messages.length === 0 && !activeRun && !ahead) {
+      if (!watermarkHit && history && history.messages.length === 0 && !heldSession?.lineage?.length && !activeRun && !ahead) {
         // An empty at-rest session lands on Welcome rather than a transcript: resolve
         // models and user choices before publishing `"ready"`, as `finishFreshLaunch` does.
         await Promise.all([refreshModels(effectiveAgentId), refreshLevels()]);
@@ -5060,6 +5339,16 @@ async function launch(
         void Promise.all([refreshCommands(), refreshAllWorkspaceSessions([listCwd]), refreshCredentials(), refreshGitWorkspace(cwd), refreshStats()]).catch(failLaunch);
         return;
       }
+      const beforeForLineage =
+        ahead?.transcript === transcript
+          ? transcript
+          : ((current.sessionFile ?? heldSession?.file) ? visited.get((current.sessionFile ?? heldSession?.file)!) : undefined) ??
+            (openDaemonId() ? visitedByDaemon.get(openDaemonId()!) : undefined);
+      const lineageTail =
+        !watermarkHit && history
+          ? await prepareLineageForHistory(heldSession, history.messages, history.truncatedHead === true, beforeForLineage)
+          : undefined;
+      if (mine !== generation) return;
       withHydration(() => {
         batch(() => {
           if (!state()) state.set(first);
@@ -5072,7 +5361,7 @@ async function launch(
             activity.set({ kind: "idle" });
           }
           phase.set({ name: "ready" });
-          if (history) landHistory(history.messages, history.truncatedHead === true, history.historyWatermark);
+          if (history) landHistory(history.messages, history.truncatedHead === true, history.historyWatermark, undefined, lineageTail);
           else if (watermarkHit) confirmWarmHistory(first.historyWatermark);
           replayPendingAttachEvents(history?.messages);
         });
@@ -5122,6 +5411,11 @@ async function launch(
     if (mine !== generation) return;
     const resolved = await applyThinkingChoice(chosen, false);
     if (mine !== generation) return;
+    const freshLineageTail =
+      !preserveRows && history
+        ? await prepareLineageForHistory(currentDaemonSession(), history.messages, history.truncatedHead === true)
+        : undefined;
+    if (mine !== generation) return;
     markBoot("launch:beforeReadyBatch");
     withHydration(() => {
       batch(() => {
@@ -5131,7 +5425,7 @@ async function launch(
         if (preserveRows) {
           scrollToEnd.set(0);
         } else if (history) {
-          landHistory(history.messages, history.truncatedHead === true, history.historyWatermark);
+          landHistory(history.messages, history.truncatedHead === true, history.historyWatermark, undefined, freshLineageTail);
           replayPendingAttachEvents(history.messages);
         }
       });
@@ -5194,7 +5488,18 @@ async function launch(
  * answering) — and makes it the open agent, not yet asked anything.
  * `undefined` when another start overtook this one (`mine`).
  */
-async function connect(cwd: string, agentId: string, mine: number, reopen?: string, daemonId?: string, freshDaemonRecord = false): Promise<PiClient | undefined> {
+async function connect(
+  cwd: string,
+  agentId: string,
+  mine: number,
+  reopen?: string,
+  daemonId?: string,
+  freshDaemonRecord = false,
+  lineageOptions?: {
+    continueFrom?: { sessionId?: string; file?: string; agentId?: string; agentName?: string };
+    lineage?: SessionLineageSegment[];
+  },
+): Promise<PiClient | undefined> {
   markBoot("connect:start");
   const spec = agents().find((a) => a.id === agentId);
   const driver = spec?.driver ?? (agentId === "pi" ? "pi" : "acp");
@@ -5241,6 +5546,8 @@ async function connect(cwd: string, agentId: string, mine: number, reopen?: stri
       extraArgs: override?.extraArgs,
       customAgent: customCfg,
       initialChoice: !reopen && !targetId ? storedSessionChoice(agentId) : undefined,
+      ...(lineageOptions?.continueFrom ? { continueFrom: lineageOptions.continueFrom } : {}),
+      ...(lineageOptions?.lineage?.length ? { lineage: lineageOptions.lineage } : {}),
     });
   } finally {
     pendingAttachTags.delete(mine);
@@ -5274,7 +5581,9 @@ async function connect(cwd: string, agentId: string, mine: number, reopen?: stri
   pendingAttach = { client: started, replay };
   clientDaemonId.set(started, settledSession.id);
   batch(() => {
-    if (settledSession !== session) upsertDaemonSession(settledSession);
+    if (settledSession !== session || !daemonSessionOfId(settledSession.id) || settledSession.lineage?.length) {
+      upsertDaemonSession(settledSession);
+    }
     openDaemonId.set(settledSession.id);
     currentRuntimeMode.set(settledSession.runtimeMode);
     if (settledSession.agentId && settledSession.agentId !== currentAgentId()) currentAgentId.set(settledSession.agentId);
@@ -5340,6 +5649,10 @@ function revive(agentLabel: string, cutShort: boolean, lost: Extract<Phase, { na
         running.set(true);
         if (activity().kind === "idle") activity.set(daemonActivityOf(currentDaemonSession()));
       }
+      const reviveLineageTail = !ahead
+        ? await prepareLineageForHistory(currentDaemonSession(), history.messages, history.truncatedHead === true, transcript)
+        : undefined;
+      if (mine !== generation) return;
       withHydration(() => {
         batch(() => {
           if (!ahead) {
@@ -5348,7 +5661,27 @@ function revive(agentLabel: string, cutShort: boolean, lost: Extract<Phase, { na
             const fresh = new Transcript(() => activeLanguage(), { persona: () => (held ? Boolean(held.persona) : targetPersona) });
             fresh.load(history.messages, sessionWorking);
             setHistoryWindow(fresh, history.messages, history.truncatedHead);
-            preserveHydratedHistory(transcript, fresh);
+            const reusableLineage = !history.truncatedHead ? extractReusableLineagePrefix(transcript, held?.lineage) : undefined;
+            if (reusableLineage) {
+              fresh.prependRows(reusableLineage.prefixRows);
+              setLineageCursor(fresh, reusableLineage.cursor);
+              fresh.earlierAvailable = lineageCursorHasMore(reusableLineage.cursor);
+              noteEarlierHistoryChanged(fresh);
+              fresh.adopt(transcript.rows());
+            } else {
+              const overlap = preserveHydratedHistory(transcript, fresh);
+              if (!overlap.preserved && reviveLineageTail) {
+                if (reviveLineageTail.rows.length) {
+                  fresh.prependRows(reviveLineageTail.rows);
+                  fresh.adopt(transcript.rows());
+                }
+                setLineageCursor(fresh, reviveLineageTail.cursor);
+                if (reviveLineageTail.hasMore || history.truncatedHead) {
+                  fresh.earlierAvailable = true;
+                  noteEarlierHistoryChanged(fresh);
+                }
+              }
+            }
             tailHeadOffset(transcript, history.historyWatermark);
             if (sessionWorking || next.sessionFile !== file || transcript.hasUnconfirmedUser() || fresh.earlierAvailable !== transcript.earlierAvailable || !sameVisualRows(fresh.rows(), transcript.rows())) {
               // The session opened again is the conversation on screen: the reader's folds stay on it.
@@ -5475,7 +5808,9 @@ export async function switchAgentHarness(nextAgentId: string, explicitChoice?: {
     // A switch already under way goes first: the pick is the change after it, not one thrown away.
     if (busy()) await waitForChange();
     const previousRows = rows();
+    const previousTranscript = transcript;
     const previousName = activeAgent().name;
+    const previousAgentId = pip.agentId;
     busy.set(true);
     try {
       closeActive();
@@ -5495,6 +5830,12 @@ export async function switchAgentHarness(nextAgentId: string, explicitChoice?: {
       pendingHandoff.set(replacement.handoff);
       await start(session.cwd, undefined, nextAgentId, previousRows.length ? {
         previousRows,
+        previousTranscript,
+        previousAgentId,
+        previousAgentName: previousName,
+        nextAgentId,
+        nextAgentName: target.name,
+        lineage: session.lineage,
         handoffTitle: tf("Switched agent from {previousName} to {name}", "已从 {previousName} 切换至 {name}", {"previousName": previousName, "name": target.name}),
         handoffDetail: "",
       } : undefined, session.id);
@@ -5505,15 +5846,31 @@ export async function switchAgentHarness(nextAgentId: string, explicitChoice?: {
     return;
   }
 
+  const prevDaemon = currentDaemonSession();
+  const prevFile = state()?.sessionFile ?? prevDaemon?.file;
+  const prevAgentId = currentAgentId();
   const prevName = activeAgent().name;
+  const prevTranscript = transcript;
   const currentRows = rows();
-  const hasConversation = currentRows.some((r) => r.kind === "user" || r.kind === "text");
-  let preserve: { previousRows: Row[]; handoffTitle: string; handoffDetail: string } | undefined;
+  const hasConversation = currentRows.some((r) => r.kind === "user" || r.kind === "text") || Boolean(prevDaemon?.lineage?.length);
+  let preserve: PreserveRowsSpec | undefined;
   if (hasConversation) {
     const handoff = buildPortableHandoff({ rows: currentRows, fromAgentName: prevName, toAgentName: target.name });
     pendingHandoff.set(handoff.formattedContext ? { fromAgent: prevName, toAgent: target.name, context: handoff.formattedContext } : undefined);
     preserve = {
       previousRows: currentRows,
+      previousTranscript: prevTranscript,
+      previousAgentId: prevAgentId,
+      previousAgentName: prevName,
+      nextAgentId,
+      nextAgentName: target.name,
+      continueFrom: {
+        sessionId: prevDaemon?.id,
+        file: prevFile,
+        agentId: prevAgentId,
+        agentName: prevName,
+      },
+      lineage: prevDaemon?.lineage,
       handoffTitle: tf("Switched agent from {prevName} to {name}", "已从 {prevName} 切换至 {name}", {"prevName": prevName, "name": target.name}),
       handoffDetail: "",
     };
@@ -6180,7 +6537,9 @@ async function syncSession() {
   try {
     const [, history] = await Promise.all([refreshState(), displayHistory(source, currentAgentId())]);
     if (attach !== pendingAttach) return;
-    landHistory(history.messages, history.truncatedHead === true, history.historyWatermark);
+    const syncLineageTail = await prepareLineageForHistory(currentDaemonSession(), history.messages, history.truncatedHead === true, transcript);
+    if (attach !== pendingAttach) return;
+    landHistory(history.messages, history.truncatedHead === true, history.historyWatermark, undefined, syncLineageTail);
     replayPendingAttachEvents(history.messages);
   } finally {
     if (pendingAttach === attach) clearPendingAttach();
@@ -7848,6 +8207,7 @@ function mustDetachOnSwitch(): boolean {
   const held = currentDaemonSession();
   if (held?.status === "working" || held?.status === "blocked" || held?.starting === true || held?.stopping === true) return true;
   if (held?.parentId || held?.persona || held?.initiator === "external") return true;
+  if (held?.lineage?.length) return true;
   if (held && descendantSessionsOf(held.id).length > 0) return true;
   return false;
 }

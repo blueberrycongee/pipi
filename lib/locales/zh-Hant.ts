@@ -1685,6 +1685,8 @@ export const messages: Record<string, string> = {
   "The model could not be switched right now.": "暫時無法切換模型。",
   "The model providers {name} can call, and how its runs behave.": "{name} 可呼叫的模型提供者，以及其執行行為。",
   "The model returned an error": "模型回傳了錯誤",
+  "This session contains encrypted reasoning the current model cannot verify. Switch back to the previous model or start a new session to continue.": "這個工作階段含有目前模型無法驗證的加密推理。請切回上一個模型，或新開工作階段繼續。",
+  "The model rejected part of this conversation history and it could not be repaired automatically. Refresh the underlying session or start a new session to continue.": "模型拒絕了這段對話歷史的一部分，且無法自動修復。請重新整理底層工作階段，或新開工作階段繼續。",
   "The note could not be saved. Try again.": "筆記未儲存，請重試。",
   "The permission setting was not saved. Try again.": "權限設定未儲存，請重試。",
   "The photo picker is not available.": "相片選擇器無法使用。",

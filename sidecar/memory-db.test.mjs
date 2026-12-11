@@ -17,6 +17,7 @@ import {
   memoryDbPath,
   openMemoryDb,
   pruneIndexedMessages,
+  pruneOrphanSessionIndexes,
   queryMemorySql,
   rememberMemory,
   searchMemory,
@@ -868,4 +869,93 @@ test("memory-db.mjs imports only Node core modules", () => {
   assert.doesNotMatch(source, /quick_check/, "startup never pays for an unconditional integrity scan");
   assert.match(source, /PRAGMA query_only = ON/);
   assert.match(source, /PRAGMA query_only = OFF/);
+});
+
+test("pruneOrphanSessionIndexes removes only fileless session indexes while memories and live sessions stay intact", async (t) => {
+  const { home, db } = openTestDb(t);
+  const liveFile = path.join(home, "live-session.jsonl");
+  writeLines(liveFile, [{ type: "session", id: "live" }]);
+  const missingFile = path.join(home, "deleted-session.jsonl");
+
+  rememberMemory(db, {
+    id: "memory-protected",
+    title: "Protected memory",
+    content: "This durable user memory must survive orphan index cleanup byte for byte.",
+    scope: "project",
+    project: "/repo/pipi",
+    personaId: "pip",
+    pinned: true,
+  });
+  const memoryRowsBefore = db.prepare("SELECT * FROM memories ORDER BY id").all();
+
+  const insertSession = db.prepare("INSERT INTO indexed_sessions (session_id, title, persona_id, cwd, file_path, updated_at) VALUES (?, ?, 'pip', '/repo/pipi', ?, ?)");
+  const insertMessage = db.prepare("INSERT INTO indexed_messages (id, session_id, role, text, at) VALUES (?, ?, 'user', ?, ?)");
+  insertSession.run("orphan-session", "orphan", missingFile, 1);
+  insertSession.run("live-session", "live", liveFile, 2);
+  insertMessage.run("orphan-message", "orphan-session", "OrphanSweepToken", 1);
+  insertMessage.run("live-message", "live-session", "LiveSweepToken", 2);
+
+  const result = await pruneOrphanSessionIndexes(db);
+  assert.equal(result.scannedSessions, 2);
+  assert.equal(result.missingSessions, 1);
+  assert.equal(result.deletedSessions, 1);
+  assert.equal(result.deletedMessages, 1);
+  assert.equal(result.remainingSessions, 1);
+  assert.equal(result.complete, true);
+  assert.equal(result.optimized, true);
+
+  assert.equal(db.prepare("SELECT COUNT(*) AS count FROM indexed_sessions WHERE session_id = 'orphan-session'").get().count, 0);
+  assert.equal(db.prepare("SELECT COUNT(*) AS count FROM indexed_messages WHERE session_id = 'orphan-session'").get().count, 0);
+  assert.equal(db.prepare("SELECT COUNT(*) AS count FROM messages_fts WHERE messages_fts MATCH ?").get("OrphanSweepToken").count, 0);
+  assert.equal(db.prepare("SELECT COUNT(*) AS count FROM indexed_sessions WHERE session_id = 'live-session'").get().count, 1);
+  assert.equal(db.prepare("SELECT COUNT(*) AS count FROM indexed_messages WHERE session_id = 'live-session'").get().count, 1);
+  assert.equal(db.prepare("SELECT COUNT(*) AS count FROM messages_fts WHERE messages_fts MATCH ?").get("LiveSweepToken").count, 1);
+  assert.deepEqual(db.prepare("SELECT * FROM memories ORDER BY id").all(), memoryRowsBefore, "durable memories are never touched");
+});
+
+test("pruneOrphanSessionIndexes scans in resumable batches and can skip PRAGMA optimize", async (t) => {
+  const { db } = openTestDb(t);
+  const insertSession = db.prepare("INSERT INTO indexed_sessions (session_id, file_path, updated_at) VALUES (?, ?, ?)");
+  const insertMessage = db.prepare("INSERT INTO indexed_messages (id, session_id, role, text, at) VALUES (?, ?, 'user', ?, ?)");
+  for (let index = 0; index < 3; index++) {
+    insertSession.run(`missing-${index}`, `/definitely/missing/${index}.jsonl`, index);
+    insertMessage.run(`missing-message-${index}`, `missing-${index}`, `MissingBatchToken${index}`, index);
+  }
+
+  const first = await pruneOrphanSessionIndexes(db, { maxSessions: 1, batchSize: 1, optimize: false });
+  assert.equal(first.scannedSessions, 1);
+  assert.equal(first.deletedSessions, 1);
+  assert.equal(first.remainingSessions, 2);
+  assert.equal(first.complete, false);
+  assert.equal(first.optimized, false);
+  assert.equal(db.prepare("SELECT COUNT(*) AS count FROM indexed_sessions").get().count, 2);
+
+  const rest = await pruneOrphanSessionIndexes(db, { batchSize: 1, optimize: false });
+  assert.equal(rest.scannedSessions, 2);
+  assert.equal(rest.deletedSessions, 2);
+  assert.equal(rest.remainingSessions, 0);
+  assert.equal(rest.complete, true);
+  assert.equal(rest.optimized, false);
+  assert.equal(db.prepare("SELECT COUNT(*) AS count FROM indexed_sessions").get().count, 0);
+  assert.equal(db.prepare("SELECT COUNT(*) AS count FROM indexed_messages").get().count, 0);
+});
+
+test("pruneOrphanSessionIndexes treats unreadable stat races conservatively instead of deleting live indexes", async (t) => {
+  const { home, db } = openTestDb(t);
+  const file = path.join(home, "live-race.jsonl");
+  writeLines(file, [{ type: "session", id: "race" }]);
+  db.prepare("INSERT INTO indexed_sessions (session_id, file_path) VALUES ('race', ?)").run(file);
+  db.prepare("INSERT INTO indexed_messages (id, session_id, role, text, at) VALUES ('race-message', 'race', 'user', 'RaceToken', 1)").run();
+
+  const result = await pruneOrphanSessionIndexes(db, {
+    fileExists: async () => {
+      const error = new Error("simulated transient stat failure");
+      error.code = "EPERM";
+      throw error;
+    },
+  });
+  assert.equal(result.missingSessions, 0);
+  assert.equal(result.deletedSessions, 0);
+  assert.equal(db.prepare("SELECT COUNT(*) AS count FROM indexed_sessions WHERE session_id = 'race'").get().count, 1);
+  assert.equal(db.prepare("SELECT COUNT(*) AS count FROM indexed_messages WHERE session_id = 'race'").get().count, 1);
 });

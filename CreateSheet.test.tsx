@@ -6,7 +6,7 @@ import { expect, open, test } from "nsh/test";
 // - Compact 480px New Super Agent modal with top 32px template strip, 56px
 //   clickable avatar + 2-row inputs, single Engine & Model row, right Cancel/Create
 // - Standard 480px New Group modal with combined token/search bar (zero list jump,
-//   N/32 counter, Backspace), 44px contact rows with right 18px checkboxes, and
+//   Backspace), 44px contact rows with right 18px checkboxes, and
 //   on-demand live GroupAvatar + placeholder-driven group name + Create group (N)
 //
 //   nsh test CreateSheet.test.tsx
@@ -300,12 +300,13 @@ test("New Group modal combines search + chips without list jump, keeps autoGroup
   const app = await launch();
   await openGroupModal(app);
 
-  // Single-exit 48px header, 480px width, 0/32 counter, disabled plain "Create group" (no count).
+  // Single-exit 48px header, 480px width, no member-count counter, disabled plain "Create group" (no count).
   expect(app.count("id:create-close")).toBe(1);
   expect(app.count("id:create-back")).toBe(0);
   expect(Math.round(app.layout("id:create-stage-header")!.height)).toBe(48);
   expect(Math.round(app.layout("id:create-sheet-layer-panel")!.width)).toBe(480);
-  expect(app.texts()).toContain("0 / 32");
+  expect(app.count("id:create-group-counter")).toBe(0);
+  expect(app.texts()).not.toContain("0 / 32");
   expect(app.texts()).toContain("Select at least 2 members");
   expect(app.texts()).toContain("Create group");
   expect(app.texts()).not.toContain("Create group (0)");
@@ -323,7 +324,8 @@ test("New Group modal combines search + chips without list jump, keeps autoGroup
   await app.press("id:create-option-agent-default");
   await app.waitFor("id:create-chip-default");
   expect(Math.round(app.layout("id:create-list")!.y)).toBe(Math.round(listBefore.y));
-  expect(app.texts()).toContain("1 / 32");
+  expect(app.count("id:create-group-counter")).toBe(0);
+  expect(app.texts()).not.toContain("1 / 32");
   expect(app.enabled("id:create-submit")).toBe(false);
   expect(app.texts()).not.toContain("Create group (1)");
   expect(app.count("id:create-group-name-row")).toBe(0);

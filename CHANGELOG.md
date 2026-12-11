@@ -11,6 +11,22 @@ Format guidelines for contributors and agents are defined in `AGENTS.md` (`## Re
 
 ### Fixed
 
+## v0.3.4 (2026-12-11)
+
+### New
+
+- **Continuous history across engine switches**: Switching a Super Agent or coding conversation to another engine now preserves your prior conversation history persistently across reloads, chat switches, split panes, and connected devices, stitching recent turns seamlessly with a quiet switch divider and loading earlier turns across engine files as you scroll up.
+
+### Improved
+
+- **Steady engine & model picker**: Locked the desktop engine and model popover to a constant height so switching between engines with different model lists or options never jumps in size or flips between opening upward and downward.
+- **Cleaner group creation**: Removed the misleading member-limit counter (`0 / 32`) from the New Group search bar while keeping the group size cap enforced in the background.
+- **Automatic background storage housekeeping**: Added bounded background maintenance for the local media cache, capped session-repair backup copies, safely truncated oversized tool outputs when persisted, and pruned orphaned search-index entries for deleted conversations without touching saved memories.
+
+### Fixed
+
+- **Self-healing long-running conversations**: Blocked empty prompts before they can enter session history, automatically repaired recoverable structural errors in Pi session trees with a safe backup so long-running conversations recover without losing context, and replaced raw protocol error dumps with clear localized guidance.
+
 ## v0.3.3 (2026-12-11)
 
 ### Improved

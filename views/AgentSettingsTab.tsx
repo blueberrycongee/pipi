@@ -527,7 +527,6 @@ export function AgentSettingsTab(props: {
                 active={() => isActive() && enginePopoverOpen()}
                 onClose={() => enginePopoverOpen.set(false)}
                 panelWidth={() => (run.agents().length >= 2 ? 396 : 348)}
-                listMaxHeight={() => 300}
               />
             </Popover>
           </SettingRow>

@@ -184,7 +184,7 @@ export function PersonaPanelContent(props: {
   const engineWidth = () => (duo() ? DUO_RIGHT_WIDTH : panelWidth());
   const panelMaxHeight = () =>
     Math.max(420, windowSize().height - headerTop(props.topInset) - headerHeight() - 28);
-  const narrowListMaxHeight = () => Math.max(88, Math.min(144, windowSize().height - 560));
+  const narrowRunPanelHeight = () => Math.min(340, Math.max(220, panelMaxHeight() - 260));
   const runPanelHeight = () => Math.min(panelMaxHeight(), Math.min(480, Math.max(leftHeight(), 420)));
 
   const removePersona = async () => {
@@ -268,7 +268,7 @@ export function PersonaPanelContent(props: {
         active={() => props.open()}
         onClose={props.onRequestClose}
         panelWidth={engineWidth}
-        listMaxHeight={narrowListMaxHeight}
+        panelHeight={() => (duo() ? undefined : narrowRunPanelHeight())}
       />
     );
   };

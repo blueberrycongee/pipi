@@ -10,6 +10,9 @@ import { createLineSplitter } from "./jsonl";
 import type { Model, SessionModelConfig, SlashCommand, ThinkingLevel } from "./protocol";
 import type { Trigger, TriggerEvent, TriggerInput, TriggersSnapshot, TriggerTestMode, TriggerTestResult } from "./triggers";
 import type { PresetId, PresetProbeResult } from "../lib/persona-presets";
+import type { SessionLineageSegment } from "../sidecar/session-lineage-core.mjs";
+
+export type { SessionLineageSegment };
 
 export interface GroupMessage {
   id: string;
@@ -59,6 +62,8 @@ export interface DaemonSession {
   titleLocked?: boolean;
   cwd: string;
   file?: string;
+  /** Ordered predecessor engine segments (oldest → newest) persisted by the daemon across engine switches. */
+  lineage?: SessionLineageSegment[];
   agentId: string;
   agentName: string;
   driver: string;
@@ -226,6 +231,10 @@ export interface DaemonAttachSpec {
   initialChoice?: { model?: { provider: string; id: string }; thinkingLevel?: ThinkingLevel; modelConfigs?: Record<string, string | boolean> };
   /** Inline surfaces can attach while hidden; omitted means the attach itself is a visible view. */
   viewing?: boolean;
+  /** Optional predecessor session to chain into this session's persisted `lineage` on engine switch. */
+  continueFrom?: { sessionId?: string; file?: string; agentId?: string; agentName?: string };
+  /** Explicit persisted lineage segments to preserve when creating or adopting a session. */
+  lineage?: SessionLineageSegment[];
 }
 
 export interface DaemonCallbacks {
@@ -872,8 +881,15 @@ export class DaemonClient {
     maxBytes = 256 * 1024,
     endOffsetBytes?: number,
     minTurns?: number,
+    options?: { includeEdits?: boolean },
   ): Promise<SessionTailRead & { endOffsetBytes?: number }> {
-    return this.call("read_file_tail", { path, maxBytes, ...(endOffsetBytes !== undefined ? { endOffsetBytes } : {}), ...(minTurns !== undefined ? { minTurns } : {}) });
+    return this.call("read_file_tail", {
+      path,
+      maxBytes,
+      ...(endOffsetBytes !== undefined ? { endOffsetBytes } : {}),
+      ...(minTurns !== undefined ? { minTurns } : {}),
+      ...(options?.includeEdits ? { includeEdits: true } : {}),
+    });
   }
 
   /** Saved-session scan served by the daemon's warmed indexer. */
@@ -1202,6 +1218,8 @@ export class DaemonClient {
     parentId?: string;
     runtimeMode?: RuntimeMode;
     worktree?: boolean;
+    continueFrom?: { sessionId?: string; file?: string; agentId?: string; agentName?: string };
+    lineage?: SessionLineageSegment[];
   }): Promise<DaemonSession> {
     const res = await this.call<{ session: DaemonSession }>("start_session", { input });
     return res.session;
