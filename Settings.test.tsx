@@ -505,29 +505,29 @@ test("Settings opened over a document never opens Agent Space or brings it back 
   await app.press("id:sidebar-pip");
   await app.waitFor("text:Hey, I'm Pip.");
   await app.keyboard.press("mod+shift+i");
-  await app.waitFor("id:agent-space");
+  await app.waitFor("id:persona-inspector");
 
-  // A document comes forward in a tab of its own: Agent Space belongs to the
-  // chat surface it covered, so switching the base surface exits the stage.
+  // A document comes forward in a tab of its own: the Super Agent inspector belongs to
+  // the chat surface, so switching to a document closes it automatically.
   await app.keyboard.press("mod+shift+n");
   await app.waitFor("label:Document");
-  await app.waitUntil(() => app.count("id:agent-space") === 0);
+  await app.waitUntil(() => app.count("id:persona-inspector") === 0);
 
   // Settings over the document is still over the document.
   await app.press("label:Settings");
   await app.waitFor("id:settings-nav-agents");
   await app.wait(320);
-  expect(app.count("id:agent-space")).toBe(0);
+  expect(app.count("id:persona-inspector")).toBe(0);
   await app.keyboard.press("escape");
   await app.waitUntil(() => app.count("id:settings-nav-agents") === 0);
   await app.wait(320);
   expect(app.shows("label:Document")).toBe(true);
-  expect(app.count("id:agent-space")).toBe(0);
+  expect(app.count("id:persona-inspector")).toBe(0);
 
-  // Returning to Pip's chat does not resurrect the abandoned stage.
+  // Returning to Pip's chat does not resurrect the dismissed inspector.
   await app.press("id:sidebar-pip");
   await app.waitFor("text:Hey, I'm Pip.");
-  expect(app.count("id:agent-space")).toBe(0);
+  expect(app.count("id:persona-inspector")).toBe(0);
 });
 
 test("Sessions settings offers one cleanup row for missing folders and finished temp runs, and clears both", async () => {
@@ -822,4 +822,99 @@ test("Settings → Memory presents cross-agent memories cleanly without schema j
   expect(app.count("id:agent-memory-capture")).toBe(0);
   expect(app.texts().some((t) => t.includes("Always keep answers crisp"))).toBe(true);
   expect(app.texts().some((t) => t.includes("Focus on OSDI and SOSP"))).toBe(true);
+});
+
+test("SettingsNav groups sections cleanly, supports bilingual search with Enter jump, and lets Escape clear search first", async () => {
+  const app = await open("./Harness.tsx", {
+    width: 1180,
+    height: 780,
+    platform: "macos",
+    locale: "en-US",
+    reducedMotion: true,
+    storage: { "harness.scenario": "welcome" },
+  });
+  await app.waitFor("text:What are we building?");
+  await app.press("label:Settings");
+  await app.waitFor("id:settings-nav-search");
+
+  // Duplicate identity row is gone; semantic visual groups are present.
+  expect(app.count("id:settings-identity")).toBe(0);
+  expect(app.texts()).toContain("How pipi works");
+  expect(app.texts()).toContain("Records & App");
+
+  // Searching filters results and Escape clears the query before closing Settings.
+  await app.type("id:settings-nav-search", "快捷键");
+  await app.waitFor("id:settings-search-hit-shortcuts");
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => app.value("id:settings-nav-search") === "");
+  expect(app.count("id:settings-nav-general")).toBe(1);
+
+  // Typing and pressing Enter jumps directly to the matching section and clears search.
+  await app.type("id:settings-nav-search", "shortcuts");
+  await app.waitFor("id:settings-search-hit-shortcuts");
+  await app.keyboard.press("enter");
+  await app.waitFor("text:The keyboard's way around pipi.");
+  expect(app.value("id:settings-nav-search")).toBe("");
+});
+
+test("General shows 3 Canvas appearance cards, de-trademarked palettes, dynamic subtitle, and transcript width for coding sessions", async () => {
+  const key = "pipi.prefs.v1";
+  const app = await open("./Harness.tsx", {
+    width: 1440,
+    height: 900,
+    platform: "macos",
+    locale: "en-US",
+    reducedMotion: true,
+    storage: { "harness.scenario": "history" },
+  });
+  await app.waitFor("text:Here is the plan.");
+  const initialComposer = Math.round(app.layout("id:composer-column")!.width);
+  expect(initialComposer).toBe(960);
+
+  await app.press("label:Settings");
+  await app.waitFor("id:theme-appearance-light");
+  expect(app.count("id:theme-appearance-system")).toBe(1);
+  expect(app.count("id:theme-appearance-dark")).toBe(1);
+  expect(app.texts()).toContain("Warm Paper");
+  expect(app.texts()).toContain("Graphite");
+  expect(app.texts()).not.toContain("Notion");
+  expect(app.texts()).not.toContain("Linear");
+  expect(app.texts()).toContain("pipi matches your system appearance.");
+
+  await app.press("id:theme-appearance-light");
+  await app.press("id:theme-preset-paper");
+  await app.waitFor("text:Light appearance · Warm Paper");
+
+  await app.press("id:settings-transcript-width-narrow");
+  await app.waitUntil(() => JSON.parse(app.storage()[key] ?? "{}").transcriptWidth === "narrow");
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => app.count("id:settings-nav-general") === 0);
+  expect(Math.round(app.layout("id:composer-column")!.width)).toBe(720);
+
+  await app.press("label:Settings");
+  await app.waitFor("id:settings-transcript-width-wide");
+  await app.press("id:settings-transcript-width-wide");
+  await app.waitUntil(() => JSON.parse(app.storage()[key] ?? "{}").transcriptWidth === "wide");
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => app.count("id:settings-nav-general") === 0);
+  expect(Math.round(app.layout("id:composer-column")!.width)).toBeGreaterThan(1000);
+});
+
+test("Sessions dims Can message in place when Let agents drive sessions is off", async () => {
+  const app = await open("./Harness.tsx", {
+    width: 1180,
+    height: 780,
+    platform: "macos",
+    locale: "en-US",
+    reducedMotion: true,
+    storage: { "harness.scenario": "welcome" },
+  });
+  await app.waitFor("text:What are we building?");
+  await app.press("label:Settings");
+  await app.press("id:settings-nav-sessions");
+  await app.waitFor("text:Can message");
+  await app.press("label:Let agents drive sessions");
+  await app.wait(100);
+  // Stays mounted in place instead of collapsing height.
+  expect(app.texts()).toContain("Can message");
 });

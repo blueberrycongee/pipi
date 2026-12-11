@@ -49,6 +49,7 @@ const ICONS = {
     fill: "M6.15 5.64a.72.86 0 1 1 0 1.72a.72.86 0 0 1 0-1.72zM10.05 5.86a.72.86 0 1 1 0 1.72a.72.86 0 0 1 0-1.72z",
   },
   file: { stroke: "M4 2.5h5l3 3v8H4zM9 2.5v3h3" },
+  fileText: { stroke: "M4 2.5h5l3 3v8H4zM9 2.5v3h3M6 8.25h4M6 10.75h3" },
   fileEdit: { stroke: "M8.5 2.5H4v11h4M8.5 2.5l3.5 3.5v1.5M9.5 13.5l.4-2 3.1-3.1 1.6 1.6-3.1 3.1z" },
   filePlus: { stroke: "M4 2.5h5l3 3v8H4zM9 2.5v3h3M8 8v3.5M6.25 9.75h3.5" },
   listBullet: { stroke: "M3.25 4.5v.1M3.25 8v.1M3.25 11.5v.1M6.25 4.5h7M6.25 8h7M6.25 11.5h7" },

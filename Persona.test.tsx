@@ -3,12 +3,12 @@ import type { App } from "nsh/test";
 import wallpaperPicture from "./assets/brand/dmg-background@2x.png";
 import personaAvatarFixture from "./dev/persona-avatar-fixture.png";
 
-/** The single-page identity details (watching, avatar, coat, name, PERSONA.md, engine, delete). */
+/** The 308px right inspector (avatar, name, engine, PERSONA.md, watching, wechat, delete). */
 async function openIdentity(app: App) {
-  if (!app.shows("id:agent-space")) {
+  if (!app.shows("id:persona-inspector")) {
     await app.waitFor("id:persona-header-capsule");
     await app.press("id:persona-header-capsule");
-    await app.waitFor("id:agent-space");
+    await app.waitFor("id:persona-inspector");
   }
   await app.waitFor("id:agent-settings-tab");
 }
@@ -85,9 +85,9 @@ async function closeRuns(app: any) {
     await app.keyboard.press("escape");
     await app.waitUntil(() => app.count(`id:${RUN_PANEL}`) === 0, { timeout: 1500 }).catch(() => undefined);
   }
-  if (app.count("id:agent-space")) {
+  if (app.count("id:persona-inspector")) {
     await app.keyboard.press("escape");
-    await app.waitUntil(() => app.count("id:agent-space") === 0, { timeout: 1500 }).catch(() => undefined);
+    await app.waitUntil(() => app.count("id:persona-inspector") === 0, { timeout: 1500 }).catch(() => undefined);
   }
 }
 
@@ -285,8 +285,9 @@ test("Agent Space settings renames a persona and puts a custom avatar on every p
   await openPersonaConversation(app);
   await app.waitUntil(() => app.count("id:persona-header >> text:Nova") > 0);
 
-  // Rename inside Agent Space settings; sidebar and tab follow the daemon title.
+  // Rename inside RightInspector (via Edit toggle); sidebar and tab follow the daemon title.
   await openIdentity(app);
+  await app.press("id:agent-settings-edit-toggle");
   await app.waitFor("label:Super Agent name");
   await app.clear("label:Super Agent name");
   await app.type("label:Super Agent name", "Nebula");
@@ -295,21 +296,21 @@ test("Agent Space settings renames a persona and puts a custom avatar on every p
   expect(app.count("id:persona-header >> text:Nebula")).toBe(1);
   expect(app.accessibility("id:sidebar-pip")?.label).toBe("Pip");
   await app.keyboard.press("escape");
-  await app.waitUntil(() => app.count("id:agent-space") === 0);
+  await app.waitUntil(() => app.count("id:persona-inspector") === 0);
   await verifyPersonaTabTitle(app, "Nebula");
 
   // Choosing an image uses the native picker answer and exposes image-backed avatars
   // in the centered header and the pinned sidebar row.
   expect(app.count("label:Super Agent avatar")).toBe(0);
   await openIdentity(app);
-  await app.waitFor("id:agent-settings-avatar-trigger");
-  await app.press("id:agent-settings-avatar-trigger");
+  await app.waitFor("id:agent-settings-avatar");
+  await app.press("id:agent-settings-avatar");
   await app.waitFor("id:agent-settings-avatar-choose-image");
   await app.press("id:agent-settings-avatar-choose-image");
   await app.waitUntil(() => app.count("label:Super Agent avatar") >= 2, { timeout: 5000 });
   expect(app.count("id:persona-header-avatar")).toBe(1);
   await app.keyboard.press("escape");
-  await app.waitUntil(() => app.count("id:agent-space") === 0);
+  await app.waitUntil(() => app.count("id:persona-inspector") === 0);
 
   // The same image backs the working footer, each delivered message avatar, and
   // the click-open status card — never only the centered header.
@@ -562,9 +563,9 @@ test("delete is protected on the default persona and removes a confirmed custom 
   for (const id of ENGINES) expect(app.count(`id:agent-settings-run-engine-${id}`)).toBe(1);
   await app.keyboard.press("escape");
   await app.waitUntil(() => app.count("id:agent-settings-run-engine-panel") === 0);
-  expect(app.count("id:agent-space")).toBe(1);
+  expect(app.count("id:persona-inspector")).toBe(1);
   await app.keyboard.press("escape");
-  await app.waitUntil(() => app.count("id:agent-space") === 0);
+  await app.waitUntil(() => app.count("id:persona-inspector") === 0);
 
   // A custom persona can be deleted only through the confirmation dialog; its row
   // and header leave while the protected default Pip remains.
@@ -1094,7 +1095,7 @@ test("cross-engine preview cancels cleanly with the original capsule or Escape",
   await app.waitFor("id:agent-settings-run-apply");
   await app.keyboard.press("escape");
   await app.waitUntil(() => app.count(`id:${RUN_PANEL}`) === 0, { timeout: 1500 });
-  expect(app.count("id:agent-space")).toBe(1);
+  expect(app.count("id:persona-inspector")).toBe(1);
   expect(app.count("text:Switched agent from Pi to Claude Code")).toBe(0);
 
   await openRuns(app);

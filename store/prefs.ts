@@ -1,6 +1,6 @@
 import { computed, effect, lifecycle, setColorScheme, setTheme, signal, Storage, untracked } from "nsh";
 import type { Theme } from "nsh";
-import { compactLayout } from "../lib/layout";
+import { compactLayout, isTranscriptWidth, type TranscriptWidth } from "../lib/layout";
 import type { AgentOverride, CustomAgentConfig, RuntimeMode } from "../agents/types";
 import type { ThinkingLevel } from "../pi/protocol";
 import { isCoat, type CoatId } from "../mascot/geometry";
@@ -134,6 +134,8 @@ interface Prefs {
   themePreset: ThemePreset;
   /** Accent color choice; `"auto"` follows the active surface palette. */
   accentColor: AccentChoice;
+  /** Column width for coding conversations (`"narrow"` | `"medium"` | `"wide"`). */
+  transcriptWidth: TranscriptWidth;
   fontSizes: Record<FontRole, number>;
   /** Which coat Pip wears: the same mascot in a different coat (`mascot/geometry.ts` → `COATS`). */
   pipCoat: CoatId;
@@ -229,6 +231,7 @@ const DEFAULTS: Prefs = {
   appearance: "system",
   themePreset: "default",
   accentColor: "auto",
+  transcriptWidth: "medium",
   fontSizes: { ui: FONT_SIZES.ui.default, reading: FONT_SIZES.reading.default, code: FONT_SIZES.code.default },
   pipCoat: "ghost",
   pipListeningCompanion: true,
@@ -607,6 +610,7 @@ export async function loadPrefs() {
         language: isLanguage(parsed.language) ? parsed.language : "system",
         themePreset: isThemePreset(parsed.themePreset) ? parsed.themePreset : "default",
         accentColor: isAccentChoice(parsed.accentColor) ? parsed.accentColor : "auto",
+        transcriptWidth: isTranscriptWidth(parsed.transcriptWidth) ? parsed.transcriptWidth : "medium",
         pipListeningCompanion: typeof parsed.pipListeningCompanion === "boolean" ? parsed.pipListeningCompanion : true,
         // Existing installs predate the guide: absence in a stored prefs object
         // means "already at home", while a truly fresh install has no object at all.
@@ -774,6 +778,7 @@ export function resetFontSizes() {
 export const appearance = computed(() => prefs().appearance);
 export const themePreset = computed(() => prefs().themePreset);
 export const accentColor = computed(() => prefs().accentColor);
+export const transcriptWidth = computed(() => prefs().transcriptWidth);
 export const pipCoat = computed<CoatId>(() => (isCoat(prefs().pipCoat) ? prefs().pipCoat : "ghost"));
 export const pipListeningCompanion = computed(() => prefs().pipListeningCompanion);
 export const language = computed(() => prefs().language);
@@ -913,6 +918,11 @@ export function setAccentColor(next: AccentChoice) {
     ...(disableWallpaperColors ? { wallpaperThemeColors: false } : {}),
   });
   applyActiveTheme();
+}
+
+export function setTranscriptWidth(next: TranscriptWidth) {
+  if (!isTranscriptWidth(next) || prefs().transcriptWidth === next) return;
+  change({ transcriptWidth: next });
 }
 
 export function setPipCoat(next: CoatId) {

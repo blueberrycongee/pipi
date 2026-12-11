@@ -22,7 +22,7 @@ import {
   compactNow,
   currentView,
   leaveStage,
-  openAgentSpace,
+  personaInspector,
   currentParentSession,
   exportHtml,
   isCurrentSessionArchived,
@@ -32,6 +32,7 @@ import {
   sidecarPhase,
   startRenaming,
   toggleArchiveCurrentSession,
+  togglePersonaInspector,
   wallpaper,
 } from "../store/app";
 import { backend } from "../store/backend";
@@ -390,8 +391,11 @@ export function TopChrome(props: {
   const isSplit = props.pane === "split";
   const stripHovered = signal(false);
   const toggleAgentSpace = () => {
-    if (currentView().name === "agent-space") leaveStage();
-    else openAgentSpace(activePersonaId() ?? "default");
+    if (currentView().name === "agent-space") {
+      leaveStage();
+      return;
+    }
+    togglePersonaInspector(activePersonaId() ?? "default", "primary");
   };
 
   const isLeftmost = computed(() => {
@@ -630,7 +634,7 @@ export function TopChrome(props: {
                     icon="info"
                     label={tr("Super Agent Details", "Super Agent 详情")}
                     shortcut="mod+shift+i"
-                    active={currentView().name === "agent-space"}
+                    active={personaInspector().open && personaInspector().targetPane === "primary"}
                     onPress={toggleAgentSpace}
                   />
                 </If>

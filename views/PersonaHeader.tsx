@@ -17,6 +17,7 @@ import {
   setPersonalAgentAvatar,
   setPersonalAgentCoat,
   toast,
+  togglePersonaInspector,
 } from "../store/app";
 import { backend } from "../store/backend";
 import { pipListeningCompanion } from "../store/prefs";
@@ -108,6 +109,8 @@ export function PersonaPanelContent(props: {
   availableWidth?: () => number;
   /** It stands in the window's layer: a close button of its own, and no file doors (the drawer behind holds them). */
   inModal?: boolean;
+  /** Optional custom handler for "Open Details" (SplitPane opens its own overlay inspector). */
+  onOpenDetails?: (personaId: string) => void;
   /** The panel's own ways out (`PERSONA.md`, deletion, an engine switch) hand the surface back. */
   onRequestClose: () => void;
 }) {
@@ -301,7 +304,8 @@ export function PersonaPanelContent(props: {
             accessibilityLabel={tr("Open Details", "查看详情")}
             onPress={() => {
               props.onRequestClose();
-              openAgentSpace(personaId());
+              if (props.onOpenDetails) props.onOpenDetails(personaId());
+              else openAgentSpace(personaId());
             }}
             class={`${uiHeight(30)} flex-row items-center gap-1.5 rounded-full px-3 ${PRESS} ${FOCUS_RING} hover:bg-accent`}
           >
@@ -456,6 +460,8 @@ export function PersonaHeader(props: {
   focused?: () => boolean;
   /** Notifies the enclosing `TopChrome` when the pointer enters or leaves the floating identity. */
   onHoverChange?: (hovered: boolean) => void;
+  /** Split-pane details handler passed through to the quick popover's "Open Details" action. */
+  onOpenDetails?: (personaId: string) => void;
 }) {
   // A phone's identity is inline in `ConversationBar` (`MobilePersonaCapsule`),
   // never this second absolutely positioned layer under it.
@@ -565,6 +571,14 @@ export function PersonaHeader(props: {
     const measured = hitWidth();
     return Math.min(measured > 0 ? measured : AVATAR_SIZE, max);
   });
+  const clamped = computed(() => {
+    const span = chromeSpan();
+    const width = headerWidth();
+    if (!span.width || span.right <= span.left || width <= 0) return false;
+    const idealLeft = (span.width - width) / 2;
+    const idealRight = idealLeft + width;
+    return idealLeft < span.left || idealRight > span.right;
+  });
   const headerLeft = computed(() => {
     const span = chromeSpan();
     const width = headerWidth();
@@ -580,7 +594,7 @@ export function PersonaHeader(props: {
         testID="persona-header-capsule"
         accessibilityLabel={props.drawer ? tr("Super Agent Details", "Super Agent 详情") : tr("Edit Super Agent", "编辑 Super Agent")}
         tooltip={props.drawer ? tip(tr("Super Agent Details", "Super Agent 详情"), "mod+shift+i", "bottom") : undefined}
-        onPress={props.drawer ? () => openAgentSpace(persona()?.personaId ?? "default") : undefined}
+        onPress={props.drawer ? () => togglePersonaInspector(persona()?.personaId ?? "default", "primary") : undefined}
         class="pointer-events-auto items-center"
       >
         <View
@@ -664,6 +678,7 @@ export function PersonaHeader(props: {
               engineAdapter={props.engineAdapter}
               engineTestIDPrefix={props.engineTestIDPrefix}
               availableWidth={props.availableWidth}
+              onOpenDetails={props.onOpenDetails}
               onRequestClose={() => panelOpen.set(false)}
             />
           </Popover>
@@ -695,7 +710,10 @@ export function PersonaHeader(props: {
         {ON_BAR ? (
           renderHitarea()
         ) : (
-          <View class="pointer-events-none absolute top-0" style={{ left: headerLeft() }}>
+          <View
+            class={clamped() ? "pointer-events-none absolute top-0" : "pointer-events-none absolute inset-x-0 top-0 items-center"}
+            style={clamped() ? { left: headerLeft() } : undefined}
+          >
             {renderHitarea()}
           </View>
         )}

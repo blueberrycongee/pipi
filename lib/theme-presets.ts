@@ -527,6 +527,41 @@ export function resolveAccentColor(preset: ThemePreset, accent: AccentChoice): A
   return accent === "auto" ? THEME_PRESET_DEFS[preset].defaultAccent : accent;
 }
 
+export interface MiniWindowPreviewColors {
+  canvas: string;
+  sidebar: string;
+  accent: string;
+  divider: string;
+  bubble: string;
+  line: string;
+  lineStrong: string;
+  composer: string;
+  composerBorder: string;
+  traffic: readonly [string, string, string];
+  avatars: readonly [string, string];
+  seam: string;
+}
+
+/** Resolved preview swatch colors for `<Canvas>` miniature window thumbnails. */
+export function resolveMiniWindowPreview(preset: ThemePreset, accent: AccentChoice, dark: boolean): MiniWindowPreviewColors {
+  const def = THEME_PRESET_DEFS[preset];
+  const resolvedAccent = ACCENT_COLOR_DEFS[resolveAccentColor(preset, accent)].preview;
+  return {
+    canvas: dark ? def.preview.darkBackground : def.preview.lightBackground,
+    sidebar: dark ? def.preview.darkSidebar : def.preview.lightSidebar,
+    accent: dark ? resolvedAccent.dark : resolvedAccent.light,
+    divider: dark ? "rgba(255, 255, 255, 0.10)" : "rgba(15, 23, 42, 0.08)",
+    bubble: dark ? "rgba(255, 255, 255, 0.11)" : "rgba(15, 23, 42, 0.07)",
+    line: dark ? "rgba(255, 255, 255, 0.20)" : "rgba(15, 23, 42, 0.15)",
+    lineStrong: dark ? "rgba(255, 255, 255, 0.34)" : "rgba(15, 23, 42, 0.24)",
+    composer: dark ? "rgba(255, 255, 255, 0.07)" : "rgba(255, 255, 255, 0.94)",
+    composerBorder: dark ? "rgba(255, 255, 255, 0.14)" : "rgba(15, 23, 42, 0.10)",
+    traffic: dark ? ["#FF5F57", "#FEBC2E", "#28C840"] : ["#FF5F57", "#FEBC2E", "#28C840"],
+    avatars: dark ? ["#E48A7A", "#4F8EB3"] : ["#E48A7A", "#4F8EB3"],
+    seam: "rgba(255, 255, 255, 0.36)",
+  };
+}
+
 /**
  * Resolves the whole runtime theme for a palette/accent pair. `undefined` is
  * the deliberate zero-cost answer for the built-in look (`default` + `auto`);

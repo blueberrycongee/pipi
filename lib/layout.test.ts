@@ -1,14 +1,18 @@
 import { platform } from "nsh";
 import { expect, test } from "nsh/test";
-import { setWallpaperPref } from "../store/prefs";
+import { setTranscriptWidth, setWallpaperPref } from "../store/prefs";
 import {
+  CHAT_PROSE_MEASURE,
   CHAT_STAGE,
   CHAT_STAGE_MAX_WIDTH,
+  chatProseMeasure,
   chatStage,
+  chatStageMaxWidth,
   chatStagePadding,
   chatStageWidth,
   centeredBoxLeftInSafeSpan,
   CODING_USER_BUBBLE_CAPS,
+  DOC_COLUMN,
   MOBILE_TOP_BAR_HEIGHT,
   mobileUserBubbleCaps,
   nativeTitleBarHeight,
@@ -25,6 +29,7 @@ import {
   titleBarTopPadding,
   topBarHeight,
   trafficLightsOffset,
+  TRANSCRIPT_WIDTH_SPECS,
 } from "./layout";
 
 // The hidden title bar's safe-area arithmetic: Windows/Linux caption buttons
@@ -129,4 +134,32 @@ test("Super Agent bubble caps scale to 62.5%/720pt (text) and 80%/960pt (wide) w
 
 test("collapsed sidebar rail width matches the 92pt symmetric rail contract", () => {
   expect(SIDEBAR_RAIL_WIDTH).toBe(92);
+});
+
+test("transcript width presets resize coding stages and prose without changing Super Agent SMS or Docs", () => {
+  try {
+    setTranscriptWidth("narrow");
+    expect(chatStageMaxWidth()).toBe(720);
+    expect(chatStage(false)).toBe(TRANSCRIPT_WIDTH_SPECS.narrow.stageClass);
+    expect(chatProseMeasure()).toBe("max-w-[720px]");
+    expect(chatStageWidth(1400, 24, false)).toBe(720);
+    expect(chatStage(true)).toBe("w-full");
+    expect(chatStageWidth(1400, 16, true)).toBe(1368);
+    expect(DOC_COLUMN).toBe("mx-auto w-full max-w-192 px-6");
+
+    setTranscriptWidth("wide");
+    expect(chatStageMaxWidth()).toBe(1160);
+    expect(chatStage(false)).toBe(TRANSCRIPT_WIDTH_SPECS.wide.stageClass);
+    expect(chatProseMeasure()).toBe("max-w-[920px]");
+    expect(chatStageWidth(1400, 24, false)).toBe(1160);
+    expect(chatStage(true)).toBe("w-full");
+    expect(chatStageWidth(1400, 16, true)).toBe(1368);
+
+    setTranscriptWidth("medium");
+    expect(chatStageMaxWidth()).toBe(CHAT_STAGE_MAX_WIDTH);
+    expect(chatStage(false)).toBe(CHAT_STAGE);
+    expect(chatProseMeasure()).toBe(CHAT_PROSE_MEASURE);
+  } finally {
+    setTranscriptWidth("medium");
+  }
 });

@@ -11,6 +11,20 @@ Format guidelines for contributors and agents are defined in `AGENTS.md` (`## Re
 
 ### Fixed
 
+## v0.3.5 (2026-12-11)
+
+### New
+
+- **Unified 308px right-hand inspector for Super Agents and groups**: Clicking a Super Agent's header pill or `(i)` now slides open a spring-animated right-hand inspector right alongside your chat (docked on wide windows, frosted glass overlay on narrow windows and split panes) instead of leaving the conversation for a full-screen form — complete with live centered avatar & inline editing, compact model/effort controls, active automations, WeChat pairing details, and unified group chat inspection.
+- **Coding transcript width setting**: Added a Compact / Standard / Wide transcript width control in Settings → General so coding conversations and their message box scale together cleanly without altering Super Agent or group chat bubbles.
+- **Settings search & visual theme previews**: Added instant keyword search and grouped navigation in the Settings sidebar, paired with crisp mini-window appearance cards (including a clean diagonal split for System mode) and refined palette swatches.
+
+### Improved
+
+- **Unified three-tier Settings surfaces**: Harmonized sidebar, canvas, and card surfaces across all 6 color palettes in light, dark, and wallpaper modes, replaced remaining mismatched flat gray panels in Usage, Archive, and About, and sharpened dark-mode segmented controls and steppers.
+- **Focused `PERSONA.md` rules editor with side-by-side split**: Opening a Super Agent's persona rules now enters a dedicated clean editor with one-click side-by-side split view back into the chat, keeping the document tab strip uncluttered.
+- **Silky header alignment & mascot coat sync**: Fixed centered Super Agent headers lagging by a frame when toggling the right-hand inspector, and kept Pip's default mascot coat in sync whether changed in Settings or in Pip's inspector.
+
 ## v0.3.4 (2026-12-11)
 
 ### New

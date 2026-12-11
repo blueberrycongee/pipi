@@ -1,28 +1,32 @@
 import { effect, Overlay, Text, View } from "nsh";
 import type { JSX } from "nsh";
-import { tr } from "../lib/i18n";
+import { Button as BaseButton } from "nsh/base";
+import { tf, tr } from "../lib/i18n";
 import {
   activePersonaId,
+  closePersonaInspector,
   currentView,
   ensurePersonalAgent,
   leaveStage,
-  openAgentSpace,
+  openPersonaInspector,
+  personaInspector,
   personalAgents,
-  setAgentSpaceSubview,
 } from "../store/app";
 import { ensureDoc, revealDoc } from "../store/docs";
+import { openSplit } from "../store/split";
 import { IconButton } from "../ui/Button";
+import { Icon } from "../ui/Icon";
 import { keepLast } from "../ui/motion";
 import { StageCanvas, StageHeader } from "../ui/StageSurface";
-import { uiType } from "../ui/typography";
-import { AgentSettingsTab } from "./AgentSettingsTab";
+import { FOCUS_RING, PRESS } from "../ui/styles";
+import { uiHeight, uiType } from "../ui/typography";
 import { DocEditor } from "./DocEditor";
 import { toggleGroupDrawerHere } from "./GroupChat";
 import { OwnerAvatar, personaOf } from "./persona-meta";
 
 type SpaceRoute = Extract<ReturnType<typeof currentView>, { name: "agent-space" }>;
 
-/** Toggles the binary Chat ↔ Super Agent Details surface for the Super Agent in front. */
+/** Toggles the Super Agent right inspector (or GroupChat info drawer) for the active conversation. */
 export function toggleAgentSpaceHere() {
   const view = currentView();
   if (view.name === "agent-space") {
@@ -33,23 +37,27 @@ export function toggleAgentSpaceHere() {
     toggleGroupDrawerHere();
     return;
   }
-  openAgentSpace(activePersonaId() ?? "default");
+  const insp = personaInspector();
+  if (insp.open) {
+    closePersonaInspector();
+    return;
+  }
+  openPersonaInspector(activePersonaId() ?? "default", "primary");
 }
 
 /**
- * The Super Agent's single-page profile over the live chat: zero secondary tabs.
- * Shows conditional live automations, identity (avatar / name / PERSONA.md),
- * engine & model, and WeChat / delete controls, with an inline drill-down into
- * the native document editor for `PERSONA.md`.
+ * Slim single-responsibility stage for editing one Super Agent's `PERSONA.md`.
+ * Does not pollute the open document tab bar (`openDocTab`); offers a one-click
+ * side-by-side split button (`openSplit({ kind: "doc", path }, "right")`) and
+ * returns straight to the conversation (keeping the right inspector open) on Back / Escape.
  */
-export function AgentSpace() {
+export function PersonaRulesStage() {
   const open = () => currentView().name === "agent-space";
   const route = keepLast<SpaceRoute>(() => {
     const view = currentView();
     return view.name === "agent-space" ? view : undefined;
   });
   const personaId = () => route()?.personaId ?? activePersonaId() ?? "default";
-  const editingPersona = () => route()?.subview === "persona";
   const persona = () => personaOf(personaId());
   const personaSession = () => {
     const id = personaId();
@@ -61,10 +69,6 @@ export function AgentSpace() {
   };
 
   const handleBack = () => {
-    if (editingPersona()) {
-      setAgentSpaceSubview(undefined);
-      return;
-    }
     leaveStage();
   };
 
@@ -74,7 +78,7 @@ export function AgentSpace() {
     if (!personaSession()) void ensurePersonalAgent(id);
   });
 
-  // A deleted non-default Super Agent has no profile to stand in; leave before the route points nowhere.
+  // A deleted non-default Super Agent has no rules file to stand in; leave before the route points nowhere.
   effect(() => {
     if (!open()) return;
     const id = personaId();
@@ -83,17 +87,13 @@ export function AgentSpace() {
     if (known.length > 0 && !known.some((entry) => (entry.personaId ?? "default") === id)) leaveStage();
   });
 
-  const profileLeft = (
-    <View class="min-w-0 flex-row items-center gap-2">
-      <OwnerAvatar personaId={personaId()} size={22} />
-      <Text class="max-w-[200px] truncate text-[14px] font-semibold text-foreground">{persona().name}</Text>
-    </View>
-  );
-
   const personaTitle = (
-    <Text testID="agent-space-persona-title" class="font-mono text-[13px] font-medium text-foreground">
-      PERSONA.md
-    </Text>
+    <View testID="agent-space-persona-title" class="min-w-0 flex-row items-center gap-2">
+      <OwnerAvatar personaId={personaId()} size={20} />
+      <Text class="max-w-[160px] truncate text-[13px] font-medium text-foreground">{persona().name}</Text>
+      <Text class="text-[13px] text-subtle">·</Text>
+      <Text class="font-mono text-[13px] font-medium text-muted-foreground">PERSONA.md</Text>
+    </View>
   );
 
   const personaStatus = (): JSX.Element => {
@@ -104,6 +104,21 @@ export function AgentSpace() {
         <Text testID="agent-space-persona-save-state" class={`${uiType("xs")} tabular-nums text-subtle`}>
           {doc?.dirty() || doc?.saving() ? tr("Saving…", "正在保存…") : tr("Saved", "已保存")}
         </Text>
+        <BaseButton
+          testID="agent-space-persona-split"
+          accessibilityLabel={tr("Side by side", "分屏对照")}
+          disabled={!path}
+          onPress={() => {
+            if (!path) return;
+            openSplit({ kind: "doc", path }, "right");
+            closePersonaInspector();
+            leaveStage();
+          }}
+          class={`${uiHeight(28)} flex-row items-center gap-1.5 rounded-lg border-[0.5px] border-hairline bg-card/85 px-2.5 ${PRESS} ${FOCUS_RING} hover:bg-accent disabled:opacity-40`}
+        >
+          <Icon name="splitRight" size={13} tone="muted-foreground" />
+          <Text class={`${uiType("xs")} font-medium text-foreground`}>{tr("Side by side", "分屏对照")}</Text>
+        </BaseButton>
         <IconButton
           testID="agent-space-persona-reveal"
           icon="folderOpen"
@@ -126,27 +141,16 @@ export function AgentSpace() {
       <StageHeader
         testID="agent-space-header"
         backTestID="agent-space-back"
-        backLabel={editingPersona() ? persona().name : undefined}
+        backLabel={tf("Back to {name}", "返回 {name}", { name: persona().name })}
         onBack={handleBack}
-        left={editingPersona() ? undefined : profileLeft}
-        center={editingPersona() ? personaTitle : undefined}
-        right={editingPersona() ? personaStatus() : undefined}
+        center={personaTitle}
+        right={personaStatus()}
       />
-      <If
-        when={editingPersona()}
-        else={
-          <AgentSettingsTab
-            personaId={personaId}
-            active={() => open() && !editingPersona()}
-            onOpenPersonaRules={() => setAgentSpaceSubview("persona")}
-            onDeleted={() => leaveStage()}
-          />
-        }
-      >
-        <If when={personaMdPath()} else={<View class="min-h-0 flex-1" testID="agent-space-persona-loading" />}>
-          {(path) => <DocEditor path={path()} embedded />}
-        </If>
+      <If when={personaMdPath()} else={<View class="min-h-0 flex-1" testID="agent-space-persona-loading" />}>
+        {(path) => <DocEditor path={path()} embedded />}
       </If>
     </StageCanvas>
   );
 }
+
+export { PersonaRulesStage as AgentSpace };

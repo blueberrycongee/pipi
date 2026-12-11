@@ -3,7 +3,8 @@ import type { InputRef, JSX, KeyEvent } from "nsh";
 import { Button as BaseButton, Input, Switch as BaseSwitch, Tab, Tabs } from "nsh/base";
 import { isAccessibilityTextSize, isTouchLayout } from "../lib/layout";
 import { LayerActive } from "./Reveal";
-import { FIELD_SURFACE, FOCUS_RING, PRESS, PRESS_SCALE } from "./styles";
+import { wallpaper } from "../store/prefs";
+import { FIELD_SURFACE, FOCUS_RING, PRESS, PRESS_SCALE, SETTING_CARD_SURFACE, settingCardSurface, WALLPAPER_FROST } from "./styles";
 import { uiHeight, uiMinHeight, uiType } from "./typography";
 
 /** An on/off control: the same white knob both ways; the track alone says which. */
@@ -32,14 +33,21 @@ export function Segmented<T extends string>(props: {
   fullWidth?: boolean;
   /** Segments a thumb can hit (36pt) instead of a pointer's (24pt). */
   large?: boolean;
+  /** Tighter horizontal padding and 11px label for narrow inspector columns. */
+  compact?: boolean;
   testID?: string;
   optionTestID?: (value: T) => string;
 }) {
   const stacked = () => Boolean(props.large && !platform.desktop && isAccessibilityTextSize());
+  const tabSizing = () => {
+    if (props.large) return !platform.desktop ? "min-h-11 py-1.5 text-base px-2.5" : "h-9 text-base px-2.5";
+    if (props.compact) return `${uiHeight(24)} text-[11px] px-1.5`;
+    return `${uiHeight(24)} ${uiType("sm")} px-2.5`;
+  };
   return (
     <View
       testID={props.testID}
-      class={`${props.fullWidth ? "w-full" : "shrink-0"} rounded-lg corner-squircle bg-muted p-0.5`}
+      class={`${props.fullWidth ? "w-full" : "shrink-0"} rounded-lg corner-squircle bg-muted p-0.5 dark:bg-sunken/85`}
       accessibilityLabel={props.label}
     >
       <If
@@ -49,7 +57,7 @@ export function Segmented<T extends string>(props: {
             class={`${props.fullWidth ? "w-full" : ""} flex-row`}
             // No shadow in dark: nsh 0.8.1 sometimes paints a shadowed Tabs indicator as a
             // solid white box, which only a white (light) card hides.
-            indicatorClass="inset-y-0 rounded-md corner-squircle bg-card shadow-sm dark:shadow-none"
+            indicatorClass="inset-y-0 rounded-md corner-squircle bg-card shadow-sm dark:bg-secondary dark:shadow-none"
           >
             <Each of={props.options}>
               {(option) => (
@@ -59,7 +67,7 @@ export function Segmented<T extends string>(props: {
                   onPress={() => {
                     if (props.value !== option().value) props.onChange(option().value);
                   }}
-                  class={`${props.large ? (!platform.desktop ? "min-h-11 py-1.5 text-base" : "h-9 text-base") : `${uiHeight(24)} ${uiType("sm")}`} ${props.fullWidth ? "min-w-0 flex-1" : "shrink-0"} items-center justify-center rounded-md corner-squircle px-2.5 text-muted-foreground transition-colors duration-150 ${FOCUS_RING} hover:text-foreground selected:text-foreground`}
+                  class={`${tabSizing()} ${props.fullWidth ? "min-w-0 flex-1" : "shrink-0"} items-center justify-center rounded-md corner-squircle text-muted-foreground transition-colors duration-150 ${FOCUS_RING} hover:text-foreground selected:text-foreground`}
                 >
                   <Text class={props.fullWidth ? "truncate" : ""}>{option().label}</Text>
                 </Tab>
@@ -80,7 +88,7 @@ export function Segmented<T extends string>(props: {
                   }}
                   accessibilityLabel={option().label}
                   class={`min-h-11 w-full items-center justify-center rounded-md corner-squircle px-3 py-2.5 transition-colors duration-150 ${PRESS} ${FOCUS_RING} ${
-                    selected() ? "bg-card shadow-sm" : "active:bg-card/50"
+                    selected() ? "bg-card shadow-sm dark:bg-secondary dark:shadow-none" : "active:bg-card/50"
                   }`}
                 >
                   <Text class={`text-center text-base font-medium ${selected() ? "text-foreground" : "text-muted-foreground"}`}>
@@ -182,12 +190,13 @@ export function SettingRow(props: { title: string; description?: string; childre
 
 /** A titled group of settings rows, ruled between rows. */
 export function SettingGroup(props: { title?: string; headerAccessory?: JSX.Element; testID?: string; children?: JSX.Element }) {
+  const cardSurface = () => (wallpaper() && WALLPAPER_FROST ? settingCardSurface(true) : SETTING_CARD_SURFACE);
   return (
     <View testID={props.testID} class="gap-1.5">
       {props.title || props.headerAccessory ? (
-        <View class="flex-row items-center justify-between gap-2 px-1">
+        <View class="flex-row items-center justify-between gap-2 px-1.5">
           {props.title ? (
-            <Text class={`${uiType("sm")} text-muted-foreground`} role="header">
+            <Text class={`${uiType("sm")} font-medium text-muted-foreground`} role="header">
               {props.title}
             </Text>
           ) : (
@@ -196,12 +205,12 @@ export function SettingGroup(props: { title?: string; headerAccessory?: JSX.Elem
           {props.headerAccessory}
         </View>
       ) : null}
-      <View class="rounded-xl corner-squircle bg-muted/50 px-4">{props.children}</View>
+      <View class={`${cardSurface()} px-4`}>{props.children}</View>
     </View>
   );
 }
 
 /** The hairline between rows of a group. */
 export function Rule() {
-  return <View class="h-px bg-border" />;
+  return <View class="h-[0.5px] bg-border/80" />;
 }

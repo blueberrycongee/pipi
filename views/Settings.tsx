@@ -1,14 +1,14 @@
 import { batch, cleanup, computed, createAnimatedValue, effect, keymap, List, openUrl, Overlay, platform, reduceMotion, Scroll, signal, Text, untracked, View } from "nsh";
-import type { JSX, ViewStyle } from "nsh";
-import { AlertDialog, Button as BaseButton, Popover, Tab, Tabs } from "nsh/base";
+import type { InputRef, JSX, ViewStyle } from "nsh";
+import { AlertDialog, Button as BaseButton, Input, Popover } from "nsh/base";
 import { BUILTIN_AGENTS } from "../agents/catalog";
 import type { AcpDistribution, AcpRegistryEntry, AcpRegistryResult, AgentHarnessStatus, RuntimeMode } from "../agents/types";
 import manifest from "../nsh.json";
 import { editorPreferenceChoices, openLabel, type EditorChoice } from "../lib/editors";
 import { basename, compactNumber, compactPath, formatInteger, money, relativeTime, tildePath } from "../lib/format";
 import { undoableAction } from "../lib/undoable";
-import { activeLanguage, formatAgentMeta, getLangMeta, queueModeLabel, runtimeModeText, SUPPORTED_LANGUAGES, tr, tf, tp } from "../lib/i18n";
-import { compactLayout, paneTopInset } from "../lib/layout";
+import { activeLanguage, formatAgentMeta, queueModeLabel, runtimeModeText, tr, tf, tp } from "../lib/i18n";
+import { compactLayout, paneTopInset, TRANSCRIPT_WIDTHS, type TranscriptWidth } from "../lib/layout";
 import { glassDuringResize } from "../lib/resize";
 import {
   AVAILABLE_WALLPAPER_EFFECTS,
@@ -77,6 +77,7 @@ import {
   setAutoCompaction,
   setAutoRetry,
   setFollowUpMode,
+  setGlobalPipCoat,
   setSteeringMode,
   setWallpaperAgentReactive,
   setWallpaperEffect,
@@ -124,7 +125,6 @@ import { DevicesSettings } from "./Devices";
 import {
   agentSendScope,
   agentSessionTools,
-  type Appearance,
   appearance,
   AUTO_ARCHIVE_DAYS,
   type AutoArchiveDays,
@@ -132,7 +132,6 @@ import {
   autoRetryChoice,
   docsFolder,
   externalEditor,
-  type Language,
   FONT_SIZES,
   type FontRole,
   uiSize,
@@ -148,15 +147,16 @@ import {
   sendMode,
   setAgentSendScope,
   setAgentSessionTools,
-  setAppearance,
-  setPipCoat,
   setPipListeningCompanion,
   setPreferredRuntimeMode,
   setRunInBackground,
   setSendMode,
+  setTranscriptWidth,
   setWorktreeIsolationDefault,
   storedAgentOverrides,
   storedCustomAgents,
+  themePreset,
+  transcriptWidth,
   worktreeIsolationDefault,
   setExternalEditor,
 } from "../store/prefs";
@@ -169,12 +169,12 @@ import { InkTag } from "../ui/InkTag";
 import { StudioMat } from "../ui/StudioMat";
 import { SETTINGS_SECTIONS as SECTIONS } from "../lib/settings-sections";
 import { animateNextLayout, delayedFade, keepLast, LayerActive, popupHiddenStyle, popupLeavingStyle, popupStyle, Presence, Reveal, ViewDeck } from "../ui/motion";
-import { FOCUS_RING, POPUP, PRESS, WALLPAPER_FROST } from "../ui/styles";
+import { FOCUS_RING, POPUP, PRESS, SETTING_CARD_SURFACE, settingCardSurface, WALLPAPER_FROST } from "../ui/styles";
 import { tip } from "../ui/Tip";
 import { readingType, codeType, uiHeight, uiIconSize, uiMinHeight, uiType } from "../ui/typography";
 import { EditorGlyph } from "./EditorOpen";
 import { AgentMemoryTab } from "./AgentMemoryTab";
-import { ThemePicker } from "./ThemePicker";
+import { appearanceLabel, presetLabel, ThemePicker } from "./ThemePicker";
 import { CroppedWallpaperSurface, openWallpaperAdjust } from "./Wallpaper";
 
 /**
@@ -183,6 +183,9 @@ import { CroppedWallpaperSurface, openWallpaperAdjust } from "./Wallpaper";
  * to the list. Wide windows keep the two panes and ignore it.
  */
 const settingsNavOpen = signal(true);
+
+const hasWallpaperFrost = () => Boolean(wallpaper()) && WALLPAPER_FROST;
+const cardSurface = () => (hasWallpaperFrost() ? settingCardSurface(true) : SETTING_CARD_SURFACE);
 
 /** A settings page. `back` names the page it was opened from: a page inside a section leads back to it. */
 function Page(props: { title: string; lead?: string; action?: JSX.Element; back?: { label: string; onPress: () => void }; children?: JSX.Element }) {
@@ -200,7 +203,7 @@ function Page(props: { title: string; lead?: string; action?: JSX.Element; back?
                 </BaseButton>
               )}
             </If>
-            <Text class={`${uiType("xl")} font-semibold tracking-tight text-foreground`} role="header">
+            <Text class={`${uiType("2xl")} font-semibold tracking-tight text-foreground`} role="header">
               {props.title}
             </Text>
             {props.lead ? <Text class={`${uiType("sm")} leading-relaxed text-muted-foreground`}>{props.lead}</Text> : null}
@@ -1023,7 +1026,10 @@ function AgentsPage(props: { focus?: string }) {
   };
 
   return (
-    <Page title={tr("Agents", "智能体")}>
+    <Page
+      title={tr("Agents", "智能体")}
+      lead={tr("Configure the coding engines and custom ACP agents available on this computer.", "配置这台电脑上的编码引擎与自定义 ACP 智能体。")}
+    >
       <SettingGroup title={tr("Coding Agent Harnesses", "编码智能体引擎")}>
         <View class="flex-row items-center gap-2 py-2.5">
           <TextField
@@ -1239,25 +1245,23 @@ function SessionsPage() {
         >
           <Switch label={tr("Let agents drive sessions", "允许智能体操作会话")} checked={agentSessionTools()} onChange={setAgentSessionTools} />
         </SettingRow>
-        <Reveal open={agentSessionTools()}>
-          <View>
-            <Rule />
-            <SettingRow
-              title={tr("Can message", "可以发消息给")}
-              description={tr("Which sessions an agent may send to.", "智能体可以发消息给哪些会话。")}
-            >
-              <Segmented
-                label={tr("Can message", "可以发消息给")}
-                value={agentSendScope()}
-                options={[
-                  { value: "children" as const, label: tr("Its own sessions", "自己开的会话") },
-                  { value: "all" as const, label: tr("All sessions", "所有会话") },
-                ]}
-                onChange={setAgentSendScope}
-              />
-            </SettingRow>
-          </View>
-        </Reveal>
+        <Rule />
+        <View class={agentSessionTools() ? "" : "pointer-events-none opacity-45"}>
+          <SettingRow
+            title={tr("Can message", "可以发消息给")}
+            description={tr("Which sessions an agent may send to.", "智能体可以发消息给哪些会话。")}
+          >
+            <Segmented
+              label={tr("Can message", "可以发消息给")}
+              value={agentSendScope()}
+              options={[
+                { value: "children" as const, label: tr("Its own sessions", "自己开的会话") },
+                { value: "all" as const, label: tr("All sessions", "所有会话") },
+              ]}
+              onChange={setAgentSendScope}
+            />
+          </SettingRow>
+        </View>
 
       </SettingGroup>
 
@@ -1361,22 +1365,16 @@ function SessionsPage() {
 // ── General ─────────────────────────────────────────────────────────────
 
 const QUEUE_MODE_VALUES: readonly QueueMode[] = ["one-at-a-time", "all"];
-const APPEARANCE_VALUES: readonly Appearance[] = ["system", "light", "dark"];
 
-function appearanceLabel(value: Appearance) {
+function transcriptWidthLabel(value: TranscriptWidth): string {
   switch (value) {
-    case "system":
-      return tr("System", "跟随系统");
-    case "light":
-      return tr("Light", "浅色");
-    case "dark":
-      return tr("Dark", "深色");
+    case "narrow":
+      return tr("Narrow", "紧凑");
+    case "medium":
+      return tr("Medium", "标准");
+    case "wide":
+      return tr("Wide", "宽松");
   }
-}
-
-function languageOptionLabel(value: Language) {
-  if (value === "system") return tr("System", "跟随系统");
-  return getLangMeta(value).nativeName;
 }
 
 /** Where files open outside the app: follow the file, or one editor for all of them. */
@@ -1426,7 +1424,7 @@ function ExternalEditorSelect() {
       trigger={
         <BaseButton
           testID="settings-editor-trigger"
-          class={`${uiHeight(30)} max-w-64 flex-row items-center gap-1.5 rounded-md corner-squircle border-[0.5px] border-hairline bg-input px-2.5 ${PRESS} ${FOCUS_RING} hover:border-hairline-hover`}
+          class={`${uiHeight(30)} max-w-64 flex-row items-center gap-1.5 rounded-md corner-squircle border-[0.5px] border-hairline bg-background/80 px-2.5 ${PRESS} ${FOCUS_RING} hover:border-hairline-hover dark:bg-sunken/65`}
         >
           <View class="min-w-0 max-w-full flex-row items-center gap-1.5">
             <If when={current()}>{(choice) => <EditorGlyph choice={choice()} />}</If>
@@ -1520,7 +1518,7 @@ function FontSizeRow(props: { role: FontRole; title: string; description: string
   const limits = FONT_SIZES[props.role];
   return (
     <SettingRow title={props.title} description={props.description}>
-      <View class="flex-row items-center rounded-lg corner-squircle bg-card p-0.5">
+      <View class="flex-row items-center rounded-lg corner-squircle border-[0.5px] border-hairline bg-sunken/75 p-0.5 dark:bg-sunken/85">
         <IconButton icon="minus" size="sm" label={tf("Decrease {toLowerCase} size", "减小{toLowerCase}字号", {"toLowerCase": props.title.toLowerCase()})}
           disabled={size() <= limits.min} onPress={() => setFontSize(props.role, size() - 1)} />
         <Text class={`min-w-12 text-center ${uiType("sm")} tabular-nums text-foreground`}>{`${size()} pt`}</Text>
@@ -1535,96 +1533,74 @@ function FontSizeRow(props: { role: FontRole; title: string; description: string
 function General() {
   const coatsOpen = signal(false);
   const wallpaperAdvancedOpen = signal(false);
+  const fontSizesAtDefault = () =>
+    uiSize() === FONT_SIZES.ui.default && readingSize() === FONT_SIZES.reading.default && codeSize() === FONT_SIZES.code.default;
+  const generalLead = () => {
+    const palette = presetLabel(themePreset());
+    if (appearance() === "system") {
+      return themePreset() === "default"
+        ? tr("pipi matches your system appearance.", "pipi 跟随当前系统外观。")
+        : tf("pipi matches your system appearance · {palette}", "pipi 跟随当前系统外观 · {palette}", { palette });
+    }
+    return tf("{mode} appearance · {palette}", "{mode}外观 · {palette}", {
+      mode: appearanceLabel(appearance()),
+      palette,
+    });
+  };
   return (
-    <Page title={tr("General", "常规")}>
-      <SettingGroup title="pipi">
-        <SettingRow
-          title={tr("Pip appearance", "Pip 形象")}
-          description={coatLabel(pipCoat())}
-        >
-          <View class="flex-row items-center gap-2">
-            <Pip size={32} coat={pipCoat()} mood="happy" still={coatsOpen()} />
-            <Button
-              testID="pip-coat-toggle"
-              label={coatsOpen() ? tr("Done", "完成") : tr("Change", "更换")}
-              stableLabels={[tr("Change", "更换"), tr("Done", "完成")]}
-              size="sm"
-              onPress={() => coatsOpen.set(!coatsOpen())}
-            />
-          </View>
-        </SettingRow>
-        <Reveal open={coatsOpen()}>
-          <View class="gap-3 px-3 py-3">
-          {(["cat", "dog"] as const).map((species) => (
-            <View class="gap-1">
-              <Text class={`px-1 ${uiType("2xs")} text-subtle`}>{species === "cat" ? tr("Cats", "猫") : tr("Dogs", "狗")}</Text>
-              <View class={`flex-row flex-wrap ${platform.os === "linux" ? "gap-x-1.5 gap-y-2" : "gap-2"}`}>
-                {COAT_IDS.filter((id) => COATS[id].species === species).map((id) => {
-                  const name = () => coatLabel(id);
-                  const chosen = () => pipCoat() === id;
-                  return (
-                    <BaseButton
-                      onPress={() => setPipCoat(id)}
-                      role="radio"
-                      selected={chosen()}
-                      accessibilityLabel={name()}
-                      class={`${platform.os === "linux" ? "w-18" : "w-19"} items-center gap-1.5 rounded-lg corner-squircle border py-2.5 ${PRESS} ${FOCUS_RING} ${chosen() ? "border-hairline-hover bg-accent" : "border-transparent hover:bg-accent"}`}
-                    >
-                      <Pip size={40} coat={id} mood={chosen() ? "happy" : "idle"} still={!chosen()} />
-                      <Text class={`${uiType("xs")} ${chosen() ? "font-medium text-foreground" : "text-muted-foreground"}`}>{name()}</Text>
-                    </BaseButton>
-                  );
-                })}
-              </View>
-            </View>
-          ))}
-          </View>
-        </Reveal>
-        <If when={platform.os === "macos"}>
-          <Rule />
-          <SettingRow
-            title={tr("Listen along with music", "音乐陪听")}
-            description={tr("Pip puts on headphones and nods gently when your Mac plays music.", "当 Mac 正在播放音乐时，空闲的 Pip 会戴上耳机轻轻律动。")}
-          >
-            <Switch
-              testID="settings-pip-listening"
-              label={tr("Listen along with music", "音乐陪听")}
-              checked={pipListeningCompanion()}
-              onChange={setPipListeningCompanion}
-            />
-          </SettingRow>
-        </If>
-      </SettingGroup>
+    <Page title={tr("General", "常规")} lead={generalLead()}>
       <SettingGroup title={tr("Appearance", "外观")}>
-        <SettingRow title={tr("Theme", "主题")}>
-          <Segmented label={tr("Theme", "主题")} value={appearance()} options={APPEARANCE_VALUES.map((value) => ({ value, label: appearanceLabel(value) }))} onChange={setAppearance} />
-        </SettingRow>
-        <Rule />
         <ThemePicker />
+        <Rule />
+        <SettingRow
+          title={tr("Transcript width", "对话栏宽")}
+          description={tr("How wide coding conversations and the message box can get.", "编码会话对话内容与输入框的最大宽度。")}
+        >
+          <Segmented
+            testID="settings-transcript-width"
+            optionTestID={(value) => `settings-transcript-width-${value}`}
+            label={tr("Transcript width", "对话栏宽")}
+            value={transcriptWidth()}
+            options={TRANSCRIPT_WIDTHS.map((value) => ({
+              value,
+              label: transcriptWidthLabel(value),
+            }))}
+            onChange={setTranscriptWidth}
+          />
+        </SettingRow>
         <Rule />
         <SettingRow title={tr("Language", "语言")}>
           <LanguageSelect />
         </SettingRow>
       </SettingGroup>
-      <SettingGroup title={tr("Font size", "字号")}>
+      <SettingGroup
+        title={tr("Font size", "字号")}
+        headerAccessory={
+          <Button
+            testID="settings-font-reset"
+            size="sm"
+            variant="ghost"
+            label={tr("Reset sizes", "恢复默认")}
+            disabled={fontSizesAtDefault()}
+            onPress={resetFontSizes}
+          />
+        }
+      >
         <FontSizeRow role="ui" title={tr("Interface", "界面")} description={tr("Sidebar, tabs, menus and controls", "侧边栏、标签栏、菜单与控件")} />
         <Rule />
         <FontSizeRow role="reading" title={tr("Body text", "正文")} description={tr("Messages, drafts and documents", "消息、输入框与文档")} />
         <Rule />
         <FontSizeRow role="code" title={tr("Code", "代码")} description={tr("Code blocks and tool output", "代码块与工具输出")} />
         <Rule />
-        <View class="flex-row items-center justify-between gap-4 py-3">
-          <View class="min-w-0 flex-1 gap-1">
-            <Text class={`${uiType("base")} text-foreground`}>{tr("Sidebar & tab label", "侧边栏与标签标题")}</Text>
-            <Text class={`${readingType()} text-foreground`}>{tr("A preview of your text.", "这是一行正文预览。")}</Text>
-            <Text class={`${codeType()} font-mono text-foreground`}>git diff --stat</Text>
-          </View>
-          <Button size="sm" label={tr("Reset sizes", "恢复默认字号")}
-            disabled={uiSize() === FONT_SIZES.ui.default && readingSize() === FONT_SIZES.reading.default && codeSize() === FONT_SIZES.code.default}
-            onPress={resetFontSizes} />
+        <View class="flex-row items-center gap-2.5 py-2.5">
+          <Text class={`shrink truncate ${uiType("base")} text-muted-foreground`}>{tr("Sidebar & tab label", "侧边栏与标签标题")}</Text>
+          <Text class="shrink-0 text-xs text-subtle">·</Text>
+          <Text class={`shrink truncate ${readingType()} text-foreground`}>{tr("A preview of your text.", "这是一行正文预览。")}</Text>
+          <Text class="shrink-0 text-xs text-subtle">·</Text>
+          <Text class={`shrink-0 ${codeType()} font-mono text-muted-foreground`}>git diff --stat</Text>
         </View>
       </SettingGroup>
-      <SettingGroup title={tr("Background", "背景")}>
+      <SettingGroup title={tr("Background wallpaper", "背景壁纸")}>
         <SettingRow
           title={tr("Wallpaper", "壁纸")}
           description={
@@ -1913,7 +1889,7 @@ function General() {
           </View>
         </Reveal>
       </SettingGroup>
-      <SettingGroup title={tr("Composer", "输入框")}>
+      <SettingGroup title={tr("Interaction & documents", "交互与文档")}>
         <SettingRow
           title={tr("Sending while running", "运行中发送方式")}
           description={
@@ -1934,8 +1910,64 @@ function General() {
             onChange={setSendMode}
           />
         </SettingRow>
-      </SettingGroup>
-      <SettingGroup title={tr("Documents", "文档")}>
+        <Rule />
+        <SettingRow
+          title={tr("Pip appearance", "Pip 形象")}
+          description={coatLabel(pipCoat())}
+        >
+          <View class="flex-row items-center gap-2">
+            <Pip size={32} coat={pipCoat()} mood="happy" still={coatsOpen()} />
+            <Button
+              testID="pip-coat-toggle"
+              label={coatsOpen() ? tr("Done", "完成") : tr("Change", "更换")}
+              stableLabels={[tr("Change", "更换"), tr("Done", "完成")]}
+              size="sm"
+              onPress={() => coatsOpen.set(!coatsOpen())}
+            />
+          </View>
+        </SettingRow>
+        <Reveal open={coatsOpen()}>
+          <View class="gap-3 px-3 py-3">
+          {(["cat", "dog"] as const).map((species) => (
+            <View class="gap-1">
+              <Text class={`px-1 ${uiType("2xs")} text-subtle`}>{species === "cat" ? tr("Cats", "猫") : tr("Dogs", "狗")}</Text>
+              <View class={`flex-row flex-wrap ${platform.os === "linux" ? "gap-x-1.5 gap-y-2" : "gap-2"}`}>
+                {COAT_IDS.filter((id) => COATS[id].species === species).map((id) => {
+                  const name = () => coatLabel(id);
+                  const chosen = () => pipCoat() === id;
+                  return (
+                    <BaseButton
+                      onPress={() => setGlobalPipCoat(id)}
+                      role="radio"
+                      selected={chosen()}
+                      accessibilityLabel={name()}
+                      class={`${platform.os === "linux" ? "w-18" : "w-19"} items-center gap-1.5 rounded-lg corner-squircle border py-2.5 ${PRESS} ${FOCUS_RING} ${chosen() ? "border-hairline-hover bg-accent" : "border-transparent hover:bg-accent"}`}
+                    >
+                      <Pip size={40} coat={id} mood={chosen() ? "happy" : "idle"} still={!chosen()} />
+                      <Text class={`${uiType("xs")} ${chosen() ? "font-medium text-foreground" : "text-muted-foreground"}`}>{name()}</Text>
+                    </BaseButton>
+                  );
+                })}
+              </View>
+            </View>
+          ))}
+          </View>
+        </Reveal>
+        <If when={platform.os === "macos"}>
+          <Rule />
+          <SettingRow
+            title={tr("Listen along with music", "音乐陪听")}
+            description={tr("Pip puts on headphones and nods gently when your Mac plays music.", "当 Mac 正在播放音乐时，空闲的 Pip 会戴上耳机轻轻律动。")}
+          >
+            <Switch
+              testID="settings-pip-listening"
+              label={tr("Listen along with music", "音乐陪听")}
+              checked={pipListeningCompanion()}
+              onChange={setPipListeningCompanion}
+            />
+          </SettingRow>
+        </If>
+        <Rule />
         <SettingRow
           title={tr("Documents folder", "文档文件夹")}
           description={`${tildePath(notesDir(), backend().home())} · ${
@@ -2017,20 +2049,21 @@ function ArchiveListRowView(props: {
     const r = itemRow();
     return r ? sessionDisplayTitle(r.entry.session, tr("New session", "新会话")) : "";
   });
-  const radiusClass = () => {
+  const rowSurfaceClass = () => {
     const r = itemRow();
     if (!r) return "";
-    if (r.isFirst && r.isLast) return "rounded-xl corner-squircle";
-    if (r.isFirst) return "rounded-t-xl";
-    if (r.isLast) return "rounded-b-xl";
-    return "";
+    if (r.isFirst && r.isLast) return cardSurface();
+    const bg = hasWallpaperFrost() ? "bg-card/92 dark:bg-card/88" : "bg-card";
+    if (r.isFirst) return `${bg} rounded-t-2xl border-x-[0.5px] border-t-[0.5px] border-hairline`;
+    if (r.isLast) return `${bg} rounded-b-2xl border-x-[0.5px] border-b-[0.5px] border-hairline shadow-sidebar-row dark:shadow-none`;
+    return `${bg} border-x-[0.5px] border-hairline`;
   };
   return (
-    <View class="w-full max-w-160 self-center">
+    <View class="w-full max-w-[700px] self-center">
       <If when={groupRow()}>
         {(group) => (
           <View class={`${group().firstGroup ? "pt-1" : "pt-5"} pb-1.5`}>
-            <View class="flex-row items-center justify-between px-1">
+            <View class="flex-row items-center justify-between px-1.5">
               <View class="min-w-0 flex-1 flex-row items-center gap-1.5">
                 <Icon name="folder" size={uiIconSize(14)} tone="muted-foreground" />
                 <Text class={`truncate ${uiType("sm")} font-medium text-muted-foreground`}>{group().projectName}</Text>
@@ -2042,7 +2075,7 @@ function ArchiveListRowView(props: {
       </If>
       <If when={itemRow()}>
         {(item) => (
-          <View class={`overflow-hidden bg-muted/50 px-4 ${radiusClass()}`}>
+          <View class={`overflow-hidden px-4 ${rowSurfaceClass()}`}>
             <If when={!item().isFirst}>
               <Rule />
             </If>
@@ -2209,11 +2242,11 @@ function ArchivePage() {
 
   return (
     <View class="min-h-0 flex-1">
-      <View class="shrink-0 items-center px-8 pb-4 pt-6">
-        <View class="w-full max-w-160 gap-6">
+      <View class="shrink-0 items-center px-10 pb-4 pt-4">
+        <View class="w-full max-w-[700px] gap-6">
           <View class="flex-row items-start justify-between gap-4">
             <View class="min-w-0 flex-1 gap-1">
-              <Text class={`${uiType("xl")} font-semibold tracking-tight text-foreground`} role="header">
+              <Text class={`${uiType("2xl")} font-semibold tracking-tight text-foreground`} role="header">
                 {tr("Archive", "归档")}
               </Text>
               <Text class={`${uiType("sm")} leading-relaxed text-muted-foreground`}>
@@ -2349,8 +2382,8 @@ function ArchivePage() {
         when={allItems().length > 0 && !noMatches()}
         else={
           <If when={sessionsReady()}>
-            <View class="items-center px-8 pb-10">
-              <View class="w-full max-w-160">
+            <View class="items-center px-10 pb-10">
+              <View class="w-full max-w-[700px]">
                 <SettingGroup>
                   <View class="items-center gap-1 py-10">
                     <If
@@ -2379,7 +2412,7 @@ function ArchivePage() {
         <List
           testID="settings-archive-list"
           class="mb-2.5 min-h-0 flex-1"
-          contentStyle={{ paddingHorizontal: 32, paddingBottom: 40 }}
+          contentStyle={{ paddingHorizontal: 40, paddingBottom: 40 }}
           each={flatRows()}
           estimatedItemSize={48}
           keyExtractor={(row) => row.key}
@@ -2397,7 +2430,7 @@ function ArchivePage() {
 function Stat(props: { label: string; value: string; detail?: string; tooltip?: string }) {
   return (
     <View
-      class="min-w-0 flex-1 gap-1 rounded-xl corner-squircle border-[0.5px] border-hairline/70 bg-muted/50 px-4 pb-3.5 pt-3"
+      class={`min-w-0 flex-1 gap-1 ${cardSurface()} px-4 pb-3.5 pt-3`}
       tooltip={props.tooltip ? tip(props.tooltip, undefined, "top") : undefined}
     >
       <Text class={`${uiType("sm")} text-muted-foreground`}>{props.label}</Text>
@@ -2602,6 +2635,7 @@ function Usage() {
   return (
     <Page
       title={tr("Usage", "用量")}
+      lead={tr("Token and cost breakdown across your saved sessions.", "已保存会话的 Token 与费用统计。")}
       action={
         <View class="flex-row items-center gap-2">
           <Segmented
@@ -2670,13 +2704,13 @@ function Usage() {
           </View>
           <If when={chartDays().length > 0}>
             <View class="gap-1.5">
-              <View class="flex-row items-center justify-between px-1">
-                <Text class={`${uiType("sm")} text-muted-foreground`} role="header">
+              <View class="flex-row items-center justify-between px-1.5">
+                <Text class={`${uiType("sm")} font-medium text-muted-foreground`} role="header">
                   {chartTitle()}
                 </Text>
                 {metricToggle()}
               </View>
-              <View class="rounded-xl corner-squircle bg-muted/50 px-4">
+              <View class={`${cardSurface()} px-4`}>
                 <View class="gap-2 py-3">
                   <View class="h-20 flex-row items-end gap-1">
                     <Each of={chartDays()} key={(day) => day.day}>
@@ -2705,13 +2739,13 @@ function Usage() {
       </If>
       <If when={reporting().length > 0}>
         <View class="gap-1.5">
-          <View class="flex-row items-center justify-between px-1">
-            <Text class={`${uiType("sm")} text-muted-foreground`} role="header">
+          <View class="flex-row items-center justify-between px-1.5">
+            <Text class={`${uiType("sm")} font-medium text-muted-foreground`} role="header">
               {tr("By agent", "按智能体")}
             </Text>
             <If when={chartDays().length === 0}>{metricToggle()}</If>
           </View>
-          <View class="rounded-xl corner-squircle bg-muted/50 px-4">
+          <View class={`${cardSurface()} px-4`}>
             <Each of={reporting()} key={(agent) => agent.agentId}>
               {(agent, index) => (
                 <View>
@@ -3048,8 +3082,11 @@ function About() {
   const updatePhase = () => appUpdate().phase;
   const updateInFlight = () => updatePhase() === "downloading" || updatePhase() === "ready" || updatePhase() === "installing";
   return (
-    <Page title={tr("About", "关于")}>
-      <View class="relative items-center overflow-hidden rounded-xl corner-squircle bg-muted/50 px-8 pb-8 pt-9">
+    <Page
+      title={tr("About", "关于")}
+      lead={tr("Version, updates, and local engine status.", "版本信息、应用更新与本地引擎状态。")}
+    >
+      <View class={`relative items-center overflow-hidden ${cardSurface()} px-8 pb-8 pt-9`}>
         <StudioMat testID="about-studio-mat" pattern="dots" />
         <Pip size={88} listening />
         <View class="mt-4 flex-row items-center gap-2">
@@ -3107,29 +3144,6 @@ function About() {
   );
 }
 
-/** The quiet horizontal identity row above the sections. Opens General, where pipi's coat is picked. */
-function SettingsIdentity() {
-  const layerActive = LayerActive();
-  const coatName = () => coatLabel(pipCoat());
-  return (
-    <View class="px-4 pb-2">
-      <BaseButton
-        testID="settings-identity"
-        onPress={() => showSettings("general")}
-        accessibilityLabel={tr("pipi's coat", "pipi 的毛色")}
-        tooltip={tip(tf("Coat: {coat}", "毛色：{coat}", { coat: coatName() }))}
-        class={`-ml-1 flex-row items-center gap-2 self-start rounded-lg corner-squircle px-1 py-1 ${PRESS} ${FOCUS_RING} hover:bg-accent`}
-      >
-        <Pip size={22} still={!layerActive()} />
-        <Text class="text-[13px] font-semibold text-foreground" role="header">
-          pipi
-        </Text>
-        <Text class="text-[13px] text-subtle">{tr("Settings", "设置")}</Text>
-      </BaseButton>
-    </View>
-  );
-}
-
 /** The Linear-style way out of the full-canvas settings stage. */
 function SettingsBackButton(props: { testID?: string }) {
   return (
@@ -3137,61 +3151,270 @@ function SettingsBackButton(props: { testID?: string }) {
       testID={props.testID ?? "settings-back"}
       onPress={leaveSettings}
       accessibilityLabel={tr("Back to pipi", "返回 pipi")}
-      class={`mx-2.5 mb-3 h-8 flex-row items-center justify-between rounded-lg corner-squircle px-2.5 ${PRESS} ${FOCUS_RING} hover:bg-accent`}
+      class={`mx-2.5 mb-2 h-8 flex-row items-center justify-between rounded-lg corner-squircle px-2.5 ${PRESS} ${FOCUS_RING} hover:bg-accent`}
     >
       <View class="flex-row items-center gap-1.5">
         <Icon name="arrowLeft" size={14} tone="foreground" />
-        <Text class="text-[13px] font-medium text-foreground">{tr("Back to pipi", "返回 pipi")}</Text>
+        <Text class="text-[13px] font-medium text-foreground">{tr("Back", "返回")}</Text>
       </View>
       <Text class="text-[11px] text-subtle">Esc</Text>
     </BaseButton>
   );
 }
 
-/** The section nav inside the settings panel: the same sections whichever agent is active. */
-function SettingsNav(props: { section: SettingsSection; backTestID?: string }) {
-  const sections = () => {
-    const all = [...SECTIONS];
-    if (mobileBetaEnabled()) all.splice(4, 0, { id: "devices", label: () => tr("Devices", "设备"), icon: "phone" });
-    return all;
+interface SettingsSearchEntry {
+  id: string;
+  section: SettingsSection;
+  label: () => string;
+  keywords: string;
+  visible?: () => boolean;
+}
+
+const SETTINGS_SEARCH_INDEX: readonly SettingsSearchEntry[] = [
+  { id: "theme", section: "general", label: () => tr("Theme & appearance", "主题与外观"), keywords: "theme appearance light dark system 主题 外观 浅色 深色 跟随系统" },
+  { id: "palette", section: "general", label: () => tr("Palette", "配色"), keywords: "palette color warm paper graphite nord tokyo night catppuccin 配色 暖纸 石墨 北欧 夜靛 柔雾" },
+  { id: "accent", section: "general", label: () => tr("Accent color", "主题色"), keywords: "accent color cobalt frost violet rose terracotta emerald ink 强调色 主题色" },
+  { id: "transcript-width", section: "general", label: () => tr("Transcript width", "对话栏宽"), keywords: "transcript width column narrow medium wide 对话栏宽 栏宽 紧凑 标准 宽松" },
+  { id: "language", section: "general", label: () => tr("Language", "语言"), keywords: "language locale english chinese japanese korean french german spanish 语言 中文 英文" },
+  { id: "font-size", section: "general", label: () => tr("Font size", "字号"), keywords: "font size text interface body code reset 字号 字体 界面 正文 代码 恢复默认" },
+  { id: "wallpaper", section: "general", label: () => tr("Background wallpaper", "背景壁纸"), keywords: "wallpaper background shader video folder shuffle 壁纸 背景 动态壁纸" },
+  { id: "send-mode", section: "general", label: () => tr("Sending while running", "运行中发送方式"), keywords: "send enter steer queue interrupt composer 发送 打断 排队 输入框" },
+  { id: "pip-coat", section: "general", label: () => tr("Pip appearance", "Pip 形象"), keywords: "pip coat mascot cat dog avatar 毛色 形象 吉祥物 猫 狗" },
+  { id: "music", section: "general", label: () => tr("Listen along with music", "音乐陪听"), keywords: "music headphones listen companion 音乐 陪听 耳机", visible: () => platform.os === "macos" },
+  { id: "docs-folder", section: "general", label: () => tr("Documents folder", "文档文件夹"), keywords: "documents notes markdown folder 文档 文件夹 笔记" },
+  { id: "external-editor", section: "general", label: () => tr("External editor", "外部编辑器"), keywords: "external editor vscode cursor typora open 外部编辑器 编辑器" },
+  { id: "agents", section: "agents", label: () => tr("Coding Agent Harnesses", "编码智能体引擎"), keywords: "agent engine harness pi claude codex gemini devin opencode cursor 智能体 引擎" },
+  { id: "providers", section: "agents", label: () => tr("Providers & API keys", "服务商与 API 密钥"), keywords: "provider api key oauth anthropic openai models.json 服务商 密钥 登录" },
+  { id: "acp-registry", section: "agents", label: () => tr("Custom ACP Agents", "自定义 ACP 智能体"), keywords: "acp registry custom stdio npx uvx 注册表 自定义" },
+  { id: "permission-mode", section: "sessions", label: () => tr("Permission mode", "运行权限"), keywords: "permission approval auto full access runtime mode 权限 审批" },
+  { id: "worktree", section: "sessions", label: () => tr("Git worktree isolation", "Git 工作树隔离"), keywords: "git worktree branch isolation 工作树 分支 隔离" },
+  { id: "agent-collab", section: "sessions", label: () => tr("Let agents drive sessions", "允许智能体操作会话"), keywords: "agent session tools collaboration message scope 智能体协作 操作会话 发消息" },
+  { id: "background", section: "sessions", label: () => tr("Keep running in the background", "后台继续运行"), keywords: "background daemon quit keep running 后台 守护进程 退出" },
+  { id: "developer-cli-mcp", section: "sessions", label: () => tr("CLI & MCP integration", "命令行与 MCP 集成"), keywords: "developer cli mcp command line install 开发者 命令行" },
+  { id: "memory", section: "memory", label: () => tr("Memory", "记忆"), keywords: "memory super agent remember preference 记忆 偏好 跨对话" },
+  { id: "devices", section: "devices", label: () => tr("Devices", "设备"), keywords: "devices phone mobile beta pair mesh remote 设备 手机 配对 远程", visible: () => mobileBetaEnabled() },
+  { id: "archive", section: "archive", label: () => tr("Archive", "归档"), keywords: "archive auto inactive restore delete 归档 自动归档 恢复" },
+  { id: "usage", section: "usage", label: () => tr("Usage", "用量"), keywords: "usage tokens cost daily model agent stats 用量 费用 统计 模型" },
+  { id: "shortcuts", section: "shortcuts", label: () => tr("Shortcuts", "快捷键"), keywords: "shortcuts keyboard hotkey keymap 快捷键 键盘" },
+  { id: "about", section: "about", label: () => tr("About & updates", "关于与更新"), keywords: "about version update github data directory 关于 版本 更新 数据目录" },
+];
+
+const NAV_GROUPS: readonly { id: string; title?: () => string; sections: readonly SettingsSection[] }[] = [
+  { id: "top", sections: ["general"] },
+  { id: "work", title: () => tr("How pipi works", "工作方式"), sections: ["agents", "sessions", "memory"] },
+  { id: "records", title: () => tr("Records & App", "记录与应用"), sections: ["devices", "archive", "usage", "shortcuts", "about"] },
+];
+
+/** The section nav inside the settings panel: semantic visual groups with instant bilingual search. */
+function SettingsNav(props: {
+  section: SettingsSection;
+  backTestID?: string;
+  searchQuery: () => string;
+  setSearchQuery: (value: string) => void;
+}) {
+  const layerActive = LayerActive();
+  const composing = signal(false);
+  let searchRef: InputRef | undefined;
+  effect(() => {
+    if (!layerActive()) searchRef?.blur();
+  });
+
+  const sectionMap = computed(() => {
+    const map = new Map<SettingsSection, { id: SettingsSection; label: () => string; icon: (typeof SECTIONS)[number]["icon"] }>();
+    for (const s of SECTIONS) map.set(s.id, s);
+    if (mobileBetaEnabled()) map.set("devices", { id: "devices", label: () => tr("Devices", "设备"), icon: "phone" });
+    return map;
+  });
+
+  const agentsNeedsSetup = computed(() => {
+    if (sidecarPhase().name === "failed") return true;
+    const list = availableAgents();
+    return list.length > 0 && !list.some((agent) => agent.available);
+  });
+
+  const hasAppUpdate = computed(() => {
+    const phase = appUpdate().phase;
+    return phase === "available" || phase === "ready";
+  });
+
+  const searchHits = computed(() => {
+    const raw = props.searchQuery().trim().toLowerCase();
+    if (!raw) return [];
+    const terms = raw.split(/\s+/).filter(Boolean);
+    const map = sectionMap();
+    return SETTINGS_SEARCH_INDEX.filter((entry) => {
+      if (entry.visible && !entry.visible()) return false;
+      const sec = map.get(entry.section);
+      if (!sec) return false;
+      const haystack = `${entry.label()} ${sec.label()} ${entry.keywords}`.toLowerCase();
+      return terms.every((term) => haystack.includes(term));
+    });
+  });
+
+  const navigateTo = (target: SettingsSection) => {
+    showSettings(target);
+    props.setSearchQuery("");
+    if (compactLayout()) settingsNavOpen.set(false);
   };
+
+  const navBg = () => (hasWallpaperFrost() ? "bg-sidebar/75 dark:bg-sidebar/65" : "bg-sidebar");
+  const isSearching = () => props.searchQuery().trim().length > 0;
+
   return (
     <View
       testID="settings-nav"
       class={
         compactLayout()
-          ? "min-w-0 flex-1 bg-sidebar/75 dark:bg-sidebar/65"
-          : "w-[232px] shrink-0 border-r-[0.5px] border-hairline bg-sidebar/75 dark:bg-sidebar/65"
+          ? `min-w-0 flex-1 ${navBg()}`
+          : `w-[232px] shrink-0 border-r-[0.5px] border-hairline ${navBg()}`
       }
     >
       <View desktop={{ windowDrag: true }} class="shrink-0" style={{ paddingTop: Math.max(44, paneTopInset() + 36) }} />
       <SettingsBackButton testID={props.backTestID} />
-      <SettingsIdentity />
-      <View class="min-h-0 flex-1 gap-0.5 px-2 pb-2">
-        <Tabs class="gap-0.5" indicatorClass="inset-x-0 rounded-lg corner-squircle bg-accent">
-          <Each of={sections()}>
-            {(item) => {
-              const active = () => props.section === item().id;
-              return (
-                <Tab
-                  testID={`settings-nav-${item().id}`}
-                  selected={active()}
-                  onPress={() => {
-                    showSettings(item().id);
-                    if (compactLayout()) settingsNavOpen.set(false);
-                  }}
-                  class={`${uiHeight(32)} flex-row items-center gap-2 rounded-lg corner-squircle px-2.5 transition-colors duration-150 ${FOCUS_RING} ${active() ? "" : "hover:bg-accent/60"}`}
-                >
-                  <Icon name={item().icon} size={uiIconSize(16)} tone={active() ? "foreground" : "muted-foreground"} />
-                  <Text class={`shrink truncate ${uiType("base")} transition-colors duration-150 ${active() ? "font-medium text-foreground" : "text-muted-foreground"}`}>
-                    {item().label()}
-                  </Text>
-                </Tab>
-              );
+      <View class="mx-2.5 mb-2.5 h-8 flex-row items-center gap-1.5 rounded-lg corner-squircle border-[0.5px] border-hairline bg-accent px-2.5 dark:bg-sunken/85">
+        <Icon name="search" size={13} tone="subtle" />
+        <View class="relative min-w-0 flex-1 justify-center">
+          <Input
+            ref={(el) => {
+              searchRef = el ?? undefined;
             }}
-          </Each>
-        </Tabs>
+            testID="settings-nav-search"
+            value={props.searchQuery()}
+            onChange={({ value }) => props.setSearchQuery(value)}
+            onSubmit={() => {
+              const first = searchHits()[0];
+              if (first) navigateTo(first.section);
+            }}
+            onCompositionChange={({ composing: now }) => composing.set(now)}
+            scrollbar={false}
+            autoCorrect={false}
+            autoCapitalize="none"
+            accessibilityLabel={tr("Search settings", "搜索设置")}
+            class={`h-7 w-full ${uiType("sm")} text-foreground caret-brand`}
+          />
+          <If when={props.searchQuery().length === 0 && !composing()}>
+            <View class="pointer-events-none absolute inset-y-0 left-0 right-0 justify-center">
+              <Text class={`truncate ${uiType("sm")} text-subtle`}>{tr("Search", "搜索")}</Text>
+            </View>
+          </If>
+        </View>
+        <If when={props.searchQuery().length > 0}>
+          <BaseButton
+            testID="settings-nav-search-clear"
+            onPress={() => props.setSearchQuery("")}
+            accessibilityLabel={tr("Clear search", "清空搜索")}
+            class={`size-4 shrink-0 items-center justify-center rounded-full ${PRESS} ${FOCUS_RING} hover:bg-accent`}
+          >
+            <Icon name="x" size={10} tone="muted-foreground" />
+          </BaseButton>
+        </If>
       </View>
+
+      <Scroll class="min-h-0 flex-1" contentClass="px-2 pb-4">
+        <If
+          when={isSearching()}
+          else={
+            <View class="gap-0.5">
+              {NAV_GROUPS.map((group) => {
+                const items = () =>
+                  group.sections
+                    .map((id) => sectionMap().get(id))
+                    .filter((item): item is NonNullable<typeof item> => Boolean(item));
+                return (
+                  <View class="gap-0.5">
+                    {group.title ? (
+                      <Text class="px-2.5 pb-1 pt-3 text-[11px] font-medium text-subtle" role="header">
+                        {group.title()}
+                      </Text>
+                    ) : null}
+                    <Each of={items()} key={(item) => item.id}>
+                      {(item) => {
+                        const active = () => props.section === item().id;
+                        const warn = () => item().id === "agents" && agentsNeedsSetup();
+                        const updateReady = () => item().id === "about" && hasAppUpdate();
+                        const subtitle = () =>
+                          warn()
+                            ? tr("Needs setup", "需要配置")
+                            : updateReady()
+                              ? tr("Update available", "有可用更新")
+                              : undefined;
+                        return (
+                          <BaseButton
+                            testID={`settings-nav-${item().id}`}
+                            role="tab"
+                            selected={active()}
+                            onPress={() => {
+                              showSettings(item().id);
+                              if (compactLayout()) settingsNavOpen.set(false);
+                            }}
+                            class={`${uiMinHeight(32)} flex-row items-center gap-2 rounded-lg corner-squircle px-2.5 py-1 transition-colors duration-150 ${FOCUS_RING} selected:bg-accent hover:bg-accent/60`}
+                          >
+                            <Icon name={item().icon} size={uiIconSize(16)} tone={active() ? "foreground" : "muted-foreground"} />
+                            <View class="min-w-0 flex-1">
+                              <Text class={`truncate ${uiType("base")} transition-colors duration-150 ${active() ? "font-medium text-foreground" : "text-muted-foreground"}`}>
+                                {item().label()}
+                              </Text>
+                              <If when={subtitle()}>
+                                {(text) => (
+                                  <Text class={`truncate text-[11px] ${warn() ? "text-warning" : "text-brand-text"}`}>
+                                    {text()}
+                                  </Text>
+                                )}
+                              </If>
+                            </View>
+                            <If when={warn()}>
+                              <View class="size-4 shrink-0 items-center justify-center rounded-full bg-warning/15">
+                                <Text class="text-[10px] font-semibold text-warning">!</Text>
+                              </View>
+                            </If>
+                            <If when={updateReady()}>
+                              <View class="size-2 shrink-0 rounded-full bg-brand" />
+                            </If>
+                          </BaseButton>
+                        );
+                      }}
+                    </Each>
+                  </View>
+                );
+              })}
+            </View>
+          }
+        >
+          <View testID="settings-nav-search-results" class="gap-0.5">
+            <If
+              when={searchHits().length > 0}
+              else={
+                <View class="items-center px-3 py-8">
+                  <Text class={`${uiType("sm")} text-subtle`}>{tr("No matching settings", "没有匹配的设置项")}</Text>
+                </View>
+              }
+            >
+              <Each of={searchHits()} key={(hit) => hit.id}>
+                {(hit) => {
+                  const sec = () => sectionMap().get(hit().section);
+                  return (
+                    <BaseButton
+                      testID={`settings-search-hit-${hit().id}`}
+                      onPress={() => navigateTo(hit().section)}
+                      class={`${uiMinHeight(36)} flex-row items-center gap-2 rounded-lg corner-squircle px-2.5 py-1.5 transition-colors duration-150 ${FOCUS_RING} hover:bg-accent`}
+                    >
+                      <If when={sec()}>
+                        {(s) => <Icon name={s().icon} size={uiIconSize(14)} tone="muted-foreground" />}
+                      </If>
+                      <View class="min-w-0 flex-1">
+                        <Text class={`truncate ${uiType("sm")} text-foreground`}>{hit().label()}</Text>
+                        <If when={sec()}>
+                          {(s) => <Text class="truncate text-[11px] text-subtle">{s().label()}</Text>}
+                        </If>
+                      </View>
+                    </BaseButton>
+                  );
+                }}
+              </Each>
+            </If>
+          </View>
+        </If>
+      </Scroll>
     </View>
   );
 }
@@ -3211,6 +3434,7 @@ export function Settings() {
   const open = () => currentView().name === "settings";
   const parentActive = LayerActive();
   const layerActive = () => parentActive() && open();
+  const navSearchQuery = signal("");
   const shown = keepLast<Extract<AppView, { name: "settings" }>>(() => {
     const view = currentView();
     return view.name === "settings" ? view : undefined;
@@ -3299,6 +3523,7 @@ export function Settings() {
         }
         void opacity.timing(1, { duration: SETTINGS_FADE_MS, easing: EASE_OUT_QUINT });
       } else {
+        navSearchQuery.set("");
         if (reduced) {
           batch(() => {
             opacity.set(0);
@@ -3329,9 +3554,16 @@ export function Settings() {
   });
 
   const escapeSettings = () => {
+    if (navSearchQuery().trim().length > 0) {
+      navSearchQuery.set("");
+      return;
+    }
     if (pagedAgent()) showSettings("agents");
     else leaveSettings();
   };
+
+  const contentSurface = () =>
+    hasWallpaperFrost() ? "bg-sunken/30 dark:bg-transparent" : "bg-sunken dark:bg-background";
 
   return (
     <View
@@ -3347,12 +3579,14 @@ export function Settings() {
           <If when={!compactLayout() || settingsNavOpen()}>
             <SettingsNav
               section={section()}
+              searchQuery={navSearchQuery}
+              setSearchQuery={(value) => navSearchQuery.set(value)}
               // Providers owns the legacy `settings-back`; duplicate pressable ids are ambiguous to tests.
               backTestID={!compactLayout() && pagedAgent() ? "settings-home-back" : "settings-back"}
             />
           </If>
           <View
-            class="min-h-0 min-w-0 flex-1 flex-col"
+            class={`min-h-0 min-w-0 flex-1 flex-col ${contentSurface()}`}
             style={compactLayout() && settingsNavOpen() ? { display: "none" } : undefined}
           >
             <View desktop={{ windowDrag: true }} class="h-10 shrink-0" />

@@ -1,6 +1,7 @@
 import { expect, test } from "nsh/test";
 import type { Trigger, TriggerTarget } from "../pi/triggers";
 import {
+  closePersonaInspector,
   currentView,
   isStageView,
   leaveStage,
@@ -8,6 +9,7 @@ import {
   openAutomationsStage,
   openCompareStage,
   openCreateStage,
+  personaInspector,
   setAgentSpaceSubview,
   setViewChat,
   showDoc,
@@ -18,33 +20,47 @@ import {
 import { receiveTriggers, resolveAutomationStageTarget } from "../store/triggers";
 
 function resetNavigation() {
+  closePersonaInspector();
   setViewChat();
 }
 
-test("stage router remembers the base view and navigates single-page Agent Space, PERSONA.md drill-down, and global stages", () => {
+test("stage router forwards openAgentSpace to RightInspector, routes persona to PersonaRulesStage, and preserves return target", () => {
   resetNavigation();
   expect(currentView()).toEqual({ name: "chat" });
   expect(underlyingView()).toEqual({ name: "chat" });
   expect(isStageView()).toBe(false);
+  expect(personaInspector().open).toBe(false);
 
   showDoc("/tmp/stage-core.md");
+  // Compatibility route: openAgentSpace(id) without subview opens the native RightInspector instead of a full-screen stage.
   openAgentSpace("nova");
-  expect(currentView()).toEqual({ name: "agent-space", personaId: "nova" });
+  expect(personaInspector()).toEqual({ open: true, personaId: "nova", targetPane: "primary" });
+  expect(currentView()).toEqual({ name: "doc", docId: "/tmp/stage-core.md" });
+
+  // Persona & Rules enters the slim PersonaRulesStage ("agent-space" subview "persona") while preserving the base surface.
+  setAgentSpaceSubview("persona");
+  expect(currentView()).toEqual({ name: "agent-space", personaId: "nova", subview: "persona" });
   expect(underlyingView()).toEqual({ name: "doc", docId: "/tmp/stage-core.md" });
   expect(isStageView()).toBe(true);
 
-  setAgentSpaceSubview("persona");
-  expect(currentView()).toEqual({ name: "agent-space", personaId: "nova", subview: "persona" });
+  // Returning from PersonaRulesStage restores the base surface and keeps the right inspector open.
   setAgentSpaceSubview(undefined);
-  expect(currentView()).toEqual({ name: "agent-space", personaId: "nova" });
+  expect(currentView()).toEqual({ name: "doc", docId: "/tmp/stage-core.md" });
+  expect(personaInspector()).toEqual({ open: true, personaId: "nova", targetPane: "primary" });
 
-  // Legacy tab deep links smoothly redirect to their new IA homes.
+  // Direct persona deep link enters PersonaRulesStage directly.
+  openAgentSpace("nova", "persona");
+  expect(currentView()).toEqual({ name: "agent-space", personaId: "nova", subview: "persona" });
+
+  // Legacy tab deep links smoothly redirect to their IA homes and dismiss any open inspector overlay.
   openAgentSpace("nova", "memory");
   expect(currentView()).toEqual({ name: "settings", section: "memory" });
   expect(underlyingView()).toEqual({ name: "doc", docId: "/tmp/stage-core.md" });
+  expect(personaInspector().open).toBe(false);
 
   openAgentSpace("nova", "automations", { triggerId: "trigger-1" });
   expect(currentView()).toEqual({ name: "automations", triggerId: "trigger-1" });
+  expect(personaInspector().open).toBe(false);
   updateAutomationsStageView({ createAutomation: { preset: "schedule" }, editTriggerId: "trigger-1" });
   const stage = currentView();
   if (stage.name !== "automations") throw new Error("expected Automations stage");
@@ -64,10 +80,11 @@ test("overlay-to-overlay navigation never overwrites the original return target"
   resetNavigation();
   showDoc("/tmp/stage-return.md");
 
-  openAgentSpace("nova");
+  openAgentSpace("nova", "persona");
   showSettings("memory");
   expect(currentView()).toEqual({ name: "settings", section: "memory" });
   expect(underlyingView()).toEqual({ name: "doc", docId: "/tmp/stage-return.md" });
+  expect(personaInspector().open).toBe(false);
 
   openAutomationsStage({ triggerId: "t_1" });
   expect(currentView()).toEqual({ name: "automations", triggerId: "t_1" });

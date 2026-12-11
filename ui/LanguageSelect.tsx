@@ -54,7 +54,7 @@ export function LanguageSelect(props: { testIDPrefix?: string; onOpenChange?: (o
         <Button
           testID={`${prefix}-trigger`}
           accessibilityLabel={tr("Choose your language", "选择你的语言")}
-          class={`${uiHeight(32)} max-w-64 flex-row items-center gap-2 rounded-md corner-squircle border-[0.5px] border-hairline bg-input px-2.5 ${PRESS} ${FOCUS_RING} hover:border-hairline-hover`}
+          class={`${uiHeight(32)} max-w-64 flex-row items-center gap-2 rounded-md corner-squircle border-[0.5px] border-hairline bg-background/80 px-2.5 ${PRESS} ${FOCUS_RING} hover:border-hairline-hover dark:bg-sunken/65`}
         >
           <Text class={`shrink truncate ${uiType("base")} text-foreground`}>{currentLabel()}</Text>
           <Icon name="chevronDown" size={12} tone="muted-foreground" />

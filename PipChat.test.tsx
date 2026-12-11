@@ -7,12 +7,12 @@ afterAll(removeTempDirs);
 import wideImagePicture from "./dev/media-fixture-wide.png";
 import wideVideoUrl from "./dev/media-fixture-wide.mp4";
 
-/** The single-page identity details (watching, avatar, coat, name, PERSONA.md, engine, delete). */
+/** The 308px right inspector (avatar, name, engine, PERSONA.md, watching, wechat, delete). */
 async function openIdentity(app: App) {
-  if (!app.shows("id:agent-space")) {
+  if (!app.shows("id:persona-inspector")) {
     await app.waitFor("id:persona-header-capsule");
     await app.press("id:persona-header-capsule");
-    await app.waitFor("id:agent-space");
+    await app.waitFor("id:persona-inspector");
   }
   while (app.count("label:Dismiss") > 0) await app.press("label:Dismiss >> nth=0").catch(() => undefined);
   await app.waitUntil(() => app.count("id:toast-scale") === 0, { timeout: 1500 }).catch(() => undefined);
@@ -82,9 +82,9 @@ async function closeRuns(app: App) {
     await app.keyboard.press("escape");
     await app.waitUntil(() => app.count(`id:${RUN_PANEL}`) === 0, { timeout: 1500 }).catch(() => undefined);
   }
-  if (app.count("id:agent-space")) {
+  if (app.count("id:persona-inspector")) {
     await app.keyboard.press("escape");
-    await app.waitUntil(() => app.count("id:agent-space") === 0, { timeout: 1500 }).catch(() => undefined);
+    await app.waitUntil(() => app.count("id:persona-inspector") === 0, { timeout: 1500 }).catch(() => undefined);
   }
 }
 

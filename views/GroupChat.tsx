@@ -1,6 +1,6 @@
-import { cleanup, computed, effect, keymap, Scroll, signal, Text, untracked, View, type Signal } from "nsh";
+import { cleanup, computed, effect, keymap, platform, Scroll, signal, Text, untracked, View, type Signal } from "nsh";
 import type { InputRef, ScrollEvent, ScrollRef } from "nsh";
-import { Input } from "nsh/base";
+import { Button as BaseButton, Input } from "nsh/base";
 import { Menu, type MenuItem } from "nsh/desktop";
 import { activeLanguage, tf, tr } from "../lib/i18n";
 import { compactLayout, paneTopInset, pipBubbleCaps, SMS_USER_BUBBLE_CAPS, TITLE_BAR_HEIGHT, titleBarArea, titleBarRightPadding, topVeilHeight } from "../lib/layout";
@@ -26,7 +26,7 @@ import { setSidebarOpen, sidebarOpen } from "../store/prefs";
 import { enableLiveRowEntrance, LayerActive, seedRowsSeen } from "../ui/motion";
 import { IconButton } from "../ui/Button";
 import { Icon, type IconName } from "../ui/Icon";
-import { POPUP, PLATFORM_GLASS_REGULAR, GLASS_ISLAND_SURFACE, GLASS_ISLAND_STYLE, GLASS_ISLAND_INTERACTIVE, GLASS_REGULAR, WALLPAPER_FROST, PRESS, PRESS_SCALE, FOCUS_RING } from "../ui/styles";
+import { POPUP, PLATFORM_GLASS_REGULAR, GLASS_ISLAND_SURFACE, GLASS_ISLAND_STYLE, GLASS_ISLAND_INTERACTIVE, GLASS_REGULAR, WALLPAPER_FROST, PRESS, PRESS_SCALE, FOCUS_RING, SETTING_CARD_SURFACE } from "../ui/styles";
 import { uiHeight, uiType, bubbleType, bubbleLeading } from "../ui/typography";
 import { tip } from "../ui/Tip";
 import { HEADER_BAND, HeaderBand } from "./Wallpaper";
@@ -34,6 +34,7 @@ import { footOf, ScrollToBottomPill } from "./chat-scroll";
 import { Composer, type ComposerStore } from "./Composer";
 import { GroupAvatar, type GroupMemberRef } from "./GroupAvatar";
 import { PersonaAvatar } from "./PersonaAvatar";
+import { RightInspector } from "./RightInspector";
 import { MediaGallery } from "./Media";
 import { confirmDeleteGroup } from "./GroupDelete";
 import { openDaemonSessionTab } from "../store/tabs";
@@ -382,40 +383,63 @@ function GroupDrawerContent(props: { groupId: string; close: () => void; renameF
 
   return (
     <View testID="group-member-manager" class="min-h-0 flex-1 flex-col">
-      <View class="flex-row items-center justify-between px-3 pb-1 pt-2">
-        <Text class={`pl-2.5 ${uiType("sm")} font-semibold text-foreground`}>{tr("Group info", "群聊信息")}</Text>
-        <IconButton testID="group-drawer-close" icon="x" size="sm" label={tr("Close Panel", "关闭面板")} shortcut="mod+shift+i" onPress={props.close} />
-      </View>
-      <Scroll class="min-h-0 flex-1" contentClass="gap-5 px-3 pb-6">
-        <View class="items-center gap-2 pt-1">
-          <GroupAvatar members={memberRefs(groupMembers(group()))} size={64} />
-          <Text class={`max-w-full truncate ${uiType("lg")} font-semibold text-foreground`}>{group()?.name}</Text>
-          <Text class={`${uiType("xs")} text-subtle`}>{tf("{count} members", "{count} 名成员", { count: agents().length })}</Text>
+      <View
+        desktop={{ windowDrag: true }}
+        class="shrink-0 flex-row items-center justify-between px-3"
+        style={{
+          height: 44 + (platform.desktop ? paneTopInset() : 0),
+          paddingTop: platform.desktop ? paneTopInset() : 0,
+        }}
+      >
+        <View desktop={{ windowDrag: false }}>
+          <BaseButton
+            testID="group-drawer-close"
+            accessibilityLabel={tr("Close Panel", "关闭面板")}
+            onPress={props.close}
+            class={`size-[30px] items-center justify-center rounded-full border-[0.5px] border-hairline bg-card/85 shadow-sidebar-row dark:bg-card/80 dark:shadow-none ${PRESS} ${PRESS_SCALE} ${FOCUS_RING} hover:bg-card`}
+          >
+            <Icon name="x" size={14} tone="muted-foreground" />
+          </BaseButton>
         </View>
-        <View class="gap-1">
-          <Text class={`pl-2.5 ${uiType("xs")} font-medium text-subtle`}>{tr("Group name", "群聊名称")}</Text>
+        <Text class="text-[12px] font-medium text-muted-foreground">{tr("Group info", "群聊信息")}</Text>
+        <View class="size-[30px]" />
+      </View>
+
+      <Scroll class="min-h-0 flex-1" contentClass="gap-3.5 px-3 pb-8 pt-1.5">
+        {/* Hero */}
+        <View class="items-center px-1 pb-1 pt-0.5">
+          <GroupAvatar members={memberRefs(groupMembers(group()))} size={72} />
+          <Text class="mt-2.5 max-w-full truncate text-center text-[18px] font-semibold text-foreground">{group()?.name}</Text>
+          <Text class="mt-0.5 text-[12px] text-muted-foreground">{tf("{count} members", "{count} 名成员", { count: agents().length })}</Text>
+        </View>
+
+        {/* Group name card */}
+        <View class={`gap-2 px-3.5 py-3 ${SETTING_CARD_SURFACE}`}>
+          <Text class="text-[13px] font-medium text-foreground">{tr("Group name", "群聊名称")}</Text>
           <Input
             ref={(node: InputRef | undefined) => nameInput.set(node)}
             testID="group-rename-input"
             value={draft()}
             placeholder={tr("Group name", "群聊名称")}
-            class={`${uiHeight(34)} rounded-md corner-squircle border-[0.5px] border-hairline bg-card px-2.5 ${uiType("sm")} text-foreground`}
+            class={`${uiHeight(32)} rounded-lg corner-squircle border-[0.5px] border-hairline bg-background/80 px-2.5 text-[13px] text-foreground dark:bg-sunken/65`}
             onChange={(e) => draft.set(e.value)}
             onSubmit={() => void commitRename()}
             onBlur={() => void commitRename()}
           />
           <If when={error()}>
-            <Text testID="group-error-text" class={`px-1 ${uiType("xs")} text-destructive`}>{error()}</Text>
+            <Text testID="group-error-text" class={`px-0.5 ${uiType("xs")} text-destructive`}>{error()}</Text>
           </If>
         </View>
-        <View class="gap-2">
-          <Text class={`pl-2.5 ${uiType("xs")} font-medium text-subtle`}>{tr("Members", "成员")}</Text>
-          <View class="flex-row flex-wrap gap-x-1.5 gap-y-3 px-1">
+
+        {/* Members card */}
+        <View class={`gap-2.5 px-3.5 py-3 ${SETTING_CARD_SURFACE}`}>
+          <Text class="text-[13px] font-medium text-foreground">{tr("Members", "成员")}</Text>
+          <View class="flex-row flex-wrap gap-x-2.5 gap-y-3">
             <Each of={agents()} key={(member) => member.personaId}>
               {(memberRef) => {
                 const member = memberRef();
                 return (
-                  <View testID={`group-member-${member.personaId}`} class="w-[52px] items-center gap-1">
+                  <View testID={`group-member-${member.personaId}`} class="w-[56px] items-center gap-1">
                     <View class="relative size-10">
                       <View
                         testID={`group-open-persona-${member.personaId}`}
@@ -448,7 +472,7 @@ function GroupDrawerContent(props: { groupId: string; close: () => void; renameF
               }}
             </Each>
             <If when={addCandidates().length > 0}>
-              <View class="w-[52px] items-center gap-1">
+              <View class="w-[56px] items-center gap-1">
                 <View
                   testID="group-member-add"
                   role="button"
@@ -465,7 +489,7 @@ function GroupDrawerContent(props: { groupId: string; close: () => void; renameF
               </View>
             </If>
             <If when={agents().length > 2}>
-              <View class="w-[52px] items-center gap-1">
+              <View class="w-[56px] items-center gap-1">
                 <View
                   testID="group-remove-mode-button"
                   role="button"
@@ -485,7 +509,7 @@ function GroupDrawerContent(props: { groupId: string; close: () => void; renameF
             </If>
           </View>
           <If when={adding() && addCandidates().length > 0}>
-            <View testID="group-member-add-list" class="gap-1 rounded-lg corner-squircle border-[0.5px] border-hairline bg-card p-1">
+            <View testID="group-member-add-list" class="gap-1 rounded-xl corner-squircle border-[0.5px] border-hairline bg-sunken/60 p-1">
               <Each of={addCandidates()} key={(persona) => persona.personaId}>
                 {(personaRef) => {
                   const persona = personaRef();
@@ -493,7 +517,7 @@ function GroupDrawerContent(props: { groupId: string; close: () => void; renameF
                     <View
                       testID={`group-member-add-${persona.personaId}`}
                       role="button"
-                      class={`flex-row items-center gap-2 rounded-md corner-squircle px-2 py-1.5 ${PRESS} ${FOCUS_RING} hover:bg-accent`}
+                      class={`flex-row items-center gap-2 rounded-lg corner-squircle px-2 py-1.5 ${PRESS} ${FOCUS_RING} hover:bg-accent`}
                       onPress={() => {
                         adding.set(false);
                         void mutateMembers(`add:${persona.personaId}`, (ids) => [...ids, persona.personaId]);
@@ -508,23 +532,25 @@ function GroupDrawerContent(props: { groupId: string; close: () => void; renameF
             </View>
           </If>
         </View>
-      </Scroll>
-      <View class="shrink-0 border-t-[0.5px] border-hairline px-3 py-2.5">
-        <View
-          testID="group-disband-button"
-          role="button"
-          class={`h-9 flex-row items-center justify-center rounded-lg corner-squircle ${PRESS} ${FOCUS_RING} hover:bg-destructive/10`}
-          onPress={() => {
-            const current = untracked(group);
-            if (!current) return;
-            void confirmDeleteGroup(current.id, current.name).then((deleted) => {
-              if (deleted) props.close();
-            });
-          }}
-        >
-          <Text class={`${uiType("sm")} font-medium text-destructive`}>{tr("Delete Group", "删除群聊")}</Text>
+
+        {/* Quiet destructive card */}
+        <View class={`overflow-hidden ${SETTING_CARD_SURFACE}`}>
+          <BaseButton
+            testID="group-disband-button"
+            accessibilityLabel={tr("Delete Group…", "删除群聊…")}
+            class={`w-full flex-row items-center px-3.5 py-3 ${PRESS} ${FOCUS_RING} hover:bg-destructive/8 active:bg-destructive/12`}
+            onPress={() => {
+              const current = untracked(group);
+              if (!current) return;
+              void confirmDeleteGroup(current.id, current.name).then((deleted) => {
+                if (deleted) props.close();
+              });
+            }}
+          >
+            <Text class="text-[13px] font-medium text-destructive">{tr("Delete Group…", "删除群聊…")}</Text>
+          </BaseButton>
         </View>
-      </View>
+      </Scroll>
     </View>
   );
 }
@@ -586,7 +612,6 @@ export function GroupChat(props: { groupId: string; pane?: "primary" | "split"; 
     return error();
   });
   const responding = computed(() => Boolean(group()?.respondingPersonaId));
-  const docked = computed(() => drawerOpen() && !splitPane && paneWidth() >= 820);
   const foot = computed(() => footOf(composerHeight(), true), { equals: (a, b) => a.end === b.end && a.edge === b.edge });
   let settledHeight = 0;
   const settledPaneHeight = computed(
@@ -759,10 +784,6 @@ export function GroupChat(props: { groupId: string; pane?: "primary" | "split"; 
   };
   effect(() => {
     cleanup(keymap.bind("mod+shift+i", toggleDrawer));
-  });
-  effect(() => {
-    if (!drawerOpen() || docked()) return;
-    cleanup(keymap.bind("escape", () => drawerOpen.set(false), { when: "always" }));
   });
   cleanup(() => {
     composerText.set("");
@@ -1001,27 +1022,6 @@ export function GroupChat(props: { groupId: string; pane?: "primary" | "split"; 
   );
 
   const drawerBody = () => <GroupDrawerContent groupId={props.groupId} close={() => drawerOpen.set(false)} renameFocusTick={renameFocusTick} />;
-  const dockedDrawer = (
-    <If when={docked()}>
-      <View testID="group-info-drawer-docked" class="h-full w-[272px] shrink-0 border-l border-border bg-background">
-        {drawerBody()}
-      </View>
-    </If>
-  );
-  const overlayDrawer = (
-    <If when={drawerOpen() && !docked()}>
-      <View class="absolute inset-0 z-50">
-        <View testID="group-drawer-backdrop" class="absolute inset-0" onPress={() => drawerOpen.set(false)} />
-        <View
-          testID="group-info-drawer"
-          class="absolute bottom-0 right-0 top-0 w-[272px] border-l-[0.5px] border-hairline bg-popover/56 shadow-popover dark:bg-popover/54"
-          style={{ paddingTop: paneTopInset(), ...(glassDuringResize(GLASS_REGULAR) ?? {}) }}
-        >
-          {drawerBody()}
-        </View>
-      </View>
-    </If>
-  );
 
   return (
     <LayerActive.Provider value={surfaceVisible}>
@@ -1036,7 +1036,18 @@ export function GroupChat(props: { groupId: string; pane?: "primary" | "split"; 
           }}
           onContextMenu={(e) => openMenu(e.pagePosition)}
         >
-          <View class="relative min-w-0 flex-1">
+          <RightInspector
+            open={drawerOpen}
+            onClose={() => drawerOpen.set(false)}
+            paneWidth={paneWidth}
+            forceOverlay={splitPane}
+            allowOverlay={() => currentView().name === "group" || (splitPane && currentView().name === "chat")}
+            dockedTestID="group-info-drawer-docked"
+            overlayTestID="group-info-drawer"
+            backdropTestID="group-drawer-backdrop"
+            mobileTitle={() => tr("Group info", "群聊信息")}
+            inspector={drawerBody}
+          >
             {transcript}
             <ScrollToBottomPill
               visible={renderedMessages().length > 0 && distanceFromEnd() > 200}
@@ -1049,9 +1060,7 @@ export function GroupChat(props: { groupId: string; pane?: "primary" | "split"; 
             {header}
             <PipThrowLayer surface={throwSurface} smsSlotOf={smsSlotOf} />
             {composerLayer}
-            {overlayDrawer}
-          </View>
-          {dockedDrawer}
+          </RightInspector>
         </View>
       </SurfaceActiveContext.Provider>
     </LayerActive.Provider>

@@ -6,7 +6,7 @@ import { sourceIcon } from "../lib/automation";
 import type { AutomationReceipt } from "../lib/automation-receipt";
 import { automationOf, automationsReady, openAutomationDetail, openAutomationLink } from "../store/triggers";
 import { clip, clockTime, conversationTime, validTimestamp } from "../lib/format";
-import { CHAT_PROSE_MEASURE, chatStage, CODING_USER_BUBBLE_CAPS, mobileUserBubbleCaps, SMS_USER_BUBBLE_CAPS } from "../lib/layout";
+import { chatProseMeasure, chatStage, CODING_USER_BUBBLE_CAPS, mobileUserBubbleCaps, SMS_USER_BUBBLE_CAPS } from "../lib/layout";
 import { activeLanguage, tr, tf, tp } from "../lib/i18n";
 import { type DocPart, replyExcerpt, splitDocMessage } from "../lib/doc-wire";
 import { edgeFadeMask } from "../lib/scroll-mask";
@@ -1451,7 +1451,7 @@ function ThinkingRow(props: { row: Extract<Row, { kind: "thinking" }>; defaultOp
 /** Reasoning, unfolded: quiet prose on a hairline. */
 function ReasoningBody(props: { text: string }) {
   return (
-    <View class={`mb-1 ${CHAT_PROSE_MEASURE} border-l border-hairline py-1 pl-3.5`} selectable>
+    <View class={`mb-1 ${chatProseMeasure()} border-l border-hairline py-1 pl-3.5`} selectable>
       <Text class={`${readingType("sm")} leading-relaxed text-muted-foreground`}>{props.text.trim()}</Text>
     </View>
   );

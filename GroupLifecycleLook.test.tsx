@@ -138,7 +138,7 @@ test("Super Agent and group lifecycle visual walkthrough", async () => {
   await app.waitFor("id:top-chrome-persona-panel");
   await app.wait(280);
   await app.press("id:top-chrome-persona-panel");
-  await app.waitFor("id:agent-space");
+  await app.waitFor("id:persona-inspector-docked");
   await app.waitFor("id:agent-settings-delete");
   await app.wait(320);
   await app.screenshot(".nsh/shots/lifecycle-6-super-agent-delete.png");

@@ -427,7 +427,7 @@ for (const colorScheme of ["light", "dark"] as const) {
     await app.hover("id:persona-header-capsule");
     await app.wait(220);
     await app.press("id:persona-header-capsule");
-    await app.waitFor("id:agent-space");
+    await app.waitFor("id:persona-inspector");
     await app.waitFor("id:agent-settings-engine-trigger");
     await app.press("id:agent-settings-engine-trigger");
     await app.waitFor("id:agent-settings-run-engine-panel");

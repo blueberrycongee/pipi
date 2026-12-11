@@ -113,6 +113,29 @@ export function thinkingText(level: ThinkingLevel | (string & {})): { label: str
   }
 }
 
+/** Short thinking level labels for narrow inspector segmented controls (fits 2–4 options inside 256px without truncation). */
+export function thinkingShortLabel(level: ThinkingLevel | (string & {})): string {
+  const normalized = String(level).toLowerCase();
+  switch (normalized) {
+    case "off":
+    case "none":
+      return tr("Off", "关");
+    case "minimal":
+      return tr("Min", "极低");
+    case "low":
+      return tr("Low", "低");
+    case "medium":
+      return tr("Med", "中");
+    case "high":
+      return tr("High", "高");
+    case "xhigh":
+    case "max":
+      return tr("Max", "极高");
+    default:
+      return String(level);
+  }
+}
+
 /** Queue mode label in the active language. */
 export function queueModeLabel(mode: QueueMode): string {
   return mode === "all" ? tr("All at once", "一次全部") : tr("One at a time", "逐条发送");

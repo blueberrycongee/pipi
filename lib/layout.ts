@@ -1,6 +1,7 @@
 import { fontScale, keyboardFrame, platform, safeArea, signal, windowSize } from "nsh";
 import { focusedWindow, isAvailable, Window, windows, type TitleBarArea, type WindowRef } from "nsh/desktop";
 import { Haptics } from "nsh/mobile";
+import { transcriptWidth } from "../store/prefs";
 
 const ZERO_TITLE_BAR: TitleBarArea = { height: 0, left: 0, right: 0 };
 const boundWindow = signal<WindowRef | null>(null);
@@ -217,21 +218,41 @@ export const bottomInset = () => Math.max(safeArea().bottom, keyboardFrame().hei
  */
 export const DOC_COLUMN = "mx-auto w-full max-w-192 px-6";
 
+/** Selectable column width presets for coding sessions (never affects Super Agent / Group SMS or Docs). */
+export const TRANSCRIPT_WIDTHS = ["narrow", "medium", "wide"] as const;
+export type TranscriptWidth = (typeof TRANSCRIPT_WIDTHS)[number];
+export function isTranscriptWidth(value: unknown): value is TranscriptWidth {
+  return value === "narrow" || value === "medium" || value === "wide";
+}
+
+export const TRANSCRIPT_WIDTH_SPECS: Record<
+  TranscriptWidth,
+  { stageMaxWidth: number; stageClass: string; proseMeasure: string }
+> = {
+  narrow: { stageMaxWidth: 720, stageClass: "w-full max-w-[720px] self-center", proseMeasure: "max-w-[720px]" },
+  medium: { stageMaxWidth: 960, stageClass: "w-full max-w-240 self-center", proseMeasure: "max-w-190" },
+  wide: { stageMaxWidth: 1160, stageClass: "w-full max-w-[1160px] self-center", proseMeasure: "max-w-[920px]" },
+};
+
 /**
  * The conversation's stage: one rail every row, the
- * working footer and the composer share, Super Agent and coding session
- * alike — 24pt off the pane's edges (20 in a split) and at most 960pt wide —
- * so a session change never moves the composer's edges. What stands on it
- * keeps its own measure below.
+ * working footer and the composer share — 24pt off the pane's edges (20 in a split)
+ * and capped by the chosen coding transcript width (default 960pt) —
+ * so a session change never moves the composer's edges. Super Agent (SMS) stays full-width.
  */
-export const CHAT_STAGE_MAX_WIDTH = 960;
-export const CHAT_STAGE = "w-full max-w-240 self-center";
-/** Stage class for a conversation rail: full pane width for Super Agent (SMS), centered 960pt cap for coding sessions. */
-export const chatStage = (sms = false) => (sms ? "w-full" : CHAT_STAGE);
+export const CHAT_STAGE_MAX_WIDTH = TRANSCRIPT_WIDTH_SPECS.medium.stageMaxWidth;
+export const CHAT_STAGE = TRANSCRIPT_WIDTH_SPECS.medium.stageClass;
+export const chatStageMaxWidth = (width: TranscriptWidth = transcriptWidth()) =>
+  TRANSCRIPT_WIDTH_SPECS[width].stageMaxWidth;
+/** Stage class for a conversation rail: full pane width for Super Agent (SMS), centered cap for coding sessions. */
+export const chatStage = (sms = false, width: TranscriptWidth = transcriptWidth()) =>
+  sms ? "w-full" : TRANSCRIPT_WIDTH_SPECS[width].stageClass;
 /** Horizontal padding class for a conversation stage: 16pt (`px-4`) for Super Agent (SMS), 24pt (`px-6`) for coding sessions. */
 export const chatStagePadding = (sms = false) => (sms ? "px-4" : "px-6");
-/** A coding reply's prose (paragraphs, headings, lists, quotes, reasoning): 760pt; code, tables and tool output take the stage. */
-export const CHAT_PROSE_MEASURE = "max-w-190";
+/** A coding reply's prose (paragraphs, headings, lists, quotes, reasoning): tracks transcript width; code, tables and tool output take the stage. */
+export const CHAT_PROSE_MEASURE = TRANSCRIPT_WIDTH_SPECS.medium.proseMeasure;
+export const chatProseMeasure = (width: TranscriptWidth = transcriptWidth()) =>
+  TRANSCRIPT_WIDTH_SPECS[width].proseMeasure;
 
 /**
  * Two caps on one bubble — a share of its rail, then a measure — are two
@@ -257,9 +278,14 @@ export const pipBubbleCaps = (wide: boolean, desktop = platform.desktop) => {
 };
 
 /** The stage's width on a pane `paneWidth` wide with `horizontalPadding` each side. */
-export const chatStageWidth = (paneWidth: number, horizontalPadding: number, sms = false) => {
+export const chatStageWidth = (
+  paneWidth: number,
+  horizontalPadding: number,
+  sms = false,
+  width: TranscriptWidth = transcriptWidth(),
+) => {
   const inner = Math.max(200, paneWidth - 2 * horizontalPadding);
-  return sms ? inner : Math.min(inner, CHAT_STAGE_MAX_WIDTH);
+  return sms ? inner : Math.min(inner, chatStageMaxWidth(width));
 };
 
 /** The widest a sent SMS bubble stands on a stage `stageWidth` wide: `SMS_USER_BUBBLE_CAPS`, as a number. */

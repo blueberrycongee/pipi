@@ -147,6 +147,7 @@ import {
   storedPinnedPersonalAgentIds,
   setPinnedPersonalAgentIds,
   pipCoat,
+  setPipCoat,
   readingSize,
   recentWorkspaces,
   rememberAutoRetry,
@@ -370,6 +371,36 @@ const widgets = signal<Record<string, { lines: string[]; below: boolean }>>({});
 const toasts = signal<Toast[]>([]);
 const credentials = signal<Record<string, CredentialKind>>({});
 const view = signal<View>({ name: "chat" });
+/** Unified state for the Super Agent right inspector across primary and split panes. */
+export interface PersonaInspectorState {
+  open: boolean;
+  personaId: string;
+  targetPane: "primary" | "split";
+}
+const personaInspectorState = signal<PersonaInspectorState>({
+  open: false,
+  personaId: "default",
+  targetPane: "primary",
+});
+export const personaInspector = () => personaInspectorState();
+export function openPersonaInspector(personaId?: string, targetPane: "primary" | "split" = "primary") {
+  const id = personaId || activePersonaId() || "default";
+  personaInspectorState.set({ open: true, personaId: id, targetPane });
+}
+export function closePersonaInspector() {
+  const cur = untracked(personaInspectorState);
+  if (!cur.open) return;
+  personaInspectorState.set({ ...cur, open: false });
+}
+export function togglePersonaInspector(personaId?: string, targetPane: "primary" | "split" = "primary") {
+  const cur = untracked(personaInspectorState);
+  const id = personaId || activePersonaId() || "default";
+  if (cur.open && cur.targetPane === targetPane && cur.personaId === id) {
+    closePersonaInspector();
+  } else {
+    openPersonaInspector(id, targetPane);
+  }
+}
 /** The one base surface a workspace stage was entered from; overlay-to-overlay jumps never overwrite it. */
 const returnTarget = signal<BaseView | null>(null);
 export function setViewChat() {
@@ -4654,7 +4685,17 @@ export async function setPersonalAgentCoat(sessionId: string, coat: CoatId): Pro
   const updated = await attempt(tr("Could not change the avatar", "无法更换头像"), () => daemon!.updatePersona(sessionId, { coat }));
   if (!updated) return false;
   upsertDaemonSession(updated);
+  if ((updated.personaId ?? "default") === "default") setPipCoat(coat);
   return true;
+}
+
+/** Updates Pip's global coat and keeps the default Super Agent's saved coat in sync. */
+export function setGlobalPipCoat(coat: CoatId): void {
+  setPipCoat(coat);
+  const defaultAgent = personalAgents().find((p) => (p.personaId ?? "default") === "default");
+  if (defaultAgent && defaultAgent.coat && defaultAgent.coat !== coat) {
+    void setPersonalAgentCoat(defaultAgent.id, coat);
+  }
 }
 
 /** Removes the persona's custom avatar, returning every avatar surface to the Pip mascot. */
@@ -8973,6 +9014,7 @@ export function showDoc(docId: string) {
   const cur = view();
   batch(() => {
     returnTarget.set(null);
+    if (personaInspectorState().open && personaInspectorState().targetPane === "primary") closePersonaInspector();
     if (cur.name !== "doc" || cur.docId !== docId) view.set({ name: "doc", docId });
   });
 }
@@ -8981,6 +9023,7 @@ export function openGroupChat(groupId: string) {
   const cur = view();
   batch(() => {
     returnTarget.set(null);
+    if (personaInspectorState().open && personaInspectorState().targetPane === "primary") closePersonaInspector();
     if (cur.name !== "group" || cur.groupId !== groupId) view.set({ name: "group", groupId });
   });
   clearGroupUnread(groupId);
@@ -9043,10 +9086,10 @@ export function enterOverlayStage(next: OverlayStageView) {
 }
 
 /**
- * Opens one Super Agent's single-page profile stage. Compatibility `tab` hints
- * route smoothly to the new IA homes: `"memory"` → Settings → Memory,
- * `"automations"` → global Automations watchboard, `"persona"` → embedded
- * `PERSONA.md` editor inside the profile.
+ * Compatibility router for Super Agent details:
+ * - No `tab` (or `"settings"`) opens the native `RightInspector` beside the conversation.
+ * - `"persona"` enters the slim `PersonaRulesStage` (`PERSONA.md` editor).
+ * - `"memory"` routes to Settings → Memory; `"automations"` routes to the global Automations stage.
  */
 export function openAgentSpace(
   personaId?: string,
@@ -9055,10 +9098,12 @@ export function openAgentSpace(
 ) {
   const id = personaId || activePersonaId() || "default";
   if (tab === "memory") {
+    closePersonaInspector();
     showSettings("memory");
     return;
   }
   if (tab === "automations") {
+    closePersonaInspector();
     openAutomationsStage({
       ...(options.triggerId !== undefined ? { triggerId: options.triggerId } : {}),
       ...(options.editTriggerId !== undefined ? { editTriggerId: options.editTriggerId } : {}),
@@ -9067,24 +9112,37 @@ export function openAgentSpace(
     });
     return;
   }
-  const next: AgentSpaceView = {
-    name: "agent-space",
-    personaId: id,
-    ...(tab === "persona" ? { subview: "persona" } : {}),
-  };
-  enterOverlayStage(next);
+  if (tab === "persona") {
+    const next: AgentSpaceView = {
+      name: "agent-space",
+      personaId: id,
+      subview: "persona",
+    };
+    enterOverlayStage(next);
+    return;
+  }
+  if (view().name === "agent-space") leaveStage();
+  openPersonaInspector(id, "primary");
 }
 
-/** Switches between the single-page profile and its embedded `PERSONA.md` editor without losing the return target. */
+/** Switches between the `PERSONA.md` stage and the live chat + inspector without losing the return target. */
 export function setAgentSpaceSubview(subview: "persona" | undefined) {
   const cur = view();
-  if (cur.name !== "agent-space") return;
-  const next: AgentSpaceView = subview ? { name: "agent-space", personaId: cur.personaId, subview } : { name: "agent-space", personaId: cur.personaId };
-  enterOverlayStage(next);
+  if (subview === "persona") {
+    const personaId = cur.name === "agent-space" ? cur.personaId : personaInspectorState().personaId || activePersonaId() || "default";
+    enterOverlayStage({ name: "agent-space", personaId, subview: "persona" });
+    return;
+  }
+  if (cur.name === "agent-space") {
+    const id = cur.personaId;
+    leaveStage();
+    openPersonaInspector(id, "primary");
+  }
 }
 
 /** Opens the global live Automations watchboard stage across all Super Agents. */
 export function openAutomationsStage(options: Omit<AutomationsStageView, "name"> = {}) {
+  closePersonaInspector();
   const next: AutomationsStageView = {
     name: "automations",
     ...(options.triggerId !== undefined ? { triggerId: options.triggerId } : {}),
@@ -9120,6 +9178,7 @@ export function updateAutomationsStageView(patch: Partial<Omit<AutomationsStageV
 }
 
 export function openCreateStage(options: { view?: CreateStageView; presetId?: PresetId; nameDraft?: string; chips?: string[]; intent?: "group" } = {}) {
+  closePersonaInspector();
   enterOverlayStage({
     name: "create",
     ...(options.view !== undefined ? { view: options.view } : {}),
@@ -9131,6 +9190,7 @@ export function openCreateStage(options: { view?: CreateStageView; presetId?: Pr
 }
 
 export function openCompareStage() {
+  closePersonaInspector();
   enterOverlayStage({ name: "compare" });
 }
 
@@ -9146,6 +9206,7 @@ export function leaveStage() {
 }
 
 export function showSettings(section: SettingsSection = "general") {
+  closePersonaInspector();
   const cur = view();
   if (cur.name !== "settings" || cur.section !== section || cur.agent !== undefined) {
     enterOverlayStage({ name: "settings", section });
@@ -9155,6 +9216,7 @@ export function showSettings(section: SettingsSection = "general") {
 
 /** Opens Settings on one agent's configuration (the active agent's by default): every agent is set up under Agents. */
 export function showAgentSettings(agentId: string = currentAgentId()) {
+  closePersonaInspector();
   const cur = view();
   if (cur.name !== "settings" || cur.section !== "agents" || cur.agent !== agentId) {
     enterOverlayStage({ name: "settings", section: "agents", agent: agentId });

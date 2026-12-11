@@ -242,7 +242,18 @@ export const PRESS_SCALE = "active:scale-[0.97] disabled:active:scale-100 motion
 
 /** Modern hairline + shadow photography input field recipe. */
 export const FIELD_SURFACE =
-  "border-[0.5px] border-hairline bg-card/85 shadow-field transition-all duration-200 ease-out-quint hover:border-hairline-hover focus:border-hairline-focus focus-within:border-hairline-focus dark:bg-card/80 dark:shadow-field-dark";
+  "border-[0.5px] border-hairline bg-background shadow-field transition-all duration-200 ease-out-quint hover:border-hairline-hover focus:border-hairline-focus focus-within:border-hairline-focus dark:border-hairline dark:bg-sunken/65 dark:shadow-field-dark";
+
+/** Shared elevated card surface for Settings groups and inspector cards. */
+export const SETTING_CARD_SURFACE =
+  "rounded-2xl corner-squircle border-[0.5px] border-hairline bg-card shadow-sidebar-row dark:shadow-none";
+
+/** Translucent variant of `SETTING_CARD_SURFACE` used over a frosted wallpaper stage. */
+export const SETTING_CARD_WALLPAPER_SURFACE =
+  "rounded-2xl corner-squircle border-[0.5px] border-hairline bg-card/92 shadow-sidebar-row dark:bg-card/88 dark:shadow-none";
+
+export const settingCardSurface = (hasWallpaper = false) =>
+  hasWallpaper ? SETTING_CARD_WALLPAPER_SURFACE : SETTING_CARD_SURFACE;
 
 /** Modern hairline + Liquid Glass + multi-layer photographic ambient shadow for the floating composer. */
 export const COMPOSER_SURFACE = `border-[0.5px] border-hairline ${surfaceForOs(GLASS_SURFACE_WASH.composer)} shadow-composer transition-all duration-220 ease-out-quint hover:border-hairline-hover focus-within:border-hairline-focus focus-within:shadow-composer-focus dark:shadow-composer-dark dark:hover:border-hairline-hover dark:focus-within:border-hairline-focus dark:focus-within:shadow-composer-dark-focus motion-reduce:transition-none`;

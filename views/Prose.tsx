@@ -21,7 +21,7 @@ import type { AnimatedValue, JSX, TextStyle, ViewStyle } from "nsh";
 import { Button as BaseButton, TextView } from "nsh/base";
 import type { TextViewBlock, TextViewDocument, TextViewImage, TextViewInline, TextViewListItem } from "nsh/base";
 import { tr } from "../lib/i18n";
-import { CHAT_PROSE_MEASURE } from "../lib/layout";
+import { chatProseMeasure } from "../lib/layout";
 import { extractBlockMedia, resolveMediaTarget, type MediaItem } from "../lib/media";
 import { type FenceScan, freshFenceScan, mendSettledStrongEmphasis, mendStreamingMarkdown, mendTableBlockBoundaries, PENDING_LINK_URL } from "../lib/mend";
 import { groupPipMessageBlocks } from "../lib/pip-bubbles";
@@ -1805,7 +1805,7 @@ export function ProseBlock(props: { row: ProseRow; inBubble?: boolean }) {
   const measure = () => {
     if (props.inBubble) return undefined;
     const type = props.row.block?.type;
-    return type === "codeBlock" || type === "table" ? undefined : CHAT_PROSE_MEASURE;
+    return type === "codeBlock" || type === "table" ? undefined : chatProseMeasure();
   };
 
   return (

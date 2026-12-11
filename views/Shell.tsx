@@ -7,6 +7,8 @@ import { observeWindowResizeBursts } from "../lib/resize";
 import { DYNAMIC_WALLPAPER_ENABLED } from "../lib/wallpaper";
 import {
   activeDaemonSessionCount,
+  activePersonaId,
+  closePersonaInspector,
   flushBufferedPersonaSends,
   canArchiveCurrentSession,
   cancelPendingDialog,
@@ -19,12 +21,16 @@ import {
   isCurrentSessionArchived,
   isCompareOpen,
   isPaletteOpen,
+  isPersonaSession,
   isStageView,
   isRenaming,
   canStop,
   isStopping,
   leaveSettings,
+  openAgentSpace,
+  openPersonaInspector,
   pendingDialog,
+  personaInspector,
   randomWallpaper,
   restartPi,
   setCompareOpen,
@@ -75,10 +81,12 @@ import {
 import { LazyMount } from "../ui/motion";
 import { isZoomOpen, ZoomLayer } from "../ui/Zoom";
 import { CompareDialog } from "./AgentPicker";
+import { AgentSettingsTab } from "./AgentSettingsTab";
 import { AgentSpace, toggleAgentSpaceHere } from "./AgentSpace";
 import { AutomationsStage } from "./AutomationsStage";
 import { Onboarding } from "./Onboarding";
 import { Chat } from "./Chat";
+import { RightInspector } from "./RightInspector";
 import { mobileBetaEnabled } from "../store/mobile-beta";
 import { AccessRequestDialog } from "./Devices";
 import { DocDeck, notifyDocPointerUp } from "./DocEditor";
@@ -140,8 +148,12 @@ function escape() {
     return;
   }
   if (pipMessageMenu() || pipReplyTarget() || pipLongPressTarget()) return;
+  if (personaInspector().open) return;
   if (closeAnyEditHistory()) return;
-  if (currentView().name === "chat" && canStop()) void stop();
+  if (currentView().name === "chat" && canStop()) {
+    void stop();
+    return;
+  }
 }
 
 let mainWindow: WindowRef | null = null;
@@ -597,6 +609,61 @@ export function Shell() {
     cleanup(keymap.bind("escape", () => cancelSplitDrag(), { when: "always" }));
   });
 
+  const primaryPaneWidth = signal(0);
+
+  // Keep the Super Agent right inspector synchronized with active conversation changes:
+  // - Switching to another Super Agent keeps it open and refreshes its target in place.
+  // - Switching to a coding session, document, or group chat closes it automatically.
+  // - Closing split view closes a split-targeted inspector.
+  let prevPrimaryPersonaId = untracked(activePersonaId);
+  let prevPrimaryIsPersona = untracked(isPersonaSession);
+  effect(() => {
+    const view = currentView();
+    const isPersona = isPersonaSession();
+    const pid = activePersonaId();
+    const splitOpen = isSplitOpen();
+    untracked(() => {
+      const insp = personaInspector();
+      if (insp.open && insp.targetPane === "split" && !splitOpen) {
+        closePersonaInspector();
+      } else if (insp.open && insp.targetPane === "primary") {
+        if (view.name === "doc" || view.name === "group") {
+          closePersonaInspector();
+        } else if (view.name === "chat") {
+          if (!isPersona && prevPrimaryIsPersona) {
+            closePersonaInspector();
+          } else if (isPersona && pid && pid !== prevPrimaryPersonaId && insp.personaId !== pid) {
+            openPersonaInspector(pid, "primary");
+          }
+        }
+      }
+      prevPrimaryPersonaId = pid;
+      prevPrimaryIsPersona = isPersona;
+    });
+  });
+
+  const primaryInspectorOpen = computed(
+    () => personaInspector().open && personaInspector().targetPane === "primary",
+  );
+  const primaryInspectorEscapeBlocked = computed(() =>
+    Boolean(
+      appUpdateVisible() ||
+      isOnboardingOpen() ||
+      splitDrag() ||
+      isPaletteOpen() ||
+      isCompareOpen() ||
+      createSheetOpen() ||
+      isZoomOpen() ||
+      isWallpaperAdjustOpen() ||
+      pendingDialog() ||
+      isRenaming() ||
+      isStageView() ||
+      pipMessageMenu() ||
+      pipReplyTarget() ||
+      pipLongPressTarget(),
+    ),
+  );
+
   return (
     <View
       class="flex-1 flex-row bg-background"
@@ -658,15 +725,40 @@ export function Shell() {
         </If>
         <View
           class="relative min-w-0 flex-1 flex-row"
+          onLayout={(e) => {
+            const w = Math.round(e.bounds.size.width);
+            if (w > 0 && w !== untracked(primaryPaneWidth)) primaryPaneWidth.set(w);
+          }}
           onPressDown={() => {
             if (isSplitOpen()) focusPane("primary");
           }}
         >
-          <View class="relative min-w-0 flex-1">
+          <RightInspector
+            open={primaryInspectorOpen}
+            onClose={closePersonaInspector}
+            paneWidth={primaryPaneWidth}
+            forceOverlay={isSplitOpen}
+            allowOverlay={() => currentView().name === "chat" || currentView().name === "group"}
+            closeOnEscape
+            escapeBlocked={primaryInspectorEscapeBlocked}
+            dockedTestID="persona-inspector-docked"
+            overlayTestID="persona-inspector-overlay"
+            backdropTestID="persona-inspector-backdrop"
+            mobileTitle={() => tr("Super Agent Details", "Super Agent 详情")}
+            inspector={() => (
+              <AgentSettingsTab
+                personaId={() => personaInspector().personaId}
+                active={() => primaryInspectorOpen() && currentView().name === "chat"}
+                onClose={closePersonaInspector}
+                onOpenPersonaRules={() => openAgentSpace(personaInspector().personaId, "persona")}
+                onDeleted={closePersonaInspector}
+              />
+            )}
+          >
             <Chat />
             <DocDeck />
             <GroupDeck />
-          </View>
+          </RightInspector>
         </View>
         <If when={isSplitOpen() && splitSide() === "right"}>
           <SplitResizeSash />

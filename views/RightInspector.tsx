@@ -1,0 +1,345 @@
+import {
+  Animated,
+  cleanup,
+  type CompositeAnimation,
+  computed,
+  createAnimatedValue,
+  effect,
+  type JSX,
+  Overlay,
+  platform,
+  reduceMotion,
+  signal,
+  untracked,
+  View,
+  type ViewStyle,
+} from "nsh";
+import { glassDuringResize } from "../lib/resize";
+import { isRunning, wallpaper } from "../store/app";
+import { MobileSheet } from "../ui/MobileSheet";
+import { animateLayoutPass, EASING, SPRING } from "../ui/motion";
+import { GLASS_REGULAR, SIDEBAR_GLASS, WALLPAPER_FROST } from "../ui/styles";
+
+/** Unified width for both Super Agent and GroupChat right inspectors. */
+export const RIGHT_INSPECTOR_WIDTH = 308;
+
+/** Minimum pane width for desktop docked (push) layout; narrower panes or splits slide in as a frosted overlay. */
+export const RIGHT_INSPECTOR_DOCK_THRESHOLD = 820;
+
+const EXIT_UNMOUNT_MS = 210;
+const OVERLAY_SCRIM_OPACITY = 0.45;
+const IS_MAC = platform.os === "macos";
+
+function dockedSurfaceClass(): string {
+  if (!wallpaper()) return "bg-sunken dark:bg-sidebar";
+  if (!WALLPAPER_FROST) return "bg-sunken dark:bg-sidebar";
+  return IS_MAC ? "bg-sunken/78 dark:bg-sidebar/76" : "bg-sunken/88 dark:bg-sidebar/86";
+}
+
+function dockedGlassStyle(): ViewStyle | undefined {
+  if (!wallpaper() || !WALLPAPER_FROST) return undefined;
+  return glassDuringResize(IS_MAC ? GLASS_REGULAR : SIDEBAR_GLASS);
+}
+
+function overlaySurfaceClass(): string {
+  if (!WALLPAPER_FROST) return "bg-sunken dark:bg-sidebar";
+  return IS_MAC ? "bg-sunken/82 dark:bg-sidebar/80" : "bg-sunken/90 dark:bg-sidebar/88";
+}
+
+function overlayGlassStyle(): ViewStyle | undefined {
+  if (!WALLPAPER_FROST) return undefined;
+  return glassDuringResize(GLASS_REGULAR);
+}
+
+/**
+ * Shared native right inspector container for Super Agent details and GroupChat info.
+ *
+ * - Desktop wide single-pane (`paneWidth >= 820` and not forced overlay): docked push
+ *   panel (`0 <-> 308`) with native spring `animateLayoutPass` guarded by `!isRunning()`,
+ *   fixed `308px` inner column + GPU `translateX`/`opacity`, and `210ms` delayed unmount
+ *   so text never reflows while collapsing.
+ * - Streaming protection: if opened while `isRunning()` is true, slides in as a pure GPU
+ *   overlay with zero `LayoutAnimation` on the streaming `<List>`.
+ * - Narrow desktop / split pane: pure GPU `translateX: 308 <-> 0` frosted overlay drawer
+ *   (`w-[308px] max-w-[86%]`) with light scrim and click-outside / Escape dismissal.
+ * - Mobile (`!platform.desktop`): native `MobileSheet` bottom sheet.
+ */
+export function RightInspector(props: {
+  open: () => boolean;
+  onClose: () => void;
+  paneWidth: () => number;
+  /** Force overlay presentation (e.g. inside a split pane). */
+  forceOverlay?: boolean | (() => boolean);
+  /** Render only the overlay/mobile sheet without wrapping pane children (e.g. inside SplitPane). */
+  overlayOnly?: boolean;
+  /** Suppress rendering the overlay while an unrelated full-stage view covers the workspace. */
+  allowOverlay?: () => boolean;
+  /** Whether Escape closes the inspector while docked (overlay always closes on Escape). */
+  closeOnEscape?: boolean;
+  /** Prevent docked Escape capture when another higher-priority handler owns Escape (e.g. stopping a live run). */
+  escapeBlocked?: () => boolean;
+  dockedTestID?: string;
+  overlayTestID?: string;
+  backdropTestID?: string;
+  mobileTitle?: () => string;
+  inspector: () => JSX.Element;
+  /** Primary pane content to sit beside the docked inspector; omit for overlay-only hosts (e.g. SplitPane). */
+  children?: JSX.Element;
+}) {
+  const isForcedOverlay = () => (typeof props.forceOverlay === "function" ? props.forceOverlay() : Boolean(props.forceOverlay));
+  const overlayAllowed = () => props.allowOverlay?.() ?? true;
+
+  // Latch pure-GPU overlay when opened during active streaming so the streaming
+  // transcript List never undergoes a global LayoutAnimation or reflow.
+  const streamingOverlay = signal(false);
+  let prevOpenForStream = untracked(props.open);
+  effect(() => {
+    const nowOpen = props.open();
+    untracked(() => {
+      if (nowOpen && !prevOpenForStream) {
+        streamingOverlay.set(isRunning());
+      } else if (!nowOpen && prevOpenForStream) {
+        streamingOverlay.set(false);
+      }
+      prevOpenForStream = nowOpen;
+    });
+  });
+
+  const canDock = computed(
+    () =>
+      platform.desktop &&
+      !props.overlayOnly &&
+      !isForcedOverlay() &&
+      !streamingOverlay() &&
+      props.paneWidth() >= RIGHT_INSPECTOR_DOCK_THRESHOLD,
+  );
+  const dockedActive = computed(() => platform.desktop && props.open() && overlayAllowed() && canDock());
+  const overlayActive = computed(() => platform.desktop && props.open() && overlayAllowed() && !canDock());
+  const mobileActive = computed(() => !platform.desktop && props.open() && overlayAllowed());
+
+  // ── Docked animation state ───────────────────────────────────────────────
+  const initialDocked = untracked(dockedActive);
+  const dockedMounted = signal(initialDocked);
+  const dockedOpacity = createAnimatedValue(initialDocked ? 1 : 0);
+  const dockedSlideX = createAnimatedValue(initialDocked ? 0 : 16);
+  let dockedAnim: CompositeAnimation | null = null;
+  let dockedTimer: ReturnType<typeof setTimeout> | undefined;
+
+  const clearDockedTimer = () => {
+    if (dockedTimer !== undefined) {
+      clearTimeout(dockedTimer);
+      dockedTimer = undefined;
+    }
+  };
+
+  let dockedInitialized = false;
+  let prevDocked = initialDocked;
+  effect(() => {
+    const active = dockedActive();
+    const reduced = reduceMotion();
+    untracked(() => {
+      if (!dockedInitialized) {
+        dockedInitialized = true;
+        prevDocked = active;
+        return;
+      }
+      if (active === prevDocked) return;
+      prevDocked = active;
+
+      clearDockedTimer();
+      dockedAnim?.stop();
+      dockedAnim = null;
+
+      // Instant handoff when transitioning directly between docked and overlay while still open, or under reduced motion.
+      if (reduced || (!active && props.open() && overlayAllowed())) {
+        dockedMounted.set(active);
+        dockedOpacity.set(active ? 1 : 0);
+        dockedSlideX.set(active ? 0 : 16);
+        return;
+      }
+
+      if (active) {
+        dockedMounted.set(true);
+        if (!isRunning()) {
+          animateLayoutPass({
+            duration: 240,
+            update: { type: "spring", springDamping: 0.96 },
+          });
+        }
+        dockedOpacity.set(0);
+        dockedSlideX.set(16);
+        dockedAnim = Animated.parallel([
+          Animated.timing(dockedOpacity, { toValue: 1, duration: 220, easing: EASING.signature }),
+          Animated.spring(dockedSlideX, { toValue: 0, ...SPRING.surface }),
+        ]);
+        void dockedAnim.start();
+      } else {
+        if (!isRunning()) {
+          animateLayoutPass({
+            duration: 240,
+            update: { type: "spring", springDamping: 0.96 },
+          });
+        }
+        dockedAnim = Animated.parallel([
+          Animated.timing(dockedOpacity, { toValue: 0, duration: 170, easing: EASING.exit }),
+          Animated.timing(dockedSlideX, { toValue: 16, duration: 190, easing: EASING.exit }),
+        ]);
+        void dockedAnim.start();
+        dockedTimer = setTimeout(() => {
+          dockedTimer = undefined;
+          if (!untracked(dockedActive)) dockedMounted.set(false);
+        }, EXIT_UNMOUNT_MS);
+      }
+    });
+  });
+
+  // ── Overlay animation state ──────────────────────────────────────────────
+  const initialOverlay = untracked(overlayActive);
+  const overlayMounted = signal(initialOverlay);
+  const overlaySlideX = createAnimatedValue(initialOverlay ? 0 : RIGHT_INSPECTOR_WIDTH);
+  const backdropOpacity = createAnimatedValue(initialOverlay ? OVERLAY_SCRIM_OPACITY : 0);
+  let overlayAnim: CompositeAnimation | null = null;
+  let overlayTimer: ReturnType<typeof setTimeout> | undefined;
+
+  const clearOverlayTimer = () => {
+    if (overlayTimer !== undefined) {
+      clearTimeout(overlayTimer);
+      overlayTimer = undefined;
+    }
+  };
+
+  let overlayInitialized = false;
+  let prevOverlay = initialOverlay;
+  effect(() => {
+    const active = overlayActive();
+    const reduced = reduceMotion();
+    untracked(() => {
+      if (!overlayInitialized) {
+        overlayInitialized = true;
+        prevOverlay = active;
+        return;
+      }
+      if (active === prevOverlay) return;
+      prevOverlay = active;
+
+      clearOverlayTimer();
+      overlayAnim?.stop();
+      overlayAnim = null;
+
+      if (reduced || (!active && props.open() && overlayAllowed())) {
+        overlayMounted.set(active);
+        overlaySlideX.set(active ? 0 : RIGHT_INSPECTOR_WIDTH);
+        backdropOpacity.set(active ? OVERLAY_SCRIM_OPACITY : 0);
+        return;
+      }
+
+      if (active) {
+        overlayMounted.set(true);
+        overlaySlideX.set(RIGHT_INSPECTOR_WIDTH);
+        backdropOpacity.set(0);
+        overlayAnim = Animated.parallel([
+          Animated.spring(overlaySlideX, { toValue: 0, ...SPRING.surface }),
+          Animated.timing(backdropOpacity, { toValue: OVERLAY_SCRIM_OPACITY, duration: 200, easing: EASING.signature }),
+        ]);
+        void overlayAnim.start();
+      } else {
+        overlayAnim = Animated.parallel([
+          Animated.timing(overlaySlideX, { toValue: RIGHT_INSPECTOR_WIDTH, duration: 200, easing: EASING.exit }),
+          Animated.timing(backdropOpacity, { toValue: 0, duration: 180, easing: EASING.exit }),
+        ]);
+        void overlayAnim.start();
+        overlayTimer = setTimeout(() => {
+          overlayTimer = undefined;
+          if (!untracked(overlayActive)) overlayMounted.set(false);
+        }, EXIT_UNMOUNT_MS);
+      }
+    });
+  });
+
+  cleanup(() => {
+    clearDockedTimer();
+    clearOverlayTimer();
+    dockedAnim?.stop();
+    overlayAnim?.stop();
+  });
+
+  const overlayNode = (
+    <If when={overlayMounted()}>
+      <View class={`absolute inset-0 z-50 ${overlayActive() ? "pointer-events-auto" : "pointer-events-none"}`}>
+        <If when={overlayActive()}>
+          <Overlay onCancel={props.onClose} class="pointer-events-none" />
+        </If>
+        <View
+          testID={overlayActive() ? props.backdropTestID : undefined}
+          class="absolute inset-0 bg-scrim"
+          style={{ opacity: backdropOpacity }}
+          onPress={props.onClose}
+        />
+        <View
+          testID={overlayActive() ? props.overlayTestID : undefined}
+          class={`absolute bottom-0 right-0 top-0 w-[308px] max-w-[86%] border-l-[0.5px] border-hairline shadow-popover ${overlaySurfaceClass()}`}
+          style={{
+            transform: [{ translateX: overlaySlideX }],
+            ...(overlayGlassStyle() ?? {}),
+          }}
+        >
+          {props.inspector()}
+        </View>
+      </View>
+    </If>
+  );
+
+  const dockedNode = (
+    <If when={dockedActive() || dockedMounted()}>
+      <View
+        testID={dockedActive() ? props.dockedTestID : undefined}
+        class={`h-full shrink-0 overflow-hidden ${dockedActive() ? "pointer-events-auto" : "pointer-events-none"}`}
+        style={{ width: dockedActive() ? RIGHT_INSPECTOR_WIDTH : 0 }}
+      >
+        <If when={dockedActive() && props.closeOnEscape && !props.escapeBlocked?.()}>
+          <Overlay onCancel={props.onClose} class="pointer-events-none" />
+        </If>
+        <If when={dockedMounted()}>
+          <View
+            class={`h-full w-[308px] shrink-0 border-l-[0.5px] border-hairline ${dockedSurfaceClass()}`}
+            style={{
+              opacity: dockedOpacity,
+              transform: [{ translateX: dockedSlideX }],
+              ...(dockedGlassStyle() ?? {}),
+            }}
+          >
+            {props.inspector()}
+          </View>
+        </If>
+      </View>
+    </If>
+  );
+
+  const mobileNode = (
+    <If when={!platform.desktop}>
+      <MobileSheet open={mobileActive()} onClose={props.onClose} title={props.mobileTitle?.()}>
+        <View class="min-h-0 flex-1">{props.inspector()}</View>
+      </MobileSheet>
+    </If>
+  );
+
+  if (props.overlayOnly) {
+    return (
+      <>
+        {overlayNode}
+        {mobileNode}
+      </>
+    );
+  }
+
+  return (
+    <>
+      <View class="relative min-w-0 flex-1">
+        {props.children}
+        {overlayNode}
+      </View>
+      {dockedNode}
+      {mobileNode}
+    </>
+  );
+}

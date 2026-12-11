@@ -6,7 +6,7 @@ import { edgeStep, edgeTarget } from "../lib/edge-scroll";
 import { basename, tildePath } from "../lib/format";
 import { activeLanguage, tr, tf, tp } from "../lib/i18n";
 import { collectTranscriptImages, fileUriToPath } from "../lib/media";
-import { CHAT_STAGE, compactLayout, hapticSelection, shortChatKeyboardViewport, topBarHeight, topVeilHeight } from "../lib/layout";
+import { chatStage, compactLayout, hapticSelection, shortChatKeyboardViewport, topBarHeight, topVeilHeight } from "../lib/layout";
 import { glassDuringResize, resizeBurstActive } from "../lib/resize";
 import { TRANSCRIPT_HEAD_FADE, transcriptMask } from "../lib/scroll-mask";
 import {
@@ -331,7 +331,7 @@ function ActivityLine(props: { anchor?: (node: ViewRef | undefined) => void; sai
   const shownLabel = keepLast(() => label() || undefined, "");
 
   return (
-    <View ref={(node: ViewRef) => props.anchor?.(node)} class={`${shortChatKeyboardViewport() ? (isChatActive() && activeHere() ? "h-7" : "h-0") : "h-9"} ${CHAT_STAGE} select-none justify-center overflow-hidden`}>
+    <View ref={(node: ViewRef) => props.anchor?.(node)} class={`${shortChatKeyboardViewport() ? (isChatActive() && activeHere() ? "h-7" : "h-0") : "h-9"} ${chatStage(false)} select-none justify-center overflow-hidden`}>
       <If when={shown()}>
         <View
           class="min-w-0 flex-row items-center gap-2.5 pt-1"
@@ -1055,7 +1055,7 @@ function PromptJumpPill(props: {
   const imageLabel = () => tp(images(), "{count} image", "{count} images", "{count} 张图片");
   return (
     <View class={`pointer-events-none absolute inset-x-0 z-10 ${platform.desktop ? "px-6" : "items-end pr-4"}`} style={{ top: props.top }}>
-      <View class={platform.desktop ? `${CHAT_STAGE} items-end` : "items-end"}>
+      <View class={platform.desktop ? `${chatStage(false)} items-end` : "items-end"}>
         <Presence show={props.visible}>
           <If
             when={!platform.desktop}

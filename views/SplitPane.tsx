@@ -4,7 +4,7 @@ import { runtimeModeRank } from "../agents/catalog";
 import type { RuntimeMode } from "../agents/types";
 import { clip } from "../lib/format";
 import { activeLanguage, runtimeModeIcon, runtimeModeText, tr, tf } from "../lib/i18n";
-import { CHAT_STAGE, SPLIT_USER_BUBBLE_CAPS, topBarHeight, topVeilHeight } from "../lib/layout";
+import { chatStage, SPLIT_USER_BUBBLE_CAPS, topBarHeight, topVeilHeight } from "../lib/layout";
 import { collectTranscriptImages } from "../lib/media";
 import { glassDuringResize, resizeBurstActive, setSplitSashResizing } from "../lib/resize";
 import { SWITCH_PATIENCE_MS } from "../lib/session-switch";
@@ -16,11 +16,15 @@ import type { Row, ToolRow } from "../pi/transcript";
 import { describeToolCall, DisplayProjector, displayRowsChangeIndex, elapsedSeconds, reasoningPreview, stableDisplayRows, type DisplayRow } from "../pi/turns";
 import {
   availableAgents,
+  closePersonaInspector,
   currentRuntimeCeiling,
   currentView,
   daemonSessionOfId,
   hasProbedAgents,
   isAgentNotInstalledFailure,
+  openAgentSpace,
+  openPersonaInspector,
+  personaInspector,
   personalAgents,
   placeLabel,
   rankAvailableAgents,
@@ -73,10 +77,12 @@ import { GroupChat } from "./GroupChat";
 import { isKnownMissingPath, MediaStreamContext } from "./Media";
 import { allocateProseConversation, evictProseConversation, pipBubbleRows, ProseBlock, proseRows, type ProseRow } from "./Prose";
 import { TranscriptRow, type ChatRow } from "./Rows";
+import { AgentSettingsTab } from "./AgentSettingsTab";
 import { PersonaHeader } from "./PersonaHeader";
 import { PersonaQuestionBubble } from "./PersonaQuestion";
 import { PersonaAvatar } from "./PersonaAvatar";
 import { type PersonaEngineAdapter } from "./PersonaEnginePanel";
+import { RightInspector } from "./RightInspector";
 import { PipWorkingFooter, type PipPresenceScope } from "./PipPresence";
 import { PipThrowLayer } from "./PipThrowLayer";
 import { WeChatPairingBubble, weChatBubbleMode } from "./WeChatPairingBubble";
@@ -1632,7 +1638,7 @@ function SplitChatView(props: { chat: () => SplitChatController; proseBucket: ()
                           ref={(node: ViewRef) => {
                             ending = node;
                           }}
-                          class={`h-9 ${CHAT_STAGE} justify-center`}
+                          class={`h-9 ${chatStage(false)} justify-center`}
                         >
                           <Presence show={c().running() || c().mood() === "happy"} scaleFrom={0.96} duration={150}>
                             <View class="flex-row items-center gap-2 pt-1">
@@ -1651,7 +1657,7 @@ function SplitChatView(props: { chat: () => SplitChatController; proseBucket: ()
                     persona() ? (
                       <TranscriptRow row={row() as ChatRow} activityMaxHeight={180} presence={presence} />
                     ) : (
-                      <View class={CHAT_STAGE}>
+                      <View class={chatStage(false)}>
                         <SplitRowItem
                           row={row()}
                           proseBucket={props.proseBucket()}
@@ -1717,6 +1723,7 @@ function SplitChatView(props: { chat: () => SplitChatController; proseBucket: ()
           engineAdapter={engineAdapter}
           engineTestIDPrefix="split-persona-run"
           availableWidth={personaPanelWidth}
+          onOpenDetails={(id) => openPersonaInspector(id, "split")}
         />
       </If>
 
@@ -1730,6 +1737,31 @@ function SplitChatView(props: { chat: () => SplitChatController; proseBucket: ()
       <If when={persona()}>
         <PipThrowLayer surface={throwSurface} smsSlotOf={smsSlotOf} />
       </If>
+      <RightInspector
+        open={() => personaInspector().open && personaInspector().targetPane === "split"}
+        onClose={closePersonaInspector}
+        paneWidth={personaPanelWidth}
+        forceOverlay
+        overlayOnly
+        allowOverlay={() => currentView().name === "chat" || currentView().name === "group"}
+        overlayTestID="persona-inspector-overlay"
+        backdropTestID="persona-inspector-backdrop"
+        mobileTitle={() => tr("Super Agent Details", "Super Agent 详情")}
+        inspector={() => (
+          <AgentSettingsTab
+            personaId={() => personaInspector().personaId}
+            active={() => personaInspector().open && personaInspector().targetPane === "split" && (currentView().name === "chat" || currentView().name === "group")}
+            engineAdapter={engineAdapter}
+            onClose={closePersonaInspector}
+            onOpenPersonaRules={() => {
+              const id = personaInspector().personaId;
+              closePersonaInspector();
+              openAgentSpace(id, "persona");
+            }}
+            onDeleted={closePersonaInspector}
+          />
+        )}
+      />
     </View>
   );
 }
@@ -1755,6 +1787,7 @@ export function SplitPane() {
     const target = splitTarget();
     untracked(() => {
       if (!target || target.kind !== "chat") {
+        if (personaInspector().open && personaInspector().targetPane === "split") closePersonaInspector();
         controller()?.dispose();
         controller.set(undefined);
         proseBucket.set(undefined);
@@ -1766,6 +1799,7 @@ export function SplitPane() {
       }
       const nextKey = target.file || target.ref;
       if (nextKey === lastKey && controller()) return;
+      if (personaInspector().open && personaInspector().targetPane === "split") closePersonaInspector();
       controller()?.dispose();
       releaseLastProse();
       lastKey = nextKey;

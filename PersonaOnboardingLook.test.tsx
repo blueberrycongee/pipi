@@ -107,9 +107,9 @@ for (const colorScheme of ["light", "dark"] as const) {
     await app.submit("id:composer-input");
     await app.waitFor("id:persona-header-capsule");
     await app.press("id:persona-header-capsule");
-    await app.waitFor("id:agent-space");
-    await app.waitFor("id:agent-settings-avatar-trigger");
-    await app.press("id:agent-settings-avatar-trigger");
+    await app.waitFor("id:persona-inspector");
+    await app.waitFor("id:agent-settings-avatar");
+    await app.press("id:agent-settings-avatar");
     await app.waitFor("id:agent-settings-coat-picker");
     await shot(app, `.nsh/shots/persona-avatar-popover-${colorScheme}.png`);
     expect(app.count("id:agent-settings-coat-shiba")).toBe(1);
