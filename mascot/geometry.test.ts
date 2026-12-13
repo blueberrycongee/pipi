@@ -11,6 +11,9 @@ import {
   headphonePalette,
   headphones,
   LINE_PAINT,
+  PORTRAIT,
+  silhouette,
+  tailPivot,
   pip,
   type CoatId,
   type Path,
@@ -192,4 +195,24 @@ test("the blue-grey coats wear a warm colorway, not the indigo they would melt i
     // A dark head gets a brighter shell than a light one.
     expect(luminance(headphonePalette("black", scheme).shell)).toBeGreaterThan(luminance(headphonePalette("ghost", scheme).shell));
   }
+});
+
+test("each saved Bot has a distinct portrait with a centered rotating background", () => {
+  const designs = new Set<string>();
+  for (const id of COAT_IDS) {
+    const frame = silhouette(id);
+    const [cx, cy] = tailPivot(id);
+    expect(bounds([frame])).toEqual({
+      minX: PORTRAIT.x, maxX: PORTRAIT.x + PORTRAIT.w,
+      minY: PORTRAIT.y, maxY: PORTRAIT.y + PORTRAIT.h,
+    });
+    expect(cx).toBe(PORTRAIT.x + PORTRAIT.w / 2);
+    expect(cy).toBe(PORTRAIT.y + PORTRAIT.h / 2);
+    const pose = pip("idle", id);
+    expect(pose[0]).toBe(frame);
+    expect(frame.wag).toBe(true);
+    expect(pose.some((s) => s.kind === "path" && s.wag && s.clip)).toBe(true);
+    designs.add(JSON.stringify(pose));
+  }
+  expect(designs.size).toBe(COAT_IDS.length);
 });

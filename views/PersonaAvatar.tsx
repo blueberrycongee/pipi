@@ -343,7 +343,7 @@ export function PersonaAvatar(props: {
       when={custom()}
       else={
         <View testID={props.testID} class="size-full items-center justify-center">
-          <Pip size={props.size} mood={mood()} still={isStill()} listening={props.listening} coat={coat()} />
+          <Pip avatar size={props.size} mood={mood()} still={isStill()} listening={props.listening} coat={coat()} />
         </View>
       }
     >

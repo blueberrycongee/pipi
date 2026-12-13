@@ -4,7 +4,7 @@ import { acquireListeningHost, systemMusicPlaying } from "../store/music";
 import { pipCoat, pipListeningCompanion } from "../store/prefs";
 import { appForeground, BREATH_MS, EASING, LayerActive } from "../ui/motion";
 import { SurfaceActiveContext } from "../views/PipAdornments";
-import { BOUNDS, GRID, HEADPHONE_PAD, HEADPHONE_RIM, HEADPHONE_SHELL, headphonePaint, headphonePalette, headphones, LINE_PAINT, pip, silhouette, tailPivot, type CoatId, type Ellipse, type Mood, type Paint, type Path, type Shape } from "./geometry";
+import { BOUNDS, PORTRAIT, HEADPHONE_PAD, HEADPHONE_RIM, HEADPHONE_SHELL, headphonePaint, headphonePalette, headphones, LINE_PAINT, pip, silhouette, tailPivot, type CoatId, type Ellipse, type Mood, type Paint, type Path, type Shape } from "./geometry";
 
 export type { CoatId, Mood } from "./geometry";
 
@@ -41,8 +41,7 @@ export function pipMotionPlan(mood: Mood, size: number): PipMotionPlan {
         body: { duration: 2200, iterations: "infinite", easing: "easeInOut", frameRate: 24, keyframes: { translateY: [0, -size * 0.045, 0], rotate: [0, -2.5, 0] } },
       };
     case "work":
-      // A ghost does not walk: it bobs, and the tail keeps time — two bobs
-      // to the working labels' shared breath, so every alive cue keeps one clock.
+      // Two bobs to the working labels' shared breath.
       return {
         blink: "none",
         body: { duration: BREATH_MS / 2, iterations: "infinite", easing: "easeInOut", frameRate: 20, keyframes: { translateY: [0, -size * 0.05, 0] } },
@@ -105,7 +104,7 @@ export function drawEighthNote(cx: CanvasRenderingContext2D, width: number, ink:
   cx.stroke();
 }
 
-/** Idle Pip listening along: a soft down-beat nod with a small lean, the tail keeping time at a third of work's swing. */
+/** Idle Pip listening along: a soft down-beat nod with a small lean, the backdrop keeping time at a third of work's swing. */
 export function pipListeningMotionPlan(size: number): PipMotionPlan {
   const dip = size * 0.018;
   const lift = -size * 0.006;
@@ -171,7 +170,7 @@ const drawShape = (cx: CanvasRenderingContext2D, shape: Shape, body: Path, paint
   if (shape.clip) cx.restore();
 };
 
-/** Partitions `pip(mood, coat)` shapes into static GPU-composited layers: wagging tail, body, and blinking eye lids. */
+/** Partitions `pip(mood, coat)` shapes into static GPU-composited layers: rotating backdrop, portrait, and blinking eye lids. */
 function partitionPipShapes(shapes: readonly Shape[]): { wag: Path[]; body: Shape[]; lids: Ellipse[] } {
   const wag: Path[] = [];
   const body: Shape[] = [];
@@ -209,7 +208,7 @@ const resolvePipShapes = (mood: Mood, coat: CoatId): Shape[] =>
  *
  * Each layer's drawing is recorded once per mood/coat with zero animated values
  * inside `draw()`, so CoreGraphics never re-rasterizes vector paths per frame.
- * Every motion (body bob/nod, tail wag, eye blink, headphone drop/fade, note
+ * Every motion (body bob/nod, backdrop swing, eye blink, headphone drop/fade, note
  * drift) runs strictly as GPU `CALayer` transforms and opacity. Idle Pip is
  * intentionally motionless: a foreground but inactive window must not keep the
  * compositor awake. `still` also draws active moods at rest, for marks that
@@ -221,30 +220,42 @@ const resolvePipShapes = (mood: Mood, coat: CoatId): Shape[] =>
  * puts on headphones, nods along and a faint note drifts by its ear. Any real
  * mood takes over at once and the headphones come off.
  */
-export function Pip(props: { size: number; mood?: Mood; coat?: CoatId; still?: boolean; listening?: boolean; class?: string }) {
+interface PipProps {
+  size: number;
+  mood?: Mood;
+  coat?: CoatId;
+  still?: boolean;
+  listening?: boolean;
+  class?: string;
+  /** Fill a square avatar slot. Stickers keep their existing wider canvas. */
+  avatar?: boolean;
+}
+
+export function Pip(props: PipProps) {
   // A still Pip is the settled frame of the live one, so it skips the whole
   // motion rig: no animated values, no effects, no blink or repaint timers.
   return (
     <If
       when={props.still ?? false}
-      else={<PipLive size={props.size} mood={props.mood} coat={props.coat} listening={props.listening} class={props.class} />}
+      else={<PipLive avatar={props.avatar} size={props.size} mood={props.mood} coat={props.coat} listening={props.listening} class={props.class} />}
     >
-      <PipStill size={props.size} mood={props.mood} coat={props.coat} class={props.class} />
+      <PipStill avatar={props.avatar} size={props.size} mood={props.mood} coat={props.coat} class={props.class} />
     </If>
   );
 }
 
 /** A Pip that can move: static cached `<Canvas>` layers driven purely by GPU transforms and opacity. */
-function PipLive(props: { size: number; mood?: Mood; coat?: CoatId; still?: boolean; listening?: boolean; class?: string }) {
-  // How open the eyes are (1 open, 0 shut) and the tail's angle about its root, in radians.
+function PipLive(props: PipProps) {
+  // How open the eyes are (1 open, 0 shut) and the backdrop's angle, in radians.
   const lids = createAnimatedValue(1);
   const tail = createAnimatedValue(0);
   const tailDeg = tail.mul(180 / Math.PI);
   const body = createMotion();
   const mood = () => props.mood ?? "idle";
   const coat = () => props.coat ?? pipCoat();
-  const scale = () => props.size / GRID;
-  const height = () => (props.size * BOUNDS.h) / GRID;
+  const frame = props.avatar ? PORTRAIT : BOUNDS;
+  const scale = () => props.size / frame.w;
+  const height = () => (props.size * frame.h) / frame.w;
   const probe = { lids, tail, body };
   pipMotionObserver?.({ type: "probe", probe });
   let blinkTimer: ReturnType<typeof setTimeout> | undefined;
@@ -255,12 +266,12 @@ function PipLive(props: { size: number; mood?: Mood; coat?: CoatId; still?: bool
   const tailOrigin = computed((): [number, number] => {
     const [px, py] = tailPivot(coat());
     const s = scale();
-    return [px * s, (py - BOUNDS.y) * s];
+    return [(px - frame.x) * s, (py - frame.y) * s];
   });
   const lidOrigin = computed((): [number, number] => {
     const cy = layers().lids[0]?.cy ?? 30.5;
     const s = scale();
-    return [props.size / 2, (cy - BOUNDS.y) * s];
+    return [props.size / 2, (cy - frame.y) * s];
   });
 
   // A canvas that lands inside a busy batch can lose its whole-picture
@@ -408,9 +419,9 @@ function PipLive(props: { size: number; mood?: Mood; coat?: CoatId; still?: bool
 
   const drawLayer = (cx: CanvasRenderingContext2D, width: number, items: readonly Shape[]) => {
     repaint();
-    const s = width / GRID;
+    const s = width / frame.w;
     cx.scale(s, s);
-    cx.translate(0, -BOUNDS.y);
+    cx.translate(-frame.x, -frame.y);
     const bodyPath = silhouette(coat());
     for (const shape of items) drawShape(cx, shape, bodyPath, paint);
   };
@@ -499,12 +510,12 @@ function PipLive(props: { size: number; mood?: Mood; coat?: CoatId; still?: bool
 }
 
 /**
- * A `still` Pip: the settled frame of the live pose — eyes open, tail at rest,
+ * A `still` Pip: the settled frame of the live pose — eyes open, backdrop at rest,
  * no headphones — drawn with none of the motion rig (no animated values, no
  * effects, no blink timers). It listens to nothing: `still` silences Pip, so
  * the headphones and the note can never be worn here.
  */
-function PipStill(props: { size: number; mood?: Mood; coat?: CoatId; class?: string }) {
+function PipStill(props: PipProps) {
   // A canvas that lands inside a busy batch can lose its whole-picture paint;
   // re-sending the drawing shortly after mount marks the full layer again.
   const repaint = signal(0);
@@ -515,7 +526,8 @@ function PipStill(props: { size: number; mood?: Mood; coat?: CoatId; class?: str
 
   // No paint is ever a headphone part here, so no palette is ever resolved.
   const paint = (p: Paint) => (p === LINE_PAINT ? token("pip-line") : p);
-  const height = () => (props.size * BOUNDS.h) / GRID;
+  const frame = props.avatar ? PORTRAIT : BOUNDS;
+  const height = () => (props.size * frame.h) / frame.w;
 
   return (
     <View class={props.class} style={{ width: props.size, height: height() }} accessibilityLabel="pipi" role="image">
@@ -523,9 +535,9 @@ function PipStill(props: { size: number; mood?: Mood; coat?: CoatId; class?: str
         style={{ width: props.size, height: height(), transformOrigin: "bottom" }}
         draw={(cx, { width }) => {
           repaint();
-          const s = width / GRID;
+          const s = width / frame.w;
           cx.scale(s, s);
-          cx.translate(0, -BOUNDS.y);
+          cx.translate(-frame.x, -frame.y);
           const coat = props.coat ?? pipCoat();
           const body = silhouette(coat);
           for (const shape of resolvePipShapes(props.mood ?? "idle", coat)) drawShape(cx, shape, body, paint);

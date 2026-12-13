@@ -1,4 +1,4 @@
-// Renders pipi's brand assets from the mascot's geometry (mascot/geometry.ts):
+// Renders pipi's brand assets from scripts/logo.mjs and mascot/geometry.ts:
 //
 //   node scripts/render-brand.mjs
 //
@@ -13,7 +13,8 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { crc32, deflateSync } from "node:zlib";
-import { COAT_IDS, GRID, LINE_COLORS, LINE_PAINT, pip, silhouette, svgPath } from "../mascot/geometry.ts";
+import { logo, LOGO_GRID } from "./logo.mjs";
+import { COAT_IDS, GRID, PORTRAIT, LINE_COLORS, LINE_PAINT, pip, silhouette, svgPath } from "../mascot/geometry.ts";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const out = (...parts) => {
@@ -36,7 +37,7 @@ function svgShape(s, line) {
 function svg(mood, coat = "ghost", { size = 256, line = LINE_COLORS.light } = {}) {
   const body = pip(mood, coat).map((s) => svgShape(s, line)).join("");
   const clip = `<defs><clipPath id="body"><path d="${svgPath(silhouette(coat).d)}"/></clipPath></defs>`;
-  return `<svg xmlns="http://www.w3.org/2000/svg" width="${size}" height="${size}" viewBox="0 0 ${GRID} ${GRID}"><title>Pip</title>${clip}${body}</svg>\n`;
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="${size}" height="${size}" viewBox="${PORTRAIT.x} ${PORTRAIT.y} ${PORTRAIT.w} ${PORTRAIT.h}"><title>Pip</title>${clip}${body}</svg>\n`;
 }
 
 // ── Raster ──────────────────────────────────────────────────────────────────
@@ -220,6 +221,10 @@ function drawPip(target, mood, ox, oy, side, { coat = "ghost", line = LINE_COLOR
       }
     }
   }
+  drawShapes(target, shapes, ox + (GRID / 2 - PORTRAIT.x - PORTRAIT.w / 2) * scale, oy, side, scale, rgb, body);
+}
+
+function drawShapes(target, shapes, ox, oy, side, scale, rgb, body) {
   for (let y = Math.max(0, Math.floor(oy)); y < Math.min(target.height, Math.ceil(oy + side)); y++) {
     const gy = (y + 0.5 - oy) / scale;
     for (let x = Math.max(0, Math.floor(ox)); x < Math.min(target.width, Math.ceil(ox + side)); x++) {
@@ -238,15 +243,25 @@ function drawPip(target, mood, ox, oy, side, { coat = "ghost", line = LINE_COLOR
   }
 }
 
-/** Pip alone on a transparent square, filling its width: the proofs of small sizes. */
-function glyph(size, mood = "idle") {
+const mark = logo.map(prepare);
+
+function drawLogo(target, ox, oy, side, dark = false) {
+  const scale = side / LOGO_GRID;
+  if (dark) {
+    const halo = logo.map((s) => prepare({ ...s, stroke: "#FFFFFF", width: (s.width ?? 0) + 4 }));
+    drawShapes(target, halo, ox, oy, side, scale, hex);
+  }
+  drawShapes(target, mark, ox, oy, side, scale, hex);
+}
+
+function glyph(size) {
   const target = canvas(size);
-  drawPip(target, mood, 0, 0, size);
+  drawLogo(target, 0, 0, size);
   return target;
 }
 
 /**
- * The app icon: Pip on a pure white macOS squircle tile (an 824 px squircle in
+ * The app icon: the ink-ear cat on a pure white macOS squircle tile (an 824 px squircle in
  * a 1024 px canvas, flat #FFFFFF with no drop or floor shadows).
  */
 function icon(size = 1024) {
@@ -264,16 +279,14 @@ function icon(size = 1024) {
     return (k - 1) * half * 0.92;
   };
   const white = hex("#FFFFFF");
-  const pipSide = 620 * u;
-  const pipX = cx - pipSide / 2 - 8 * u;
-  const pipY = cy - pipSide / 2 - 6 * u;
+  const logoSide = 736 * u;
   for (let y = 0; y < size; y++) {
     for (let x = 0; x < size; x++) {
       const a = cover(squircle(x + 0.5, y + 0.5));
       if (a > 0) target.over(y * size + x, white, a);
     }
   }
-  drawPip(target, "idle", pipX, pipY, pipSide);
+  drawLogo(target, cx - logoSide / 2, cy - logoSide / 2, logoSide);
   return target;
 }
 
@@ -289,7 +302,7 @@ function proof() {
   grounds.forEach((_, row) => {
     let x = pad;
     for (const size of sizes) {
-      drawPip(target, "idle", x, row * (height / 2) + pad + (128 - size), size, { line: row ? LINE_COLORS.dark : LINE_COLORS.light });
+      drawLogo(target, x, row * (height / 2) + pad + (128 - size), size, row === 1);
       x += size + pad;
     }
   });
@@ -440,7 +453,8 @@ function dmgBackground(scale = 1) {
 }
 
 writeFileSync(out("icon.png"), png(icon(1024)));
-writeFileSync(out("assets", "brand", "pip.svg"), svg("idle"));
+const logoSvg = `<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 ${LOGO_GRID} ${LOGO_GRID}"><title>pipi</title>${logo.map((s) => svgShape(s)).join("")}</svg>\n`;
+writeFileSync(out("assets", "brand", "pip.svg"), logoSvg);
 for (const mood of ["think", "write", "happy", "error", "sleep"]) writeFileSync(out("assets", "brand", `pip-${mood}.svg`), svg(mood));
 for (const size of [16, 32, 64]) writeFileSync(out("assets", "brand", "proof", `pip-${size}.png`), png(glyph(size)));
 writeFileSync(out("assets", "brand", "proof", "sizes.png"), png(proof()));

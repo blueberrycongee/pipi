@@ -11,6 +11,13 @@ Format guidelines for contributors and agents are defined in `AGENTS.md` (`## Re
 
 ### Fixed
 
+## v0.3.10 (2026-12-14)
+
+### Improved
+
+- **New ink-ear cat app icon & brand mark**: Switched pipi's app icon (`icon.png`), brand SVG, and macOS DMG artwork to the standalone brush-ink-ear cat mark, cleanly decoupled from individual Bot avatar coats.
+- **Redesigned all 14 built-in Bot avatars (Mid-Century Modern × Memphis)**: Rebuilt all 7 cat and 7 dog Super Agent portraits with retro Mid-Century Modern silhouettes, Memphis color-blocking, geometric patterns, and asymmetrical framing — preserving existing coat selections, custom avatars, and all live dynamic moods (blinking, writing, thinking, happy, resting, listening) with a gentle geometric backdrop sway.
+
 ## v0.3.9 (2026-12-14)
 
 ### New
