@@ -2,6 +2,7 @@ import { cleanup, createAnimatedValue, effect, reduceMotion, signal, Text, untra
 import { Button as BaseButton } from "nsh/base";
 import { tr } from "../lib/i18n";
 import { chatStage, isTouchLayout } from "../lib/layout";
+import { channelTypeForPreset } from "../lib/persona-presets";
 import { copyText, resetWechatPairing, wechatStatus } from "../store/app";
 import {
   clearJustPaired,
@@ -43,7 +44,7 @@ export function WeChatPairingBubble(props: {
   let disposed = false;
   let lastMeasuredHeight = 0;
 
-  const isWechatCompanion = () => props.persona()?.presetId === "wechat-companion";
+  const isWechatCompanion = () => channelTypeForPreset(props.persona()?.presetId) === "wechat";
   const personaId = () => props.persona()?.personaId;
   const mode = () => weChatBubbleMode(wechatStatus(), props.persona(), props.rowCount());
   const ownQr = () => {

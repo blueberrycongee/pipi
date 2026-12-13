@@ -266,3 +266,39 @@ test("pause exists only where something animates — palette and settings agree"
   await app.waitFor("text:Pause Dynamic Wallpaper");
   await app.keyboard.press("escape");
 });
+
+test("switching between all four built-in live presets updates preset and keeps theme-synced presets free of dominantColor", async () => {
+  const key = "pipi.prefs.v1";
+  const app = await open(
+    "./Harness.tsx",
+    opts({
+      "harness.scenario": "welcome",
+      [key]: prefs({ wallpaperThemeColors: true, themePreset: "nord", accentColor: "auto" }),
+    }),
+  );
+  await app.waitFor("text:What are we building?");
+  await app.press("label:Settings");
+  await app.waitFor("id:wallpaper-preset-aurora");
+
+  for (const preset of ["aurora", "pixel", "ascii"] as const) {
+    await app.press(`id:wallpaper-preset-${preset}`);
+    await app.waitUntil(() => JSON.parse(app.storage()[key] ?? "{}").wallpaper?.preset === preset);
+    const saved = JSON.parse(app.storage()[key] ?? "{}") as {
+      wallpaper?: { preset?: string; name?: string; dominantColor?: string };
+      wallpaperThemeColors?: boolean;
+    };
+    expect(saved.wallpaper?.name).toBe(WALLPAPER_PRESET_META[preset].name);
+    expect(saved.wallpaper?.dominantColor).toBeUndefined();
+    // User's stored wallpaperThemeColors preference is preserved for photos, yet never hijacks theme-synced presets.
+    expect(saved.wallpaperThemeColors).toBe(true);
+    expect(app.texts()).not.toContain("Wallpaper colors take priority");
+  }
+
+  await app.press("id:wallpaper-preset-jelly");
+  await app.waitUntil(() => JSON.parse(app.storage()[key] ?? "{}").wallpaper?.preset === "jelly");
+  const jellySaved = JSON.parse(app.storage()[key] ?? "{}") as {
+    wallpaper?: { preset?: string; name?: string; dominantColor?: string };
+  };
+  expect(jellySaved.wallpaper?.name).toBe("Medusa");
+  expect(jellySaved.wallpaper?.dominantColor).toBe("#3340c8");
+});

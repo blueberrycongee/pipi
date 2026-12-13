@@ -237,6 +237,40 @@ test("switching between clean and wallpaper skins during onboarding keeps top ba
   expect(Math.abs(jelly.skip.y - clean.skip.y)).toBeLessThan(0.5);
 });
 
+test("Step 1 displays all five backdrop cards in one aligned row without clipping and applies each preset", async () => {
+  const app = await launch();
+  await app.waitFor("id:onboarding-root");
+  await app.press("id:onboarding-continue");
+  await app.waitFor("id:onboarding-backdrop-row");
+
+  const row = app.layout("id:onboarding-backdrop-row")!;
+  const tileIds = [
+    "onboarding-backdrop-clean",
+    "onboarding-backdrop-aurora",
+    "onboarding-backdrop-pixel",
+    "onboarding-backdrop-ascii",
+    "onboarding-backdrop-jelly",
+  ] as const;
+
+  const boxes = tileIds.map((id) => {
+    expect(app.count(`id:${id}`)).toBe(1);
+    return app.layout(`id:${id}`)!;
+  });
+  expect(new Set(boxes.map((b) => Math.round(b.y))).size).toBe(1);
+  for (const box of boxes) {
+    expect(box.x).toBeGreaterThanOrEqual(row.x - 0.5);
+    expect(box.x + box.width).toBeLessThanOrEqual(row.x + row.width + 0.5);
+    expect(box.width).toBeGreaterThan(80);
+  }
+
+  for (const preset of ["aurora", "pixel", "ascii", "jelly"] as const) {
+    await app.press(`id:onboarding-backdrop-${preset}`);
+    await app.waitUntil(() => JSON.parse(app.storage()["pipi.prefs.v1"] ?? "{}").wallpaper?.preset === preset);
+  }
+  await app.press("id:onboarding-backdrop-clean");
+  await app.waitUntil(() => JSON.parse(app.storage()["pipi.prefs.v1"] ?? "{}").wallpaper === null);
+});
+
 test("skip completes onboarding without blocking on setup", async () => {
   const app = await launch();
   await app.waitFor("id:onboarding-root");

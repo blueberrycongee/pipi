@@ -527,6 +527,81 @@ export function resolveAccentColor(preset: ThemePreset, accent: AccentChoice): A
   return accent === "auto" ? THEME_PRESET_DEFS[preset].defaultAccent : accent;
 }
 
+export type RgbTuple = readonly [number, number, number];
+
+export interface ShaderPaletteRgb {
+  paper: RgbTuple;
+  accent: RgbTuple;
+  ink: RgbTuple;
+}
+
+// Calibrated straight-sRGB (0..1) triples derived directly from each palette's
+// `oklch` `background` and `foreground` tokens so procedural `<Shader>` presets
+// and `<Canvas>` thumbnails blend seamlessly with `PaneVeil` in both appearances.
+const SHADER_SURFACE_RGB: Record<
+  ThemePreset,
+  {
+    light: { paper: RgbTuple; ink: RgbTuple };
+    dark: { paper: RgbTuple; ink: RgbTuple };
+  }
+> = {
+  default: {
+    light: { paper: [1, 1, 1], ink: [0.0618, 0.0736, 0.0947] },
+    dark: { paper: [0.0657, 0.0726, 0.0849], ink: [0.8823, 0.8898, 0.903] },
+  },
+  paper: {
+    light: { paper: [0.9915, 0.98, 0.9649], ink: [0.1078, 0.0858, 0.0699] },
+    dark: { paper: [0.0864, 0.0729, 0.0618], ink: [0.9089, 0.8934, 0.8738] },
+  },
+  graphite: {
+    light: { paper: [1, 1, 1], ink: [0.0559, 0.0559, 0.0559] },
+    dark: { paper: [0.0585, 0.0585, 0.0585], ink: [0.902, 0.902, 0.902] },
+  },
+  nord: {
+    light: { paper: [0.9553, 0.9747, 0.9882], ink: [0.0838, 0.1279, 0.1644] },
+    dark: { paper: [0.0777, 0.1119, 0.1427], ink: [0.8759, 0.9032, 0.9223] },
+  },
+  tokyo: {
+    light: { paper: [0.9594, 0.9687, 0.991], ink: [0.0819, 0.1009, 0.1504] },
+    dark: { paper: [0.0542, 0.0709, 0.1147], ink: [0.8547, 0.8771, 0.9258] },
+  },
+  catppuccin: {
+    light: { paper: [0.9364, 0.9453, 0.9646], ink: [0.1493, 0.1621, 0.2145] },
+    dark: { paper: [0.0811, 0.0872, 0.1302], ink: [0.8633, 0.8784, 0.9348] },
+  },
+};
+
+// Calibrated straight-sRGB (0..1) triples derived from each accent's `oklch`
+// `brand` token in light and dark modes (capturing dark-mode luminance lift).
+const SHADER_ACCENT_RGB: Record<AccentColor, { light: RgbTuple; dark: RgbTuple }> = {
+  cobalt: { light: [0.2213, 0.3927, 0.9234], dark: [0.2903, 0.4654, 0.9589] },
+  frost: { light: [0.0787, 0.4922, 0.6839], dark: [0.1831, 0.5944, 0.7752] },
+  violet: { light: [0.4424, 0.3702, 0.8497], dark: [0.525, 0.4738, 0.9187] },
+  rose: { light: [0.727, 0.3064, 0.4723], dark: [0.828, 0.4297, 0.5895] },
+  terracotta: { light: [0.7422, 0.3556, 0.2344], dark: [0.8517, 0.4726, 0.3386] },
+  emerald: { light: [0, 0.5247, 0.3493], dark: [0.2052, 0.6586, 0.474] },
+  graphite: { light: [0.104, 0.104, 0.104], dark: [0.8956, 0.8956, 0.8956] },
+};
+
+/**
+ * Single source of truth for procedural `<Shader>` and `<Canvas>` wallpaper
+ * palettes, returning straight sRGB (`0..1`) triples for paper, accent, and ink.
+ */
+export function resolveShaderPaletteRgb(
+  preset: ThemePreset,
+  accent: AccentChoice,
+  dark: boolean,
+): ShaderPaletteRgb {
+  const mode = dark ? "dark" : "light";
+  const surface = SHADER_SURFACE_RGB[preset][mode];
+  const resolvedAccent = SHADER_ACCENT_RGB[resolveAccentColor(preset, accent)][mode];
+  return {
+    paper: surface.paper,
+    accent: resolvedAccent,
+    ink: surface.ink,
+  };
+}
+
 export interface MiniWindowPreviewColors {
   canvas: string;
   sidebar: string;

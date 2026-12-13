@@ -113,13 +113,25 @@ export function thinkingText(level: ThinkingLevel | (string & {})): { label: str
   }
 }
 
-/** Short thinking level labels for narrow inspector segmented controls (fits 2–4 options inside 256px without truncation). */
+/** Dedicated short "Off" labels for compact segmented controls across all 8 locales without colliding with global "Off" ("Désactivé" / "Desactivado"). */
+const THINKING_OFF_SHORT: Record<Lang, string> = {
+  en: "Off",
+  zh: "关",
+  "zh-Hant": "關",
+  ja: "オフ",
+  ko: "끔",
+  fr: "Non",
+  de: "Aus",
+  es: "No",
+};
+
+/** Short thinking level labels for narrow segmented controls (fits 2–4 options cleanly across all 8 locales without xhigh/max collisions). */
 export function thinkingShortLabel(level: ThinkingLevel | (string & {})): string {
   const normalized = String(level).toLowerCase();
   switch (normalized) {
     case "off":
     case "none":
-      return tr("Off", "关");
+      return THINKING_OFF_SHORT[activeLanguage()];
     case "minimal":
       return tr("Min", "极低");
     case "low":
@@ -129,6 +141,7 @@ export function thinkingShortLabel(level: ThinkingLevel | (string & {})): string
     case "high":
       return tr("High", "高");
     case "xhigh":
+      return tr("X-High", "超高");
     case "max":
       return tr("Max", "极高");
     default:

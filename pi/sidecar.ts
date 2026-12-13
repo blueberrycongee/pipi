@@ -15,6 +15,7 @@ import { stdinWriter } from "./stdin";
 import acpFormAsset from "../sidecar/acp-form.mjs?url";
 import acpRegistryAsset from "../sidecar/acp-registry.mjs?url";
 import agentUsageAsset from "../sidecar/agent-usage.mjs?url";
+import channelRegistryAsset from "../sidecar/channel-registry.mjs?url";
 import cliInstallAsset from "../sidecar/cli-install.mjs?url";
 import cloudRaceAsset from "../sidecar/cloud-race.mjs?url";
 import codexAppServerAsset from "../sidecar/codex-app-server.mjs?url";
@@ -29,6 +30,7 @@ import sessionHealAsset from "../sidecar/session-heal.mjs?url";
 import sessionHealCoreAsset from "../sidecar/session-heal-core.mjs?url";
 import sessionLineageCoreAsset from "../sidecar/session-lineage-core.mjs?url";
 import externalBridgeHostAsset from "../sidecar/external-bridge-host.mjs?url";
+import imessageLocalAsset from "../sidecar/imessage-local.mjs?url";
 import launchPiAsset from "../sidecar/launch-pi.mjs?url";
 import listSessionsAsset from "../sidecar/list-sessions.mjs?url";
 import listSessionsCoreAsset from "../sidecar/list-sessions-core.mjs?url";
@@ -69,6 +71,7 @@ import worktreePathAsset from "../sidecar/worktree-path.mjs?url";
 import worktreeAsset from "../sidecar/worktree.mjs?url";
 import worktreeCoreAsset from "../sidecar/worktree-core.mjs?url";
 import weixinIlinkAsset from "../sidecar/weixin-ilink.mjs?url";
+import slackSocketAsset from "../sidecar/slack-socket.mjs?url";
 import wsAsset from "../sidecar/ws.mjs?url";
 
 /** Every helper a sidecar tree needs, by file name, as the running bundle's `asset:/` URL. */
@@ -76,6 +79,7 @@ export const SIDECAR_ASSETS: Record<string, string> = {
   "acp-form.mjs": acpFormAsset,
   "acp-registry.mjs": acpRegistryAsset,
   "agent-usage.mjs": agentUsageAsset,
+  "channel-registry.mjs": channelRegistryAsset,
   "cli-install.mjs": cliInstallAsset,
   "cloud-race.mjs": cloudRaceAsset,
   "codex-app-server.mjs": codexAppServerAsset,
@@ -90,6 +94,7 @@ export const SIDECAR_ASSETS: Record<string, string> = {
   "session-heal-core.mjs": sessionHealCoreAsset,
   "session-lineage-core.mjs": sessionLineageCoreAsset,
   "external-bridge-host.mjs": externalBridgeHostAsset,
+  "imessage-local.mjs": imessageLocalAsset,
   "launch-pi.mjs": launchPiAsset,
   "list-sessions.mjs": listSessionsAsset,
   "list-sessions-core.mjs": listSessionsCoreAsset,
@@ -130,6 +135,7 @@ export const SIDECAR_ASSETS: Record<string, string> = {
   "worktree.mjs": worktreeAsset,
   "worktree-core.mjs": worktreeCoreAsset,
   "weixin-ilink.mjs": weixinIlinkAsset,
+  "slack-socket.mjs": slackSocketAsset,
   "ws.mjs": wsAsset,
 };
 
@@ -575,7 +581,10 @@ export const SIDECAR_FINGERPRINT_FILES = [
   "worktree.mjs",
   "media-cache.mjs",
   "groups.mjs",
+  "channel-registry.mjs",
   "weixin-ilink.mjs",
+  "slack-socket.mjs",
+  "imessage-local.mjs",
 ];
 
 let cachedFingerprintDir: string | undefined;

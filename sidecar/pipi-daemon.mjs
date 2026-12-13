@@ -62,8 +62,11 @@ import { loadAcpRegistry } from "./acp-registry.mjs";
 import { cachedDiffWorktree, evictWorktreeDiffCache, isGitRepository as probeIsGitRepository, worktreeStatus as probeWorktreeStatus } from "./worktree-core.mjs";
 import { probeEditors } from "./editors.mjs";
 import { discoverBots } from "./discover-bots.mjs";
-import { buildPresetArtifacts, githubRepoFromRemoteUrl, normalizeGitHubRepo, normalizeRssUrl, presetDefinition, PRESET_IDS, RADAR_TOPIC_PACKS } from "./persona-presets.mjs";
+import { buildPresetArtifacts, channelTypeForPreset, githubRepoFromRemoteUrl, normalizeGitHubRepo, normalizeRssUrl, presetDefinition, PRESET_IDS, RADAR_TOPIC_PACKS } from "./persona-presets.mjs";
+import { createChannelRegistry } from "./channel-registry.mjs";
+import { createIMessageChannel } from "./imessage-local.mjs";
 import { createWeixinChannel } from "./weixin-ilink.mjs";
+import { createSlackChannel } from "./slack-socket.mjs";
 import { createTriggerEngine, DEFAULT_SPAWN_MODE, isNoopReply, proxiedFetch, resolvePersonaTarget, WEBHOOK_BODY_LIMIT } from "./triggers.mjs";
 import { appendEdit, backgroundDelivery, editableMessage, editedMessage, editSnapshot, messageText, readEdits, silentEditReply } from "./message-edits.mjs";
 import { formContent } from "./acp-form.mjs";
@@ -4227,8 +4230,8 @@ function onSessionExit(session, code, signal, expected) {
       session.status = "idle";
     } else {
       if (exitTurnEvents.length) triggerEngine.reportTurnOutcome(exitTurnEvents, { failed: true, reason: clip(why, 300) });
-      if (wechatPeerFromInitiator(initiator)) {
-        forwardSettledWechatReply({ ...session, initiator }, `${session.title} (${session.agentName}) stopped mid-run: ${clip(why, 300)}`, true);
+      if (channelRegistry.parseInitiator(initiator)) {
+        channelRegistry.forwardSettledReply({ ...session, initiator }, `${session.title} (${session.agentName}) stopped mid-run: ${clip(why, 300)}`, true);
       }
       if (isSessionInitiator(initiator, session.id)) {
         if (!suppress) deliverToInitiator(session, `${session.title} (${session.agentName}) stopped mid-run: ${clip(why, 300)}`, "failed", initiator);
@@ -5944,62 +5947,6 @@ function silentBackgroundAck(session, answer) {
   return !session.turnRelaySeen;
 }
 
-function wechatPeerFromInitiator(initiator) {
-  if (typeof initiator !== "string" || !initiator.startsWith("wechat:")) return undefined;
-  const peer = initiator.slice("wechat:".length);
-  return peer || undefined;
-}
-
-function sanitizedWechatReply(answer) {
-  const text = String(answer ?? "").trim();
-  if (!text || isNoopReply(text) || silentEditReply(text)) return "";
-  if (text.startsWith("<pipi-message") || text.startsWith("<USER_REQUEST>") || text.startsWith("<pipi-event")) return "";
-  return text;
-}
-
-function queueWechatTurnDelivery(hook, peerId, { text = "", failed = false, files = [] } = {}) {
-  const deliveryText = text ? (failed ? `The pipi task failed: ${text}` : text) : "";
-  const logFailure = (kind, error) => {
-    console.error(`weixin-ilink: outbound ${kind} failed`, {
-      error: error instanceof Error ? error.name : "Error",
-      status: Number.isFinite(error?.status) ? error.status : undefined,
-    });
-  };
-  void (async () => {
-    if (typeof hook.sendTurn === "function") {
-      await hook.sendTurn(peerId, { text: deliveryText, media: files }).catch((error) => logFailure(files.length ? "turn" : "reply", error));
-      return;
-    }
-    if (deliveryText) await hook.sendReply(peerId, deliveryText).catch((error) => logFailure("reply", error));
-    for (const file of files) {
-      await hook.sendMedia(peerId, file).catch((error) => logFailure("media", error));
-    }
-  })();
-}
-
-function forwardSettledWechatReply(session, answer, failed = false, files = []) {
-  const peerId = wechatPeerFromInitiator(session.initiator);
-  if (!peerId) return false;
-  const hook = weixinChannel.getOutboundHook();
-  if (!hook || hook.personaId !== (session.personaId || DEFAULT_PERSONA_ID)) return true;
-  const text = sanitizedWechatReply(answer);
-  if (text || files.length) queueWechatTurnDelivery(hook, peerId, { text, failed, files });
-  return true;
-}
-
-function forwardBoundWechatAsyncReply(session, answer, { initiator, failed = false, noop = false, protocolSilentReply = false, silentAck = false, isAsyncWake = false, files = [] } = {}) {
-  if (!session?.persona || wechatPeerFromInitiator(initiator) || !isAsyncWake) return false;
-  const hook = weixinChannel?.getOutboundHook?.();
-  if (!hook || hook.personaId !== (session.personaId || DEFAULT_PERSONA_ID)) return false;
-  if (noop || protocolSilentReply || silentAck || silentEditReply(answer)) return false;
-  const text = sanitizedWechatReply(answer);
-  if (!text && !files.length) return false;
-  const peerId = typeof hook.defaultPeerId === "function" ? hook.defaultPeerId() : null;
-  if (!peerId) return false;
-  queueWechatTurnDelivery(hook, peerId, { text, failed, files });
-  return true;
-}
-
 function onSettled(session, record) {
   setStopping(session, false);
   clearPendingDialogs(session, { notify: true });
@@ -6041,7 +5988,7 @@ function onSettled(session, record) {
   if (aborted) {
     setStatus(session, "idle");
     // A run stopped on purpose tells the session that asked for it — unless that ancestor was stopped too.
-    if (!groupTurn && !suppress && !wechatPeerFromInitiator(initiator) && isSessionInitiator(initiator, session.id)) {
+    if (!groupTurn && !suppress && !channelRegistry.parseInitiator(initiator) && isSessionInitiator(initiator, session.id)) {
       deliverToInitiator(session, `${session.title} (${session.agentName}) was stopped.`, "failed", initiator);
     }
     clearIdleSessionTurnBuffers(session);
@@ -6052,10 +5999,10 @@ function onSettled(session, record) {
     reportTriggerTurnOutcome(session, { failed: true, reason: record.errorMessage || answer || "the woken turn failed" });
     setStatus(session, "failed");
     const failureAnswer = answer || `${session.title} (${session.agentName}) failed.`;
-    if (!groupTurn && !wechatPeerFromInitiator(initiator)) {
-      forwardBoundWechatAsyncReply(session, failureAnswer, { initiator, failed: true, isAsyncWake });
+    if (!groupTurn && !channelRegistry.parseInitiator(initiator)) {
+      channelRegistry.forwardBoundAsyncReply(session, failureAnswer, { initiator, failed: true, isAsyncWake });
     }
-    if (!groupTurn && !forwardSettledWechatReply({ ...session, initiator }, failureAnswer, true)) {
+    if (!groupTurn && !channelRegistry.forwardSettledReply({ ...session, initiator }, failureAnswer, true)) {
       if (!isSessionInitiator(initiator, session.id)) {
         if (initiator !== session.id && sessionUnseen(session)) {
           ensureUnread(session);
@@ -6078,14 +6025,14 @@ function onSettled(session, record) {
   const silentAck = silentBackgroundAck(session, answer);
   const silentBackgroundWake = session.persona && silentEditReply(answer) && backgroundDelivery({ content: session.lastPromptText || "" });
   const protocolSilentReply = strictSilentProtocolReply(deliveryAnswer) || session.turnProtocolSilent === true;
-  const wechatMedia = !groupTurn && !noop && !protocolSilentReply ? presentedMedia : [];
-  if (!groupTurn && !wechatPeerFromInitiator(initiator)) {
-    forwardBoundWechatAsyncReply(session, answer, { initiator, noop, protocolSilentReply, silentAck, isAsyncWake, files: wechatMedia });
+  const channelMedia = !groupTurn && !noop && !protocolSilentReply ? presentedMedia : [];
+  if (!groupTurn && !channelRegistry.parseInitiator(initiator)) {
+    channelRegistry.forwardBoundAsyncReply(session, answer, { initiator, noop, protocolSilentReply, silentAck, isAsyncWake, files: channelMedia });
   }
   clearIdleSessionTurnBuffers(session);
   if (!groupTurn) {
-    if (forwardSettledWechatReply({ ...session, initiator }, answer || "(finished without a reply)", false, wechatMedia)) {
-      // A WeChat-originated turn belongs to the phone conversation, not the desktop unread pile.
+    if (channelRegistry.forwardSettledReply({ ...session, initiator }, answer || "(finished without a reply)", false, channelMedia)) {
+      // A channel-originated turn belongs to the external conversation, not the desktop unread pile.
     } else if (!isSessionInitiator(initiator, session.id)) {
       if (initiator !== session.id && sessionUnseen(session) && !noop) {
         // Personal agents count visible conversational turns. A silent edit-only
@@ -6378,14 +6325,14 @@ function flushDeliveries(session) {
   if (!session.loaded || session.starting || session.exitExpected || session.status === "working" || session.status === "blocked") return;
   if (!session.deliverQueue.length) return;
   const queue = session.deliverQueue.splice(0);
-  // Group turns and WeChat peers carry their own routing context. Never blend
-  // one into an unrelated queued prompt: the merged answer could not be
-  // attributed honestly, and one phone peer must never receive another peer's reply.
+  // Group turns and external channel peers carry their own routing context. Never
+  // blend one into an unrelated queued prompt: the merged answer could not be
+  // attributed honestly, and one external peer must never receive another peer's reply.
   const routeFor = (initiator) => {
     const groupId = groupInitiatorId(initiator);
     if (groupId !== undefined) return `group:${groupId}`;
-    const wechatPeer = wechatPeerFromInitiator(initiator);
-    if (wechatPeer) return `wechat:${wechatPeer}`;
+    const channelRoute = channelRegistry.routeKeyForInitiator(initiator);
+    if (channelRoute) return channelRoute;
     return "ordinary";
   };
   const firstRoute = routeFor(queue[0].initiator);
@@ -6432,19 +6379,12 @@ function notifyBlocked(session, method) {
     }
     return;
   }
-  const wechatPeer = wechatPeerFromInitiator(initiator);
-  if (wechatPeer) {
+  if (channelRegistry.parseInitiator(initiator)) {
     if (sessionUnseen(session)) {
       ensureUnread(session);
       pushSession(session);
     }
-    const hook = weixinChannel.getOutboundHook();
-    if (hook && hook.personaId === (session.personaId || DEFAULT_PERSONA_ID)) {
-      const needs = method === "form" ? "an answer" : "approval";
-      queueWechatTurnDelivery(hook, wechatPeer, {
-        text: `${session.title} (${session.agentName}) is waiting for ${needs} in pipi on desktop — open pipi to continue.`,
-      });
-    }
+    channelRegistry.notifyBlocked(session, method);
     return;
   }
   const target = sessions.get(initiator);
@@ -6791,92 +6731,79 @@ const triggerEngine = createTriggerEngine({
 });
 
 
-function wechatAttachmentPlan(attachments) {
-  if (!Array.isArray(attachments) || attachments.length === 0) return undefined;
-  const plan = { images: [], files: [] };
-  for (const item of attachments) {
-    if (!item || typeof item.path !== "string" || !item.path) continue;
-    let bytes;
-    try {
-      bytes = fs.statSync(item.path).size;
-    } catch {}
-    const wire = {
-      path: item.path,
-      ...(typeof item.name === "string" && item.name ? { name: item.name } : {}),
-      ...(typeof item.mimeType === "string" && item.mimeType ? { mimeType: item.mimeType } : {}),
-      ...(typeof bytes === "number" ? { bytes } : {}),
-    };
-    if (String(item.mimeType || "").startsWith("image/")) plan.images.push({ ...wire, kind: "image" });
-    else plan.files.push({ ...wire, kind: "file" });
+function broadcastChannelStatus(channelType, status) {
+  for (const conn of controlClients) {
+    const scoped = channelRegistry.redactStatus(channelType, status, conn?.clientScope);
+    send(conn, { type: "channel_status", ...scoped });
+    if (channelType === "wechat") send(conn, { type: "wechat_status", ...scoped });
   }
-  return plan.images.length || plan.files.length ? plan : undefined;
 }
 
-let wechatStatusCache = { status: "unlinked" };
-
-function scopedWechatStatus(status, conn) {
-  const scoped = { ...(status || {}) };
-  if (conn?.clientScope === CLIENT_SCOPE_READ_ONLY) {
-    delete scoped.pairingCode;
-    delete scoped.pairingExpiresAt;
-    delete scoped.pairingRotation;
-  }
-  return scoped;
-}
-
-function broadcastWechatStatus(status) {
-  wechatStatusCache = status || { status: "unlinked" };
-  for (const conn of controlClients) send(conn, { type: "wechat_status", ...scopedWechatStatus(wechatStatusCache, conn) });
-}
-
-let weixinChannel;
-
-function uniqueWechatCompanionPersonaId() {
+function uniqueChannelCompanionPersonaId(channelType) {
   const companions = new Set();
   for (const session of sessions.values()) {
-    if (!session.persona || session.removed || session.presetId !== "wechat-companion") continue;
+    if (!session.persona || session.removed || channelTypeForPreset(session.presetId) !== channelType) continue;
     companions.add(session.personaId || DEFAULT_PERSONA_ID);
   }
   return companions.size === 1 ? [...companions][0] : null;
 }
 
+const channelRegistry = createChannelRegistry({
+  findPersonaSession: (personaId) => personaSessionFor(personaId),
+  findUniqueCompanionPersonaId: (channelType) => uniqueChannelCompanionPersonaId(channelType),
+  channelTypeForPreset,
+  normalizePersonaId,
+  deliverInbound: async ({ target, text, initiator, attachments }) => {
+    if (!validatePromptPayload({ text, attachments }).ok) return;
+    const imageSupport = attachments?.images?.length ? await resolveImageSupport(target) : undefined;
+    await deliverMessage(target, text, initiator, attachments, imageSupport);
+  },
+  onStatusChange: (channelType, status) => broadcastChannelStatus(channelType, status),
+  isNoopReply,
+  isSilentEditReply: silentEditReply,
+  defaultPersonaId: DEFAULT_PERSONA_ID,
+});
+
+let channelsInitialized = false;
+
 /**
- * Starts the channel only when the daemon itself boots. This module is also
- * imported as a library for its WebSocket helpers; construction at module
- * scope would otherwise read the operator's real channel state and open its
- * long poll inside innocent importer processes.
+ * Registers and starts external channel adapters only when the daemon itself
+ * boots. This module is also imported as a library for its WebSocket helpers;
+ * construction at module scope would otherwise read the operator's real channel
+ * state and open network/local watchers inside innocent importer processes.
  */
-function initializeWeixinChannel() {
-  if (weixinChannel) return weixinChannel;
-  weixinChannel = createWeixinChannel({
-    home,
-    baseUrl: process.env.PIPI_WEIXIN_BASE_URL || undefined,
-    cdnUrl: process.env.PIPI_WEIXIN_CDN_URL || undefined,
-    deliver: async (message) => {
-      const target = [...sessions.values()].find(
-        (s) => s.persona && (s.personaId || DEFAULT_PERSONA_ID) === message.personaId,
-      );
-      if (!target || typeof message.peerId !== "string" || !message.peerId) return;
-      const attachments = wechatAttachmentPlan(message.attachments);
-      if (!validatePromptPayload({ text: message.text, attachments }).ok) return;
-      const imageSupport = attachments?.images?.length ? await resolveImageSupport(target) : undefined;
-      await deliverMessage(target, message.text, `wechat:${message.peerId}`, attachments, imageSupport);
-    },
-    onStatusChange: (status) => broadcastWechatStatus(status),
-  });
-  weixinChannel.loadState().then(async () => {
-    let status = await weixinChannel.getStatus();
-    if (status.status === "connected" && !status.boundPersonaId) {
-      const personaId = uniqueWechatCompanionPersonaId();
-      if (personaId) {
-        await weixinChannel.bindPersona(personaId);
-        status = await weixinChannel.getStatus();
-      }
-    }
-    broadcastWechatStatus(status);
-    if (weixinChannel.getOutboundHook()) weixinChannel.startPolling();
-  }).catch(() => {});
-  return weixinChannel;
+function initializeChannels() {
+  if (channelsInitialized) return channelRegistry;
+  channelsInitialized = true;
+  channelRegistry.register(
+    createWeixinChannel({
+      home,
+      baseUrl: process.env.PIPI_WEIXIN_BASE_URL || undefined,
+      cdnUrl: process.env.PIPI_WEIXIN_CDN_URL || undefined,
+      deliver: (message) => channelRegistry.handleInbound("wechat", message),
+      onStatusChange: (status) => channelRegistry.updateStatus("wechat", status),
+    }),
+  );
+  channelRegistry.register(
+    createSlackChannel({
+      home,
+      apiBaseUrl: process.env.PIPI_SLACK_API_BASE_URL || undefined,
+      deliver: (message) => channelRegistry.handleInbound("slack", message),
+      onStatusChange: (status) => channelRegistry.updateStatus("slack", status),
+    }),
+  );
+  channelRegistry.register(
+    createIMessageChannel({
+      home,
+      dbPath: process.env.PIPI_IMESSAGE_DB_PATH || undefined,
+      attachmentsRoot: process.env.PIPI_IMESSAGE_ATTACHMENTS_ROOT || undefined,
+      imsgPath: process.env.PIPI_IMESSAGE_IMSG_PATH || undefined,
+      deliver: (message) => channelRegistry.handleInbound("imessage", message),
+      onStatusChange: (status) => channelRegistry.updateStatus("imessage", status),
+    }),
+  );
+  void channelRegistry.bootAll().catch(() => {});
+  return channelRegistry;
 }
 
 /** What a caller may ask of a trigger: an agent never grants one more than it holds itself. */
@@ -9357,7 +9284,8 @@ async function presetProbeRpc(input = {}, conn = undefined) {
       ...(gh.error && !ghAuth.authenticated ? { error: gh.error } : {}),
     },
     agents,
-    wechat: scopedWechatStatus(await weixinChannel.getStatus(), conn),
+    wechat: await channelRegistry.getStatus("wechat", conn?.clientScope),
+    channels: await channelRegistry.allStatuses(conn?.clientScope),
     flags: { groupBeta: false },
   };
 }
@@ -9498,9 +9426,7 @@ async function personaAdoptPresetRpc(input = {}) {
       });
       createdTriggerIds.push(created.id);
     }
-    if (presetId === "wechat-companion") {
-      await weixinChannel.bindPersona(personaId);
-    }
+    await channelRegistry.onPersonaAdopted(presetId, personaId);
     await importPersonaMemoryBody(personaId, artifacts.memoryBody);
     return {
       session: sessionInfo(session),
@@ -10823,8 +10749,7 @@ async function controlOp(conn, msg) {
         // the folder it describes is really gone.
         removeSessionRecord(session);
         await purgePersonaMemoryStorage(personaId);
-        const wechat = await weixinChannel.getStatus();
-        if (wechat.boundPersonaId === personaId) await weixinChannel.unbindPersona(personaId);
+        await channelRegistry.unbindPersonaFromAll(personaId);
         clearGroupTurnsForPersona(personaId);
         clearGroupRespondingForPersona(personaId);
         const { affected, deleted } = removePersonaFromAllGroups(groupStore, personaId);
@@ -10944,10 +10869,67 @@ async function controlOp(conn, msg) {
       }
       return;
     }
+    case "channel_status": {
+      try {
+        const channelType = typeof msg.channelType === "string" ? msg.channelType.trim() : "";
+        const status = await channelRegistry.getStatus(channelType, conn?.clientScope);
+        respond(conn, id, "channel_status", status);
+      } catch (error) {
+        respondError(conn, id, error.message);
+      }
+      return;
+    }
+    case "channels_status": {
+      try {
+        const channels = await channelRegistry.allStatuses(conn?.clientScope);
+        respond(conn, id, "channels_status", { channels });
+      } catch (error) {
+        respondError(conn, id, error.message);
+      }
+      return;
+    }
+    case "channel_action": {
+      try {
+        const channelType = typeof msg.channelType === "string" ? msg.channelType.trim() : "";
+        const action = typeof msg.action === "string" ? msg.action.trim() : "";
+        const params = msg.params && typeof msg.params === "object" && !Array.isArray(msg.params) ? msg.params : {};
+        const result = await channelRegistry.invokeAction(channelType, action, params);
+        const payload = result && typeof result === "object" && !Array.isArray(result) ? { ...result } : { result };
+        if (payload.status === "connected") {
+          const status = await channelRegistry.healPersonaBindingAfterConnect(channelType, params.personaId);
+          if (status?.boundPersonaId) payload.boundPersonaId = status.boundPersonaId;
+          if (status?.accountId) payload.accountId = status.accountId;
+        }
+        respond(conn, id, "channel_action", { channelType, action, ...payload });
+      } catch (error) {
+        respondError(conn, id, error.message);
+      }
+      return;
+    }
+    case "channel_disconnect": {
+      try {
+        const channelType = typeof msg.channelType === "string" ? msg.channelType.trim() : "";
+        await channelRegistry.disconnect(channelType);
+        respond(conn, id, "channel_disconnect", { channelType, ok: true });
+      } catch (error) {
+        respondError(conn, id, error.message);
+      }
+      return;
+    }
+    case "channel_bind_persona": {
+      try {
+        const channelType = typeof msg.channelType === "string" ? msg.channelType.trim() : "";
+        await channelRegistry.bindPersona(channelType, msg.personaId);
+        respond(conn, id, "channel_bind_persona", { channelType, ok: true });
+      } catch (error) {
+        respondError(conn, id, error.message);
+      }
+      return;
+    }
     case "wechat_status": {
       try {
-        const status = await weixinChannel.getStatus();
-        respond(conn, id, "wechat_status", scopedWechatStatus(status, conn));
+        const status = await channelRegistry.getStatus("wechat", conn?.clientScope);
+        respond(conn, id, "wechat_status", status);
       } catch (error) {
         respondError(conn, id, error.message);
       }
@@ -10955,7 +10937,7 @@ async function controlOp(conn, msg) {
     }
     case "wechat_qr_start": {
       try {
-        const result = await weixinChannel.startQrLogin();
+        const result = await channelRegistry.invokeAction("wechat", "qr_start");
         respond(conn, id, "wechat_qr_start", result);
       } catch (error) {
         respondError(conn, id, error.message);
@@ -10964,21 +10946,14 @@ async function controlOp(conn, msg) {
     }
     case "wechat_qr_poll": {
       try {
-        const result = await weixinChannel.pollQrStatus(typeof msg.qrToken === "string" ? msg.qrToken : "");
+        const result = await channelRegistry.invokeAction("wechat", "qr_poll", {
+          qrToken: typeof msg.qrToken === "string" ? msg.qrToken : "",
+        });
         const payload = { ...result };
         if (result.status === "connected") {
-          let status = await weixinChannel.getStatus();
-          if (status.status === "connected" && !status.boundPersonaId) {
-            const rawPersonaId = typeof msg.personaId === "string" ? msg.personaId.trim() : "";
-            const requestedPersonaId = rawPersonaId ? normalizePersonaId(rawPersonaId) : "";
-            const targetPersonaId = (requestedPersonaId && personaSessionFor(requestedPersonaId) ? requestedPersonaId : "") || uniqueWechatCompanionPersonaId();
-            if (targetPersonaId) {
-              await weixinChannel.bindPersona(targetPersonaId);
-              status = await weixinChannel.getStatus();
-            }
-          }
-          if (status.boundPersonaId) payload.boundPersonaId = status.boundPersonaId;
-          if (status.accountId) payload.accountId = status.accountId;
+          const status = await channelRegistry.healPersonaBindingAfterConnect("wechat", msg.personaId);
+          if (status?.boundPersonaId) payload.boundPersonaId = status.boundPersonaId;
+          if (status?.accountId) payload.accountId = status.accountId;
         }
         respond(conn, id, "wechat_qr_poll", payload);
       } catch (error) {
@@ -10988,7 +10963,7 @@ async function controlOp(conn, msg) {
     }
     case "wechat_disconnect": {
       try {
-        await weixinChannel.disconnect();
+        await channelRegistry.disconnect("wechat");
         respond(conn, id, "wechat_disconnect", { ok: true });
       } catch (error) {
         respondError(conn, id, error.message);
@@ -10997,7 +10972,7 @@ async function controlOp(conn, msg) {
     }
     case "wechat_pair_reset": {
       try {
-        const result = await weixinChannel.resetPairing();
+        const result = await channelRegistry.invokeAction("wechat", "pair_reset");
         respond(conn, id, "wechat_pair_reset", result);
       } catch (error) {
         respondError(conn, id, error.message);
@@ -11006,11 +10981,7 @@ async function controlOp(conn, msg) {
     }
     case "wechat_bind_persona": {
       try {
-        const personaId = typeof msg.personaId === "string" ? msg.personaId.trim() : "";
-        if (!personaId) throw new Error("personaId is required");
-        const held = [...sessions.values()].find((session) => session.persona && !session.removed && (session.personaId || DEFAULT_PERSONA_ID) === personaId);
-        if (!held) throw new Error("no such Super Agent");
-        await weixinChannel.bindPersona(personaId);
+        await channelRegistry.bindPersona("wechat", msg.personaId);
         respond(conn, id, "wechat_bind_persona", { ok: true });
       } catch (error) {
         respondError(conn, id, error.message);
@@ -11827,7 +11798,8 @@ async function controlConnection(conn) {
           clientScope,
           sync: { epoch: syncLog.epoch, cursor: syncLog.cursor(), capacity: syncLog.capacity },
           triggers: triggersSnapshot(conn),
-          wechat: scopedWechatStatus(wechatStatusCache, conn),
+          wechat: channelRegistry.cachedStatus("wechat", clientScope),
+          channels: channelRegistry.allCachedStatuses(clientScope),
         });
         continue;
       }
@@ -12617,7 +12589,7 @@ async function main() {
   void freshLoginShellPath();
   await fsp.mkdir(home, { recursive: true });
   await loadRegistry();
-  initializeWeixinChannel();
+  initializeChannels();
   if (config.mobileBeta) void ensureMeshClient().catch(() => undefined);
 
   const control = net.createServer((conn) => void controlConnection(conn));
@@ -12676,7 +12648,7 @@ async function main() {
     // Close the append queue before process-exit hooks can add more records;
     // then compact only after every already queued or in-flight write has landed.
     persistClosed = true;
-    weixinChannel.shutdown();
+    void channelRegistry.shutdownAll();
     triggerEngine.stop();
     stopWebhookServer();
     void (async () => {

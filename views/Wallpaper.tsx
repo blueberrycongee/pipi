@@ -24,10 +24,12 @@ import { Button as BaseButton } from "nsh/base";
 import { tr } from "../lib/i18n";
 import { edgeFade } from "../lib/scroll-mask";
 import { glassDuringResize } from "../lib/resize";
+import { resolveShaderPaletteRgb } from "../lib/theme-presets";
 import {
   clampAdjustment,
   DEFAULT_WALLPAPER_ADJUSTMENT,
   DYNAMIC_WALLPAPER_ENABLED,
+  hexToRgb,
   isAvailableWallpaperEffect,
   isDefaultAdjustment,
   isDynamicWallpaperConfig,
@@ -58,8 +60,10 @@ import {
   wallpaperMuted,
   wallpaperPaused,
   wallpaperPauseMode,
+  wallpaperThemeColors,
   wallpaperVideoClickAction,
 } from "../store/app";
+import { accentColor, themePreset } from "../store/prefs";
 import { Button, IconButton } from "../ui/Button";
 import { EASING, FloatingLayer, LayerActive } from "../ui/motion";
 import { GLASS_REGULAR, HEADER_GLASS, PAGE_GLASS, WALLPAPER_FROST } from "../ui/styles";
@@ -72,9 +76,10 @@ import { uiType } from "../ui/typography";
 const cursorX = createAnimatedValue(0.5);
 const cursorY = createAnimatedValue(0.5);
 // The pointer a preset sees: it drifts after the cursor instead of tracking
-// it, so a creature leans away rather than snapping to it.
+// it, so a creature leans away rather than snapping to it. Starts off-screen
+// (`-2.0`) so shaders never pin an idle glow/hole at the center of the window.
 const lureX = createAnimatedValue(0.5);
-const lureY = createAnimatedValue(0.5);
+const lureY = createAnimatedValue(-2.0);
 // Where the last click landed, and the agent's activity eased into a level —
 // a preset reads both continuously, so neither may step.
 const pingX = createAnimatedValue(0.5);
@@ -169,9 +174,9 @@ export function notifyWallpaperPointerLeave() {
     lureTimer = undefined;
   }
   pendingLure = undefined;
-  // Off the top of the window: a preset reads it as "no pointer".
+  // Off the top of the window: a preset reads mouseY <= -0.5 as "no pointer".
   if (wallpaperKindOf(wp) === "shader") {
-    flushLureTarget(0.5, -0.6);
+    flushLureTarget(0.5, -2.0);
   }
 }
 
@@ -375,6 +380,20 @@ function EffectSurface(props: {
     return base;
   };
 
+  const shaderPalette = computed(() => {
+    const dark = isDark();
+    const preset = themePreset();
+    const accent = accentColor();
+    // Subscribe to wallpaper theme tinting so toggling it refreshes token("background").
+    wallpaperThemeColors();
+    wallpaper()?.dominantColor;
+    const base = resolveShaderPaletteRgb(preset, accent, dark);
+    const tokenBg = hexToRgb(String(token("background")).slice(0, 7));
+    return tokenBg ? { ...base, paper: tokenBg } : base;
+  });
+
+  const activePreset = (): WallpaperPreset => resolveWallpaperPreset(props.config.preset) ?? "jelly";
+
   const activePresetUniforms = () => {
     // The window's rectangle inside the shader's box, in its uv — while the
     // viewport is unknown the defaults keep the window filling the box.
@@ -388,7 +407,11 @@ function EffectSurface(props: {
           viewH: fit.vp.height / (fit.s * fit.height),
         }
       : {};
-    const base = { ...wallpaperPresetUniforms(isDark(), 0), ...view, energy: energyLevel };
+    const base = {
+      ...wallpaperPresetUniforms(isDark(), 0, shaderPalette()),
+      ...view,
+      energy: energyLevel,
+    };
     if (interactiveActive()) {
       return {
         ...base,
@@ -413,16 +436,18 @@ function EffectSurface(props: {
     return (
       <>
         <If when={kind() === "shader"}>
-          <Shader
-            source={
-              WALLPAPER_PRESET_SHADERS[
-                resolveWallpaperPreset(props.config.preset) ?? "jelly"
-              ]
-            }
-            uniforms={activePresetUniforms()}
-            paused={isPaused()}
-            class="absolute inset-0"
-          />
+          {/* Keyed strictly by preset so switching presets rebuilds the shader
+              pipeline cleanly while theme/appearance changes update uniforms in place. */}
+          <Each of={[activePreset()]} key={(p) => p}>
+            {(preset) => (
+              <Shader
+                source={WALLPAPER_PRESET_SHADERS[preset()]}
+                uniforms={activePresetUniforms()}
+                paused={isPaused()}
+                class="absolute inset-0"
+              />
+            )}
+          </Each>
         </If>
         <If when={kind() === "video"}>
           {/* Keyed on the path: a late onLoad can only report for the file this

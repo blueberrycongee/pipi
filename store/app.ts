@@ -4304,6 +4304,12 @@ async function ensureDaemon(): Promise<DaemonClient | undefined> {
           onGroupActivity: (group) => {
             if (current()) updateGroupActivity(group);
           },
+          onChannelStatus: (channelType, status) => {
+            if (current()) receiveChannelStatus(channelType, status);
+          },
+          onChannelsSnapshot: (channels) => {
+            if (current()) receiveAllChannelStatuses(channels);
+          },
           onWechatStatus: (status) => {
             if (current()) receiveWechatStatus(status);
           },
@@ -4568,31 +4574,124 @@ export async function sendPersonalAgentPresetKickoff(sessionId: string, kickoffP
   await daemon.send(sessionId, kickoffPrompt, { fromLabel: tr("Preset setup", "预设初始化") });
 }
 
+type ChannelType = import("../lib/channels").ChannelType;
+type ChannelStatus = import("../lib/channels").ChannelStatus;
 type WechatStatus = import("../lib/persona-presets").WechatStatus;
-const wechatStatusSignal = signal<WechatStatus>({ status: "unlinked" });
+type ChannelStatusObserver = (prev: ChannelStatus, next: ChannelStatus) => void;
 type WechatStatusObserver = (prev: WechatStatus, next: WechatStatus) => void;
-const wechatStatusObservers = new Set<WechatStatusObserver>();
+
+const DEFAULT_WECHAT_STATUS: WechatStatus = { channelType: "wechat", status: "unlinked" };
+const channelsStatusSignal = signal<Record<string, ChannelStatus>>({ wechat: DEFAULT_WECHAT_STATUS });
+const channelStatusObservers = new Map<string, Set<ChannelStatusObserver>>();
+
+function defaultChannelStatus(channelType: ChannelType): ChannelStatus {
+  return { channelType, status: "unlinked" };
+}
+
+function sameChannelStatus(a: ChannelStatus | undefined, b: ChannelStatus | undefined): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.channelType === b.channelType &&
+    a.status === b.status &&
+    a.accountId === b.accountId &&
+    a.boundPersonaId === b.boundPersonaId &&
+    a.pairingCode === b.pairingCode &&
+    a.pairingExpiresAt === b.pairingExpiresAt &&
+    a.pairingRotation === b.pairingRotation &&
+    a.pairedCount === b.pairedCount &&
+    a.error === b.error &&
+    JSON.stringify(a.meta ?? null) === JSON.stringify(b.meta ?? null)
+  );
+}
+
+/** Subscribes to status transitions (prev → next) for a specific external channel. */
+export function onChannelStatusChange(channelType: ChannelType, observer: ChannelStatusObserver): () => void {
+  let set = channelStatusObservers.get(channelType);
+  if (!set) {
+    set = new Set();
+    channelStatusObservers.set(channelType, set);
+  }
+  set.add(observer);
+  return () => {
+    set?.delete(observer);
+  };
+}
+
+/** Applies a daemon status update for one channel, suppressing duplicate identical frames. */
+export function receiveChannelStatus(channelType: ChannelType, status: ChannelStatus) {
+  const normalized: ChannelStatus = { channelType, ...status };
+  const map = untracked(channelsStatusSignal);
+  const prev = map[channelType] ?? defaultChannelStatus(channelType);
+  if (sameChannelStatus(prev, normalized)) return;
+  batch(() => {
+    channelsStatusSignal.set({ ...map, [channelType]: normalized });
+    const observers = channelStatusObservers.get(channelType);
+    if (observers) {
+      for (const observer of observers) observer(prev, normalized);
+    }
+  });
+}
+
+/** Applies a full channel snapshot from `hello` or `channels_status`. */
+export function receiveAllChannelStatuses(channels: Record<string, ChannelStatus>) {
+  batch(() => {
+    for (const [channelType, status] of Object.entries(channels)) {
+      receiveChannelStatus(channelType, status);
+    }
+  });
+}
+
+/** Redacted status for a specific external channel. */
+export function channelStatus(channelType: ChannelType): ChannelStatus {
+  return channelsStatusSignal()[channelType] ?? defaultChannelStatus(channelType);
+}
+
+/** Redacted status map across all known external channels. */
+export function allChannelStatuses(): Record<string, ChannelStatus> {
+  return channelsStatusSignal();
+}
+
+/** Invokes a channel-specific daemon control action. */
+export async function invokeChannelAction<T = Record<string, unknown>>(
+  channelType: ChannelType,
+  action: string,
+  params?: Record<string, unknown>,
+): Promise<T> {
+  const daemon = await ensureDaemon();
+  if (!daemon) throw new Error(tr("The session daemon is not available", "会话守护进程不可用"));
+  return daemon.channelAction<T>(channelType, action, params);
+}
+
+/** Disconnects an external channel and resets its local status cache. */
+export async function disconnectChannel(channelType: ChannelType): Promise<void> {
+  const daemon = await ensureDaemon();
+  if (!daemon) return;
+  await daemon.channelDisconnect(channelType);
+  receiveChannelStatus(channelType, defaultChannelStatus(channelType));
+}
+
+/** Binds an external channel to a persona. */
+export async function bindChannelPersona(channelType: ChannelType, personaId: string): Promise<void> {
+  const daemon = await ensureDaemon();
+  if (!daemon) return;
+  await daemon.channelBindPersona(channelType, personaId);
+  receiveChannelStatus(channelType, { ...untracked(() => channelStatus(channelType)), boundPersonaId: personaId });
+}
 
 /** Subscribes to daemon WeChat status transitions (prev → next). */
 export function onWechatStatusChange(observer: WechatStatusObserver): () => void {
-  wechatStatusObservers.add(observer);
-  return () => {
-    wechatStatusObservers.delete(observer);
-  };
+  return onChannelStatusChange("wechat", (prev, next) => observer(prev as WechatStatus, next as WechatStatus));
 }
 
 /** The daemon's push: the current WeChat channel status. */
 export function receiveWechatStatus(status: WechatStatus) {
-  const prev = untracked(wechatStatusSignal);
-  batch(() => {
-    wechatStatusSignal.set(status);
-    for (const observer of wechatStatusObservers) observer(prev, status);
-  });
+  receiveChannelStatus("wechat", status);
 }
 
 /** Redacted WeChat channel status for the UI. */
 export function wechatStatus(): WechatStatus {
-  return wechatStatusSignal();
+  return channelStatus("wechat") as WechatStatus;
 }
 
 /** Starts a new WeChat QR login flow. */
@@ -4946,6 +5045,7 @@ function teardownStore() {
       listener();
     } catch {}
   }
+  channelsStatusSignal.set({ wechat: DEFAULT_WECHAT_STATUS });
   inlineDaemonWatchers.clear();
   for (const started of clientDaemonId.keys()) started.close(0);
   clientDaemonId.clear();
@@ -9539,7 +9639,7 @@ export async function setWallpaperPreset(preset: WallpaperPreset) {
       width: 1920,
       height: 1080,
       adjustment: { ...DEFAULT_WALLPAPER_ADJUSTMENT },
-      dominantColor: meta.dominantColor,
+      ...(meta.dominantColor ? { dominantColor: meta.dominantColor } : {}),
       kind: "shader",
       preset,
     },

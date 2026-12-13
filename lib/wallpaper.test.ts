@@ -14,6 +14,7 @@ import {
   parseWallpaperEngineProject,
   resolveWallpaperPreset,
   WALLPAPER_EFFECTS,
+  WALLPAPER_PRESET_META,
   WALLPAPER_PRESET_SHADERS,
   WALLPAPER_PRESETS,
   WALLPAPER_SHADERS,
@@ -95,10 +96,28 @@ test("dynamic wallpapers are enabled: videos, presets, animated effects and stat
       path: "preset:stellar",
     }),
   ).toBe(true);
-  expect(resolveWallpaperPreset("dotwave")).toBe(LEGACY_WALLPAPER_PRESETS.dotwave);
-  expect(resolveWallpaperPreset("stellar")).toBe(LEGACY_WALLPAPER_PRESETS.stellar);
-  expect(WALLPAPER_PRESETS).toContain(LEGACY_WALLPAPER_PRESETS.dotwave);
-  expect(WALLPAPER_PRESETS).toContain(LEGACY_WALLPAPER_PRESETS.stellar);
+  expect(WALLPAPER_PRESETS).toEqual(["aurora", "pixel", "ascii", "jelly"]);
+  expect(WALLPAPER_PRESET_META.aurora.dominantColor).toBeUndefined();
+  expect(WALLPAPER_PRESET_META.pixel.dominantColor).toBeUndefined();
+  expect(WALLPAPER_PRESET_META.ascii.dominantColor).toBeUndefined();
+  expect(WALLPAPER_PRESET_META.jelly.dominantColor).toBe("#3340c8");
+
+  // Retired presets upgrade cleanly to their modern successors; `aurora` is now first-class.
+  expect("aurora" in LEGACY_WALLPAPER_PRESETS).toBe(false);
+  expect(resolveWallpaperPreset("aurora")).toBe("aurora");
+  expect(resolveWallpaperPreset("fluid")).toBe("aurora");
+  expect(resolveWallpaperPreset("sunset")).toBe("aurora");
+  expect(resolveWallpaperPreset("ember")).toBe("aurora");
+  expect(resolveWallpaperPreset("cosmos")).toBe("aurora");
+  expect(resolveWallpaperPreset("stellar")).toBe("aurora");
+  expect(resolveWallpaperPreset("dotwave")).toBe("pixel");
+  expect(resolveWallpaperPreset("matrix")).toBe("ascii");
+  expect(resolveWallpaperPreset("flock")).toBe("jelly");
+  expect(resolveWallpaperPreset("orbit")).toBe("jelly");
+  for (const [legacy, target] of Object.entries(LEGACY_WALLPAPER_PRESETS)) {
+    expect(resolveWallpaperPreset(legacy)).toBe(target);
+    expect(WALLPAPER_PRESETS).toContain(target);
+  }
   expect(DEFAULT_WALLPAPER_ADJUSTMENT.zoom).toBe(1);
 });
 
@@ -197,13 +216,28 @@ test("dynamic shader effects and procedural presets provide WGSL sources and uni
   expect(rippleU.energy).toBe(0.85);
   expect(rippleU.mouseX).toBe(0.5);
 
+  const expectedUniformKeys = Object.keys(wallpaperPresetUniforms(true)).sort();
+  expect(expectedUniformKeys.length).toBe(22);
+
   for (const preset of WALLPAPER_PRESETS) {
-    expect(WALLPAPER_PRESET_SHADERS[preset]).toContain("fn shade(uv: vec2f) -> vec4f");
-    for (const k of Object.keys(wallpaperPresetUniforms(true))) {
-      expect(WALLPAPER_PRESET_SHADERS[preset]).toMatch(new RegExp("\\b" + k + ": f32"));
-    }
+    const src = WALLPAPER_PRESET_SHADERS[preset];
+    expect(src).toContain("fn shade(uv: vec2f) -> vec4f");
+    // Off-screen pointer sentinel guard & no clock-multiplier phase jumps.
+    expect(src).toContain("uniforms.mouseY > -0.5");
+    expect(src).not.toMatch(/nsh\.time\s*\*\s*\(/);
+    // Strict bidirectional equality between WGSL `struct Uniforms` and `wallpaperPresetUniforms`.
+    const structMatch = src.match(/struct\s+Uniforms\s*\{([\s\S]*?)\}/);
+    expect(structMatch).toBeTruthy();
+    const wgslKeys = [...structMatch![1]!.matchAll(/(\w+)\s*:\s*f32/g)]
+      .map((m) => m[1]!)
+      .sort();
+    expect(wgslKeys).toEqual(expectedUniformKeys);
   }
   const presetU = wallpaperPresetUniforms(false, 0.55);
   expect(presetU.dark).toBe(0);
   expect(presetU.energy).toBe(0.55);
+  expect(presetU.mouseY).toBe(-2.0);
+  expect(presetU.paperR).toBe(1);
+  expect(presetU.paperG).toBe(1);
+  expect(presetU.paperB).toBe(1);
 });

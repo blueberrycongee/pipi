@@ -17,6 +17,7 @@ import {
   isWallpaperVideoClickAction,
   rememberWallpaperHistory,
   resolveWallpaperPreset,
+  WALLPAPER_PRESET_META,
   type WallpaperAdjustment,
   type WallpaperConfig,
   type WallpaperEffect,
@@ -308,7 +309,6 @@ function normalizeWallpaperConfig(raw: unknown): WallpaperConfig | null {
   if (typeof w.path !== "string" || !w.path) return null;
   const width = typeof w.width === "number" && w.width > 0 ? w.width : 1920;
   const height = typeof w.height === "number" && w.height > 0 ? w.height : 1080;
-  const name = typeof w.name === "string" && w.name ? w.name : w.path.split("/").pop() ?? "wallpaper";
   const preset = resolveWallpaperPreset(w.preset)
     ?? (w.path.startsWith("preset:") ? resolveWallpaperPreset(w.path.slice(7)) : undefined);
   const kind: WallpaperKind =
@@ -319,13 +319,25 @@ function normalizeWallpaperConfig(raw: unknown): WallpaperConfig | null {
         : isVideoWallpaperPath(w.path)
           ? "video"
           : "image";
+  const presetMeta = kind === "shader" && preset ? WALLPAPER_PRESET_META[preset] : undefined;
+  const resolvedPath = presetMeta ? `preset:${preset}` : w.path;
+  const resolvedName = presetMeta
+    ? presetMeta.name
+    : typeof w.name === "string" && w.name
+      ? w.name
+      : w.path.split("/").pop() ?? "wallpaper";
+  const resolvedDominantColor = presetMeta
+    ? presetMeta.dominantColor
+    : typeof w.dominantColor === "string" && w.dominantColor
+      ? w.dominantColor
+      : undefined;
   const config: WallpaperConfig = {
-    path: w.path,
-    name,
+    path: resolvedPath,
+    name: resolvedName,
     width,
     height,
     adjustment: clampAdjustment(w.adjustment),
-    ...(typeof w.dominantColor === "string" && w.dominantColor ? { dominantColor: w.dominantColor } : {}),
+    ...(resolvedDominantColor ? { dominantColor: resolvedDominantColor } : {}),
     kind,
     ...(preset ? { preset } : {}),
   };

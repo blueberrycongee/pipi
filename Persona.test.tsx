@@ -91,7 +91,7 @@ async function closeRuns(app: any) {
   }
 }
 
-/** The value checked in the shared engine panel: selected rows use the medium weight. */
+/** The value checked in the shared engine panel: reads active radio selection directly. */
 function runValue(app: any, key: "engine" | "model" | "thinking", prefix = "agent-settings-run"): string | undefined {
   if (key === "engine") {
     for (const [label, id] of Object.entries(ENGINE_IDS)) {
@@ -106,7 +106,7 @@ function runValue(app: any, key: "engine" | "model" | "thinking", prefix = "agen
     return undefined;
   }
   for (const label of THINKING_LABELS) {
-    if (pickedWeight(app, `id:${prefix}-thinking-${label.toLowerCase()} >> text:${label}`)) return label;
+    if (app.accessibility(`id:${prefix}-thinking-${label.toLowerCase()}`)?.selected === true) return label;
   }
   return undefined;
 }
@@ -1200,7 +1200,7 @@ test("Dynamic Island creation dialog handles folded summary, single engine, dire
   await app.press("id:persona-engine-trigger");
   await app.waitFor("id:persona-model-list");
   expect(app.count("id:persona-model-search")).toBe(1);
-  expect(app.count("id:persona-thinking-segmented")).toBe(1);
+  expect(app.count("id:persona-thinking-fader")).toBe(1);
 
   // Inline search filters the model list live without any secondary popover.
   await app.type("id:persona-model-search", "o4");
@@ -1223,17 +1223,19 @@ test("Dynamic Island creation dialog handles folded summary, single engine, dire
   await app.press("id:persona-engine-claude");
   await app.waitFor("id:persona-model-list");
   expect(app.count("id:persona-model-search")).toBe(0);
-  expect(app.count("id:persona-thinking-max")).toBe(1);
+  // Opus 4.6 has 5 thinking levels (off/low/medium/high/max) -> direct fader with Max selected.
+  expect(app.count("id:persona-thinking-fader")).toBe(1);
+  expect(app.accessibility("id:persona-thinking-max")?.selected).toBe(true);
   expect(app.count("id:persona-config-speed-fast")).toBe(1);
 
-  // Switching to Sonnet 4.6 (only supports low/medium/high) reconciles `max` down to a valid level (`medium`).
+  // Switching to Sonnet 4.6 (only supports off/low/medium/high = 4 levels) reconciles `max` down to `medium`.
   await app.press("id:persona-model-claude-sonnet-4-6");
-  await app.waitUntil(() => app.count("id:persona-thinking-max") === 0);
+  await app.waitUntil(() => app.count("id:persona-thinking-max") === 0 && app.accessibility("id:persona-thinking-medium")?.selected === true);
   expect(app.count("id:persona-thinking-high")).toBe(1);
 
-  // Switching to Haiku (reasoning: false) hides the thinking control completely.
+  // Switching to Haiku (reasoning: false) switches the right-rail effort fader into its muted disabled state.
   await app.press("id:persona-model-claude-haiku-4-5");
-  await app.waitUntil(() => app.count("id:persona-thinking-segmented") === 0);
+  await app.waitUntil(() => app.accessibility("id:persona-thinking-fader")?.disabled === true && app.count("id:persona-thinking-high") === 0);
 
   // Switch back to Sonnet 4.6, explicitly pick `High` + `Fast`, and create persona.
   await app.press("id:persona-model-claude-sonnet-4-6");
@@ -1357,6 +1359,7 @@ test("empty personal agent welcome exposes the shared engine panel before the fi
   await app.press("id:composer-run-engine-claude");
   await app.waitFor("id:composer-run-apply");
   await app.press("id:composer-run-model-claude-opus-4-6");
+  await app.waitFor("id:composer-run-thinking-medium");
   await app.press("id:composer-run-thinking-medium");
   await app.press("id:composer-run-apply");
   await app.waitUntil(() => app.accessibility("id:composer-engine")?.label === "Claude Code · Claude Opus 4.6 · Medium · Standard");

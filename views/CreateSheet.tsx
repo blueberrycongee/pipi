@@ -465,7 +465,8 @@ function BlankAgentBody(props: {
               onSelectModel={chooseModel}
               onSelectThinking={(level) => selectedThinking.set(level)}
               onSelectConfig={chooseConfig}
-              panelWidth={() => (engines().length >= 2 ? 396 : 348)}
+              panelWidth={() => (engines().length >= 2 ? 420 : 348)}
+              panelHeight={() => Math.min(436, Math.max(260, Math.min(windowSize().height - 180, Math.floor(windowSize().height * 0.53))))}
               testIDPrefix="persona"
             />
           </Popover>

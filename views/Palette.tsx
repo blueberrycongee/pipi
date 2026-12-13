@@ -6,6 +6,7 @@ import type { CoatId } from "../mascot/geometry";
 import type { DaemonSession } from "../pi/daemon";
 import { basename, tildePath } from "../lib/format";
 import { DYNAMIC_WALLPAPER_ENABLED, isPausableWallpaper, WALLPAPER_PRESET_META, WALLPAPER_PRESETS } from "../lib/wallpaper";
+import { wallpaperPresetLabel } from "./WallpaperPresetThumb";
 import {
   activeAgent,
   activeAgentId,
@@ -613,9 +614,19 @@ export function Palette() {
         ? WALLPAPER_PRESETS.map(
             (preset): Action => ({
               id: `wallpaper-preset:${preset}`,
-              label: tf("Live Wallpaper: {name}", "动态壁纸：{name}", {"name": WALLPAPER_PRESET_META[preset].name}),
+              label: tf("Live Wallpaper: {name}", "动态壁纸：{name}", { name: wallpaperPresetLabel(preset) }),
               group: workspaceGroup,
-              keywords: ["wallpaper", "live", "dynamic", "shader", preset, WALLPAPER_PRESET_META[preset].name, "动态壁纸"],
+              keywords: [
+                "wallpaper",
+                "live",
+                "dynamic",
+                "shader",
+                preset,
+                WALLPAPER_PRESET_META[preset].name,
+                WALLPAPER_PRESET_META[preset].en,
+                WALLPAPER_PRESET_META[preset].zh,
+                "动态壁纸",
+              ],
               icon: "image",
               checked: wallpaper()?.kind === "shader" && wallpaper()?.preset === preset,
               run: () => void setWallpaperPreset(preset),

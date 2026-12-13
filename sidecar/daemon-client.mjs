@@ -67,7 +67,10 @@ const FINGERPRINT_FILES = [
   "worktree.mjs",
   "media-cache.mjs",
   "groups.mjs",
+  "channel-registry.mjs",
   "weixin-ilink.mjs",
+  "slack-socket.mjs",
+  "imessage-local.mjs",
 ];
 
 /**

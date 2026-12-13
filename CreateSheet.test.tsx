@@ -34,10 +34,10 @@ const personaSeed = (personaId: string, title: string, createdAt: number, extra:
   ...extra,
 });
 
-const launch = (storage: Record<string, string> = {}) =>
+const launch = (storage: Record<string, string> = {}, size?: { width?: number; height?: number }) =>
   open("./Harness.tsx", {
-    width: 1180,
-    height: 920,
+    width: size?.width ?? 1180,
+    height: size?.height ?? 920,
     platform: "macos",
     locale: "en-US",
     storage: {
@@ -114,13 +114,13 @@ test("New Super Agent modal uses a centered 480px FloatingLayer, 48px single-exi
   expect(Math.round(app.layout("id:persona-name-input")!.height)).toBe(36);
   expect(Math.round(app.layout("id:persona-description-input")!.height)).toBe(32);
 
-  // Top template strip lists Blank + all 5 presets; switching in place updates fields cleanly.
+  // Top template strip lists Blank + all 6 presets; switching in place updates fields cleanly.
   expect(app.accessibility("id:create-template-blank")?.selected).toBe(true);
-  for (const id of ["repo-auditor", "github-steward", "tech-radar", "docs-notes", "wechat-companion"]) {
+  for (const id of ["repo-auditor", "github-steward", "tech-radar", "docs-notes", "wechat-companion", "slack-companion", "imessage-companion"]) {
     await app.waitFor(`id:create-template-${id}`);
   }
   expect(app.count("id:persona-engine-trigger")).toBe(1);
-  expect(app.count("id:persona-thinking-segmented")).toBe(0);
+  expect(app.count("id:persona-thinking-fader")).toBe(0);
 
   // Avatar click opens frameless PersonaAvatarChoices popover; Escape closes popover before modal.
   await app.press("id:persona-avatar-trigger");
@@ -165,13 +165,48 @@ test("ten engines stay inside the 48px left icon rail popover and switch models 
 
   await app.press("id:persona-engine-gemini");
   await app.waitUntil(() => app.accessibility("id:persona-engine-gemini")?.selected === true);
-  expect(app.count("id:persona-engine-header")).toBe(0);
-  expect(app.count("id:persona-thinking-segmented")).toBe(1);
+  // Multi-engine creation forms show the light context header without any live-session "Current" badge or rail bar.
+  expect(app.count("id:persona-engine-header")).toBe(1);
+  expect(app.count("id:persona-current-engine")).toBe(0);
+  expect(app.count("id:persona-engine-active-indicator")).toBe(0);
+  expect(app.count("id:persona-thinking-fader")).toBe(1);
   expect(app.count("id:persona-model-skeleton") + app.count("id:persona-model-fallback") + app.count("id:persona-model-list")).toBeGreaterThan(0);
 
   await app.keyboard.press("escape");
   await app.waitUntil(() => app.count("id:persona-engine-panel") === 0);
   expect(app.count("id:create-sheet-layer")).toBe(1);
+});
+
+test("in a 640px short window the Blank and Preset engine popovers stay inside the viewport without covering their trigger", async () => {
+  const app = await launch({ "harness.agents": JSON.stringify(["pi", "claude", "codex"]) }, { width: 1180, height: 640 });
+  await openAgentModal(app);
+
+  // Blank form engine popover
+  await app.press("id:persona-engine-trigger");
+  await app.waitFor("id:persona-engine-panel");
+  const blankTrigger = app.layout("id:persona-engine-trigger")!;
+  const blankPanel = app.layout("id:persona-engine-panel")!;
+  expect(Math.round(blankPanel.width)).toBe(420);
+  expect(Math.round(blankPanel.height)).toBeLessThanOrEqual(436);
+  expect(blankPanel.y).toBeGreaterThanOrEqual(0);
+  expect(blankPanel.y + blankPanel.height).toBeLessThanOrEqual(640);
+  expect(blankPanel.y >= blankTrigger.y + blankTrigger.height || blankPanel.y + blankPanel.height <= blankTrigger.y).toBe(true);
+
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => app.count("id:persona-engine-panel") === 0);
+
+  // Preset form engine popover
+  await app.press("id:create-template-tech-radar");
+  await app.waitFor("id:preset-engine-trigger");
+  await app.press("id:preset-engine-trigger");
+  await app.waitFor("id:preset-engine-panel");
+  const presetTrigger = app.layout("id:preset-engine-trigger")!;
+  const presetPanel = app.layout("id:preset-engine-panel")!;
+  expect(Math.round(presetPanel.width)).toBe(420);
+  expect(Math.round(presetPanel.height)).toBeLessThanOrEqual(436);
+  expect(presetPanel.y).toBeGreaterThanOrEqual(0);
+  expect(presetPanel.y + presetPanel.height).toBeLessThanOrEqual(640);
+  expect(presetPanel.y >= presetTrigger.y + presetTrigger.height || presetPanel.y + presetPanel.height <= presetTrigger.y).toBe(true);
 });
 
 test("a cold engine keeps the chosen thinking level through creation", async () => {

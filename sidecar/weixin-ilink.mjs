@@ -1155,6 +1155,7 @@ export function createWeixinChannel(options = {}) {
     await ensureLoaded();
     if (state.status !== "unlinked") await ensurePairingCode();
     return {
+      channelType: "wechat",
       status: state.status,
       accountId: state.accountId,
       userId: state.userId,
@@ -1164,6 +1165,16 @@ export function createWeixinChannel(options = {}) {
       pairingRotation: state.pairing?.rotation,
       pairedCount: state.pairedPeers.length,
     };
+  }
+
+  function redactStatus(status, clientScope) {
+    const scoped = { ...(status || {}) };
+    if (clientScope === "read-only") {
+      delete scoped.pairingCode;
+      delete scoped.pairingExpiresAt;
+      delete scoped.pairingRotation;
+    }
+    return scoped;
   }
 
   function defaultPeerId() {
@@ -1177,12 +1188,46 @@ export function createWeixinChannel(options = {}) {
 
   function getOutboundHook() {
     if (!state.token || state.status !== "connected" || !state.boundPersonaId) return null;
-    return { personaId: state.boundPersonaId, sendReply, sendMedia, sendTurn, sendTyping, defaultPeerId };
+    return { channelType: "wechat", personaId: state.boundPersonaId, sendReply, sendMedia, sendTurn, sendTyping, defaultPeerId };
+  }
+
+  async function handleAction(action, params = {}) {
+    if (action === "qr_start") return startQrLogin();
+    if (action === "qr_poll") return pollQrStatus(typeof params?.qrToken === "string" ? params.qrToken : "");
+    if (action === "pair_reset") return resetPairing();
+    throw new Error(`weixin-ilink: unsupported action "${String(action ?? "")}"`);
   }
 
   async function shutdown() {
     stopPolling();
   }
 
-  return { startQrLogin, pollQrStatus, startPolling, stopPolling, disconnect, resetPairing, bindPersona, unbindPersona, getStatus, getOutboundHook, loadState, shutdown };
+  return {
+    type: "wechat",
+    displayName: "WeChat",
+    capabilities: Object.freeze({
+      pairing: true,
+      qrAuth: true,
+      mediaInbound: true,
+      mediaOutbound: true,
+      typing: true,
+      asyncPush: true,
+    }),
+    start: startPolling,
+    stop: stopPolling,
+    startQrLogin,
+    pollQrStatus,
+    startPolling,
+    stopPolling,
+    disconnect,
+    resetPairing,
+    bindPersona,
+    unbindPersona,
+    getStatus,
+    redactStatus,
+    getOutboundHook,
+    handleAction,
+    loadState,
+    shutdown,
+  };
 }

@@ -1,5 +1,5 @@
 import type { JSX } from "nsh";
-import { cleanup, Clipboard, colorScheme, createAnimatedValue, createMotion, effect, keymap, reduceMotion, Scroll, Shader, signal, Text, untracked, View, windowSize } from "nsh";
+import { cleanup, Clipboard, createAnimatedValue, createMotion, effect, keymap, reduceMotion, Scroll, signal, Text, untracked, View, windowSize } from "nsh";
 import { Button as BaseButton } from "nsh/base";
 import type { AgentHarnessStatus, RuntimeMode } from "../agents/types";
 import { formatAgentMeta, runtimeModeIcon, runtimeModeText, tr, tf } from "../lib/i18n";
@@ -8,10 +8,7 @@ import { userDisplayName } from "../lib/user-name";
 import { visiblePersonaPresets, type PresetDefinition } from "../lib/persona-presets";
 import {
   DYNAMIC_WALLPAPER_ENABLED,
-  WALLPAPER_PRESET_META,
-  WALLPAPER_PRESET_SHADERS,
   WALLPAPER_PRESETS,
-  wallpaperPresetUniforms,
   type WallpaperPreset,
 } from "../lib/wallpaper";
 import { COAT_IDS, type CoatId } from "../mascot/geometry";
@@ -70,6 +67,7 @@ import { PersonaAvatar } from "./PersonaAvatar";
 import { notesDir } from "../store/docs";
 import type { PersonaFormValue } from "./PersonaForm";
 import { WallpaperUnderlay } from "./Wallpaper";
+import { wallpaperPresetLabel, WallpaperPresetPreview } from "./WallpaperPresetThumb";
 import themeJson from "../theme.json";
 
 const BASE_STEP_COUNT = 4;
@@ -105,7 +103,7 @@ function MiniWindow(props: { appearance: Appearance }) {
     </View>
   );
   return (
-    <View class="h-[52px] w-20 flex-row overflow-hidden rounded-md border-[0.5px] border-hairline bg-card">
+    <View class="h-[42px] w-20 flex-row overflow-hidden rounded-md border-[0.5px] border-hairline bg-card">
       <If when={props.appearance === "system"} else={surface(props.appearance === "dark" ? "dark" : "light")}>
         <View class="relative min-w-0 flex-1">
           <View class="absolute inset-0 flex-row">{surface("light")}</View>
@@ -566,7 +564,7 @@ export function Onboarding() {
 
   const backdropTile = (preset?: WallpaperPreset) => {
     const selected = () => (preset ? wallpaper()?.kind === "shader" && wallpaper()?.preset === preset : !wallpaper());
-    const label = () => (preset ? tr(WALLPAPER_PRESET_META[preset].en, WALLPAPER_PRESET_META[preset].zh) : tr("Clean", "纯净"));
+    const label = () => (preset ? wallpaperPresetLabel(preset) : tr("Clean", "纯净"));
     return (
       <BaseButton
         testID={preset ? `onboarding-backdrop-${preset}` : "onboarding-backdrop-clean"}
@@ -577,11 +575,11 @@ export function Onboarding() {
           if (preset) void setWallpaperPreset(preset);
           else void removeWallpaper();
         }}
-        class={`w-25 items-center gap-2 rounded-xl corner-squircle border px-2 pt-2 pb-1.5 ${PRESS} ${FOCUS_RING} ${
+        class={`min-w-0 flex-1 items-center gap-1.5 rounded-xl corner-squircle border px-1.5 pt-1.5 pb-1.5 ${PRESS} ${FOCUS_RING} ${
           selected() ? "border-primary bg-card shadow-sidebar-row dark:shadow-sidebar-row-dark" : "border-hairline bg-card hover:border-hairline-hover"
         }`}
       >
-        <View class="h-[52px] w-20 overflow-hidden rounded-md corner-squircle border-[0.5px] border-hairline bg-sunken">
+        <View class="h-[42px] w-full overflow-hidden rounded-md corner-squircle border-[0.5px] border-hairline bg-sunken">
           <If
             when={preset}
             else={
@@ -590,19 +588,10 @@ export function Onboarding() {
               </View>
             }
           >
-            {(id) => (
-              <View class="absolute" style={{ width: 176, height: 114, left: -105, top: -6 }}>
-                <Shader
-                  source={WALLPAPER_PRESET_SHADERS[id()]}
-                  uniforms={{ ...wallpaperPresetUniforms(colorScheme() === "dark", 0), unit: 0.7 }}
-                  paused
-                  class="absolute inset-0"
-                />
-              </View>
-            )}
+            {(id) => <WallpaperPresetPreview preset={id()} />}
           </If>
         </View>
-        <Text class={`${uiType("xs")} ${selected() ? "font-medium text-foreground" : "text-muted-foreground"}`}>{label()}</Text>
+        <Text class={`max-w-full truncate ${uiType("xs")} ${selected() ? "font-medium text-foreground" : "text-muted-foreground"}`}>{label()}</Text>
       </BaseButton>
     );
   };
@@ -610,39 +599,27 @@ export function Onboarding() {
   const stepLook = () => (
     <StepFrame>
       <StepTitle title={tr("Make pipi yours", "让 pipi 合你心意")} lead={tr("These are easy to change later.", "之后随时可以调整。")} />
-      <View testID="onboarding-look-preview" class="mt-5 flex-row items-center gap-4 rounded-2xl corner-squircle border-[0.5px] border-hairline bg-card/80 py-2 pl-3 pr-5 shadow-sheet dark:shadow-sheet-dark">
-        <Pip size={64} coat={pipCoat()} mood="idle" still={reduceMotion()} />
-        <View class="gap-1">
+      <View testID="onboarding-look-preview" class="mt-3 flex-row items-center gap-3.5 rounded-2xl corner-squircle border-[0.5px] border-hairline bg-card/80 py-1.5 pl-3 pr-5 shadow-sheet dark:shadow-sheet-dark">
+        <Pip size={54} coat={pipCoat()} mood="idle" still={reduceMotion()} />
+        <View class="gap-0.5">
           <Text testID="onboarding-look-caption" class={`${uiType("sm")} text-muted-foreground`}>{coatName(pipCoat())}</Text>
         </View>
       </View>
-      <Card class="mt-5">
-        <If
-          when={DYNAMIC_WALLPAPER_ENABLED}
-          else={
-            <View class="items-center gap-4 px-5 py-5">
-              <Text class={`self-start ${uiType("sm")} font-medium text-foreground`}>{tr("Appearance", "外观")}</Text>
-              <View class="flex-row justify-center gap-2">
-                {appearanceTile("system", tr("System", "跟随系统"))}
-                {appearanceTile("light", tr("Light", "浅色"))}
-                {appearanceTile("dark", tr("Dark", "深色"))}
-              </View>
-            </View>
-          }
-        >
-          <View class="flex-row">
-            <View class="w-[58%] gap-4 px-5 py-5">
-              <Text class={`${uiType("sm")} font-medium text-foreground`}>{tr("Appearance", "外观")}</Text>
-              <View class="flex-row gap-2">
-                {appearanceTile("system", tr("System", "跟随系统"))}
-                {appearanceTile("light", tr("Light", "浅色"))}
-                {appearanceTile("dark", tr("Dark", "深色"))}
-              </View>
-            </View>
-            <View class="w-px self-stretch bg-border" />
-            <View class="w-[42%] gap-4 px-5 py-5">
+      <Card class="mt-3">
+        <View class="gap-2.5 px-5 py-3">
+          <Text class={`${uiType("sm")} font-medium text-foreground`}>{tr("Appearance", "外观")}</Text>
+          <View class="flex-row gap-2">
+            {appearanceTile("system", tr("System", "跟随系统"))}
+            {appearanceTile("light", tr("Light", "浅色"))}
+            {appearanceTile("dark", tr("Dark", "深色"))}
+          </View>
+        </View>
+        <If when={DYNAMIC_WALLPAPER_ENABLED}>
+          <View>
+            <Rule />
+            <View class="gap-2.5 px-5 py-3">
               <Text class={`${uiType("sm")} font-medium text-foreground`}>{tr("Backdrop", "背景")}</Text>
-              <View class="flex-row gap-2">
+              <View testID="onboarding-backdrop-row" class="w-full flex-row gap-2">
                 {backdropTile()}
                 {WALLPAPER_PRESETS.map((preset) => backdropTile(preset))}
               </View>
@@ -650,7 +627,7 @@ export function Onboarding() {
           </View>
         </If>
         <Rule />
-        <View class="gap-4 px-5 py-5">
+        <View class="gap-2.5 px-5 py-3">
           <Text class={`${uiType("sm")} font-medium text-foreground`}>Pip</Text>
           <View class="w-full gap-1.5">
             {chunkRows(COAT_IDS, 7).map((row) => (

@@ -1,13 +1,13 @@
 import { signal, untracked } from "nsh";
-import type { WechatStatus } from "../lib/persona-presets";
+import { channelTypeForPreset, type WechatStatus } from "../lib/persona-presets";
 import {
-  bindWechatPersona,
   onStoreTeardown,
   onWechatStatusChange,
   pollWechatQr,
   startWechatQr,
   wechatStatus,
 } from "./app";
+import { bindChannelPersonaDeduped, healChannelPersonaBinding } from "./channels";
 
 export type WechatQrPhase = "idle" | "loading" | "waiting" | "scanned" | "expired" | "error";
 
@@ -41,8 +41,6 @@ const QR_RECONNECT_GRACE_MS = 10_000;
 const qrStateSignal = signal<WechatQrState>(IDLE_QR_STATE);
 const justPairedSignal = signal<Record<string, JustPairedEntry>>({});
 
-const wechatBindingJobs = new Map<string, Promise<void>>();
-
 let ownerSeq = 0;
 let qrGeneration = 0;
 let qrTimer: ReturnType<typeof setTimeout> | undefined;
@@ -65,25 +63,12 @@ export function wechatQrState(): WechatQrState {
 
 /** Deduplicated persona binding for the connected WeChat channel. */
 export function bindWechatPersonaDeduped(personaId: string): Promise<void> {
-  const status = wechatStatus();
-  if (status.boundPersonaId === personaId) return Promise.resolve();
-  const key = `${status.accountId ?? "unknown"}:${personaId}`;
-  const existing = wechatBindingJobs.get(key);
-  if (existing) return existing;
-  const job = bindWechatPersona(personaId);
-  wechatBindingJobs.set(key, job);
-  const forget = () => {
-    if (wechatBindingJobs.get(key) === job) wechatBindingJobs.delete(key);
-  };
-  void job.then(forget, forget);
-  return job;
+  return bindChannelPersonaDeduped("wechat", personaId);
 }
 
 /** Heals a missing `boundPersonaId` once when a WeChat companion sees a connected channel. */
 export function healWechatPersonaBinding(personaId: string | undefined): void {
-  const status = wechatStatus();
-  if (!personaId || status.status !== "connected" || status.boundPersonaId) return;
-  void bindWechatPersonaDeduped(personaId).catch(() => undefined);
+  healChannelPersonaBinding("wechat", personaId);
 }
 
 function clearQrTimer() {
@@ -164,7 +149,7 @@ export function weChatBubbleMode(
   persona: { presetId?: string; personaId?: string } | undefined,
   rowCount: number,
 ): WeChatBubbleMode | undefined {
-  if (persona?.presetId !== "wechat-companion") return undefined;
+  if (!persona || channelTypeForPreset(persona.presetId) !== "wechat") return undefined;
   if (status.status !== "connected") return "connect";
   const pairedCount = status.pairedCount ?? 0;
   if (pairedCount === 0) {
@@ -366,6 +351,5 @@ onStoreTeardown(() => {
   stopQrInternal();
   lastQrConnectedAt = 0;
   lastQrConnectedPersonaId = "";
-  wechatBindingJobs.clear();
   justPairedSignal.set({});
 });

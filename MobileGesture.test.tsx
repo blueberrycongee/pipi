@@ -94,9 +94,13 @@ test("compact composer engine panel and workspace sheet fit cleanly inside a nar
   // Unified engine/model/thinking panel opens from the compact 24x24 engine icon inside the capsule.
   await app.press("id:composer-engine");
   await app.waitFor("id:composer-run-engine-panel");
-  await app.waitFor("text:Thinking");
+  await app.waitFor("text:Reasoning");
+  // Narrow 390px viewport falls back cleanly to horizontal EffortFader (showing the full active level label).
+  await app.waitFor("id:composer-run-model-controls >> text:Medium");
   const panel = app.layout("id:composer-run-engine-panel")!;
+  const controls = app.layout("id:composer-run-model-controls")!;
   expect(panel.width).toBeLessThanOrEqual(390);
+  expect(controls.x + controls.width).toBeLessThanOrEqual(panel.x + panel.width + 1);
   await shot(app, "mobile-native-model-sheet");
   await app.keyboard.press("escape");
   await app.waitUntil(() => !app.shows("id:composer-run-engine-panel"));

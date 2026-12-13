@@ -101,7 +101,6 @@ import {
   hydrateEarlierRows,
   waitingCount,
   wallpaper,
-  wechatStatus,
   workspacePath,
   currentView,
 } from "../store/app";
@@ -140,11 +139,12 @@ import { uiHeight, uiMinHeight, uiType } from "../ui/typography";
 import { Composer } from "./Composer";
 import { hasFormTakeover, hasInlinePrompt } from "./ExtensionDialog";
 import { isKnownMissingPath, MediaStreamContext } from "./Media";
-import { healWechatPersonaBinding } from "../store/wechat-qr";
+import { channelTypeForPreset } from "../lib/persona-presets";
+import { healPersonaChannelBinding } from "../store/channels";
+import { ChannelSetupBubble, hasChannelSetupBubble } from "./ChannelRegistry";
 import { PersonaAvatar } from "./PersonaAvatar";
 import { PersonaHeader, personaHeaderClearance } from "./PersonaHeader";
 import { PersonaQuestionBubble } from "./PersonaQuestion";
-import { WeChatPairingBubble, weChatBubbleMode } from "./WeChatPairingBubble";
 import { pipLiveStatus, PipWorkingFooter, type PipPresenceScope } from "./PipPresence";
 import { PipThrowLayer } from "./PipThrowLayer";
 import { cachedProseRows, pipBubbleRows, proseRows } from "./Prose";
@@ -1586,12 +1586,11 @@ export function Chat(props?: { onAttachImage?: () => void; onAttachFile?: () => 
   cleanup(() => setHorizonPrompt(undefined, () => {}));
 
   effect(() => {
-    const persona = activePersonaSession();
-    if (persona?.presetId === "wechat-companion") healWechatPersonaBinding(persona.personaId);
+    healPersonaChannelBinding(activePersonaSession());
   });
 
-  const activeWechatSetup = computed(
-    () => weChatBubbleMode(wechatStatus(), activePersonaSession(), transcriptRows().length) !== undefined,
+  const activeChannelSetup = computed(
+    () => hasChannelSetupBubble(activePersonaSession(), transcriptRows().length),
   );
   let held: Screen = "starting";
   const screen = computed<Screen>(() => {
@@ -1604,7 +1603,7 @@ export function Chat(props?: { onAttachImage?: () => void; onAttachFile?: () => 
     if (phase === "starting" || isSwitching() || !sessionState()) return (held = transcriptRows().length ? "transcript" : "starting");
     if (transcriptRows().length || isRunning()) return (held = "transcript");
     if (!hasModel()) return (held = "connect");
-    if (activeWechatSetup()) return (held = "transcript");
+    if (activeChannelSetup()) return (held = "transcript");
     return (held = "welcome");
   });
   /** What the pane has committed to present while a cold target settles underneath it. */
@@ -3369,12 +3368,12 @@ export function Chat(props?: { onAttachImage?: () => void; onAttachFile?: () => 
                     if (!surface.persona || !isActive()) return undefined;
                     return personaStreamForm();
                   };
-                  const surfaceWechatPersona = () => {
+                  const surfaceChannelPersona = () => {
                     if (!surface.persona) return undefined;
                     const session = resolveSurfacePersonaSession(surface);
-                    return session?.presetId === "wechat-companion" ? session : undefined;
+                    return channelTypeForPreset(session?.presetId) ? session : undefined;
                   };
-                  const onWechatFooterGrow = () => {
+                  const onChannelFooterGrow = () => {
                     queueMicrotask(() => {
                       if (!untracked(isActive) || !untracked(bottomFollowing) || isDragging) return;
                       inputAt = 0;
@@ -3529,14 +3528,14 @@ export function Chat(props?: { onAttachImage?: () => void; onAttachFile?: () => 
                           accessibilityLabel={isPresented() ? tr("Conversation", "对话") : undefined}
                           footer={
                             <View class="w-full">
-                              <If when={surfaceWechatPersona()}>
-                                {(wp) => (
-                                  <WeChatPairingBubble
-                                    persona={wp}
+                              <If when={surfaceChannelPersona()}>
+                                {(cp) => (
+                                  <ChannelSetupBubble
+                                    persona={cp}
                                     presence={surface.presence}
                                     active={surfaceLayerActive}
                                     rowCount={() => (isActive() ? transcriptRows().length : surface.frozenRows.length)}
-                                    onHeightChange={onWechatFooterGrow}
+                                    onHeightChange={onChannelFooterGrow}
                                   />
                                 )}
                               </If>

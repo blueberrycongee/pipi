@@ -3407,6 +3407,98 @@ test("first-class presented_media blocks stream live, survive pending/reload, ke
   });
 });
 
+test("coding-turn present_files media cards stay deferred while final prose is still streaming, then mount once settled", () => {
+  const live = new Transcript();
+  const baseAssistant = {
+    role: "assistant" as const,
+    content: [],
+    provider: "codex",
+    model: "gpt-6.3",
+    usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+    stopReason: "pending" as const,
+    timestamp: 2,
+  };
+  live.apply({ type: "message_start", message: { role: "user", content: "review this", timestamp: 1 } });
+  live.apply({ type: "message_start", message: baseAssistant });
+
+  // 1. Codex calls `present_files` before writing its final markdown summary.
+  live.apply({
+    type: "message_update",
+    assistantMessageEvent: { type: "toolcall_start", contentIndex: 0, id: "pf1", toolName: "present_files" },
+  });
+  live.apply({
+    type: "message_update",
+    assistantMessageEvent: {
+      type: "toolcall_end",
+      contentIndex: 0,
+      toolCall: { type: "toolCall", id: "pf1", name: "present_files", arguments: { files: [{ path: "/tmp/review.md", title: "Review" }] } },
+    },
+  });
+  live.apply({ type: "tool_execution_start", toolCallId: "pf1", toolName: "present_files", args: { files: [{ path: "/tmp/review.md", title: "Review" }] } } as never);
+  live.apply({
+    type: "tool_execution_end",
+    toolCallId: "pf1",
+    toolName: "present_files",
+    result: { content: [{ type: "text", text: "" }], details: { pipiMedia: true, items: [{ path: "/tmp/review.md", kind: "document", title: "Review" }] } },
+    isError: false,
+  } as never);
+  live.apply({
+    type: "message_update",
+    assistantMessageEvent: {
+      type: "media_block",
+      contentIndex: 1,
+      block: {
+        type: "presented_media",
+        items: [{ path: "/tmp/review.md", kind: "document", title: "Review", size: 6733, exists: true }],
+      },
+    },
+  });
+
+  // 2. Assistant starts streaming its final explanation (`streaming: true`, turn still running).
+  live.apply({ type: "message_update", assistantMessageEvent: { type: "text_start", contentIndex: 2 } });
+  live.apply({ type: "message_update", assistantMessageEvent: { type: "text_delta", contentIndex: 2, delta: "Half-written answer still streaming" } });
+
+  const whileStreaming = buildDisplayRows(live.rows(), true, {}, undefined, { cwd: "/repo" });
+  expect(whileStreaming.some((r) => r.kind === "media")).toBe(false);
+  expect(whileStreaming[whileStreaming.length - 1]).toMatchObject({ kind: "text", streaming: true });
+
+  // 3. Once `message_end` settles the answer (`final: true`), the media card lands cleanly below it
+  // even before `sessionRunning` flips off.
+  live.apply({
+    type: "message_end",
+    message: {
+      ...baseAssistant,
+      stopReason: "stop",
+      content: [
+        { type: "toolCall", id: "pf1", name: "present_files", arguments: { files: [{ path: "/tmp/review.md", title: "Review" }] } },
+        { type: "presented_media", items: [{ path: "/tmp/review.md", kind: "document", title: "Review", size: 6733, exists: true }] },
+        { type: "text", text: "Complete final answer." },
+      ],
+    } as never,
+  });
+
+  const onceSettled = buildDisplayRows(live.rows(), true, {}, undefined, { cwd: "/repo" });
+  const textIdx = onceSettled.findIndex((r) => r.kind === "text" && r.final);
+  const mediaIdx = onceSettled.findIndex((r) => r.kind === "media");
+  expect(textIdx).toBeGreaterThan(-1);
+  expect(mediaIdx).toBe(textIdx + 1);
+
+  // 4. A media-only coding turn (no trailing prose) still surfaces its card as soon as the run ends.
+  const mediaOnly = new Transcript();
+  mediaOnly.apply({ type: "message_start", message: { role: "user", content: "show file", timestamp: 1 } });
+  mediaOnly.apply({ type: "message_start", message: baseAssistant });
+  mediaOnly.apply({
+    type: "message_update",
+    assistantMessageEvent: {
+      type: "media_block",
+      contentIndex: 0,
+      block: { type: "presented_media", items: [{ path: "/tmp/a.zip", kind: "file", title: "Repro", exists: true }] },
+    },
+  });
+  expect(buildDisplayRows(mediaOnly.rows(), true, {}, undefined, { cwd: "/repo" }).some((r) => r.kind === "media")).toBe(false);
+  expect(buildDisplayRows(mediaOnly.rows(), false, {}, undefined, { cwd: "/repo" }).some((r) => r.kind === "media")).toBe(true);
+});
+
 const personaCardFixture = {
   eventId: "pb_s_nova",
   sessionId: "s_nova",

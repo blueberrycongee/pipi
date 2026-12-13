@@ -11,6 +11,23 @@ Format guidelines for contributors and agents are defined in `AGENTS.md` (`## Re
 
 ### Fixed
 
+## v0.3.7 (2026-12-13)
+
+### New
+
+- **Slack (Socket Mode) & local macOS iMessage Super Agent channels**: Built a unified channel adapter architecture and added native **Slack** (pure outbound Socket Mode WebSocket with DM/thread routing, one-click App Manifest copy, allowlist/pairing gate, and two-way file uploads) and **macOS iMessage** (local read-only Messages database watcher with `attributedBody` decoding, Full Disk Access checklist, `imsg`/`Messages.app` sending, and self-chat echo protection) companions alongside WeChat.
+- **Four theme-synced live ambient wallpapers**: Added **Diffused (Aurora)**, **Pixel**, **ASCII**, and **Jellyfish** procedural WGSL live wallpapers that automatically harmonize with all 6 palettes and 7 accent colors in light and dark modes, with crisp live `<Canvas>` preview cards in Settings → General and Onboarding.
+- **Bayer pixel-dither Effort Fader & symmetric 3-column engine popover**: Replaced stacked reasoning rows with a tactile Bayer pixel-dither hardware fader (`EffortFader`) — vertically mounted as a symmetric `48 | 324 | 48` right rail in desktop engine popovers (giving up to 11–12 model rows at once and one-step access to all 6 thinking levels) and horizontally in the 308px Super Agent inspector, with adaptive high-contrast inversion across every theme including Dark Graphite.
+
+### Improved
+
+- **Roomier engine & model popover**: Upgraded standalone engine popovers to a constant `420 × 452px` (`348 × 396px` single-engine) with safe viewport clamping, eliminated the dead same-engine footer bar, added an always-visible brand active indicator on the left engine rail, tightened model rows to `32px`, collapsed speed/service-tier options into a clean single-row tuning dock, and added an in-pane picker overlay for long model option lists.
+
+### Fixed
+
+- **Zero pullback on downward sidebar scrolling**: Kept the expanded sidebar's top spacer mounted with a 1pt floor and layout-measured compensation so scrolling down across the first window shift never pulls rows backward or oscillates.
+- **No premature deliverable cards during streaming**: Deferred coding-turn `present_files` media cards, created persona cards, and automation receipts until the streaming reply settles so cards never jump downward underneath half-written text.
+
 ## v0.3.6 (2026-12-12)
 
 ### Fixed

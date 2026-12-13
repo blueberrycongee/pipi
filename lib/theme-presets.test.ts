@@ -11,6 +11,7 @@ import {
   isThemePreset,
   resolveAccentColor,
   resolveActiveTheme,
+  resolveShaderPaletteRgb,
   THEME_PRESETS,
   type AccentColor,
   type ThemePreset,
@@ -23,6 +24,7 @@ import {
   setThemePreset,
   setWallpaperThemeColorsPref,
   themePreset,
+  wallpaper,
   wallpaperThemeColors,
 } from "../store/prefs";
 
@@ -606,4 +608,101 @@ test("picking a palette or accent turns wallpaper colors off immediately", async
   expect(persisted.wallpaperThemeColors).toBe(false);
   expect(persisted.themePreset).toBe("paper");
   expect(persisted.accentColor).toBe("frost");
+});
+
+test("resolveShaderPaletteRgb calibrates all 96 palette/accent/mode combinations in straight sRGB", () => {
+  const luma = (rgb: readonly [number, number, number]) =>
+    0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2];
+  const choices = ["auto", ...ACCENT_COLORS] as const;
+  let count = 0;
+
+  for (const preset of THEME_PRESETS) {
+    for (const accent of choices) {
+      for (const dark of [false, true]) {
+        count++;
+        const resolved = resolveShaderPaletteRgb(preset, accent, dark);
+        for (const tuple of [resolved.paper, resolved.accent, resolved.ink]) {
+          expect(tuple.length).toBe(3);
+          for (const ch of tuple) {
+            expect(Number.isFinite(ch)).toBe(true);
+            expect(ch).toBeGreaterThanOrEqual(0);
+            expect(ch).toBeLessThanOrEqual(1);
+          }
+        }
+        if (dark) {
+          expect(luma(resolved.paper)).toBeLessThan(0.2);
+          expect(luma(resolved.ink)).toBeGreaterThan(0.8);
+        } else {
+          expect(luma(resolved.paper)).toBeGreaterThan(0.88);
+          expect(luma(resolved.ink)).toBeLessThan(0.25);
+        }
+        if (accent === "auto") {
+          const explicit = resolveShaderPaletteRgb(preset, resolveAccentColor(preset, "auto"), dark);
+          expect(resolved).toEqual(explicit);
+        }
+      }
+    }
+  }
+  expect(count).toBe(96);
+
+  // Dark accents lift luminance over their light counterparts.
+  for (const accent of ACCENT_COLORS) {
+    const light = resolveShaderPaletteRgb("default", accent, false);
+    const dark = resolveShaderPaletteRgb("default", accent, true);
+    expect(luma(dark.accent)).toBeGreaterThan(luma(light.accent));
+  }
+
+  // Graphite accent remains strictly achromatic in both light and dark modes.
+  const graphiteLight = resolveShaderPaletteRgb("graphite", "graphite", false);
+  const graphiteDark = resolveShaderPaletteRgb("graphite", "graphite", true);
+  expect(graphiteLight.accent[0]).toBe(graphiteLight.accent[1]);
+  expect(graphiteLight.accent[1]).toBe(graphiteLight.accent[2]);
+  expect(graphiteDark.accent[0]).toBe(graphiteDark.accent[1]);
+  expect(graphiteDark.accent[1]).toBe(graphiteDark.accent[2]);
+  expect(luma(graphiteLight.accent)).toBeLessThan(0.25);
+  expect(luma(graphiteDark.accent)).toBeGreaterThan(0.85);
+});
+
+test("legacy wallpaper presets migrate metadata cleanly and theme-synced presets clear dominantColor", async () => {
+  await Storage.setItem(
+    "pipi.prefs.v1",
+    JSON.stringify({
+      themePreset: "tokyo",
+      accentColor: "auto",
+      wallpaperThemeColors: true,
+      wallpaper: {
+        path: "preset:dotwave",
+        name: "Old Dotwave",
+        width: 1920,
+        height: 1080,
+        dominantColor: "#123456",
+        kind: "shader",
+        preset: "dotwave",
+      },
+    }),
+  );
+  await loadPrefs();
+  expect(wallpaper()?.preset).toBe("pixel");
+  expect(wallpaper()?.path).toBe("preset:pixel");
+  expect(wallpaper()?.name).toBe("Pixel");
+  expect(wallpaper()?.dominantColor).toBeUndefined();
+
+  await Storage.setItem(
+    "pipi.prefs.v1",
+    JSON.stringify({
+      wallpaper: {
+        path: "preset:flock",
+        name: "Old Flock",
+        width: 1920,
+        height: 1080,
+        kind: "shader",
+        preset: "flock",
+      },
+    }),
+  );
+  await loadPrefs();
+  expect(wallpaper()?.preset).toBe("jelly");
+  expect(wallpaper()?.path).toBe("preset:jelly");
+  expect(wallpaper()?.name).toBe("Medusa");
+  expect(wallpaper()?.dominantColor).toBe("#3340c8");
 });

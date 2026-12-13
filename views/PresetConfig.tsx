@@ -1,4 +1,4 @@
-import { batch, cleanup, effect, signal, Text, untracked, View } from "nsh";
+import { batch, cleanup, effect, signal, Text, untracked, View, windowSize } from "nsh";
 import { Button as BaseButton, Popover } from "nsh/base";
 import { thinkingText, tr } from "../lib/i18n";
 import { normalizeGitHubRepo, normalizeRssUrl, type PresetDefinition, type PresetProbeResult } from "../lib/persona-presets";
@@ -19,14 +19,13 @@ import {
 import { backend } from "../store/backend";
 import { notesDir } from "../store/docs";
 import { storedSessionChoice } from "../store/prefs";
-import { nextQrOwnerId, startQr, stopQr, wechatQrState } from "../store/wechat-qr";
 import { AgentLogo } from "../ui/AgentLogo";
 import { SettingGroup, SettingRow, TextField } from "../ui/Controls";
 import { Icon } from "../ui/Icon";
 import { popupHiddenStyle, popupLeavingStyle, popupStyle } from "../ui/motion";
-import { QrCode } from "../ui/QrCode";
 import { FIELD_SURFACE, FOCUS_RING, POPUP, PRESS } from "../ui/styles";
 import { uiHeight, uiType } from "../ui/typography";
+import { ChannelPresetSetup, defaultChannelPresetConfig } from "./ChannelRegistry";
 import { PersonaAvatar } from "./PersonaAvatar";
 import { PersonaAvatarChoices } from "./PersonaAvatarChoices";
 import {
@@ -107,27 +106,11 @@ export function PresetConfig(props: {
   const customRssUrl = signal("");
   const topicPacks = signal<string[]>(preset.topicPacks?.map((pack) => pack.id) ?? []);
   const probe = signal<PresetProbeResult | undefined>(undefined);
-  const qrOwnerId = nextQrOwnerId("preset-config");
-  const qrConnected = signal(false);
+  const channelConfig = signal<Record<string, unknown>>(defaultChannelPresetConfig(preset.channelType));
+  const channelReady = signal(true);
   let probeSeq = 0;
   let probeTimer: ReturnType<typeof setTimeout> | undefined;
   let engineSeeded = false;
-
-  const ownQr = () => {
-    const state = wechatQrState();
-    return state.ownerId === qrOwnerId && state.phase !== "idle" ? state : undefined;
-  };
-  const qrNotice = () => {
-    const phase = ownQr()?.phase;
-    if (phase === "expired") return tr("QR code expired. Start again.", "二维码已过期，请重新开始。");
-    if (phase === "error") {
-      return tr(
-        "WeChat QR login could not start. Check the session daemon and try again.",
-        "无法启动微信扫码登录。请检查会话守护进程后重试。",
-      );
-    }
-    return "";
-  };
 
   const engines = () => availableAgents().filter(canOrchestrate);
   const currentEngine = () => engines().find((agent) => agent.id === engine()) ?? engines()[0];
@@ -295,12 +278,7 @@ export function PresetConfig(props: {
     topicPacks.set(topicEnabled(id) ? topicPacks().filter((pack) => pack !== id) : [...topicPacks(), id]);
   };
 
-  const startQrLogin = () => {
-    void startQr(undefined, qrOwnerId, { onConnected: () => qrConnected.set(true) });
-  };
-
   cleanup(() => {
-    stopQr(qrOwnerId);
     if (probeTimer) clearTimeout(probeTimer);
     probeSeq += 1;
   });
@@ -317,6 +295,7 @@ export function PresetConfig(props: {
     if (preset.id === "repo-auditor" && !workspace().trim()) return false;
     if (preset.id === "github-steward" && !effectiveRepo()) return false;
     if (preset.id === "tech-radar" && !topicPacks().length && !normalizeRssUrl(customRssUrl())) return false;
+    if (preset.channelType && !channelReady()) return false;
     return true;
   };
 
@@ -343,7 +322,7 @@ export function PresetConfig(props: {
         ...(preset.id === "tech-radar"
           ? { topicPacks: topicPacks(), ...(normalizeRssUrl(customRssUrl()) ? { customRssUrl: normalizeRssUrl(customRssUrl()) } : {}) }
           : {}),
-        ...(preset.id === "wechat-companion" ? { wechatQr: true } : {}),
+        ...(preset.channelType ? channelConfig() : {}),
       },
       selectedTriggerKeys: starterList().map((trigger) => trigger.key),
       triggerTitles: Object.fromEntries(starterList().map((trigger) => [trigger.key, trigger.title()])),
@@ -540,48 +519,13 @@ export function PresetConfig(props: {
           </View>
         ) : null}
 
-        {preset.id === "wechat-companion" ? (
-          <View class="gap-1.5">
-            <Text class={`${uiType("xs")} font-medium text-muted-foreground`}>{tr("WeChat connection", "微信连接")}</Text>
-            {qrConnected() ? (
-              <View testID="preset-wechat-connected" class="gap-1 rounded-xl corner-squircle border-[0.5px] border-success/30 bg-success/8 px-3 py-2.5">
-                <View class="flex-row items-center gap-1.5">
-                  <Icon name="check" size={13} tone="success" />
-                  <Text class={`${uiType("xs")} font-medium text-success`}>{tr("Connected to WeChat", "已连接微信")}</Text>
-                </View>
-                <Text class={`${uiType("2xs")} leading-relaxed text-muted-foreground`}>
-                  {tr("After you create it, copy the pairing code on the conversation page and send it to the WeChat bot.", "点击下方「创建」后，在对话页直接复制配对码发给微信机器人即可。")}
-                </Text>
-              </View>
-            ) : ownQr()?.qrUrl && (ownQr()?.phase === "waiting" || ownQr()?.phase === "scanned") ? (
-              <View class="items-center gap-2 rounded-xl corner-squircle border-[0.5px] border-hairline bg-card p-3">
-                <QrCode value={ownQr()?.qrUrl ?? ""} size={160} label={tr("WeChat QR code", "微信二维码")} />
-                {ownQr()?.phase === "scanned" ? (
-                  <View class="flex-row items-center gap-1.5">
-                    <Icon name="check" size={12} tone="success" />
-                    <Text class={`${uiType("xs")} font-medium text-success`}>{tr("Scanned — confirm on your phone", "已扫码，请在手机微信上确认")}</Text>
-                  </View>
-                ) : (
-                  <Text class={`${uiType("xs")} text-muted-foreground`}>{tr("Scan with WeChat on your phone", "用手机微信扫一扫")}</Text>
-                )}
-              </View>
-            ) : (
-              <View class="gap-1">
-                <BaseButton
-                  testID="preset-wechat-qr-start"
-                  onPress={startQrLogin}
-                  class={`${uiHeight(34)} w-full flex-row items-center justify-center gap-1.5 rounded-lg border-[0.5px] border-hairline bg-card ${PRESS} ${FOCUS_RING} hover:bg-accent`}
-                >
-                  <Icon name="qr" size={14} tone="muted-foreground" />
-                  <Text class={`${uiType("xs")} text-muted-foreground`}>{tr("Show WeChat QR code", "显示微信二维码")}</Text>
-                </BaseButton>
-                <Text class={`${uiType("2xs")} text-subtle`}>{tr("You can also create first and scan later in the conversation", "也可先创建，进入对话后再扫码")}</Text>
-              </View>
-            )}
-          </View>
+        {preset.channelType ? (
+          <ChannelPresetSetup
+            preset={preset}
+            onConfigChange={(patch) => channelConfig.update((prev) => ({ ...prev, ...patch }))}
+            onReadyChange={(ready) => channelReady.set(ready)}
+          />
         ) : null}
-
-        {qrNotice() ? <Text class={`${uiType("xs")} text-warning`}>{qrNotice()}</Text> : null}
       </View>
 
       <If when={noOrchestrationEngine()}>
@@ -639,7 +583,8 @@ export function PresetConfig(props: {
               onSelectModel={chooseModel}
               onSelectThinking={(level) => selectedThinking.set(level)}
               onSelectConfig={chooseConfig}
-              panelWidth={() => (engines().length >= 2 ? 396 : 348)}
+              panelWidth={() => (engines().length >= 2 ? 420 : 348)}
+              panelHeight={() => Math.min(436, Math.max(260, Math.min(windowSize().height - 180, Math.floor(windowSize().height * 0.53))))}
               testIDPrefix="preset"
             />
           </Popover>

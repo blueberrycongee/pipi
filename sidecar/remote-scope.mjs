@@ -33,6 +33,8 @@ export const READ_ONLY_CONTROL_OPS = new Set([
   "discover_bots",
   "preset_probe",
   "wechat_status",
+  "channel_status",
+  "channels_status",
   // What the person's folder list looks like on disk right now; the cleanup
   // itself (`prune_stale`) mutates state and needs full control.
   "workspace_health",

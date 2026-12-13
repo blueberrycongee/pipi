@@ -481,6 +481,74 @@ test("dynamic wallpaper entry points show in Settings and Command Palette, and s
   expect(staticTexts).not.toContain("Video click action");
 });
 
+test("General wallpaper preset cards render four aligned cards and theme-synced presets never hijack palette colors", async () => {
+  const key = "pipi.prefs.v1";
+  const app = await open("./Harness.tsx", {
+    width: 1180,
+    height: 900,
+    platform: "macos",
+    locale: "en-US",
+    storage: {
+      "harness.scenario": "welcome",
+      [key]: JSON.stringify({
+        workspaces: ["/Users/pip/code/pipi"],
+        activeWorkspace: "/Users/pip/code/pipi",
+        themePreset: "tokyo",
+        accentColor: "auto",
+        wallpaperThemeColors: true,
+        wallpaper: {
+          path: "preset:aurora",
+          name: "Aurora",
+          width: 1920,
+          height: 1080,
+          adjustment: { focalX: 0.5, focalY: 0.5, zoom: 1 },
+          kind: "shader",
+          preset: "aurora",
+        },
+      }),
+    },
+  });
+  await app.waitFor("text:What are we building?");
+  await app.press("label:Settings");
+  await app.waitFor("id:wallpaper-preset-aurora");
+
+  const ids = ["aurora", "pixel", "ascii", "jelly"] as const;
+  const boxes = ids.map((id) => {
+    expect(app.count(`id:wallpaper-preset-${id}`)).toBe(1);
+    return app.layout(`id:wallpaper-preset-${id}`)!;
+  });
+  expect(new Set(boxes.map((b) => Math.round(b.y))).size).toBe(1);
+  const panel = app.layout("id:settings-modal-panel")!;
+  for (const box of boxes) {
+    expect(box.x).toBeGreaterThanOrEqual(panel.x - 0.5);
+    expect(box.x + box.width).toBeLessThanOrEqual(panel.x + panel.width + 0.5);
+    expect(box.width).toBeGreaterThan(80);
+  }
+
+  // Even with wallpaperThemeColors stored true, aurora/pixel/ascii carry no dominantColor,
+  // so ThemePicker shows no wallpaper tint takeover notice and Match wallpaper colors stays hidden.
+  expect(app.texts()).not.toContain("Wallpaper colors take priority");
+  await app.press("id:wallpaper-advanced-toggle");
+  await app.waitFor("text:Interactive wallpaper");
+  expect(app.texts()).not.toContain("Match wallpaper colors");
+
+  // Switching across pixel and ascii preserves no dominantColor; jelly exposes Match wallpaper colors.
+  await app.press("id:wallpaper-preset-pixel");
+  await app.waitUntil(() => JSON.parse(app.storage()[key] ?? "{}").wallpaper?.preset === "pixel");
+  expect(JSON.parse(app.storage()[key] ?? "{}").wallpaper?.dominantColor).toBeUndefined();
+  expect(app.texts()).not.toContain("Match wallpaper colors");
+
+  await app.press("id:wallpaper-preset-ascii");
+  await app.waitUntil(() => JSON.parse(app.storage()[key] ?? "{}").wallpaper?.preset === "ascii");
+  expect(JSON.parse(app.storage()[key] ?? "{}").wallpaper?.dominantColor).toBeUndefined();
+  expect(app.texts()).not.toContain("Match wallpaper colors");
+
+  await app.press("id:wallpaper-preset-jelly");
+  await app.waitUntil(() => JSON.parse(app.storage()[key] ?? "{}").wallpaper?.preset === "jelly");
+  expect(JSON.parse(app.storage()[key] ?? "{}").wallpaper?.dominantColor).toBe("#3340c8");
+  await app.waitFor("text:Match wallpaper colors");
+});
+
 test("Settings opened over a document never opens Agent Space or brings it back with Pip's chat", async () => {
   const now = Date.now();
   const pip = {

@@ -433,7 +433,8 @@ for (const colorScheme of ["light", "dark"] as const) {
     await app.waitFor("id:agent-settings-run-engine-panel");
     await app.waitFor("id:agent-settings-run-model-claude-sonnet-4-5");
     expect(app.count("id:agent-settings-run-engine-pi")).toBe(1);
-    expect(app.count("id:agent-settings-run-thinking-medium")).toBe(1);
+    expect(app.count("id:agent-settings-run-thinking-fader")).toBe(1);
+    expect(app.accessibility("id:agent-settings-run-thinking-medium")?.selected).toBe(true);
     await shot(app, `.nsh/shots/persona-engine-panel-${colorScheme}.png`);
     await shot(app, `/tmp/pipi-engine-panel-${colorScheme}.png`);
   }, 120000);

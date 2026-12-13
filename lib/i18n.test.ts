@@ -1,7 +1,7 @@
 import { signal } from "nsh";
 import { expect, test } from "nsh/test";
 import { compactPath, conversationTime, dayGroup, relativeTime, validTimestamp } from "./format";
-import { formatAgentMeta, resolveLang, thinkingText } from "./i18n";
+import { formatAgentMeta, resolveLang, thinkingShortLabel, thinkingText } from "./i18n";
 import { setLanguage } from "../store/prefs";
 import { toolSummary, Transcript } from "../pi/transcript";
 
@@ -175,5 +175,27 @@ test("formats Codex and Pi thinking effort levels cleanly in English and Chinese
   expect(thinkingText("medium")).toEqual({ label: "Medium", hint: "均衡推理" });
   expect(thinkingText("high")).toEqual({ label: "High", hint: "深度推理" });
   expect(thinkingText("xhigh")).toEqual({ label: "Extra high", hint: "长考推理" });
+  setLanguage("system");
+});
+
+test("thinkingShortLabel keeps compact non-colliding off/xhigh/max labels across all 8 locales", () => {
+  const expected: Record<string, { off: string; xhigh: string; max: string }> = {
+    en: { off: "Off", xhigh: "X-High", max: "Max" },
+    zh: { off: "关", xhigh: "超高", max: "极高" },
+    "zh-Hant": { off: "關", xhigh: "超高", max: "極高" },
+    ja: { off: "オフ", xhigh: "特高", max: "最大" },
+    ko: { off: "끔", xhigh: "초고", max: "최대" },
+    fr: { off: "Non", xhigh: "T.haut", max: "Max" },
+    de: { off: "Aus", xhigh: "S.hoch", max: "Max" },
+    es: { off: "No", xhigh: "M.alto", max: "Máx" },
+  };
+  for (const [lang, want] of Object.entries(expected)) {
+    setLanguage(lang as any);
+    expect(thinkingShortLabel("off")).toBe(want.off);
+    expect(thinkingShortLabel("none")).toBe(want.off);
+    expect(thinkingShortLabel("xhigh")).toBe(want.xhigh);
+    expect(thinkingShortLabel("max")).toBe(want.max);
+    expect(thinkingShortLabel("xhigh")).not.toBe(thinkingShortLabel("max"));
+  }
   setLanguage("system");
 });

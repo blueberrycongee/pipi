@@ -167,18 +167,18 @@ test("Watching card renders only when the agent owns automations, toggles in pla
   expect(app.count("id:persona-inspector")).toBe(0);
 });
 
-test("RightInspector handles adaptive >4-level thinking dropdown, 284px avatar popover, and layered Escape", async () => {
+test("RightInspector handles horizontal EffortFader, 284px avatar popover, and layered Escape", async () => {
   const app = await launch();
   await openPip(app);
   await app.press("id:persona-header-capsule");
   await app.waitFor("id:agent-settings-tab");
 
-  // Pi advertises 6 thinking levels (> 4), so it automatically uses the compact dropdown selector.
-  await app.waitFor("id:agent-settings-thinking-select");
-  await app.press("id:agent-settings-thinking-select");
+  // Pi advertises 6 thinking levels rendered directly on the horizontal Bayer EffortFader.
+  await app.waitFor("id:agent-settings-thinking-fader");
   await app.waitFor("id:agent-settings-thinking-high");
   await app.press("id:agent-settings-thinking-high");
-  await app.waitUntil(() => app.count("id:agent-settings-thinking-select >> text:High") === 1);
+  await app.waitUntil(() => app.accessibility("id:agent-settings-thinking-high")?.selected === true);
+  await app.waitUntil(() => app.count("id:agent-settings-engine >> text:High") === 1);
   expect(app.count("id:agent-settings-run-engine-panel")).toBe(0);
 
   // Avatar popover opens directly from the 76px avatar with tile="sm" (284px) and closes on Escape without closing the inspector.

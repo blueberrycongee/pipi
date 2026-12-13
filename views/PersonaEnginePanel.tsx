@@ -1,8 +1,8 @@
-import { Animated, cleanup, colorScheme, computed, createAnimatedValue, effect, reduceMotion, Scroll, signal, Text, untracked, View, windowSize } from "nsh";
+import { Animated, cleanup, colorScheme, computed, createAnimatedValue, effect, keymap, reduceMotion, Scroll, signal, Text, untracked, View, windowSize } from "nsh";
 import type { JSX } from "nsh";
 import { Button as BaseButton, Input } from "nsh/base";
 import type { AgentHarnessStatus } from "../agents/types";
-import { thinkingText, tr, tf } from "../lib/i18n";
+import { thinkingShortLabel, thinkingText, tr, tf } from "../lib/i18n";
 import type { Model, SessionModelConfig, ThinkingLevel } from "../pi/protocol";
 import { providerName } from "../pi/providers";
 import {
@@ -25,11 +25,12 @@ import {
 } from "../store/app";
 import { storedPersonaAgentChoice, storedSessionChoice, type AgentSessionChoice } from "../store/prefs";
 import { AgentLogo } from "../ui/AgentLogo";
-import { Icon } from "../ui/Icon";
+import { EffortFader, isOffThinkingLevel } from "../ui/EffortFader";
+import { Icon, type IconName } from "../ui/Icon";
 import { appForeground } from "../ui/motion";
 import { FOCUS_RING, PRESS, PRESS_SCALE } from "../ui/styles";
 import { tip } from "../ui/Tip";
-import { uiHeight, uiType } from "../ui/typography";
+import { uiHeight, uiScale, uiType } from "../ui/typography";
 import { dedupeModelLabel } from "./ModelPicker";
 
 /** Cloud-hosted ACP engines whose prewarm intentionally stops at `initialize` to avoid remote billing. */
@@ -37,8 +38,13 @@ const CLOUD_NO_PREWARM_AGENTS = new Set(["devin"]);
 /** Show an inline search bar above the model list once an engine lists more than this many models. */
 const SEARCH_LIST_THRESHOLD = 8;
 /** Constant standalone popover heights so switching engines never changes height or flips placement. */
-const DEFAULT_RAIL_POPUP_HEIGHT = 380;
-const DEFAULT_SINGLE_POPUP_HEIGHT = 320;
+const DEFAULT_RAIL_POPUP_HEIGHT = 452;
+const DEFAULT_SINGLE_POPUP_HEIGHT = 396;
+/** Right-pane width threshold for single-row inline parameter dock; narrower surfaces fall back to compact two-row layout. */
+const INLINE_DOCK_MIN_WIDTH = 312;
+/** Cap for inline dock labels so verbose config names never crush the right-side control. */
+const MAX_DOCK_LABEL_WIDTH = 96;
+const CJK_CHAR_RE = /[\u2E80-\u9FFF\uAC00-\uD7AF\uF900-\uFAFF\uFE30-\uFE4F\uFF00-\uFFEF]/;
 /** How long cold-cache skeleton rows wait for a local prewarm catalog before settling on the quiet fallback hint. */
 const PREWARM_TIMEOUT_MS = 8_000;
 const DEFAULT_PI_LEVELS: ThinkingLevel[] = ["off", "minimal", "low", "medium", "high", "xhigh"];
@@ -68,6 +74,36 @@ export const modelKey = (model: { provider: string; id: string }) => `${model.pr
 
 export function isPlaceholderCatalog(list: readonly Model[]): boolean {
   return list.length === 0 || (list.length === 1 && list[0]!.id === "default" && !list[0]!.reasoning);
+}
+
+/** Deterministic pixel width estimate for `2xs` (10pt) segment text scaled by the current UI size. */
+export function estimateSegmentTextPx(text: string, scale = uiScale()): number {
+  let cjkCount = 0;
+  let otherCount = 0;
+  for (const ch of text) {
+    if (CJK_CHAR_RE.test(ch)) cjkCount++;
+    else otherCount++;
+  }
+  return (cjkCount * 1.05 + otherCount * 0.62) * 10 * scale;
+}
+
+/** Net text width available inside one equal-width segment (`px-1.5`, `gap-0.5`, outer `p-0.5` + border). */
+export function segmentSlotTextPx(controlW: number, count: number): number {
+  if (count <= 0) return 0;
+  return Math.floor((controlW - 6 - 2 * (count - 1)) / count) - 12;
+}
+
+/** True only when the option count stays within `maxCount` and every short label fits without truncation. */
+export function fitsSegmentedControl(labels: readonly string[], maxCount: number, controlW: number, scale = uiScale()): boolean {
+  const n = labels.length;
+  if (n < 2 || n > maxCount) return false;
+  const slotPx = segmentSlotTextPx(controlW, n);
+  if (slotPx <= 0) return false;
+  return labels.every((label) => estimateSegmentTextPx(label, scale) <= slotPx);
+}
+
+function isSpeedConfig(cfg: Pick<SessionModelConfig, "id">): boolean {
+  return cfg.id === "speed" || cfg.id === "serviceTier";
 }
 
 function canPrewarmCatalog(agent: AgentHarnessStatus | undefined): boolean {
@@ -242,7 +278,7 @@ function SkeletonModelRows(props: { active: () => boolean; testIDPrefix: string 
         return (
           <View
             testID={`${props.testIDPrefix}-model-skeleton-${index}`}
-            class={`${uiHeight(34)} w-full flex-row items-center justify-between gap-3 rounded-lg corner-squircle px-2.5`}
+            class={`${uiHeight(32)} w-full flex-row items-center justify-between gap-3 rounded-lg corner-squircle px-2.5`}
           >
             <View
               class="relative h-3 overflow-hidden rounded-full bg-foreground/[0.065] dark:bg-foreground/[0.09]"
@@ -298,6 +334,8 @@ export function PersonaEnginePanel(props: {
   active?: Read<boolean>;
   agents: Read<AgentHarnessStatus[]>;
   agentId: Read<string>;
+  /** Currently running live-session engine id; omitted by creation forms so no "Current" badge or rail bar appears. */
+  activeAgentId?: Read<string | undefined>;
   models: Read<Model[]>;
   selectedModel: Read<Model | undefined>;
   thinkingLevels: Read<ThinkingLevel[]>;
@@ -325,12 +363,19 @@ export function PersonaEnginePanel(props: {
   const tid = props.testIDPrefix ?? "persona";
   const modelQuery = signal("");
   const timedOutAgents = signal<Record<string, boolean>>({});
+  type DockPickerState = { kind: "config"; configId: string } | null;
+  const activePicker = signal<DockPickerState>(null);
+  const effortPreview = signal<ThinkingLevel | undefined>(undefined);
+  const measuredPaneWidth = signal(0);
   let probeTimer: ReturnType<typeof setTimeout> | undefined;
   const prewarmedAgents = new Set<string>();
 
   const active = () => readProp(props.active, true);
   const agents = () => readProp(props.agents, [] as AgentHarnessStatus[]);
   const engine = () => readProp(props.agentId, "");
+  const activeEngineId = () => readOptional(props.activeAgentId);
+  const isActiveEngine = () => Boolean(activeEngineId() && activeEngineId() === engine());
+  const isActiveAgent = (id: string) => Boolean(activeEngineId() && activeEngineId() === id);
   const currentEngine = () => agents().find((agent) => agent.id === engine()) ?? agents()[0];
   const engineModels = () => readProp(props.models, [] as Model[]);
   const coldCatalog = () => isPlaceholderCatalog(engineModels()) && !readProp(props.placeholderAsList, false);
@@ -363,7 +408,27 @@ export function PersonaEnginePanel(props: {
     if (id !== lastEngine) {
       lastEngine = id;
       modelQuery.set("");
+      activePicker.set(null);
+      effortPreview.set(undefined);
     }
+  });
+
+  effect(() => {
+    if (!active()) {
+      activePicker.set(null);
+      effortPreview.set(undefined);
+    }
+  });
+
+  effect(() => {
+    const picker = activePicker();
+    if (!picker) return;
+    if (picker.kind === "config" && !visibleModelConfigs().some((cfg) => cfg.id === picker.configId)) activePicker.set(null);
+  });
+
+  effect(() => {
+    if (!active() || !activePicker()) return;
+    cleanup(keymap.bind("escape", () => activePicker.set(null), { when: "always", overFocused: true }));
   });
 
   // Cold-cache prewarm trigger for local engines while the panel is actually open.
@@ -431,13 +496,13 @@ export function PersonaEnginePanel(props: {
   const titled = props.headerMode === "title";
   const popup = tabs || titled;
   const hasEngineRail = () => tabs && agents().length >= 2;
-  const railFlushTop = () => hasEngineRail() && !props.headerAccessory;
   const fill = () => readProp(props.fillHeight, false);
   const fillsParent = () => (!compact && !popup) || fill();
   const fixedPopupHeight = () => popup && !fill();
   const stretches = () => fillsParent() || fixedPopupHeight();
   const popupWidth = () =>
-    readOptional(props.panelWidth) ?? Math.max(240, Math.min(hasEngineRail() ? 368 : 300, windowSize().width - 24));
+    readOptional(props.panelWidth) ?? Math.max(240, Math.min(hasEngineRail() ? 420 : 348, windowSize().width - 24));
+  const effectivePopupWidth = () => Math.min(popupWidth(), Math.max(240, windowSize().width - 24));
   const popupHeight = () => {
     const explicit = readOptional(props.panelHeight);
     if (explicit !== undefined) return explicit;
@@ -445,6 +510,42 @@ export function PersonaEnginePanel(props: {
     const floor = hasEngineRail() ? 260 : 240;
     return Math.min(target, Math.max(floor, windowSize().height - 140));
   };
+  const hasEffortRail = () =>
+    popup &&
+    hasEngineRail() &&
+    effectivePopupWidth() >= 396 &&
+    popupHeight() >= 260 &&
+    !props.headerAccessory;
+  const effortDisabled = () => availableThinking().length <= 1;
+  const displayedThinking = () => effortPreview() ?? selectedThinking() ?? availableThinking()[0];
+  const showDockThinking = () => !hasEffortRail() && availableThinking().length > 1;
+  const initialPaneWidth = () =>
+    popup ? effectivePopupWidth() - (hasEngineRail() ? 48 : 0) - (hasEffortRail() ? 48 : 0) : 300;
+  const paneWidth = () => (measuredPaneWidth() > 0 ? measuredPaneWidth() : initialPaneWidth());
+  const inlineDock = () => paneWidth() >= INLINE_DOCK_MIN_WIDTH;
+  const reasoningLabel = () => tr("Reasoning", "思考深度");
+  const searchPlaceholder = () => {
+    const name = currentEngine()?.name;
+    return name ? tf("Search {name} models…", "搜索 {name} 模型…", { name }) : tr("Search models", "搜索模型");
+  };
+  const dockLabelWidth = () => {
+    const scale = uiScale();
+    const estimateLabel = (text: string, hasIcon: boolean) =>
+      Math.ceil(estimateSegmentTextPx(text, scale) * 1.1) + (hasIcon ? 18 : 0) + 4;
+    let maxW = 0;
+    for (const cfg of visibleModelConfigs()) {
+      maxW = Math.max(maxW, estimateLabel(cfg.name, isSpeedConfig(cfg)));
+    }
+    return Math.min(MAX_DOCK_LABEL_WIDTH, maxW);
+  };
+  const dockControlWidth = () =>
+    inlineDock() ? Math.max(0, paneWidth() - 28 - dockLabelWidth() - 8) : Math.max(0, paneWidth() - 28);
+  const configUsesSegmented = (cfg: SessionModelConfig) =>
+    fitsSegmentedControl(
+      configChoices(cfg).map((choice) => choice.name),
+      3,
+      dockControlWidth(),
+    );
   const fallbackText = () =>
     readProp(props.fallbackText, undefined as string | undefined) ??
     tr("Starts with the default model. Switch anytime from the top menu.", "默认模型启动，创建后可在顶部菜单切换");
@@ -457,31 +558,116 @@ export function PersonaEnginePanel(props: {
       <Scroll
         testID={`${tid}-engine-rail-scroll`}
         class="absolute inset-0"
-        contentClass="items-center gap-1 py-2.5 px-1.5"
+        contentClass="items-center gap-1 py-2.5"
       >
         {agents().map((agent) => {
           const selected = () => engine() === agent.id;
+          const running = () => isActiveAgent(agent.id);
           return (
-            <BaseButton
-              testID={`${tid}-engine-${agent.id}`}
-              role="radio"
-              selected={selected()}
-              accessibilityLabel={agent.name}
-              tooltip={tip(agent.name, undefined, "right")}
-              onPress={() => props.onSelectEngine?.(agent.id)}
-              class={`size-9 shrink-0 items-center justify-center rounded-lg corner-squircle border-[0.5px] ${PRESS} ${PRESS_SCALE} ${FOCUS_RING} ${
-                selected()
-                  ? "border-hairline-hover bg-card shadow-field dark:bg-card"
-                  : "border-transparent opacity-65 hover:opacity-100 hover:bg-accent/80"
-              }`}
-            >
-              <AgentLogo id={agent.id} size={18} />
-            </BaseButton>
+            <View class="relative w-full items-center">
+              <If when={running()}>
+                <View
+                  testID={`${tid}-engine-active-indicator`}
+                  class="pointer-events-none absolute left-0.5 top-1/2 h-[14px] w-[2px] -translate-y-1/2 rounded-full bg-brand"
+                />
+              </If>
+              <BaseButton
+                testID={`${tid}-engine-${agent.id}`}
+                role="radio"
+                selected={selected()}
+                accessibilityLabel={agent.name}
+                tooltip={tip(agent.name, undefined, "right")}
+                onPress={() => props.onSelectEngine?.(agent.id)}
+                class={`size-9 shrink-0 items-center justify-center rounded-lg corner-squircle border-[0.5px] ${PRESS} ${PRESS_SCALE} ${FOCUS_RING} ${
+                  selected()
+                    ? "border-hairline-hover bg-card shadow-field dark:bg-card"
+                    : "border-transparent opacity-65 hover:opacity-100 hover:bg-accent/80"
+                }`}
+              >
+                <AgentLogo id={agent.id} size={18} />
+              </BaseButton>
+            </View>
           );
         })}
       </Scroll>
     </View>
   );
+
+  const effortRailTooltip = () => {
+    if (effortDisabled() || !displayedThinking()) {
+      return tip(tr("This model does not support reasoning", "当前模型不支持思考深度"), undefined, "left");
+    }
+    const info = thinkingText(displayedThinking()!);
+    const text = info.hint
+      ? tf("{title} · {label} ({hint})", "{title} · {label}（{hint}）", {
+          title: reasoningLabel(),
+          label: info.label,
+          hint: info.hint,
+        })
+      : `${reasoningLabel()} · ${info.label}`;
+    return tip(text, undefined, "left");
+  };
+
+  const effortRail = () => (
+    <View
+      testID={`${tid}-thinking-rail`}
+      tooltip={effortRailTooltip()}
+      class="w-[48px] shrink-0 flex-col items-center border-l-[0.5px] border-border/80 bg-muted/24 dark:bg-muted/18"
+    >
+      <View
+        class={`min-h-0 flex-1 w-full flex-col items-center ${
+          effortDisabled() ? "opacity-35 pointer-events-none" : ""
+        }`}
+      >
+        <View class="w-full shrink-0 items-center px-1 pb-1.5 pt-2.5">
+          <Text
+            testID={`${tid}-thinking-rail-label`}
+            style={{ numberOfLines: 1 }}
+            adjustsFontSizeToFit
+            minimumFontScale={0.75}
+            class={`w-full truncate text-center ${uiType("2xs")} font-medium ${
+              effortDisabled() || isOffThinkingLevel(displayedThinking()) ? "text-subtle" : "text-foreground"
+            }`}
+          >
+            {effortDisabled() || !displayedThinking() ? "—" : thinkingShortLabel(displayedThinking()!)}
+          </Text>
+        </View>
+        <EffortFader
+          orientation="vertical"
+          levels={availableThinking}
+          value={selectedThinking}
+          disabled={effortDisabled}
+          onSelect={(level) => props.onSelectThinking?.(level)}
+          onPreviewChange={(level) => effortPreview.set(level)}
+          testIDPrefix={`${tid}-thinking`}
+        />
+        <View class="shrink-0 items-center pb-2.5 pt-1.5">
+          <Icon
+            name="thinking"
+            size={13}
+            tone={!effortDisabled() && Boolean(displayedThinking()) && !isOffThinkingLevel(displayedThinking()) ? "brand-text" : "subtle"}
+          />
+        </View>
+      </View>
+    </View>
+  );
+
+  const activePickerConfig = () => {
+    const picker = activePicker();
+    if (!picker || picker.kind !== "config") return undefined;
+    return visibleModelConfigs().find((cfg) => cfg.id === picker.configId);
+  };
+  const pickerHeaderTitle = () => {
+    const picker = activePicker();
+    if (!picker) return "";
+    return activePickerConfig()?.name ?? "";
+  };
+  const pickerHeaderIcon = (): IconName | undefined => {
+    const picker = activePicker();
+    if (!picker) return undefined;
+    const cfg = activePickerConfig();
+    return cfg && isSpeedConfig(cfg) ? "bolt" : undefined;
+  };
 
   const body = (
     <View
@@ -510,15 +696,19 @@ export function PersonaEnginePanel(props: {
       <If when={hasEngineRail()}>{engineRail()}</If>
 
       <View
-        class={
+        class={`relative overflow-hidden ${
           hasEngineRail()
             ? stretches()
               ? "min-h-0 min-w-0 flex-1 flex-col"
               : "min-w-0 flex-1 flex-col"
             : stretches()
               ? "min-h-0 flex-1 flex-col w-full"
-              : "w-full"
-        }
+              : `w-full ${activePicker() ? "min-h-[220px]" : ""}`
+        }`}
+        onLayout={(e) => {
+          const w = Math.round(e.bounds.size.width);
+          if (w > 0 && w !== untracked(measuredPaneWidth)) measuredPaneWidth.set(w);
+        }}
       >
         <If when={props.headerMode === "wing"}>
           <View class="shrink-0 flex-row items-center justify-between gap-2 px-4 pb-2.5 pt-4">
@@ -538,12 +728,25 @@ export function PersonaEnginePanel(props: {
           </View>
         </If>
 
-        <If when={hasEngineRail() && Boolean(props.headerAccessory)}>
+        <If when={hasEngineRail() && !showSearch()}>
           <View
             testID={`${tid}-engine-header`}
-            class="shrink-0 flex-row items-center justify-end gap-2 px-3 pb-1 pt-2.5"
+            class="shrink-0 flex-row items-center justify-between gap-2 px-3.5 pb-1 pt-2.5"
           >
-            {props.headerAccessory}
+            <View class="min-w-0 flex-1 flex-row items-center gap-1.5">
+              <Text class={`min-w-0 shrink truncate ${uiType("xs")} font-medium text-foreground`}>
+                {currentEngine()?.name ?? ""}
+              </Text>
+              <If when={isActiveEngine()}>
+                <View
+                  testID={`${tid}-current-engine`}
+                  class="shrink-0 rounded-full bg-muted/75 px-1.5 py-0.5"
+                >
+                  <Text class={`${uiType("2xs")} text-subtle`}>{tr("Current", "当前")}</Text>
+                </View>
+              </If>
+            </View>
+            <If when={Boolean(props.headerAccessory)}>{props.headerAccessory}</If>
           </View>
         </If>
 
@@ -573,38 +776,41 @@ export function PersonaEnginePanel(props: {
         </If>
 
         <If when={showSearch()}>
-          <View class={`shrink-0 mx-3 mb-1.5 ${railFlushTop() ? "mt-2.5" : ""} flex-row items-center gap-1.5 rounded-lg corner-squircle border-[0.5px] border-hairline bg-card/85 px-2.5 shadow-field dark:bg-card/70`}>
-            <Icon name="search" size={12} tone="subtle" />
-            <Input
-              testID={`${tid}-model-search`}
-              value={modelQuery()}
-              placeholder={tr("Search models", "搜索模型")}
-              accessibilityLabel={tr("Search models", "搜索模型")}
-              onChange={({ value }) => modelQuery.set(value)}
-              onFocus={() => props.onInputFocusChange?.(true)}
-              onBlur={() => props.onInputFocusChange?.(false)}
-              class={`${uiHeight(28)} min-w-0 flex-1 ${uiType("xs")} text-foreground caret-brand placeholder:text-subtle`}
-            />
-            <If when={Boolean(modelQuery())}>
-              <BaseButton
-                testID={`${tid}-model-search-clear`}
-                accessibilityLabel={tr("Clear search", "清空搜索")}
-                onPress={() => modelQuery.set("")}
-                class={`size-4 items-center justify-center rounded-full ${PRESS} hover:bg-accent`}
-              >
-                <Icon name="x" size={10} tone="subtle" />
-              </BaseButton>
-            </If>
+          <View class={`shrink-0 mx-3 mb-1.5 ${hasEngineRail() || compact ? "mt-2.5" : ""} flex-row items-center gap-1.5`}>
+            <View class="min-w-0 flex-1 flex-row items-center gap-1.5 rounded-lg corner-squircle border-[0.5px] border-hairline bg-card/85 px-2.5 shadow-field dark:bg-card/70">
+              <Icon name="search" size={12} tone="subtle" />
+              <Input
+                testID={`${tid}-model-search`}
+                value={modelQuery()}
+                placeholder={searchPlaceholder()}
+                accessibilityLabel={searchPlaceholder()}
+                onChange={({ value }) => modelQuery.set(value)}
+                onFocus={() => props.onInputFocusChange?.(true)}
+                onBlur={() => props.onInputFocusChange?.(false)}
+                class={`${uiHeight(28)} min-w-0 flex-1 ${uiType("xs")} text-foreground caret-brand placeholder:text-subtle`}
+              />
+              <If when={Boolean(modelQuery())}>
+                <BaseButton
+                  testID={`${tid}-model-search-clear`}
+                  accessibilityLabel={tr("Clear search", "清空搜索")}
+                  onPress={() => modelQuery.set("")}
+                  class={`size-4 items-center justify-center rounded-full ${PRESS} hover:bg-accent`}
+                >
+                  <Icon name="x" size={10} tone="subtle" />
+                </BaseButton>
+              </If>
+            </View>
+            <If when={hasEngineRail() && Boolean(props.headerAccessory)}>{props.headerAccessory}</If>
           </View>
         </If>
 
         <If when={modelMode() === "skeleton"}>
-          <View class={stretches() ? `min-h-0 flex-1 overflow-hidden justify-start ${railFlushTop() ? "pt-1.5" : "pt-0.5"}` : `w-full ${railFlushTop() ? "pb-1 pt-1.5" : "py-1"}`}>
+          <View class={stretches() ? "min-h-0 flex-1 overflow-hidden justify-start pt-0.5" : "w-full py-1"}>
             <SkeletonModelRows active={() => active() && showSkeleton()} testIDPrefix={tid} />
           </View>
         </If>
         <If when={modelMode() === "fallback"}>
-          <View class={stretches() ? "min-h-0 flex-1 items-center justify-center px-6" : `w-full px-4 ${railFlushTop() ? "pb-4 pt-5" : "py-4"}`}>
+          <View class={stretches() ? "min-h-0 flex-1 items-center justify-center px-6" : "w-full px-4 py-4"}>
             <View class="items-center gap-2">
               <Text testID={`${tid}-model-fallback`} class={`text-center ${uiType("xs")} leading-relaxed text-subtle`}>
                 {fallbackText()}
@@ -627,7 +833,7 @@ export function PersonaEnginePanel(props: {
           <Scroll
             testID={`${tid}-model-list`}
             class={stretches() ? "min-h-0 flex-1 w-full" : "max-h-52 w-full"}
-            contentClass={railFlushTop() && !showSearch() ? "px-2.5 pb-2.5 pt-2.5 gap-0.5" : "px-2.5 pb-2.5 pt-0.5 gap-0.5"}
+            contentClass="px-2.5 pb-2.5 pt-0.5 gap-0.5"
           >
             <If when={groupedModels().length === 0}>
               <View class="items-center px-4 py-8">
@@ -651,7 +857,7 @@ export function PersonaEnginePanel(props: {
                         selected={selected()}
                         accessibilityLabel={label()}
                         onPress={() => props.onSelectModel?.(model)}
-                        class={`${uiHeight(34)} w-full flex-row items-center gap-2 rounded-lg corner-squircle border-[0.5px] px-2.5 ${PRESS} ${FOCUS_RING} ${
+                        class={`${uiHeight(32)} w-full flex-row items-center gap-2 rounded-lg corner-squircle border-[0.5px] px-2.5 ${PRESS} ${FOCUS_RING} ${
                           selected() ? "border-hairline-hover bg-card shadow-field dark:bg-card/95" : "border-transparent hover:bg-accent/80"
                         }`}
                       >
@@ -669,86 +875,207 @@ export function PersonaEnginePanel(props: {
           </Scroll>
         </If>
 
-        <If when={availableThinking().length > 1 || visibleModelConfigs().length > 0}>
-          <View class="w-full shrink-0">
-            <View class="mx-3 h-[0.5px] bg-border/80" />
-            <View testID={`${tid}-model-controls`} class="w-full gap-2.5 px-3.5 pb-3.5 pt-2.5">
-              <If when={availableThinking().length > 1}>
-                <View class="w-full gap-1.5">
-                  <View class="flex-row items-center justify-between gap-2 px-0.5">
-                    <View class="flex-row items-center gap-1.5">
-                      <Icon name="thinking" size={12} tone="subtle" />
-                      <Text class={`${uiType("xs")} text-muted-foreground`}>{tr("Thinking", "思考深度")}</Text>
+        <If when={showDockThinking() || visibleModelConfigs().length > 0}>
+          <View
+            testID={`${tid}-model-controls`}
+            class="w-full shrink-0 gap-2 border-t-[0.5px] border-border/80 bg-muted/28 px-3.5 py-2.5 dark:bg-muted/18"
+          >
+            <If when={showDockThinking()}>
+              {(() => {
+                const shownInfo = () => (displayedThinking() ? thinkingText(displayedThinking()!) : undefined);
+                const labelTooltip = () => {
+                  const info = shownInfo();
+                  if (!info || !info.hint) return undefined;
+                  return tip(`${info.label} · ${info.hint}`, undefined, "top");
+                };
+                return (
+                  <View class="w-full gap-1.5">
+                    <View class="flex-row items-center justify-between gap-2 px-0.5" tooltip={labelTooltip()}>
+                      <View class="flex-row items-center gap-1.5">
+                        <Icon name="thinking" size={12} tone="subtle" class="shrink-0" />
+                        <Text class={`truncate ${uiType("xs")} text-muted-foreground`}>{reasoningLabel()}</Text>
+                      </View>
+                      <Text testID={`${tid}-thinking-value`} class={`truncate ${uiType("xs")} font-medium text-foreground`}>
+                        {shownInfo()?.label ?? ""}
+                      </Text>
                     </View>
-                    {selectedThinking() ? <Text class={`truncate ${uiType("2xs")} text-subtle`}>{thinkingText(selectedThinking()!).hint}</Text> : null}
+                    <EffortFader
+                      orientation="horizontal"
+                      levels={availableThinking}
+                      value={selectedThinking}
+                      onSelect={(level) => props.onSelectThinking?.(level)}
+                      onPreviewChange={(level) => effortPreview.set(level)}
+                      testIDPrefix={`${tid}-thinking`}
+                    />
                   </View>
+                );
+              })()}
+            </If>
+
+            {visibleModelConfigs().map((cfg) => {
+              const choices = configChoices(cfg);
+              const currentVal = () => selectedConfigs()[cfg.id] ?? cfg.currentValue;
+              const currentChoice = () => choices.find((c) => c.value === currentVal()) ?? choices[0];
+              const speedIcon = isSpeedConfig(cfg);
+              const labelTooltip = () => {
+                const choice = currentChoice();
+                if (!choice) return undefined;
+                const desc = choice.description && choice.description !== choice.name ? `${choice.name} · ${choice.description}` : choice.name;
+                return tip(desc, undefined, "top");
+              };
+              const configControl = () => (
+                <If
+                  when={configUsesSegmented(cfg)}
+                  else={
+                    <BaseButton
+                      testID={`${tid}-config-${cfg.id}-trigger`}
+                      accessibilityLabel={`${cfg.name}: ${currentChoice()?.name ?? ""}`}
+                      onPress={() => activePicker.set({ kind: "config", configId: cfg.id })}
+                      class={`${uiHeight(28)} ${inlineDock() ? "min-w-0 flex-1" : "w-full"} flex-row items-center justify-between gap-2 rounded-lg corner-squircle border-[0.5px] border-hairline bg-card/85 px-2.5 shadow-field dark:bg-card/70 ${PRESS} ${FOCUS_RING} hover:border-hairline-hover`}
+                    >
+                      <Text class={`min-w-0 flex-1 truncate ${uiType("xs")} font-medium text-foreground`}>
+                        {currentChoice()?.name ?? ""}
+                      </Text>
+                      <Icon name="chevronRight" size={12} tone="subtle" class="shrink-0" />
+                    </BaseButton>
+                  }
+                >
                   <View
-                    testID={`${tid}-thinking-segmented`}
-                    class="w-full flex-row items-center gap-0.5 rounded-lg corner-squircle border-[0.5px] border-hairline bg-background/70 p-0.5 dark:bg-background/40"
+                    testID={`${tid}-config-${cfg.id}`}
+                    class={`${uiHeight(26)} ${inlineDock() ? "min-w-0 flex-1" : "w-full"} flex-row items-center gap-0.5 rounded-lg corner-squircle border-[0.5px] border-hairline bg-background/70 p-0.5 dark:bg-background/40`}
                   >
-                    {availableThinking().map((level) => {
-                      const selected = () => selectedThinking() === level;
-                      const info = thinkingText(level);
+                    {choices.map((choice) => {
+                      const selected = () => currentVal() === choice.value;
                       return (
                         <BaseButton
-                          testID={`${tid}-thinking-${level}`}
+                          testID={`${tid}-config-${cfg.id}-${String(choice.value)}`}
                           role="radio"
                           selected={selected()}
-                          tooltip={!selected() && info.hint ? tip(info.hint, undefined, "top") : undefined}
-                          accessibilityLabel={`${tr("Thinking", "思考深度")}: ${info.label}`}
-                          onPress={() => props.onSelectThinking?.(level)}
-                          class={`${uiHeight(24)} min-w-0 flex-1 items-center justify-center rounded-md corner-squircle px-1 ${PRESS} ${FOCUS_RING} ${
+                          tooltip={choice.description && choice.description !== choice.name ? tip(choice.description, undefined, "top") : undefined}
+                          accessibilityLabel={`${cfg.name}: ${choice.name}`}
+                          onPress={() => props.onSelectConfig?.(cfg.id, choice.value)}
+                          class={`h-full min-w-0 flex-1 items-center justify-center rounded-md corner-squircle px-1.5 ${PRESS} ${FOCUS_RING} ${
                             selected() ? "bg-card shadow-field dark:bg-card" : "hover:bg-accent/70"
                           }`}
                         >
-                          <Text class={`truncate ${uiType("2xs")} ${selected() ? "font-medium text-foreground" : "text-muted-foreground"}`}>{info.label}</Text>
+                          <Text class={`truncate ${uiType("2xs")} ${selected() ? "font-medium text-foreground" : "text-muted-foreground"}`}>{choice.name}</Text>
                         </BaseButton>
                       );
                     })}
                   </View>
-                </View>
-              </If>
+                </If>
+              );
 
-              {visibleModelConfigs().map((cfg) => {
-                const choices = configChoices(cfg);
-                const currentVal = () => selectedConfigs()[cfg.id] ?? cfg.currentValue;
-                return (
-                  <View class="w-full gap-1.5">
-                    <View class="flex-row items-center gap-1.5 px-0.5">
-                      {cfg.id === "speed" ? <Icon name="bolt" size={12} tone="subtle" /> : null}
-                      <Text class={`${uiType("xs")} text-muted-foreground`}>{cfg.name}</Text>
+              return (
+                <If
+                  when={inlineDock()}
+                  else={
+                    <View class="w-full gap-1.5">
+                      <View class="flex-row items-center justify-between gap-2 px-0.5">
+                        <View class="flex-row items-center gap-1.5">
+                          {speedIcon ? <Icon name="bolt" size={12} tone="subtle" class="shrink-0" /> : null}
+                          <Text class={`truncate ${uiType("xs")} text-muted-foreground`}>{cfg.name}</Text>
+                        </View>
+                        {currentChoice()?.description && currentChoice()!.description !== currentChoice()!.name ? (
+                          <Text class={`truncate ${uiType("2xs")} text-subtle`}>{currentChoice()!.description}</Text>
+                        ) : null}
+                      </View>
+                      {configControl()}
                     </View>
+                  }
+                >
+                  <View class={`${uiHeight(28)} w-full flex-row items-center gap-2`}>
                     <View
-                      testID={`${tid}-config-${cfg.id}`}
-                      class="w-full flex-row items-center gap-0.5 rounded-lg corner-squircle border-[0.5px] border-hairline bg-background/70 p-0.5 dark:bg-background/40"
+                      class="shrink-0 max-w-[96px] flex-row items-center gap-1.5"
+                      style={{ width: dockLabelWidth() }}
+                      tooltip={labelTooltip()}
                     >
-                      {choices.map((choice) => {
-                        const selected = () => currentVal() === choice.value;
-                        return (
-                          <BaseButton
-                            testID={`${tid}-config-${cfg.id}-${String(choice.value)}`}
-                            role="radio"
-                            selected={selected()}
-                            tooltip={choice.description && choice.description !== choice.name ? tip(choice.description, undefined, "top") : undefined}
-                            accessibilityLabel={`${cfg.name}: ${choice.name}`}
-                            onPress={() => props.onSelectConfig?.(cfg.id, choice.value)}
-                            class={`${uiHeight(24)} min-w-0 flex-1 items-center justify-center rounded-md corner-squircle px-2 ${PRESS} ${FOCUS_RING} ${
-                              selected() ? "bg-card shadow-field dark:bg-card" : "hover:bg-accent/70"
-                            }`}
-                          >
-                            <Text class={`truncate ${uiType("2xs")} ${selected() ? "font-medium text-foreground" : "text-muted-foreground"}`}>{choice.name}</Text>
-                          </BaseButton>
-                        );
-                      })}
+                      {speedIcon ? <Icon name="bolt" size={12} tone="subtle" class="shrink-0" /> : null}
+                      <Text class={`min-w-0 flex-1 truncate ${uiType("xs")} text-muted-foreground`}>{cfg.name}</Text>
                     </View>
+                    {configControl()}
                   </View>
-                );
-              })}
-            </View>
+                </If>
+              );
+            })}
           </View>
         </If>
         {props.footerSlot}
+
+        <If when={Boolean(activePicker())}>
+          <View
+            testID={`${tid}-picker-overlay`}
+            class="absolute inset-0 z-10 flex-col bg-popover"
+          >
+            <View
+              testID={`${tid}-picker-header`}
+              class="h-9 shrink-0 flex-row items-center gap-1.5 border-b-[0.5px] border-border/80 px-2.5"
+            >
+              <BaseButton
+                testID={`${tid}-picker-back`}
+                accessibilityLabel={tr("Back", "返回")}
+                tooltip={tip(tr("Back", "返回"), undefined, "bottom")}
+                onPress={() => activePicker.set(null)}
+                class={`size-6 shrink-0 items-center justify-center rounded-md corner-squircle ${PRESS} ${FOCUS_RING} hover:bg-accent active:bg-accent`}
+              >
+                <Icon name="arrowLeft" size={13} tone="muted-foreground" />
+              </BaseButton>
+              <View class="min-w-0 flex-1 flex-row items-center gap-1.5">
+                {pickerHeaderIcon() ? <Icon name={pickerHeaderIcon()!} size={12} tone="subtle" class="shrink-0" /> : null}
+                <Text class={`min-w-0 flex-1 truncate ${uiType("xs")} font-semibold text-foreground`}>
+                  {pickerHeaderTitle()}
+                </Text>
+              </View>
+            </View>
+            <Scroll
+              testID={`${tid}-picker-list`}
+              class="min-h-0 flex-1 w-full"
+              contentClass="p-2 gap-0.5"
+            >
+              <If when={activePicker()?.kind === "config" && Boolean(activePickerConfig())}>
+                {(() => {
+                  const cfg = activePickerConfig();
+                  if (!cfg) return null;
+                  const choices = configChoices(cfg);
+                  const currentVal = () => selectedConfigs()[cfg.id] ?? cfg.currentValue;
+                  return choices.map((choice) => {
+                    const selected = () => currentVal() === choice.value;
+                    return (
+                      <BaseButton
+                        testID={`${tid}-config-${cfg.id}-${String(choice.value)}`}
+                        role="radio"
+                        selected={selected()}
+                        accessibilityLabel={choice.description ? `${cfg.name}: ${choice.name}, ${choice.description}` : `${cfg.name}: ${choice.name}`}
+                        onPress={() => {
+                          props.onSelectConfig?.(cfg.id, choice.value);
+                          activePicker.set(null);
+                        }}
+                        class={`w-full flex-row items-center gap-2 rounded-lg corner-squircle border-[0.5px] px-2.5 py-1.5 ${PRESS} ${FOCUS_RING} ${
+                          selected() ? "border-hairline-hover bg-card shadow-field dark:bg-card/95" : "border-transparent hover:bg-accent/80"
+                        }`}
+                      >
+                        <View class="min-w-0 flex-1 gap-0.5">
+                          <Text class={`truncate ${uiType("sm")} ${selected() ? "font-medium text-foreground" : "text-foreground/85"}`}>
+                            {choice.name}
+                          </Text>
+                          {choice.description && choice.description !== choice.name ? (
+                            <Text class={`truncate ${uiType("2xs")} text-subtle`}>{choice.description}</Text>
+                          ) : null}
+                        </View>
+                        <View class="w-4 shrink-0 items-center">
+                          {selected() ? <Icon name="check" size={13} tone="brand-text" /> : null}
+                        </View>
+                      </BaseButton>
+                    );
+                  });
+                })()}
+              </If>
+            </Scroll>
+          </View>
+        </If>
       </View>
+
+      <If when={hasEffortRail()}>{effortRail()}</If>
     </View>
   );
 
@@ -1007,35 +1334,18 @@ export function PersonaRunPanel(props: {
   const run = props.run ?? createPersonaRun(props);
 
   const confirmation = (
-    <If when={run.agents().length >= 2}>
-      <View class="w-full shrink-0">
-        <View class="mx-3 h-[0.5px] bg-border/80" />
-        <View class="w-full px-3 pb-3 pt-2.5">
-          <If
-            when={!run.sameEngine()}
-            else={
-              <View
-                testID={`${tid}-current-engine`}
-                class={`${uiHeight(30)} w-full items-center justify-center rounded-full border-[0.5px] border-hairline bg-muted/50 px-3`}
-              >
-                <Text class={`truncate ${uiType("sm")} font-medium text-subtle`}>
-                  {tf("Using {name}", "当前使用 {name}", { name: run.browsingAgent()?.name ?? "" })}
-                </Text>
-              </View>
-            }
-          >
-            <BaseButton
-              testID={`${tid}-apply`}
-              onPress={run.apply}
-              accessibilityLabel={tf("Switch to {name}", "切换到 {name}", { name: run.browsingAgent()?.name ?? "" })}
-              class={`${uiHeight(30)} w-full items-center justify-center rounded-full bg-primary px-3 ${PRESS} ${FOCUS_RING}`}
-            >
-              <Text class={`truncate ${uiType("sm")} font-medium text-primary-foreground`}>
-                {tf("Switch to {name}", "切换到 {name}", { name: run.browsingAgent()?.name ?? "" })}
-              </Text>
-            </BaseButton>
-          </If>
-        </View>
+    <If when={run.agents().length >= 2 && !run.sameEngine()}>
+      <View class="w-full shrink-0 border-t-[0.5px] border-border/80 px-3 py-2.5">
+        <BaseButton
+          testID={`${tid}-apply`}
+          onPress={run.apply}
+          accessibilityLabel={tf("Switch to {name}", "切换到 {name}", { name: run.browsingAgent()?.name ?? "" })}
+          class={`${uiHeight(30)} w-full items-center justify-center rounded-full bg-primary px-3 ${PRESS} ${FOCUS_RING}`}
+        >
+          <Text class={`truncate ${uiType("sm")} font-medium text-primary-foreground`}>
+            {tf("Switch to {name}", "切换到 {name}", { name: run.browsingAgent()?.name ?? "" })}
+          </Text>
+        </BaseButton>
       </View>
     </If>
   );
@@ -1048,6 +1358,7 @@ export function PersonaRunPanel(props: {
       active={() => readProp(props.active, true)}
       agents={run.agents}
       agentId={run.browsing}
+      activeAgentId={props.adapter.activeAgentId}
       models={run.panelModels}
       selectedModel={run.panelModel}
       thinkingLevels={run.panelThinkingLevels}

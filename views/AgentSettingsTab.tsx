@@ -1,7 +1,7 @@
-import { batch, cleanup, computed, effect, Overlay, platform, Scroll, signal, Text, untracked, View } from "nsh";
+import { batch, cleanup, computed, effect, Overlay, platform, Scroll, signal, Text, untracked, View, windowSize } from "nsh";
 import { Button as BaseButton, Popover } from "nsh/base";
 import { runsSummary, standing, triggersForPersona } from "../lib/automation";
-import { thinkingShortLabel, thinkingText, tr, tf } from "../lib/i18n";
+import { thinkingText, tr, tf } from "../lib/i18n";
 import { paneTopInset } from "../lib/layout";
 import type { CoatId } from "../mascot/geometry";
 import type { ThinkingLevel } from "../pi/protocol";
@@ -12,22 +12,17 @@ import {
   cachedModelsForAgent,
   cachedThinkingLevelsForAgent,
   closePersonaInspector,
-  copyText,
-  disconnectWechat,
   openAutomationsStage,
   personalAgents,
   personaCoatOf,
   renamePersonalAgent,
   resetPersonalAgentAvatar,
-  resetWechatPairing,
   setPersonalAgentAvatar,
   setPersonalAgentCoat,
   toast,
-  wechatStatus,
 } from "../store/app";
 import { backend } from "../store/backend";
 import { storedPersonaAgentChoice } from "../store/prefs";
-import { healWechatPersonaBinding, nextQrOwnerId, startQr, stopQr, wechatQrState } from "../store/wechat-qr";
 import {
   automations,
   automationsPaused,
@@ -37,12 +32,13 @@ import {
   setAutomationEnabled,
 } from "../store/triggers";
 import { AgentLogo } from "../ui/AgentLogo";
-import { IconButton } from "../ui/Button";
 import { Segmented, Switch, TextField } from "../ui/Controls";
+import { EffortFader } from "../ui/EffortFader";
 import { Icon } from "../ui/Icon";
+import { tip } from "../ui/Tip";
 import { popupHiddenStyle, popupLeavingStyle, popupStyle } from "../ui/motion";
-import { QrCode } from "../ui/QrCode";
 import { FOCUS_RING, POPUP, PRESS, PRESS_SCALE, SETTING_CARD_SURFACE } from "../ui/styles";
+import { ChannelSettingsCard } from "./ChannelRegistry";
 import { uiHeight, uiMinHeight, uiType } from "../ui/typography";
 import { dedupeModelLabel } from "./ModelPicker";
 import { personaOf } from "./persona-meta";
@@ -141,161 +137,6 @@ function CompactInspectorSelect<T extends string>(props: {
   );
 }
 
-function WechatChannelCard(props: { personaId: () => string; active: () => boolean }) {
-  const ownerId = nextQrOwnerId("agent-settings-wechat");
-  const copied = signal(false);
-  let copyTimer: ReturnType<typeof setTimeout> | undefined;
-
-  const ownQr = () => {
-    const state = wechatQrState();
-    return state.ownerId === ownerId && state.phase !== "idle" ? state : undefined;
-  };
-
-  cleanup(() => {
-    stopQr(ownerId);
-    clearTimeout(copyTimer);
-  });
-
-  effect(() => {
-    const active = props.active();
-    const pid = props.personaId();
-    const state = wechatQrState();
-    if (!active || (state.ownerId === ownerId && state.personaId && state.personaId !== pid)) {
-      stopQr(ownerId);
-    }
-  });
-
-  effect(() => {
-    if (!props.active()) return;
-    healWechatPersonaBinding(props.personaId());
-  });
-
-  const startQrLogin = () => {
-    void startQr(props.personaId(), ownerId, { active: props.active });
-  };
-
-  const copyPairingCode = async (code: string) => {
-    await copyText(code);
-    copied.set(true);
-    clearTimeout(copyTimer);
-    copyTimer = setTimeout(() => copied.set(false), 1500);
-  };
-
-  const statusPill = () => {
-    const status = wechatStatus().status;
-    if (status === "connected") return { text: tr("Connected", "已连接"), tone: "text-success bg-success/10" };
-    if (status === "expired") return { text: tr("Session expired", "会话已过期"), tone: "text-warning bg-warning/10" };
-    return { text: tr("Unlinked", "未连接"), tone: "text-subtle bg-muted" };
-  };
-
-  return (
-    <View testID="agent-settings-wechat" class="gap-1.5">
-      <View class="flex-row items-center justify-between gap-2 px-1.5">
-        <Text class="text-[12px] font-medium text-muted-foreground" role="header">
-          {tr("WeChat channel", "微信通道")}
-        </Text>
-        <View class={`rounded-full px-2 py-0.5 ${statusPill().tone}`}>
-          <Text testID="agent-settings-wechat-status" class={`${uiType("2xs")} font-medium`}>
-            {statusPill().text}
-          </Text>
-        </View>
-      </View>
-
-      <View class={`gap-3 px-3.5 py-3 ${SETTING_CARD_SURFACE}`}>
-        <If when={wechatStatus().status === "connected"}>
-          <View class="gap-2">
-            <If when={wechatStatus().pairingCode}>
-              {(code) => (
-                <View class="gap-1.5">
-                  <View class="flex-row items-center justify-between gap-2">
-                    <Text class="text-[12px] text-muted-foreground">{tr("Pairing code", "配对码")}</Text>
-                    <View class="flex-row items-center gap-1">
-                      <BaseButton
-                        testID="agent-settings-wechat-copy-pairing"
-                        accessibilityLabel={copied() ? tr("Copied", "已复制") : tr("Copy pairing code", "复制配对码")}
-                        onPress={() => void copyPairingCode(code())}
-                        class={`${uiHeight(24)} flex-row items-center gap-1 rounded-full px-2 ${PRESS} ${FOCUS_RING} hover:bg-accent`}
-                      >
-                        <Icon name={copied() ? "check" : "copy"} size={11} tone={copied() ? "success" : "muted-foreground"} />
-                        <Text class={`text-[11px] ${copied() ? "text-success" : "text-muted-foreground"}`}>
-                          {copied() ? tr("Copied", "已复制") : tr("Copy", "复制")}
-                        </Text>
-                      </BaseButton>
-                      <IconButton
-                        testID="agent-settings-wechat-reset-pairing"
-                        icon="refresh"
-                        size="sm"
-                        label={tr("Reset pairing code", "重置配对码")}
-                        onPress={() => void resetWechatPairing()}
-                      />
-                    </View>
-                  </View>
-                  <Text
-                    testID="agent-settings-wechat-pairing-code"
-                    class="font-mono text-[18px] font-semibold tracking-[0.14em] text-foreground"
-                  >
-                    {code()}
-                  </Text>
-                </View>
-              )}
-            </If>
-            <If when={wechatStatus().pairedCount !== undefined}>
-              <Text class="text-[12px] text-muted-foreground">
-                {tf("{count} paired account", "{count} 个已配对账户", { count: wechatStatus().pairedCount ?? 0 })}
-              </Text>
-            </If>
-          </View>
-        </If>
-
-        <If when={Boolean(ownQr()?.qrUrl) && (ownQr()?.phase === "waiting" || ownQr()?.phase === "scanned")}>
-          <View class="items-center gap-2 py-1">
-            <QrCode value={ownQr()?.qrUrl ?? ""} size={168} label={tr("WeChat login QR code", "微信登录二维码")} />
-            <If
-              when={ownQr()?.phase === "scanned"}
-              else={<Text class="text-center text-[11px] text-muted-foreground">{tr("Scan with WeChat to connect", "用微信扫码连接")}</Text>}
-            >
-              <View class="flex-row items-center gap-1.5">
-                <Icon name="check" size={12} tone="success" />
-                <Text class="text-[11px] font-medium text-success">{tr("Scanned — confirm on your phone", "已扫码，请在手机微信上确认")}</Text>
-              </View>
-            </If>
-          </View>
-        </If>
-
-        <If when={ownQr()?.phase === "expired"}>
-          <Text class="text-[12px] text-warning">{tr("QR code expired. Scan again.", "二维码已过期，请重新扫码。")}</Text>
-        </If>
-        <If when={ownQr()?.phase === "error" && Boolean(ownQr()?.error)}>
-          <Text class="text-[12px] text-destructive">{ownQr()?.error ?? ""}</Text>
-        </If>
-
-        <If when={wechatStatus().status !== "connected"}>
-          <BaseButton
-            testID="agent-settings-wechat-scan"
-            accessibilityLabel={tr("Scan QR code to connect", "扫码连接")}
-            onPress={startQrLogin}
-            class={`${uiHeight(32)} w-full flex-row items-center justify-center gap-1.5 rounded-lg corner-squircle bg-foreground px-3 ${PRESS} ${FOCUS_RING} hover:bg-foreground/90`}
-          >
-            <Icon name="qr" size={13} tone="background" />
-            <Text class="text-[12px] font-medium text-background">{tr("Scan QR code to connect", "扫码连接")}</Text>
-          </BaseButton>
-        </If>
-        <If when={wechatStatus().status === "connected"}>
-          <BaseButton
-            testID="agent-settings-wechat-disconnect"
-            accessibilityLabel={tr("Disconnect", "断开连接")}
-            onPress={() => void disconnectWechat()}
-            class={`${uiHeight(32)} w-full flex-row items-center justify-center gap-1.5 rounded-lg corner-squircle border-[0.5px] border-hairline px-3 ${PRESS} ${FOCUS_RING} hover:bg-destructive/8`}
-          >
-            <Icon name="x" size={13} tone="destructive" />
-            <Text class="text-[12px] font-medium text-destructive">{tr("Disconnect", "断开连接")}</Text>
-          </BaseButton>
-        </If>
-      </View>
-    </View>
-  );
-}
-
 /**
  * Super Agent right inspector body (308px outer · 256px inner card width).
  * Shared by the primary docked/overlay inspector and split-pane overlay inspector.
@@ -366,6 +207,7 @@ export function AgentSettingsTab(props: {
     return live.length > 0 ? live : cachedThinkingLevelsForAgent(activeEngineId());
   };
   const activeThinkingLevels = () => thinkingLevelsForSelection(activeEngine(), activeModel(), activeLevelsCache());
+  const thinkingPreview = signal<ThinkingLevel | undefined>(undefined);
   const currentThinking = (): ThinkingLevel | undefined => {
     const levels = activeThinkingLevels();
     const raw = adapter.currentThinkingLevel?.();
@@ -376,6 +218,8 @@ export function AgentSettingsTab(props: {
       storedPersonaAgentChoice(props.personaId() || "default", activeEngineId())?.thinkingLevel,
     );
   };
+  const displayedThinking = () => thinkingPreview() ?? currentThinking() ?? activeThinkingLevels()[0];
+  const displayedThinkingInfo = () => (displayedThinking() ? thinkingText(displayedThinking()!) : undefined);
   const visibleModelConfigs = computed(() => {
     const live = adapter.modelConfigs?.() ?? [];
     const list = live.length > 0 ? live : cachedModelConfigsForAgent(activeEngineId());
@@ -436,6 +280,7 @@ export function AgentSettingsTab(props: {
         editing.set(false);
         avatarPopoverOpen.set(false);
         enginePopoverOpen.set(false);
+        thinkingPreview.set(undefined);
         resetTick.update((n) => n + 1);
         wasActive = false;
         seededFor = undefined;
@@ -447,6 +292,7 @@ export function AgentSettingsTab(props: {
         editing.set(false);
         avatarPopoverOpen.set(false);
         enginePopoverOpen.set(false);
+        thinkingPreview.set(undefined);
         resetTick.update((n) => n + 1);
         seededFor = key;
       }
@@ -674,7 +520,7 @@ export function AgentSettingsTab(props: {
                   headerMode="tabs"
                   active={() => isActive() && enginePopoverOpen()}
                   onClose={() => enginePopoverOpen.set(false)}
-                  panelWidth={() => (run.agents().length >= 2 ? 396 : 348)}
+                  panelWidth={() => Math.min(run.agents().length >= 2 ? 420 : 348, Math.max(280, windowSize().width - 332))}
                 />
               </Popover>
             </View>
@@ -683,44 +529,27 @@ export function AgentSettingsTab(props: {
               <>
                 <View class="my-3 h-[0.5px] bg-border/80" />
                 <View class="gap-2">
-                  <View class="flex-row items-center justify-between gap-2">
-                    <Text class="text-[13px] font-medium text-foreground">{tr("Thinking", "思考深度")}</Text>
-                    <Text class="truncate text-[11px] text-subtle">
-                      {currentThinking() ? thinkingText(currentThinking()!).hint : ""}
-                    </Text>
-                  </View>
-                  <If
-                    when={activeThinkingLevels().length <= 4}
-                    else={
-                      <CompactInspectorSelect<ThinkingLevel>
-                        testID="agent-settings-thinking-select"
-                        optionTestID={(level) => `agent-settings-thinking-${level}`}
-                        label={tr("Thinking", "思考深度")}
-                        value={currentThinking() ?? activeThinkingLevels()[0]!}
-                        options={activeThinkingLevels().map((level) => ({
-                          value: level,
-                          label: thinkingText(level).label,
-                          detail: thinkingText(level).hint,
-                        }))}
-                        resetTick={resetTick}
-                        onChange={(level) => void adapter.chooseThinkingLevel(level)}
-                      />
+                  <View
+                    class="flex-row items-center justify-between gap-2"
+                    tooltip={
+                      displayedThinkingInfo()?.hint
+                        ? tip(`${displayedThinkingInfo()!.label} · ${displayedThinkingInfo()!.hint}`, undefined, "top")
+                        : undefined
                     }
                   >
-                    <Segmented<ThinkingLevel>
-                      compact
-                      fullWidth
-                      testID="agent-settings-thinking-segmented"
-                      optionTestID={(level) => `agent-settings-thinking-${level}`}
-                      label={tr("Thinking", "思考深度")}
-                      value={currentThinking() ?? activeThinkingLevels()[0]!}
-                      options={activeThinkingLevels().map((level) => ({
-                        value: level,
-                        label: thinkingShortLabel(level),
-                      }))}
-                      onChange={(level) => void adapter.chooseThinkingLevel(level)}
-                    />
-                  </If>
+                    <Text class="text-[13px] font-medium text-muted-foreground">{tr("Reasoning", "思考深度")}</Text>
+                    <Text testID="agent-settings-thinking-value" class="truncate text-[13px] font-medium text-foreground">
+                      {displayedThinkingInfo()?.label ?? ""}
+                    </Text>
+                  </View>
+                  <EffortFader
+                    orientation="horizontal"
+                    levels={activeThinkingLevels}
+                    value={currentThinking}
+                    onSelect={(level) => void adapter.chooseThinkingLevel(level)}
+                    onPreviewChange={(level) => thinkingPreview.set(level)}
+                    testIDPrefix="agent-settings-thinking"
+                  />
                 </View>
               </>
             </If>
@@ -863,10 +692,8 @@ export function AgentSettingsTab(props: {
             </View>
           </If>
 
-          {/* Card 4 · WeChat Channel (only for wechat-companion) */}
-          <If when={info().presetId === "wechat-companion"}>
-            <WechatChannelCard personaId={props.personaId} active={isActive} />
-          </If>
+          {/* Card 4 · External Channel (driven by preset channelType via ChannelRegistry) */}
+          <ChannelSettingsCard presetId={() => info().presetId} personaId={props.personaId} active={isActive} />
 
           {/* Card 5 · Quiet Destructive Action (only for deletable personas) */}
           <If when={deletable()}>

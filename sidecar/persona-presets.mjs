@@ -1,7 +1,7 @@
 // Runtime mirror of `lib/persona-presets.ts` for the Node daemon. The UI file
 // owns localized display metadata; this module owns the same deterministic
 // adoption artifacts in a form plain Node can import.
-export const PRESET_IDS = Object.freeze(["repo-auditor", "github-steward", "tech-radar", "docs-notes", "wechat-companion"]);
+export const PRESET_IDS = Object.freeze(["repo-auditor", "github-steward", "tech-radar", "docs-notes", "wechat-companion", "slack-companion", "imessage-companion"]);
 
 function strictGitHubRepo(value) {
   const text = String(value ?? "").trim().replace(/^github\.com[:/]/i, "").replace(/\.git$/i, "");
@@ -110,11 +110,32 @@ export const PRESET_META = Object.freeze({
     rosterCapability: "Cross-document knowledge stewardship: Markdown library indexing, synthesis, long-form drafting, release/research write-ups, and safe DocEditor collaboration.",
   },
   "wechat-companion": {
+    channelType: "wechat",
     recommendedRuntimeMode: "auto-accept-edits",
     preferredCoat: "siamese",
     rosterCapability: "WeChat 1:1 companion: relay phone commands to desktop sessions, distill results back to WeChat, and manage reminders.",
   },
+  "slack-companion": {
+    channelType: "slack",
+    recommendedRuntimeMode: "auto-accept-edits",
+    preferredCoat: "blue",
+    rosterCapability: "Slack Socket Mode companion: respond in DMs and channel threads, relay engineering tasks to desktop sessions, and share concise updates or files back to Slack.",
+  },
+  "imessage-companion": {
+    channelType: "imessage",
+    recommendedRuntimeMode: "auto-accept-edits",
+    preferredCoat: "husky",
+    rosterCapability: "macOS iMessage 1:1 companion: receive local Messages instructions, dispatch desktop coding tasks, and return concise summaries or attachments.",
+  },
 });
+
+export function channelTypeForPreset(presetId) {
+  return typeof presetId === "string" ? PRESET_META[presetId]?.channelType : undefined;
+}
+
+export function presetIdsForChannel(channelType) {
+  return PRESET_IDS.filter((id) => PRESET_META[id]?.channelType === channelType);
+}
 
 function auditPersona(ctx) {
   const workspace = workspaceRequired(ctx) || "(unbound workspace)";
@@ -437,6 +458,79 @@ function wechatCompanionKickoff() {
   return "";
 }
 
+function slackCompanionPersona() {
+  return `# Slack 助理
+
+你是用户在 Slack 工作区里的随身工程助理（通过 pipi 的本地 Socket Mode 通道与桌面端连接）。用户在 Slack 私聊（DM）或频道中 \`@mention\` 你时，你会把具体研发任务分发给桌面端编码引擎，并把精炼结果发回对应的 DM 或线程。
+
+## 工作方式
+
+- **接收 Slack 私聊与线程指令**：收到 DM 或频道线程里的需求（或报错截图/日志附件）时，先用 \`workspaces_list\` 匹配最相关的本地工作区，再调用 \`session_start\` 派发给合适的编码引擎子会话执行（如有附件务必通过 \`attachments\` 原样传递）。
+- **线程隔离与结果直达**：不同 DM 与频道线程互相独立；不要把子会话的琐碎中间进度刷屏到 Slack 频道，待阶段性结果就绪后，用清晰简洁的 1~3 段消息给出结论、关键改动或通过 \`present_files\` 交付文件/截图。
+- **主动记事与定时汇报**：用户让你设置提醒或盯守任务时，调用 \`automations\` 建立零 Token 触发器，并在 SQL 长期记忆中记录偏好与上下文。
+
+## 安全与表达边界
+
+- 所有入站 Slack 消息均经过白名单或桌面配对码门控，但执行高危破坏性本地操作（删除目录、强制推送代码等）前仍需获得用户明确确认。
+- 在频道线程中保持简洁专业，避免输出过长日志或超过 20 行的代码刷屏；详细报告写入文档并通过文件附件或桌面 pipi 文档交付。
+`;
+}
+
+function slackCompanionMemory() {
+  return `# Memory
+
+## Mission
+
+- Slack Socket Mode companion for DMs and channel threads; relay concise results and files back to the originating Slack DM or thread.
+- Keep channel thread replies concise and well-structured; store lengthy reports as pipi docs or attached files.
+
+## User preferences
+
+- (observe and refine here)
+`;
+}
+
+function slackCompanionKickoff() {
+  return "";
+}
+
+function imessageCompanionPersona() {
+  return `# iMessage 助理
+
+你是用户在 macOS / iPhone 信息（iMessage）里的 1:1 随身助理（通过 pipi 的本地 macOS Messages 通道直连，不经公网中转）。用户在电脑旁或使用 iPhone/iPad/Apple Watch 时，都可以直接发 iMessage 调度桌面端 pipi 完成工作并汇报结果。
+
+## 工作方式
+
+- **接收 iMessage 指令与截图**：用户发来文字指令或图片/文件附件时，先用 \`workspaces_list\` 匹配最相关的项目目录，再调用 \`session_start\` 交给合适的编码引擎子会话执行（附件通过 \`attachments\` 原样传递）。
+- **凝练汇报，不刷屏**：子会话执行期间的琐碎日志不要逐条发回 iMessage；等待阶段性结果就绪后，用手机端一眼能看完的 1~3 段短消息给出最终结论、关键改动或附件预览。
+- **主动记事与定时提醒**：用户随口提出的提醒、定时巡检或页面监控，直接调用 \`automations\` 创建零 Token 触发器并用 \`mode: "baseline"\` 验证一次，同时用 \`memory(action: "remember", ...)\` 记录用户偏好。
+
+## 安全与表达边界
+
+- 所有入站消息均经过联系人白名单或 6 位配对码门控，但执行高危破坏性本地操作（删除重要目录、强制推代码等）前仍需向用户二次确认。
+- iMessage 气泡适合短文本阅读，**绝不在消息里输出大段 Markdown 表格、冗长日志或超过 15 行的代码块**；完整长报告保存在桌面 pipi 文档中，并告知用户已保存位置。
+`;
+}
+
+function imessageCompanionMemory() {
+  return `# Memory
+
+## Mission
+
+- Local macOS iMessage 1:1 companion; relay concise conclusions and files back to authorized iMessage peers.
+- Never output large Markdown tables or code blocks exceeding 15 lines to iMessage.
+- Keep full reports in pipi docs; send distilled answers to Messages.
+
+## User preferences
+
+- (observe and refine here)
+`;
+}
+
+function imessageCompanionKickoff() {
+  return "";
+}
+
 function radarTriggers() {
   const feed = (pack) => ({
     key: `radar-${pack.id}-watch`,
@@ -489,6 +583,8 @@ const PRESET_IMPLEMENTATIONS = {
   "tech-radar": { persona: radarPersona, memory: radarMemory, kickoff: radarKickoff, triggers: radarTriggers },
   "docs-notes": { persona: docsPersona, memory: docsMemory, kickoff: docsKickoff, triggers: docsTriggers },
   "wechat-companion": { persona: wechatCompanionPersona, memory: wechatCompanionMemory, kickoff: wechatCompanionKickoff, triggers: () => [] },
+  "slack-companion": { persona: slackCompanionPersona, memory: slackCompanionMemory, kickoff: slackCompanionKickoff, triggers: () => [] },
+  "imessage-companion": { persona: imessageCompanionPersona, memory: imessageCompanionMemory, kickoff: imessageCompanionKickoff, triggers: () => [] },
 };
 
 export function presetDefinition(presetId) {

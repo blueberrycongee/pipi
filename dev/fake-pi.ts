@@ -25,7 +25,7 @@ import type {
   SessionLineageSegment,
 } from "../pi/daemon";
 import { extendSessionLineage, sanitizeSessionLineage } from "../sidecar/session-lineage-core.mjs";
-import { RADAR_TOPIC_PACKS, SOURCE_FILE_EXTENSIONS, visiblePersonaPresets, type PresetProbeResult } from "../lib/persona-presets";
+import { channelTypeForPreset, RADAR_TOPIC_PACKS, SOURCE_FILE_EXTENSIONS, visiblePersonaPresets, type PresetProbeResult } from "../lib/persona-presets";
 import type { AgentMessage, ExtensionUiForm, HistoryWatermark, ImageContent, Model, SessionModelConfig, SessionState } from "../pi/protocol";
 import type { SessionSummary } from "../pi/sessions";
 import type { Trigger, TriggerEvent, TriggerInput, TriggersSnapshot, TriggerSource, TriggerTestMode, TriggerTestResult } from "../pi/triggers";
@@ -2290,6 +2290,37 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
       const legacy = legacyPersonaDaemon;
       let fakeWechat = { status: "unlinked" as "unlinked" | "connected" | "expired", pairingCode: undefined as string | undefined, pairedCount: 0, boundPersonaId: undefined as string | undefined, accountId: undefined as string | undefined };
       const fakeWechatBindCalls: string[] = [];
+      let fakeSlack: {
+        status: "unlinked" | "connected" | "error";
+        accountId?: string;
+        boundPersonaId?: string;
+        pairingCode?: string;
+        pairedCount: number;
+        error?: string;
+        meta: {
+          teamName?: string;
+          botUserId?: string;
+          botName?: string;
+          allowedUserCount: number;
+          allowedChannelCount: number;
+          allowedUsers: string[];
+          allowedChannels: string[];
+          socketConnected: boolean;
+        };
+      } = {
+        status: "unlinked",
+        pairedCount: 0,
+        meta: {
+          allowedUserCount: 0,
+          allowedChannelCount: 0,
+          allowedUsers: [],
+          allowedChannels: [],
+          socketConnected: false,
+        },
+      };
+      const fakeSlackBindCalls: string[] = [];
+      const fakeSlackConfigureCalls: Array<{ appToken: string; botToken: string; personaId?: string }> = [];
+      let fakeSlackDisconnectCalls = 0;
       let fakeWechatQrActive = false;
       let fakeWechatQrPolls = 0;
       let fakeWechatQrPollCount = 0;
@@ -2299,6 +2330,19 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
       try {
         const seeded = JSON.parse((await Storage.getItem("harness.wechat")) ?? "null") as Partial<typeof fakeWechat> | null;
         if (seeded && typeof seeded === "object") fakeWechat = { ...fakeWechat, ...seeded };
+      } catch {}
+      try {
+        const seededSlack = JSON.parse((await Storage.getItem("harness.slack")) ?? "null") as Partial<typeof fakeSlack> | null;
+        if (seededSlack && typeof seededSlack === "object") {
+          fakeSlack = {
+            ...fakeSlack,
+            ...seededSlack,
+            meta: {
+              ...fakeSlack.meta,
+              ...(seededSlack.meta && typeof seededSlack.meta === "object" ? seededSlack.meta : {}),
+            },
+          };
+        }
       } catch {}
       try {
         const script = JSON.parse((await Storage.getItem("harness.wechatQrScript")) ?? "null") as unknown;
@@ -2316,7 +2360,23 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
       };
       const pushWechat = () => {
         mirrorWechatProbe();
+        callbacks.onChannelStatus?.("wechat", { channelType: "wechat", ...fakeWechat });
         callbacks.onWechatStatus?.({ ...fakeWechat });
+      };
+      const mirrorSlackProbe = () => {
+        void Storage.setItem(
+          "harness.slackProbe",
+          JSON.stringify({
+            status: { ...fakeSlack, meta: { ...fakeSlack.meta } },
+            bindCalls: [...fakeSlackBindCalls],
+            configureCalls: [...fakeSlackConfigureCalls],
+            disconnectCalls: fakeSlackDisconnectCalls,
+          }),
+        );
+      };
+      const pushSlack = () => {
+        mirrorSlackProbe();
+        callbacks.onChannelStatus?.("slack", { channelType: "slack", ...fakeSlack, meta: { ...fakeSlack.meta } });
       };
       const scheduleAutoPair = () => {
         if (!fakeWechatPairAfterMs) return;
@@ -2329,6 +2389,72 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
         }, fakeWechatPairAfterMs);
       };
       if (fakeWechat.status === "connected" && (fakeWechat.pairedCount ?? 0) === 0) scheduleAutoPair();
+
+      type FakeIMessageMeta = {
+        platformSupported: boolean;
+        fullDiskAccess: boolean;
+        helperReady: boolean;
+        senderMode: string;
+        allowSelfChat: boolean;
+        selfChatPrefix: string;
+        allowedHandles: string[];
+        allowedHandlesCount: number;
+        lastError: string | null;
+      };
+      let fakeIMessage: {
+        status: "unlinked" | "connected" | "error";
+        accountId?: string;
+        boundPersonaId?: string;
+        pairingCode?: string;
+        pairedCount: number;
+        meta: FakeIMessageMeta;
+      } = {
+        status: "unlinked",
+        pairedCount: 0,
+        meta: {
+          platformSupported: true,
+          fullDiskAccess: true,
+          helperReady: true,
+          senderMode: "osascript",
+          allowSelfChat: false,
+          selfChatPrefix: "",
+          allowedHandles: [],
+          allowedHandlesCount: 0,
+          lastError: null,
+        },
+      };
+      let fakeIMessageProbeScript: Array<Partial<FakeIMessageMeta>> = [];
+      const fakeIMessageActions: Array<{ action: string; params?: Record<string, unknown> }> = [];
+      const fakeIMessageBindCalls: string[] = [];
+      try {
+        const seeded = JSON.parse((await Storage.getItem("harness.imessage")) ?? "null") as Partial<typeof fakeIMessage> | null;
+        if (seeded && typeof seeded === "object") {
+          fakeIMessage = {
+            ...fakeIMessage,
+            ...seeded,
+            meta: { ...fakeIMessage.meta, ...(seeded.meta ?? {}) },
+          };
+          fakeIMessage.meta.allowedHandlesCount = fakeIMessage.meta.allowedHandles.length;
+        }
+      } catch {}
+      try {
+        const script = JSON.parse((await Storage.getItem("harness.imessageProbeScript")) ?? "null") as unknown;
+        if (Array.isArray(script)) fakeIMessageProbeScript = script as Array<Partial<FakeIMessageMeta>>;
+      } catch {}
+      const mirrorIMessageProbe = () => {
+        void Storage.setItem(
+          "harness.imessageProbe",
+          JSON.stringify({
+            status: { ...fakeIMessage, meta: { ...fakeIMessage.meta } },
+            actions: [...fakeIMessageActions],
+            bindCalls: [...fakeIMessageBindCalls],
+          }),
+        );
+      };
+      const pushIMessage = () => {
+        mirrorIMessageProbe();
+        callbacks.onChannelStatus?.("imessage", { channelType: "imessage", ...fakeIMessage, meta: { ...fakeIMessage.meta } });
+      };
       const client = {
         session(id?: string) {
           const s = id ? daemonSessions.get(id) : undefined;
@@ -2667,6 +2793,7 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
             gh: { ...base.gh, ...(override.gh ?? {}) },
             agents: override.agents ?? base.agents,
             wechat: override.wechat ?? base.wechat,
+            channels: override.channels ?? { wechat: { channelType: "wechat", ...(override.wechat ?? base.wechat) } },
             flags: { groupBeta: false },
           } satisfies PresetProbeResult;
         },
@@ -2762,14 +2889,16 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
                         : []),
                       { key: "radar-daily-digest", name: "Daily radar digest", source: { type: "schedule" as const, cron: "0 18 * * *" }, prompt: "daily radar digest" },
                     ]
-                  : [
-                      {
-                        key: "docs-change-watch",
-                        name: "Watch Markdown notes",
-                        source: { type: "fs", path: docsFolder, recursive: true, extensions: ["md"], events: ["add", "change"] },
-                        prompt: "docs changed",
-                      },
-                    ];
+                  : input.presetId === "docs-notes"
+                    ? [
+                        {
+                          key: "docs-change-watch",
+                          name: "Watch Markdown notes",
+                          source: { type: "fs", path: docsFolder, recursive: true, extensions: ["md"], events: ["add", "change"] },
+                          prompt: "docs changed",
+                        },
+                      ]
+                    : [];
           const wanted = input.selectedTriggerKeys ? new Set(input.selectedTriggerKeys) : undefined;
           const triggers = specs.filter((spec) => !wanted || wanted.has(spec.key)).map((spec) =>
             createFakeTrigger({
@@ -2780,12 +2909,223 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
               enabled: true,
             }),
           );
+          if (channelTypeForPreset(input.presetId) === "slack") {
+            fakeSlack.boundPersonaId = personaId;
+            pushSlack();
+          }
           return {
             session: daemonInfo(s),
             triggers,
-            kickoffPrompt: input.presetId === "wechat-companion" ? "" : `Preset kickoff for ${input.presetId}`,
+            kickoffPrompt: channelTypeForPreset(input.presetId) ? "" : `Preset kickoff for ${input.presetId}`,
             probe,
           };
+        },
+        async channelStatus(channelType: string) {
+          if (channelType === "wechat") return { channelType: "wechat", ...fakeWechat };
+          if (channelType === "slack") return { channelType: "slack", ...fakeSlack, meta: { ...fakeSlack.meta } };
+          if (channelType === "imessage") return { channelType: "imessage", ...fakeIMessage, meta: { ...fakeIMessage.meta } };
+          throw new Error(`unknown channel "${channelType}"`);
+        },
+        async channelsStatus() {
+          return {
+            wechat: { channelType: "wechat", ...fakeWechat },
+            slack: { channelType: "slack", ...fakeSlack, meta: { ...fakeSlack.meta } },
+            imessage: { channelType: "imessage", ...fakeIMessage, meta: { ...fakeIMessage.meta } },
+          };
+        },
+        async channelAction<T = Record<string, unknown>>(channelType: string, action: string, params: Record<string, unknown> = {}) {
+          if (channelType === "wechat") {
+            if (action === "qr_start") return (await client.wechatQrStart()) as unknown as T;
+            if (action === "qr_poll") return (await client.wechatQrPoll(String(params.qrToken ?? ""))) as unknown as T;
+            if (action === "pair_reset") return (await client.wechatPairReset()) as unknown as T;
+            throw new Error(`unsupported channel action "${action}"`);
+          }
+          if (channelType === "slack") {
+            if (action === "manifest") {
+              const manifest = {
+                display_information: { name: "pipi" },
+                settings: { socket_mode_enabled: true },
+              };
+              return { manifest, json: JSON.stringify(manifest, null, 2) } as unknown as T;
+            }
+            if (action === "configure") {
+              const appToken = String(params.appToken ?? "").trim();
+              const botToken = String(params.botToken ?? "").trim();
+              if (!botToken.startsWith("xoxb-")) throw new Error("Bot Token must start with xoxb-");
+              if (!appToken.startsWith("xapp-")) throw new Error("App-Level Token must start with xapp-");
+              const personaId = typeof params.personaId === "string" && params.personaId ? params.personaId : undefined;
+              fakeSlackConfigureCalls.push({ appToken, botToken, ...(personaId ? { personaId } : {}) });
+              const allowedUsers = Array.isArray(params.allowedUsers) ? params.allowedUsers.map(String) : fakeSlack.meta.allowedUsers;
+              const allowedChannels = Array.isArray(params.allowedChannels) ? params.allowedChannels.map(String) : fakeSlack.meta.allowedChannels;
+              fakeSlack = {
+                status: "connected",
+                accountId: "T_ACME",
+                boundPersonaId: personaId ?? fakeSlack.boundPersonaId,
+                pairingCode: "741852",
+                pairedCount: allowedUsers.length,
+                meta: {
+                  teamName: "Acme Workspace",
+                  botUserId: "U_BOT",
+                  botName: "pipi-bot",
+                  allowedUserCount: allowedUsers.length,
+                  allowedChannelCount: allowedChannels.length,
+                  allowedUsers,
+                  allowedChannels,
+                  socketConnected: true,
+                },
+              };
+              pushSlack();
+              return {
+                status: "connected",
+                accountId: "T_ACME",
+                teamName: "Acme Workspace",
+                botUserId: "U_BOT",
+                botName: "pipi-bot",
+              } as unknown as T;
+            }
+            if (action === "update_allowlist") {
+              const allowedUsers = Array.isArray(params.allowedUsers) ? params.allowedUsers.map(String).filter(Boolean) : fakeSlack.meta.allowedUsers;
+              const allowedChannels = Array.isArray(params.allowedChannels) ? params.allowedChannels.map(String).filter(Boolean) : fakeSlack.meta.allowedChannels;
+              fakeSlack = {
+                ...fakeSlack,
+                pairedCount: allowedUsers.length,
+                meta: {
+                  ...fakeSlack.meta,
+                  allowedUsers,
+                  allowedChannels,
+                  allowedUserCount: allowedUsers.length,
+                  allowedChannelCount: allowedChannels.length,
+                },
+              };
+              pushSlack();
+              return { allowedUsers, allowedChannels } as unknown as T;
+            }
+            if (action === "pair_reset") {
+              fakeSlack = { ...fakeSlack, pairingCode: "963258" };
+              pushSlack();
+              return { pairingCode: fakeSlack.pairingCode, expiresAt: Date.now() + 600_000, rotation: 2 } as unknown as T;
+            }
+            throw new Error(`unsupported channel action "${action}"`);
+          }
+          if (channelType === "imessage") {
+            fakeIMessageActions.push({ action, params });
+            if (action === "check_permissions") {
+              const nextPatch = fakeIMessageProbeScript.shift();
+              if (nextPatch) fakeIMessage.meta = { ...fakeIMessage.meta, ...nextPatch };
+              pushIMessage();
+              return { channelType: "imessage", ...fakeIMessage, meta: { ...fakeIMessage.meta } } as unknown as T;
+            }
+            if (action === "open_fda_settings") {
+              mirrorIMessageProbe();
+              return {
+                ok: fakeIMessage.meta.platformSupported,
+                opened: fakeIMessage.meta.platformSupported,
+                url: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles",
+              } as unknown as T;
+            }
+            if (action === "update_config" || action === "set_allowlist") {
+              if (Array.isArray(params.allowedHandles)) {
+                fakeIMessage.meta.allowedHandles = params.allowedHandles.map(String).filter(Boolean);
+                fakeIMessage.meta.allowedHandlesCount = fakeIMessage.meta.allowedHandles.length;
+              }
+              if (typeof params.allowSelfChat === "boolean") fakeIMessage.meta.allowSelfChat = params.allowSelfChat;
+              if (typeof params.selfChatPrefix === "string") fakeIMessage.meta.selfChatPrefix = params.selfChatPrefix;
+              pushIMessage();
+              return { channelType: "imessage", ...fakeIMessage, meta: { ...fakeIMessage.meta } } as unknown as T;
+            }
+            if (action === "connect") {
+              if (Array.isArray(params.allowedHandles)) {
+                fakeIMessage.meta.allowedHandles = params.allowedHandles.map(String).filter(Boolean);
+                fakeIMessage.meta.allowedHandlesCount = fakeIMessage.meta.allowedHandles.length;
+              }
+              if (!fakeIMessage.meta.platformSupported) {
+                return { channelType: "imessage", ...fakeIMessage, ok: false, error: "iMessage is only supported on macOS." } as unknown as T;
+              }
+              if (!fakeIMessage.meta.fullDiskAccess) {
+                fakeIMessage.meta.lastError = "Full Disk Access is required to read ~/Library/Messages/chat.db.";
+                pushIMessage();
+                return { channelType: "imessage", ...fakeIMessage, ok: false, error: fakeIMessage.meta.lastError } as unknown as T;
+              }
+              fakeIMessage.status = "connected";
+              fakeIMessage.accountId = "local-imessage";
+              fakeIMessage.pairingCode = fakeIMessage.pairingCode ?? "482910";
+              fakeIMessage.meta.lastError = null;
+              if (typeof params.personaId === "string" && params.personaId && !fakeIMessage.boundPersonaId) {
+                fakeIMessage.boundPersonaId = params.personaId;
+                fakeIMessageBindCalls.push(params.personaId);
+              }
+              pushIMessage();
+              return { channelType: "imessage", ...fakeIMessage, meta: { ...fakeIMessage.meta }, ok: true } as unknown as T;
+            }
+            if (action === "pair_reset") {
+              fakeIMessage.pairingCode = "773311";
+              pushIMessage();
+              return { pairingCode: fakeIMessage.pairingCode, expiresAt: Date.now() + 600_000, rotation: 2 } as unknown as T;
+            }
+            throw new Error(`unsupported channel action "${action}"`);
+          }
+          throw new Error(`unknown channel "${channelType}"`);
+        },
+        async channelDisconnect(channelType: string) {
+          if (channelType === "wechat") {
+            await client.wechatDisconnect();
+            return { channelType, ok: true };
+          }
+          if (channelType === "slack") {
+            fakeSlackDisconnectCalls += 1;
+            fakeSlack = {
+              status: "unlinked",
+              pairedCount: 0,
+              meta: {
+                allowedUserCount: 0,
+                allowedChannelCount: 0,
+                allowedUsers: [],
+                allowedChannels: [],
+                socketConnected: false,
+              },
+            };
+            pushSlack();
+            return { channelType, ok: true };
+          }
+          if (channelType === "imessage") {
+            fakeIMessage = {
+              status: "unlinked",
+              accountId: undefined,
+              boundPersonaId: undefined,
+              pairingCode: undefined,
+              pairedCount: 0,
+              meta: {
+                ...fakeIMessage.meta,
+                allowedHandles: [],
+                allowedHandlesCount: 0,
+                allowSelfChat: false,
+                selfChatPrefix: "",
+                lastError: null,
+              },
+            };
+            pushIMessage();
+            return { channelType, ok: true };
+          }
+          throw new Error(`unknown channel "${channelType}"`);
+        },
+        async channelBindPersona(channelType: string, personaId: string) {
+          if (channelType === "wechat") {
+            await client.wechatBindPersona(personaId);
+            return { channelType, ok: true };
+          }
+          if (channelType === "slack") {
+            fakeSlackBindCalls.push(personaId);
+            fakeSlack = { ...fakeSlack, boundPersonaId: personaId };
+            pushSlack();
+            return { channelType, ok: true };
+          }
+          if (channelType === "imessage") {
+            fakeIMessageBindCalls.push(personaId);
+            fakeIMessage.boundPersonaId = personaId;
+            pushIMessage();
+            return { channelType, ok: true };
+          }
+          throw new Error(`unknown channel "${channelType}"`);
         },
         async wechatStatus() {
           return { ...fakeWechat };
@@ -3150,6 +3490,8 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
       }
       pushTriggers();
       pushWechat();
+      pushSlack();
+      pushIMessage();
       return client as unknown as DaemonClient;
     },
     ...memoryApi,

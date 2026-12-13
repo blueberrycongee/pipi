@@ -1163,6 +1163,12 @@ function sidebarFlatFramesForList(list: string) {
  */
 const SIDEBAR_WINDOW_MIN_ROWS = 34;
 const SIDEBAR_WINDOW_MAX_ROWS = 140;
+/**
+ * Minimum rendered height for `spacer:top` so `<List>`'s `find_row(0)` never
+ * skips index 0 and unmounts it at `windowStart === 0`. Added uniformly to
+ * `spacer:top` so every `topHeight` transition delta stays exact (`(h2+1)-(h1+1) === h2-h1`).
+ */
+const SIDEBAR_TOP_SPACER_FLOOR = 1;
 /** The list's own viewport height, as it last laid itself out. */
 const sidebarViewportHeight = signal(0);
 
@@ -1201,12 +1207,14 @@ const sidebarListRows = computed<SidebarFlatRow[]>(
     }
     const out: SidebarFlatRow[] = [];
     const topHeight = layout[start]?.outerTop ?? 0;
-    if (topHeight > 0) {
-      if (!cachedTopSpacer || cachedTopSpacer.spacerHeight !== topHeight) {
-        cachedTopSpacer = { id: "spacer:top", kind: "spacer", topPad: 0, spacerHeight: topHeight };
-      }
-      out.push(cachedTopSpacer);
+    // Keep `spacer:top` mounted at index 0 even when `topHeight === 0`: inserting it
+    // only on the first window shift (`0 -> N`) makes `<List>` estimate the brand-new
+    // row at `estimatedItemSize` (28pt) instead of its real height, pulling the scroll
+    // offset back by `topHeight - estimatedItemSize` on the first downward crossing.
+    if (!cachedTopSpacer || cachedTopSpacer.spacerHeight !== topHeight) {
+      cachedTopSpacer = { id: "spacer:top", kind: "spacer", topPad: 0, spacerHeight: topHeight };
     }
+    out.push(cachedTopSpacer);
     out.push(...rows.slice(start, end));
     const totalHeight = layout.length ? layout[layout.length - 1].outerTop + layout[layout.length - 1].outerHeight : 0;
     const shownBottom = end > 0 ? layout[end - 1].outerTop + layout[end - 1].outerHeight : 0;
@@ -1224,6 +1232,15 @@ const sidebarListRows = computed<SidebarFlatRow[]>(
 
 /** The last content offset the list reported: the place a window is built for. */
 let sidebarScrollOffset = 0;
+/**
+ * Actual native height last reported by `spacer:top`'s `onLayout`.
+ * When `sidebarWindowStart` moves, `<List>` removes/inserts the rows above the
+ * viewport in the splice commit (shifting `scrollOffset.y` by `-Δ`) before
+ * `spacer:top` lays out to its new height (`+Δ`). Adding the unmeasured gap
+ * `(targetTopSpacer - measuredTopSpacer)` keeps `updateSidebarWindow` reading
+ * the true flat-layout offset instead of oscillating on the transient splice dip.
+ */
+let measuredTopSpacer = 0;
 
 /**
  * Where the window must start to cover `offsetY`. The pure window step keeps a
@@ -1257,14 +1274,29 @@ function setSidebarWindow(start: number) {
 /** A newly mounted native list starts at y = 0; no virtual window state may survive from the tree it replaced. */
 function resetSidebarWindowState() {
   sidebarScrollOffset = 0;
+  measuredTopSpacer = 0;
   cachedTopSpacer = undefined;
   cachedBottomSpacer = undefined;
   setSidebarWindow(0);
 }
 
 function updateSidebarWindow(offsetY: number) {
-  sidebarScrollOffset = offsetY;
-  setSidebarWindow(sidebarWindowStartFor(sidebarFlatLayout(), offsetY));
+  const layout = sidebarFlatLayout();
+  const start = untracked(sidebarWindowStart);
+  const windowed = layout.length > untracked(sidebarWindowRows);
+  const targetTopSpacer = windowed ? (layout[start]?.outerTop ?? 0) : 0;
+  const pendingDelta = windowed ? targetTopSpacer - measuredTopSpacer : 0;
+  // Only compensate in the direction of the transient splice shift (Phase A dip):
+  // if Phase B's `onScroll` ever arrives before `spacer:top`'s `onLayout`, never
+  // overshoot past the real scroll offset.
+  let logicalOffset = offsetY;
+  if (pendingDelta > 0 && offsetY < sidebarScrollOffset) {
+    logicalOffset = Math.min(sidebarScrollOffset, offsetY + pendingDelta);
+  } else if (pendingDelta < 0 && offsetY > sidebarScrollOffset) {
+    logicalOffset = Math.max(sidebarScrollOffset, offsetY + pendingDelta);
+  }
+  sidebarScrollOffset = logicalOffset;
+  setSidebarWindow(sidebarWindowStartFor(layout, logicalOffset));
 }
 
 configureSidebarDrag({ orderedIds, writeOrder, framesForList: sidebarFlatFramesForList });
@@ -1376,8 +1408,22 @@ function SidebarFlatRowView(props: { row: SidebarFlatRow }) {
       return last;
     };
     switch (last.kind) {
-      case "spacer":
+      case "spacer": {
+        if (last.id === "spacer:top") {
+          cleanup(() => {
+            measuredTopSpacer = 0;
+          });
+          return (
+            <View
+              style={{ height: (own().spacerHeight ?? 0) + SIDEBAR_TOP_SPACER_FLOOR }}
+              onLayout={(e) => {
+                measuredTopSpacer = Math.max(0, Math.round(e.bounds.size.height) - SIDEBAR_TOP_SPACER_FLOOR);
+              }}
+            />
+          );
+        }
         return <View style={{ height: own().spacerHeight ?? 0 }} />;
+      }
       case "group":
         return <SidebarGroupRow group={own().group!} />;
       case "project":
@@ -1451,7 +1497,7 @@ function SidebarFlatRowView(props: { row: SidebarFlatRow }) {
     }
   };
   return (
-    <View testID={row().scope ?? "sidebar-flat-row"} style={row().kind === "spacer" ? { height: row().spacerHeight ?? 0 } : { paddingTop: row().topPad, height: row().topPad + sidebarRowHeight(row().kind) }}>
+    <View testID={row().scope ?? "sidebar-flat-row"} style={row().kind === "spacer" ? { height: (row().spacerHeight ?? 0) + (row().id === "spacer:top" ? SIDEBAR_TOP_SPACER_FLOOR : 0) } : { paddingTop: row().topPad, height: row().topPad + sidebarRowHeight(row().kind) }}>
       {body()}
     </View>
   );

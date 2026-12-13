@@ -102,7 +102,7 @@ test("the onboarding agent probe never moves the permission controls", async () 
       "harness.scenario": "welcome",
       "harness.onboarding": "true",
       "harness.agents": "[]",
-      "harness.probeDelay": "1600",
+      "harness.probeDelay": "2400",
     },
   });
   await app.waitFor("id:onboarding-root");

@@ -1823,6 +1823,100 @@ test("a tall window's list covers its own screen", async () => {
   expect(lastRow.y + lastRow.height).toBeGreaterThan(listBox.y + listBox.height - 16);
 });
 
+test("scrolling down across the first window shift never pulls rows backward", async () => {
+  const { dir, files } = noteFiles(120);
+  const app = await open("./Harness.tsx", {
+    width: 1180,
+    height: 780,
+    platform: "macos",
+    locale: "en-US",
+    reducedMotion: true,
+    storage: {
+      "harness.scenario": "welcome",
+      "harness.dataDir": dir,
+      "harness.files": JSON.stringify(files),
+      "pipi.prefs.v1": JSON.stringify({
+        workspaces: ["/Users/pip/code/ws-1"],
+        activeWorkspace: "/Users/pip/code/ws-1",
+        collapsedGroups: ["archived"],
+        sidebarOpen: true,
+      }),
+    },
+  });
+  await app.waitFor("text:What are we building?");
+  const list = "label:Workspaces and sessions";
+  await app.waitFor("id:sidebar-docs-more");
+  await app.press("id:sidebar-docs-more");
+  await app.waitUntil(() => windowMetrics(app).flatRows > 100);
+  await app.wait(120);
+
+  const listBox = app.layout(list)!;
+  const probeNotes = ["Note 120", "Note 112", "Note 104", "Note 96", "Note 88"];
+  const visibleY = () => {
+    const out = new Map<string, number>();
+    for (const label of probeNotes) {
+      const box = app.layout(`id:sidebar-docs >> text:${label}`);
+      if (box && box.y >= listBox.y - 60 && box.y <= listBox.y + listBox.height + 60) out.set(label, box.y);
+    }
+    return out;
+  };
+
+  let prev = visibleY();
+  let prevStart = windowMetrics(app).windowStart;
+  let shifts = 0;
+
+  // Cross multiple window boundaries downward (including the critical 0 -> >0 shift):
+  // visible rows must advance monotonically by the 60pt step with zero pullback.
+  for (let step = 0; step < 10; step++) {
+    await app.scroll(list, 60);
+    await app.wait(40);
+    const cur = visibleY();
+    const m = windowMetrics(app);
+    for (const [label, y] of cur) {
+      const before = prev.get(label);
+      if (before !== undefined) {
+        expect(Math.abs(y - before + 60)).toBeLessThanOrEqual(2);
+        break;
+      }
+    }
+    expect(m.windowStart).toBeGreaterThanOrEqual(prevStart);
+    if (m.windowStart > prevStart) shifts++;
+    prev = cur;
+    prevStart = m.windowStart;
+  }
+  expect(shifts).toBeGreaterThanOrEqual(2);
+
+  // Scroll back to the top (windowStart === 0) and cross the first shift downward again.
+  for (let step = 0; step < 16 && windowMetrics(app).windowStart > 0; step++) {
+    await app.scroll(list, -60);
+    await app.wait(40);
+  }
+  expect(windowMetrics(app).windowStart).toBe(0);
+  expect(windowMetrics(app).topSpacer).toBe(0);
+
+  prev = visibleY();
+  prevStart = 0;
+  let crossedAgain = false;
+  for (let step = 0; step < 6; step++) {
+    await app.scroll(list, 60);
+    await app.wait(40);
+    const cur = visibleY();
+    const m = windowMetrics(app);
+    for (const [label, y] of cur) {
+      const before = prev.get(label);
+      if (before !== undefined) {
+        expect(Math.abs(y - before + 60)).toBeLessThanOrEqual(2);
+        break;
+      }
+    }
+    expect(m.windowStart).toBeGreaterThanOrEqual(prevStart);
+    if (m.windowStart > prevStart) crossedAgain = true;
+    prev = cur;
+    prevStart = m.windowStart;
+  }
+  expect(crossedAgain).toBe(true);
+});
+
 /** A Super Agent's registry record, as the daemon reports it. */
 const personaRecord = (now: number) => ({
   id: "s_pip",

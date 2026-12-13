@@ -249,6 +249,10 @@ export interface DaemonCallbacks {
   onGroupMessage?(groupId: string, message: GroupMessage, group: GroupRecord): void;
   onGroupDeleted?(groupId: string): void;
   onGroupActivity?(group: GroupRecord): void;
+  /** External channel status: on connect, then whenever any channel changes. */
+  onChannelStatus?(channelType: import("../lib/channels").ChannelType, status: import("../lib/channels").ChannelStatus): void;
+  /** Snapshot of all external channel statuses received on hello / channels_status. */
+  onChannelsSnapshot?(channels: Record<string, import("../lib/channels").ChannelStatus>): void;
   /** WeChat channel status: on connect, then whenever it changes. */
   onWechatStatus?(status: import("../lib/persona-presets").WechatStatus): void;
   /** A Super Agent memory write landed: on every control client, lightly debounced by the daemon. */
@@ -271,12 +275,16 @@ const triggersSnapshot = (value: unknown): TriggersSnapshot | undefined => {
   };
 };
 
-const wechatStatusSnapshot = (value: unknown): import("../lib/persona-presets").WechatStatus | undefined => {
+const channelStatusSnapshot = (
+  channelType: import("../lib/channels").ChannelType,
+  value: unknown,
+): import("../lib/channels").ChannelStatus | undefined => {
   if (!value || typeof value !== "object") return undefined;
   const from = value as Record<string, unknown>;
   const status = from.status;
-  if (status !== "unlinked" && status !== "connected" && status !== "expired") return undefined;
+  if (status !== "unlinked" && status !== "connected" && status !== "expired" && status !== "error") return undefined;
   return {
+    channelType,
     status,
     ...(typeof from.accountId === "string" ? { accountId: from.accountId } : {}),
     ...(typeof from.boundPersonaId === "string" ? { boundPersonaId: from.boundPersonaId } : {}),
@@ -284,7 +292,27 @@ const wechatStatusSnapshot = (value: unknown): import("../lib/persona-presets").
     ...(typeof from.pairingExpiresAt === "number" ? { pairingExpiresAt: from.pairingExpiresAt } : {}),
     ...(typeof from.pairingRotation === "number" ? { pairingRotation: from.pairingRotation } : {}),
     ...(typeof from.pairedCount === "number" ? { pairedCount: from.pairedCount } : {}),
+    ...(typeof from.error === "string" ? { error: from.error } : {}),
+    ...(from.meta && typeof from.meta === "object" && !Array.isArray(from.meta)
+      ? { meta: from.meta as Record<string, unknown> }
+      : {}),
   };
+};
+
+const channelsMapSnapshot = (value: unknown): Record<string, import("../lib/channels").ChannelStatus> | undefined => {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const out: Record<string, import("../lib/channels").ChannelStatus> = {};
+  for (const [channelType, raw] of Object.entries(value as Record<string, unknown>)) {
+    const parsed = channelStatusSnapshot(channelType, raw);
+    if (parsed) out[channelType] = parsed;
+  }
+  return Object.keys(out).length ? out : undefined;
+};
+
+const wechatStatusSnapshot = (value: unknown): import("../lib/persona-presets").WechatStatus | undefined => {
+  const parsed = channelStatusSnapshot("wechat", value);
+  if (!parsed || parsed.status === "error") return undefined;
+  return parsed as import("../lib/persona-presets").WechatStatus;
 };
 
 const memoryChangedSnapshot = (value: unknown): MemoryChangedEvent | undefined => {
@@ -505,6 +533,7 @@ export class DaemonClient {
         this.compactHello = msg.compact === true;
         this.sessions = new Map(list.map((s) => [s.id, s]));
         const triggers = triggersSnapshot(msg.triggers);
+        const channels = channelsMapSnapshot(msg.channels);
         const wechat = wechatStatusSnapshot(msg.wechat);
         batch(() => {
           if (this.callbacks.onSessions) {
@@ -513,6 +542,7 @@ export class DaemonClient {
             for (const session of list) this.callbacks.onSession(session);
           }
           if (triggers) this.callbacks.onTriggers?.(triggers);
+          if (channels) this.callbacks.onChannelsSnapshot?.(channels);
           if (wechat) this.callbacks.onWechatStatus?.(wechat);
           if (catalogs) {
             for (const [agentId, catalog] of Object.entries(catalogs)) {
@@ -538,6 +568,27 @@ export class DaemonClient {
           const w = this.pending.get(msg.id)!;
           this.pending.delete(msg.id);
           w.resolve(snapshot ?? msg);
+        }
+        return;
+      }
+      case "channel_status": {
+        const channelType = typeof msg.channelType === "string" ? msg.channelType.trim() : "";
+        const status = channelType ? channelStatusSnapshot(channelType, msg) : undefined;
+        if (channelType && status) this.callbacks.onChannelStatus?.(channelType, status);
+        if (typeof msg.id === "string" && this.pending.has(msg.id)) {
+          const w = this.pending.get(msg.id)!;
+          this.pending.delete(msg.id);
+          w.resolve(status ?? msg);
+        }
+        return;
+      }
+      case "channels_status": {
+        const channels = channelsMapSnapshot(msg.channels);
+        if (channels) this.callbacks.onChannelsSnapshot?.(channels);
+        if (typeof msg.id === "string" && this.pending.has(msg.id)) {
+          const w = this.pending.get(msg.id)!;
+          this.pending.delete(msg.id);
+          w.resolve(channels ?? {});
         }
         return;
       }
@@ -954,6 +1005,38 @@ export class DaemonClient {
   /** Atomically writes the preset persona, its registry record, and its starter automations. */
   async adoptPersonaPreset(input: PersonaPresetAdoptInput): Promise<PersonaPresetAdoptResult> {
     return this.call<PersonaPresetAdoptResult>("persona_adopt_preset", { input });
+  }
+
+  /** Redacted status for one registered external channel. */
+  async channelStatus(channelType: import("../lib/channels").ChannelType): Promise<import("../lib/channels").ChannelStatus> {
+    return this.call("channel_status", { channelType });
+  }
+
+  /** Redacted status snapshot across all registered external channels. */
+  async channelsStatus(): Promise<Record<string, import("../lib/channels").ChannelStatus>> {
+    return this.call("channels_status");
+  }
+
+  /** Invokes a channel-specific control action (e.g. WeChat QR start/poll/pair_reset, future Slack token configure). */
+  async channelAction<T = Record<string, unknown>>(
+    channelType: import("../lib/channels").ChannelType,
+    action: string,
+    params?: Record<string, unknown>,
+  ): Promise<T> {
+    return this.call("channel_action", { channelType, action, ...(params ? { params } : {}) });
+  }
+
+  /** Disconnects a registered external channel and clears its persisted credentials. */
+  async channelDisconnect(channelType: import("../lib/channels").ChannelType): Promise<{ channelType: string; ok: boolean }> {
+    return this.call("channel_disconnect", { channelType });
+  }
+
+  /** Binds a registered external channel to a specific persona session. */
+  async channelBindPersona(
+    channelType: import("../lib/channels").ChannelType,
+    personaId: string,
+  ): Promise<{ channelType: string; ok: boolean }> {
+    return this.call("channel_bind_persona", { channelType, personaId });
   }
 
   /** Redacted WeChat channel status (no token). */
@@ -1414,6 +1497,8 @@ export interface PersonaPresetAdoptInput {
     topicPacks?: string[];
     customRssUrl?: string;
     wechatQr?: boolean;
+    channelType?: import("../lib/channels").ChannelType;
+    channelConfig?: Record<string, unknown>;
   };
   selectedTriggerKeys?: string[];
   /** Optional UI-localized display names keyed by starter trigger key; blank or unknown entries fall back to daemon copy. */

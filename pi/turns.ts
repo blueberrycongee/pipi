@@ -1629,14 +1629,21 @@ export function buildDisplayRows(
       out.push(...process);
       if (processOf) for (const row of process) processOf.set(row.id, id);
     }
-    // An automation's line heads the answer that reports it: its tool result always lands
-    // before the answer is written, so the answer never moves when it appears.
-    out.push(
-      ...surfacedAutomationReceipts.map((entry) => entry.row),
-      ...answer,
-      ...surfacedMedia.map((entry) => entry.row),
-      ...surfacedPersonaCards.map((entry) => entry.row),
-    );
+    // Hold turn-level deliverables (`present_files` media cards, created persona cards,
+    // and automation receipts) until the turn's answer settles or the run ends: while a
+    // coding turn is still running (`running === true`, so `answer` is still empty and
+    // streaming prose lives in `process`), mounting them after `process` renders finished
+    // cards underneath half-streamed text and shoves them downward on every token.
+    if (!running) {
+      // An automation's line heads the answer that reports it: its tool result always lands
+      // before the answer is written, so the answer never moves when it appears.
+      out.push(
+        ...surfacedAutomationReceipts.map((entry) => entry.row),
+        ...answer,
+        ...surfacedMedia.map((entry) => entry.row),
+        ...surfacedPersonaCards.map((entry) => entry.row),
+      );
+    }
   }
   if (projection?.skipPostprocess) return out;
   return finishDisplayRows(out, persona, sessionRunning);

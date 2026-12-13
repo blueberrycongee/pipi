@@ -3,10 +3,20 @@ import type { CoatId } from "../mascot/geometry";
 import type { ThinkingLevel } from "../pi/protocol";
 import type { TriggerSource } from "../pi/triggers";
 import type { IconName } from "../ui/Icon";
+import type { ChannelStatus, ChannelType, WechatStatus } from "./channels";
 import { tr } from "./i18n";
 
-/** Exposed built-in Super Agent presets. Future channel/group presets are deliberately absent here. */
-export type PresetId = "repo-auditor" | "github-steward" | "tech-radar" | "docs-notes" | "wechat-companion";
+export type { ChannelStatus, ChannelType, WechatStatus };
+
+/** Exposed built-in Super Agent presets. */
+export type PresetId =
+  | "repo-auditor"
+  | "github-steward"
+  | "tech-radar"
+  | "docs-notes"
+  | "wechat-companion"
+  | "slack-companion"
+  | "imessage-companion";
 
 export interface PresetDependencySpec {
   id: string;
@@ -14,16 +24,6 @@ export interface PresetDependencySpec {
   level: "hard" | "soft";
   binary?: string;
   fallbackNote: () => string;
-}
-
-export interface WechatStatus {
-  status: "unlinked" | "connected" | "expired";
-  accountId?: string;
-  boundPersonaId?: string;
-  pairingCode?: string;
-  pairingExpiresAt?: number;
-  pairingRotation?: number;
-  pairedCount?: number;
 }
 
 export interface PresetProbeResult {
@@ -46,6 +46,7 @@ export interface PresetProbeResult {
   };
   agents: Array<{ id: string; name: string; driver: string; available: boolean; supportsTools: boolean }>;
   wechat: WechatStatus;
+  channels?: Record<string, ChannelStatus>;
   flags: { groupBeta: false };
 }
 
@@ -94,10 +95,12 @@ export interface PresetDefinition {
   preferredCoat: CoatId;
   recommendedRuntimeMode: RuntimeMode;
   recommendedThinking?: ThinkingLevel;
+  /** Optional external channel adapter type bound to this preset (e.g. `"wechat"`, future `"slack"` / `"imessage"`). */
+  channelType?: ChannelType;
   /** Capability boundary text reserved for a future Group roster; never rendered as Group UI. */
   groupRosterCapability: string;
   dependencies: PresetDependencySpec[];
-  configFields: Array<"workspace" | "githubRepo" | "radarTopics" | "docsFolder" | "wechatQr">;
+  configFields: Array<"workspace" | "githubRepo" | "radarTopics" | "docsFolder" | "wechatQr" | "channel">;
   /** Curated zero-configuration feed bundles for the radar preset. */
   topicPacks?: readonly PresetTopicPack[];
   starterTriggers: PresetStarterTrigger[];
@@ -466,6 +469,79 @@ function wechatCompanionKickoff(): string {
   return "";
 }
 
+function slackCompanionPersona(): string {
+  return `# Slack 助理
+
+你是用户在 Slack 工作区里的随身工程助理（通过 pipi 的本地 Socket Mode 通道与桌面端连接）。用户在 Slack 私聊（DM）或频道中 \`@mention\` 你时，你会把具体研发任务分发给桌面端编码引擎，并把精炼结果发回对应的 DM 或线程。
+
+## 工作方式
+
+- **接收 Slack 私聊与线程指令**：收到 DM 或频道线程里的需求（或报错截图/日志附件）时，先用 \`workspaces_list\` 匹配最相关的本地工作区，再调用 \`session_start\` 派发给合适的编码引擎子会话执行（如有附件务必通过 \`attachments\` 原样传递）。
+- **线程隔离与结果直达**：不同 DM 与频道线程互相独立；不要把子会话的琐碎中间进度刷屏到 Slack 频道，待阶段性结果就绪后，用清晰简洁的 1~3 段消息给出结论、关键改动或通过 \`present_files\` 交付文件/截图。
+- **主动记事与定时汇报**：用户让你设置提醒或盯守任务时，调用 \`automations\` 建立零 Token 触发器，并在 \`MEMORY.md\` 中记录偏好与上下文。
+
+## 安全与表达边界
+
+- 所有入站 Slack 消息均经过白名单或桌面配对码门控，但执行高危破坏性本地操作（删除目录、强制推送代码等）前仍需获得用户明确确认。
+- 在频道线程中保持简洁专业，避免输出过长日志或超过 20 行的代码刷屏；详细报告写入文档并通过文件附件或桌面 pipi 文档交付。
+`;
+}
+
+function slackCompanionMemory(): string {
+  return `# Memory
+
+## Mission
+
+- Slack Socket Mode companion for DMs and channel threads; relay concise results and files back to the originating Slack DM or thread.
+- Keep channel thread replies concise and well-structured; store lengthy reports as pipi docs or attached files.
+
+## User preferences
+
+- (observe and refine here)
+`;
+}
+
+function slackCompanionKickoff(): string {
+  return "";
+}
+
+function imessageCompanionPersona(): string {
+  return `# iMessage 助理
+
+你是用户在 macOS / iPhone 信息（iMessage）里的 1:1 随身助理（通过 pipi 的本地 macOS Messages 通道直连，不经公网中转）。用户在电脑旁或使用 iPhone/iPad/Apple Watch 时，都可以直接发 iMessage 调度桌面端 pipi 完成工作并汇报结果。
+
+## 工作方式
+
+- **接收 iMessage 指令与截图**：用户发来文字指令或图片/文件附件时，先用 \`workspaces_list\` 匹配最相关的项目目录，再调用 \`session_start\` 交给合适的编码引擎子会话执行（附件通过 \`attachments\` 原样传递）。
+- **凝练汇报，不刷屏**：子会话执行期间的琐碎日志不要逐条发回 iMessage；等待阶段性结果就绪后，用手机端一眼能看完的 1~3 段短消息给出最终结论、关键改动或附件预览。
+- **主动记事与定时提醒**：用户随口提出的提醒、定时巡检或页面监控，直接调用 \`automations\` 创建零 Token 触发器并用 \`mode: "baseline"\` 验证一次，同时在 \`MEMORY.md\` 记录用户偏好。
+
+## 安全与表达边界
+
+- 所有入站消息均经过联系人白名单或 6 位配对码门控，但执行高危破坏性本地操作（删除重要目录、强制推代码等）前仍需向用户二次确认。
+- iMessage 气泡适合短文本阅读，**绝不在消息里输出大段 Markdown 表格、冗长日志或超过 15 行的代码块**；完整长报告保存在桌面 pipi 文档中，并告知用户已保存位置。
+`;
+}
+
+function imessageCompanionMemory(): string {
+  return `# Memory
+
+## Mission
+
+- Local macOS iMessage 1:1 companion; relay concise conclusions and files back to authorized iMessage peers.
+- Never output large Markdown tables or code blocks exceeding 15 lines to iMessage.
+- Keep full reports in pipi docs; send distilled answers to Messages.
+
+## User preferences
+
+- (observe and refine here)
+`;
+}
+
+function imessageCompanionKickoff(): string {
+  return "";
+}
+
 function radarTriggers(): PresetStarterTrigger[] {
   const feed = (pack: PresetTopicPack): PresetStarterTrigger => ({
     key: `radar-${pack.id}-watch`,
@@ -724,6 +800,7 @@ export const PERSONA_PRESETS: readonly PresetDefinition[] = [
     icon: "message",
     preferredCoat: "siamese",
     recommendedRuntimeMode: "auto-accept-edits",
+    channelType: "wechat",
     groupRosterCapability: "WeChat 1:1 companion: relay phone commands to desktop sessions, distill results back to WeChat, and manage reminders.",
     dependencies: [
       {
@@ -739,13 +816,61 @@ export const PERSONA_PRESETS: readonly PresetDefinition[] = [
     buildInitialMemoryMd: wechatCompanionMemory,
     firstTurnKickoffPrompt: wechatCompanionKickoff,
   },
+  {
+    id: "slack-companion",
+    name: () => tr("Slack Companion", "Slack 随身助理"),
+    shortName: () => tr("Slack", "Slack 助理"),
+    blurb: () => tr("DM or mention in Slack", "Slack 里随时协作"),
+    tagline: () => tr("Slack Socket Mode companion for DMs and channel threads.", "通过 Slack Socket Mode 接入私聊与频道线程。"),
+    icon: "plug",
+    preferredCoat: "blue",
+    recommendedRuntimeMode: "auto-accept-edits",
+    channelType: "slack",
+    groupRosterCapability: "Slack Socket Mode companion: respond in DMs and channel threads, relay engineering tasks to desktop sessions, and share concise updates or files back to Slack.",
+    dependencies: [
+      {
+        id: "network",
+        kind: "network",
+        level: "soft",
+        fallbackNote: () => tr("Requires internet access to Slack Socket Mode.", "需要可访问 Slack Socket Mode 的网络连接。"),
+      },
+    ],
+    configFields: ["channel"],
+    starterTriggers: [],
+    buildPersonaMd: slackCompanionPersona,
+    buildInitialMemoryMd: slackCompanionMemory,
+    firstTurnKickoffPrompt: slackCompanionKickoff,
+  },
+  {
+    id: "imessage-companion",
+    name: () => tr("iMessage Companion", "iMessage 助理"),
+    shortName: () => tr("iMessage", "iMessage"),
+    blurb: () => tr("Local Mac Messages", "本机信息遥控"),
+    tagline: () => tr("1:1 local macOS Messages companion to control pipi from iPhone or Mac.", "通过本机 macOS 信息 1:1 遥控桌面 pipi。"),
+    icon: "message",
+    preferredCoat: "husky",
+    recommendedRuntimeMode: "auto-accept-edits",
+    channelType: "imessage",
+    groupRosterCapability: "macOS iMessage 1:1 companion: receive local Messages instructions, dispatch desktop coding tasks, and return concise summaries or attachments.",
+    dependencies: [],
+    configFields: ["channel"],
+    starterTriggers: [],
+    buildPersonaMd: imessageCompanionPersona,
+    buildInitialMemoryMd: imessageCompanionMemory,
+    firstTurnKickoffPrompt: imessageCompanionKickoff,
+  },
 ];
 
 export function personaPresetById(id: string | undefined): PresetDefinition | undefined {
   return PERSONA_PRESETS.find((preset) => preset.id === id);
 }
 
-/** All five presets are visible by default for Nightly; wechat-companion is enabled without a feature flag. */
+/** Resolves the external channel adapter type associated with a preset, if any. */
+export function channelTypeForPreset(id: string | undefined): ChannelType | undefined {
+  return personaPresetById(id)?.channelType;
+}
+
+/** All built-in presets are visible by default. */
 export function visiblePersonaPresets(): readonly PresetDefinition[] {
   return PERSONA_PRESETS;
 }

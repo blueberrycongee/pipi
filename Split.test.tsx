@@ -552,6 +552,7 @@ test("a split personal agent uses its own engine panel without touching the prim
   await app.waitFor("id:split-composer-run-engine-panel");
   await app.press("id:split-composer-run-model-gpt-5.1");
   await app.waitUntil(() => app.accessibility("id:split-composer-engine")?.label === "Pi · GPT-5.1 · Medium");
+  await app.waitFor("id:split-composer-run-thinking-high");
   await app.press("id:split-composer-run-thinking-high");
   await app.waitUntil(() => app.accessibility("id:split-composer-engine")?.label === "Pi · GPT-5.1 · High");
   expect(app.accessibility("id:composer-engine")?.label).toContain("Pi");

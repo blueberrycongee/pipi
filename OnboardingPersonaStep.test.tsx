@@ -118,7 +118,7 @@ test("the embedded dual-wing form reports the full selection and finishing persi
   await app.waitFor("id:onboarding-model-claude-sonnet-4-6");
   // The stored coding-session pick preselects Opus 4.6; switching converges max→medium.
   await app.press("id:onboarding-model-claude-sonnet-4-6");
-  await app.waitFor("id:onboarding-thinking-segmented");
+  await app.waitFor("id:onboarding-thinking-fader");
   await app.press("id:onboarding-thinking-high");
   await app.press("id:onboarding-config-speed-fast");
 

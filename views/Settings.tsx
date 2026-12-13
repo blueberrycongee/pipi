@@ -8,7 +8,7 @@ import { editorPreferenceChoices, openLabel, type EditorChoice } from "../lib/ed
 import { basename, compactNumber, compactPath, formatInteger, money, relativeTime, tildePath } from "../lib/format";
 import { undoableAction } from "../lib/undoable";
 import { activeLanguage, formatAgentMeta, queueModeLabel, runtimeModeText, tr, tf, tp } from "../lib/i18n";
-import { compactLayout, paneTopInset, TRANSCRIPT_WIDTHS, type TranscriptWidth } from "../lib/layout";
+import { compactLayout, hapticLight, paneTopInset, TRANSCRIPT_WIDTHS, type TranscriptWidth } from "../lib/layout";
 import { glassDuringResize } from "../lib/resize";
 import {
   AVAILABLE_WALLPAPER_EFFECTS,
@@ -16,12 +16,10 @@ import {
   isDynamicWallpaperConfig,
   isPausableWallpaper,
   WALLPAPER_PAUSE_MODES,
-  WALLPAPER_PRESET_META,
   WALLPAPER_PRESETS,
   WALLPAPER_VIDEO_CLICK_ACTIONS,
   type WallpaperEffect,
   type WallpaperPauseMode,
-  type WallpaperPreset,
   type WallpaperVideoClickAction,
 } from "../lib/wallpaper";
 import { COAT_IDS, COATS } from "../mascot/geometry";
@@ -176,6 +174,7 @@ import { EditorGlyph } from "./EditorOpen";
 import { AgentMemoryTab } from "./AgentMemoryTab";
 import { appearanceLabel, presetLabel, ThemePicker } from "./ThemePicker";
 import { CroppedWallpaperSurface, openWallpaperAdjust } from "./Wallpaper";
+import { wallpaperPresetLabel, WallpaperPresetPreview } from "./WallpaperPresetThumb";
 
 /**
  * The compact settings layout's own nav state: a phone shows the section list
@@ -1487,10 +1486,6 @@ function wallpaperEffectDescription(effect: WallpaperEffect) {
   }
 }
 
-function wallpaperPresetLabel(preset: WallpaperPreset) {
-  return tr(WALLPAPER_PRESET_META[preset].en, WALLPAPER_PRESET_META[preset].zh);
-}
-
 function wallpaperVideoClickLabel(action: WallpaperVideoClickAction) {
   switch (action) {
     case "burst":
@@ -1669,24 +1664,51 @@ function General() {
         <If when={DYNAMIC_WALLPAPER_ENABLED}>
           <View>
             <Rule />
-            <SettingRow
-              title={tr("Live wallpaper presets", "内置动态壁纸")}
-              description={tr(
-                "Creatures passing through a sheet of digits, drawn live. They answer the pointer and a click.",
-                "游过一页数字的生物，实时绘制，会回应指针与点击。",
-              )}
-            >
-              <View class="flex-row items-center gap-1.5">
-                {WALLPAPER_PRESETS.map((preset) => (
-                  <Button
-                    label={wallpaperPresetLabel(preset)}
-                    variant={wallpaper()?.kind === "shader" && wallpaper()?.preset === preset ? "primary" : "secondary"}
-                    size="sm"
-                    onPress={() => void setWallpaperPreset(preset)}
-                  />
-                ))}
+            <View class="gap-3 py-3">
+              <View class="gap-0.5">
+                <Text class={`${uiType("base")} text-foreground`}>{tr("Live wallpaper presets", "内置动态壁纸")}</Text>
+                <Text class={`${uiType("sm")} leading-normal text-subtle`}>
+                  {tr(
+                    "Lightweight procedural backgrounds tinted to your theme, responding to pointer and agent activity.",
+                    "随当前配色实时生成的轻量动态背景，支持指针与智能体状态律动。",
+                  )}
+                </Text>
               </View>
-            </SettingRow>
+              <View class={`flex-row ${compactLayout() ? "flex-wrap gap-2" : "gap-2"}`}>
+                {WALLPAPER_PRESETS.map((preset) => {
+                  const selected = () => wallpaper()?.kind === "shader" && wallpaper()?.preset === preset;
+                  const label = () => wallpaperPresetLabel(preset);
+                  return (
+                    <BaseButton
+                      testID={`wallpaper-preset-${preset}`}
+                      role="radio"
+                      selected={selected()}
+                      accessibilityLabel={label()}
+                      onPress={() => {
+                        hapticLight();
+                        void setWallpaperPreset(preset);
+                      }}
+                      class={`${compactLayout() ? "w-[48%]" : "min-w-0 flex-1"} items-center rounded-xl corner-squircle ${PRESS} ${FOCUS_RING}`}
+                    >
+                      <View
+                        class={`h-[56px] w-full overflow-hidden rounded-xl corner-squircle border-[0.5px] border-hairline ${
+                          selected() ? "ring-2 ring-brand ring-offset-2 ring-offset-card" : ""
+                        }`}
+                      >
+                        <WallpaperPresetPreview preset={preset} />
+                      </View>
+                      <Text
+                        class={`mt-1.5 max-w-full truncate text-center ${uiType("xs")} ${
+                          selected() ? "font-medium text-foreground" : "text-muted-foreground"
+                        }`}
+                      >
+                        {label()}
+                      </Text>
+                    </BaseButton>
+                  );
+                })}
+              </View>
+            </View>
           </View>
         </If>
         <Rule />
@@ -1870,22 +1892,26 @@ function General() {
                 </SettingRow>
               </View>
             </If>
-            <Rule />
-            <SettingRow
-              title={tr("Match wallpaper colors", "匹配壁纸配色")}
-              description={
-                tr(
-                  "Tint window surfaces and brand accents using the wallpaper's dominant color.",
-                  "根据当前壁纸的主色调微调界面背景与强调色。",
-                )
-              }
-            >
-              <Switch
-                label={tr("Match wallpaper colors", "匹配壁纸配色")}
-                checked={wallpaperThemeColors()}
-                onChange={setWallpaperThemeColors}
-              />
-            </SettingRow>
+            <If when={Boolean(wallpaper()?.dominantColor)}>
+              <View>
+                <Rule />
+                <SettingRow
+                  title={tr("Match wallpaper colors", "匹配壁纸配色")}
+                  description={
+                    tr(
+                      "Tint window surfaces and brand accents using the wallpaper's dominant color.",
+                      "根据当前壁纸的主色调微调界面背景与强调色。",
+                    )
+                  }
+                >
+                  <Switch
+                    label={tr("Match wallpaper colors", "匹配壁纸配色")}
+                    checked={wallpaperThemeColors()}
+                    onChange={setWallpaperThemeColors}
+                  />
+                </SettingRow>
+              </View>
+            </If>
           </View>
         </Reveal>
       </SettingGroup>

@@ -30,9 +30,9 @@ import {
   placeLabel,
   rankAvailableAgents,
   wallpaper,
-  wechatStatus,
 } from "../store/app";
-import { healWechatPersonaBinding } from "../store/wechat-qr";
+import { channelTypeForPreset } from "../lib/persona-presets";
+import { healPersonaChannelBinding } from "../store/channels";
 import { backend } from "../store/backend";
 import { storedPersonaAgentChoice, storedSessionChoice } from "../store/prefs";
 import {
@@ -86,7 +86,7 @@ import { type PersonaEngineAdapter } from "./PersonaEnginePanel";
 import { RightInspector } from "./RightInspector";
 import { PipWorkingFooter, type PipPresenceScope } from "./PipPresence";
 import { PipThrowLayer } from "./PipThrowLayer";
-import { WeChatPairingBubble, weChatBubbleMode } from "./WeChatPairingBubble";
+import { ChannelSetupBubble, hasChannelSetupBubble } from "./ChannelRegistry";
 import { HEADER_BAND, HeaderBand } from "./Wallpaper";
 import { TopChrome, type SplitChromeMeta } from "./TopChrome";
 import {
@@ -1255,13 +1255,13 @@ function SplitChatView(props: { chat: () => SplitChatController; proseBucket: ()
     const pid = c().personaId();
     return pid ? personalAgents().find((item) => (item.personaId ?? "default") === pid) : undefined;
   };
-  const splitWechatPersona = () => {
+  const splitChannelPersona = () => {
     const session = personaRecord();
-    return session?.presetId === "wechat-companion" ? session : undefined;
+    return channelTypeForPreset(session?.presetId) ? session : undefined;
   };
   effect(() => {
-    const wp = splitWechatPersona();
-    if (wp && isSplitOpen()) healWechatPersonaBinding(wp.personaId);
+    const cp = splitChannelPersona();
+    if (cp && isSplitOpen()) healPersonaChannelBinding(cp);
   });
   effect(() => {
     noteThrowFootEnd(foot().end, throwSurface);
@@ -1426,11 +1426,11 @@ function SplitChatView(props: { chat: () => SplitChatController; proseBucket: ()
   })();
   const listRows = computed<SplitListRow[]>(() => (persona() ? personaRows() : expandPlain(c().rows(), props.proseBucket())));
   const hasRows = () => listRows().length > 0;
-  const showWechatBubble = () => weChatBubbleMode(wechatStatus(), splitWechatPersona(), listRows().length) !== undefined;
-  const showTranscript = () => hasRows() || showWechatBubble();
+  const showChannelBubble = () => hasChannelSetupBubble(splitChannelPersona(), listRows().length);
+  const showTranscript = () => hasRows() || showChannelBubble();
   const loadingExisting = () => !showTranscript() && c().loading() && !c().error();
   const readingChrome = () => showTranscript() || loadingExisting();
-  const onWechatFooterGrow = () => {
+  const onChannelFooterGrow = () => {
     queueMicrotask(() => {
       if (!untracked(bottomFollowing) || isDragging) return;
       inputAt = 0;
@@ -1636,15 +1636,15 @@ function SplitChatView(props: { chat: () => SplitChatController; proseBucket: ()
                   }}
                   footer={
                     <View class="w-full">
-                      <If when={splitWechatPersona()}>
-                        {(wp) => (
-                          <WeChatPairingBubble
-                            persona={wp}
+                      <If when={splitChannelPersona()}>
+                        {(cp) => (
+                          <ChannelSetupBubble
+                            persona={cp}
                             presence={presence}
                             active={() => isSplitOpen()}
                             rowCount={() => listRows().length}
                             availableWidth={personaPanelWidth}
-                            onHeightChange={onWechatFooterGrow}
+                            onHeightChange={onChannelFooterGrow}
                           />
                         )}
                       </If>

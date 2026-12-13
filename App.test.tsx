@@ -252,6 +252,7 @@ test("remembers the chosen model and thinking depth for the next session", async
   await app.press("id:composer-engine");
   await app.waitFor("id:composer-run-engine-panel");
   await app.press("id:composer-run-model-gpt-5.1");
+  await app.waitFor("id:composer-run-thinking-high");
   await app.press("id:composer-run-thinking-high");
   await app.keyboard.press("escape");
   await app.waitUntil(() => app.count("id:composer-run-engine-panel") === 0);
