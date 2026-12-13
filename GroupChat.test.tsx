@@ -915,3 +915,144 @@ test("the split group drawer still opens while the primary pane is on a document
   await app.press("id:group-info-button");
   await app.waitFor("id:group-info-drawer", { timeout: 4000 });
 }, 30000);
+
+test("wide-window group chat aligns transcript, composer, mention popup, and send error across medium and full widths", async () => {
+  const now = Date.now();
+  const near = (actual: number, expected: number, slack = 1) => expect(Math.abs(actual - expected)).toBeLessThanOrEqual(slack);
+
+  for (const widthMode of ["medium", "full"] as const) {
+    const group: GroupRecord = {
+      id: `g_align_${widthMode}`,
+      name: `Align ${widthMode}`,
+      memberPersonaIds: ["default", "researcher"],
+      defaultPersonaId: "missing-persona",
+      createdAt: now - 80_000,
+      updatedAt: now - 10_000,
+      unreadCount: 0,
+      messages: [
+        { id: "m1", role: "user", text: "Checking group alignment across stage widths.", at: now - 60_000 },
+        { id: "m2", role: "assistant", senderPersonaId: "default", senderName: "Pip", text: "Aligned cleanly on the unified stage rail.", at: now - 30_000 },
+      ],
+    };
+    const app = await open("./Harness.tsx", {
+      width: 1440,
+      height: 820,
+      platform: "macos",
+      locale: "en-US",
+      clock: {},
+      storage: {
+        "harness.scenario": "welcome",
+        "harness.runDelay": "1000",
+        "pipi.prefs.v1": JSON.stringify({
+          sidebarOpen: false,
+          onboardingCompleted: true,
+          transcriptWidth: widthMode,
+          pinnedPersonalAgentIds: ["default", "researcher", `group:${group.id}`],
+        }),
+        "harness.daemonSessions": JSON.stringify([
+          personaSeed("default", "Pip", now - 80_000),
+          personaSeed("researcher", "Researcher", now - 70_000),
+        ]),
+        "harness.groups": JSON.stringify([group]),
+      },
+    });
+
+    await app.press("label:Show sidebar");
+    await openSeededGroup(app, group.id);
+    await app.keyboard.press("mod+b");
+    await app.waitFor("id:group-composer-input");
+    await app.wait(250);
+
+    const pane = app.layout("id:group-transcript")!;
+    expect(pane.width).toBeGreaterThan(1200);
+    const expectedWidth = widthMode === "medium" ? 960 : pane.width - 48;
+    const expectedLeft = pane.x + (pane.width - expectedWidth) / 2;
+    const expectedRight = expectedLeft + expectedWidth;
+
+    const composer = app.layout("id:group-chat >> id:composer-column")!;
+    near(composer.x, expectedLeft);
+    near(composer.width, expectedWidth);
+
+    const sentBubble = app.layout("id:group-chat >> id:group-user-bubble >> nth=0")!;
+    near(sentBubble.x + sentBubble.width, expectedRight);
+
+    // @mention popup aligns its left and right edges with the centered composer rail.
+    await app.type("id:group-composer-input", "@");
+    await app.waitFor("id:group-mention-popup");
+    const popup = app.layout("id:group-mention-popup")!;
+    near(popup.x, composer.x);
+    near(popup.width, composer.width);
+
+    // Dismiss popup and trigger send error against missing defaultPersonaId; error aligns on the stage rail.
+    await app.keyboard.press("escape");
+    await app.waitUntil(() => app.count("id:group-mention-popup") === 0, { timeout: 3000 });
+    await app.type("id:group-composer-input", "trigger send error");
+    await app.submit("id:group-composer-input");
+    await app.waitFor("id:group-send-error", { timeout: 4000 });
+    const errBox = app.layout("id:group-send-error")!;
+    near(errBox.x, composer.x);
+  }
+}, 60000);
+
+test("group chat throw lands accurately when the 308px group info drawer is docked", async () => {
+  const now = Date.now();
+  const group = groupSeed("g_docked_throw", "Docked Throw Room", now - 90_000, groupHistoryMessages(10, now));
+  const app = await open("./Harness.tsx", {
+    width: 1440,
+    height: 820,
+    platform: "macos",
+    locale: "en-US",
+    storage: {
+      "harness.scenario": "welcome",
+      "harness.runDelay": "2500",
+      "harness.throwTelemetryLive": "1",
+      "pipi.prefs.v1": JSON.stringify({
+        sidebarOpen: true,
+        onboardingCompleted: true,
+        transcriptWidth: "medium",
+        pinnedPersonalAgentIds: ["default", "researcher", `group:${group.id}`],
+      }),
+      "harness.daemonSessions": JSON.stringify([
+        personaSeed("default", "Pip", now - 80_000),
+        personaSeed("researcher", "Researcher", now - 70_000),
+      ]),
+      "harness.groups": JSON.stringify([group]),
+    },
+  });
+
+  await openSeededGroup(app, group.id);
+  await app.waitFor("id:group-composer-input");
+  const outerBefore = app.layout("id:group-chat")!;
+  const innerBefore = app.layout("id:group-transcript")!;
+  expect(Math.abs(outerBefore.width - innerBefore.width)).toBeLessThanOrEqual(2);
+
+  // Dock the 308px right inspector so inner pane width shrinks while outer group-chat stays wide.
+  await app.press("id:group-info-button");
+  await app.waitFor("id:group-info-drawer-docked", { timeout: 4000 });
+  await app.wait(300);
+  const innerDocked = app.layout("id:group-transcript")!;
+  expect(Math.abs(outerBefore.width - innerDocked.width - 308)).toBeLessThanOrEqual(2);
+
+  // Send a message while docked and verify the throw lands cleanly inside the narrowed inner stage.
+  await app.type("id:group-composer-input", "Docked throw alignment check");
+  await app.submit("id:group-composer-input");
+  await app.waitUntil(() => {
+    const raw = app.storage()["harness.throwTelemetry"];
+    if (!raw) return false;
+    const rows = JSON.parse(raw) as unknown[];
+    return rows.length >= 1;
+  }, { timeout: 10000 });
+  const tele = JSON.parse(app.storage()["harness.throwTelemetry"] ?? "[]") as {
+    errorPt: number;
+    verifiedErrorPt: number;
+    retargets: number;
+  }[];
+  expect(tele.length).toBeGreaterThanOrEqual(1);
+  expect(tele[0].errorPt).toBeLessThan(0.5);
+  expect(tele[0].verifiedErrorPt).toBeLessThan(0.5);
+
+  const composer = app.layout("id:group-chat >> id:composer-column")!;
+  const bubbles = app.count("id:group-chat >> id:group-user-bubble");
+  const lastBubble = app.layout(`id:group-chat >> id:group-user-bubble >> nth=${bubbles - 1}`)!;
+  expect(Math.abs((lastBubble.x + lastBubble.width) - (composer.x + composer.width))).toBeLessThanOrEqual(1.5);
+}, 40000);

@@ -3,7 +3,7 @@ import type { InputRef, ScrollEvent, ScrollRef } from "nsh";
 import { Button as BaseButton, Input } from "nsh/base";
 import { Menu, type MenuItem } from "nsh/desktop";
 import { activeLanguage, tf, tr } from "../lib/i18n";
-import { compactLayout, paneTopInset, pipBubbleCaps, SMS_USER_BUBBLE_CAPS, TITLE_BAR_HEIGHT, titleBarArea, titleBarRightPadding, topVeilHeight } from "../lib/layout";
+import { chatStage, compactLayout, paneTopInset, pipBubbleCaps, SMS_USER_BUBBLE_CAPS, TITLE_BAR_HEIGHT, titleBarArea, titleBarRightPadding, topVeilHeight } from "../lib/layout";
 import { basename, conversationTime, isSameLocalDay, validTimestamp } from "../lib/format";
 import { resolveMediaTarget, type FileAttachment, type MediaItem } from "../lib/media";
 import { glassDuringResize, resizeBurstActive } from "../lib/resize";
@@ -588,15 +588,27 @@ function GroupChatInner(props: { groupId: string; pane?: "primary" | "split"; is
   const drawerOpen = splitPane ? splitDrawerOpen : groupDrawerOpen;
   const paneWidth = signal(0);
   const paneHeight = signal(0);
+  const innerPaneWidth = signal(0);
+  const innerPaneHeight = signal(0);
   let layoutWidth = 0;
   let layoutHeight = 0;
+  let innerLayoutWidth = 0;
+  let innerLayoutHeight = 0;
   const syncPaneSize = () => {
     const width = Math.round(layoutWidth);
     if (untracked(paneWidth) !== width) paneWidth.set(width);
     if (untracked(paneHeight) !== layoutHeight) paneHeight.set(layoutHeight);
   };
+  const syncInnerPaneSize = () => {
+    const width = Math.round(innerLayoutWidth);
+    if (untracked(innerPaneWidth) !== width) innerPaneWidth.set(width);
+    if (untracked(innerPaneHeight) !== innerLayoutHeight) innerPaneHeight.set(innerLayoutHeight);
+  };
   effect(() => {
-    if (!resizeBurstActive()) syncPaneSize();
+    if (!resizeBurstActive()) {
+      syncPaneSize();
+      syncInnerPaneSize();
+    }
   });
   const composerHeight = signal(0);
   const mentionIndex = signal(0);
@@ -656,7 +668,7 @@ function GroupChatInner(props: { groupId: string; pane?: "primary" | "split"; is
   const transcriptMaskImage = computed(() => transcriptMask(settledPaneHeight(), topVeilHeight(true), foot().edge, !HEADER_BAND));
 
   effect(() => {
-    setThrowPaneSize(paneWidth(), paneHeight(), throwSurface, 24);
+    setThrowPaneSize(innerPaneWidth(), innerPaneHeight(), throwSurface, splitPane ? 20 : 24);
   });
   effect(() => {
     noteThrowFootEnd(composerHeight() + 12, throwSurface);
@@ -942,30 +954,32 @@ function GroupChatInner(props: { groupId: string; pane?: "primary" | "split"; is
       contentStyle={{
         paddingTop: topVeilHeight(true) + paneTopInset(),
         paddingBottom: Math.max(96, composerHeight() + 28),
-        paddingHorizontal: 24,
+        paddingHorizontal: splitPane ? 20 : 24,
       }}
     >
-      <Each of={messageRows()} key={(row) => row.id}>
-        {(rowRef) => {
-          const row = rowRef();
-          if (row.type === "time") {
-            const now = Date.now();
-            const lang = activeLanguage();
-            const idx = messageRows().findIndex((candidate) => candidate.id === row.id);
-            const priorTime = idx > 0 ? messageRows().slice(0, idx).reverse().find((candidate) => candidate.type === "time") : undefined;
-            const sameDayOmit = priorTime?.type === "time" && isSameLocalDay(priorTime.at, row.at);
-            return (
-              <View class="items-center pb-2 pt-4">
-                <Text class={`text-center ${uiType("xs")} font-medium text-subtle`}>{conversationTime(row.at, now, lang, sameDayOmit)}</Text>
-              </View>
-            );
-          }
-          return <GroupTimelineMessage message={row.message} messages={renderedMessages} prose={prose} throwSurface={throwSurface} surfaceActive={surfaceVisible} />;
-        }}
-      </Each>
-      <If when={responding() && surfaceVisible()}>
-        <GroupTypingRow groupId={props.groupId} surfaceActive={surfaceVisible} />
-      </If>
+      <View class={chatStage(true)}>
+        <Each of={messageRows()} key={(row) => row.id}>
+          {(rowRef) => {
+            const row = rowRef();
+            if (row.type === "time") {
+              const now = Date.now();
+              const lang = activeLanguage();
+              const idx = messageRows().findIndex((candidate) => candidate.id === row.id);
+              const priorTime = idx > 0 ? messageRows().slice(0, idx).reverse().find((candidate) => candidate.type === "time") : undefined;
+              const sameDayOmit = priorTime?.type === "time" && isSameLocalDay(priorTime.at, row.at);
+              return (
+                <View class="items-center pb-2 pt-4">
+                  <Text class={`text-center ${uiType("xs")} font-medium text-subtle`}>{conversationTime(row.at, now, lang, sameDayOmit)}</Text>
+                </View>
+              );
+            }
+            return <GroupTimelineMessage message={row.message} messages={renderedMessages} prose={prose} throwSurface={throwSurface} surfaceActive={surfaceVisible} />;
+          }}
+        </Each>
+        <If when={responding() && surfaceVisible()}>
+          <GroupTypingRow groupId={props.groupId} surfaceActive={surfaceVisible} />
+        </If>
+      </View>
       <View class="h-2" />
     </Scroll>
   );
@@ -1052,25 +1066,31 @@ function GroupChatInner(props: { groupId: string; pane?: "primary" | "split"; is
   const mentionPopup = (
     <If when={mentionOpen()}>
       <Overlay onCancel={dismissMention} class="pointer-events-none" />
-      <View class={`pointer-events-auto absolute bottom-full left-2 right-2 z-30 mb-2 overflow-hidden rounded-xl corner-squircle ${POPUP}`} style={glassDuringResize(PLATFORM_GLASS_REGULAR)}>
-        <Each of={mentionCandidates()} key={(member) => member.personaId}>
-          {(memberRef, index) => {
-            const member = memberRef();
-            const selected = () => mentionIndex() === index();
-            return (
-              <View
-                testID={`group-mention-${member.personaId}`}
-                role="button"
-                class={`flex-row items-center gap-2 px-3 py-2 ${PRESS} ${selected() ? "bg-accent" : "hover:bg-accent/60"}`}
-                onPress={() => insertMention(member.personaId)}
-              >
-                <PersonaAvatar avatar={() => member.avatar} coat={() => member.coat as never} size={member.avatar ? 22 : 17} framed={Boolean(member.avatar)} />
-                <Text class={`${uiType("sm")} text-foreground`}>{member.title}</Text>
-                <Text class={`${uiType("xs")} text-subtle`}>@{member.personaId}</Text>
-              </View>
-            );
-          }}
-        </Each>
+      <View class={`pointer-events-none absolute inset-x-0 bottom-full z-30 mb-2 ${splitPane ? "px-5" : compactLayout() ? "px-3" : "px-6"}`}>
+        <View
+          testID="group-mention-popup"
+          class={`pointer-events-auto overflow-hidden rounded-xl corner-squircle ${chatStage(true)} ${POPUP}`}
+          style={glassDuringResize(PLATFORM_GLASS_REGULAR)}
+        >
+          <Each of={mentionCandidates()} key={(member) => member.personaId}>
+            {(memberRef, index) => {
+              const member = memberRef();
+              const selected = () => mentionIndex() === index();
+              return (
+                <View
+                  testID={`group-mention-${member.personaId}`}
+                  role="button"
+                  class={`flex-row items-center gap-2 px-3 py-2 ${PRESS} ${selected() ? "bg-accent" : "hover:bg-accent/60"}`}
+                  onPress={() => insertMention(member.personaId)}
+                >
+                  <PersonaAvatar avatar={() => member.avatar} coat={() => member.coat as never} size={member.avatar ? 22 : 17} framed={Boolean(member.avatar)} />
+                  <Text class={`${uiType("sm")} text-foreground`}>{member.title}</Text>
+                  <Text class={`${uiType("xs")} text-subtle`}>@{member.personaId}</Text>
+                </View>
+              );
+            }}
+          </Each>
+        </View>
       </View>
     </If>
   );
@@ -1083,10 +1103,12 @@ function GroupChatInner(props: { groupId: string; pane?: "primary" | "split"; is
           class="pointer-events-auto relative"
           onLayout={(e) => composerHeight.set(e.bounds.size.height)}
         >
-          <Composer store={composerStore} edgePadding={splitPane ? "px-5" : "px-6"} />
+          <Composer store={composerStore} edgePadding={splitPane ? "px-5" : undefined} />
           <If when={sendError()}>
-            <View class={`${splitPane ? "px-5" : "px-6"} pt-1.5`}>
-              <Text testID="group-send-error" class={`${uiType("xs")} text-destructive`}>{sendError()}</Text>
+            <View class={`${splitPane ? "px-5" : compactLayout() ? "px-3" : "px-6"} pt-1.5`}>
+              <View class={chatStage(true)}>
+                <Text testID="group-send-error" class={`${uiType("xs")} text-destructive`}>{sendError()}</Text>
+              </View>
             </View>
           </If>
         </View>
@@ -1121,18 +1143,27 @@ function GroupChatInner(props: { groupId: string; pane?: "primary" | "split"; is
             mobileTitle={() => tr("Group info", "群聊信息")}
             inspector={drawerBody}
           >
-            {transcript}
-            <ScrollToBottomPill
-              visible={renderedMessages().length > 0 && distanceFromEnd() > 200}
-              bottom={foot().end}
-              onPress={() => {
-                nearBottom.set(true);
-                scrollEnd(true);
+            <View
+              class="relative min-h-0 min-w-0 flex-1"
+              onLayout={(e) => {
+                innerLayoutWidth = e.bounds.size.width;
+                innerLayoutHeight = e.bounds.size.height;
+                if (!resizeBurstActive()) syncInnerPaneSize();
               }}
-            />
-            {header}
-            <PipThrowLayer surface={throwSurface} smsSlotOf={smsSlotOf} />
-            {composerLayer}
+            >
+              {transcript}
+              <ScrollToBottomPill
+                visible={renderedMessages().length > 0 && distanceFromEnd() > 200}
+                bottom={foot().end}
+                onPress={() => {
+                  nearBottom.set(true);
+                  scrollEnd(true);
+                }}
+              />
+              {header}
+              <PipThrowLayer surface={throwSurface} smsSlotOf={smsSlotOf} />
+              {composerLayer}
+            </View>
           </RightInspector>
         </View>
       </SurfaceActiveContext.Provider>

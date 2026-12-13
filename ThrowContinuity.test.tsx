@@ -58,6 +58,7 @@ interface ContinuityOptions {
   traceAfterSend?: number;
   width?: number;
   height?: number;
+  transcriptWidth?: "narrow" | "medium" | "wide" | "full";
 }
 
 function continuityStorage(text: string, opts: ContinuityOptions = {}) {
@@ -73,6 +74,7 @@ function continuityStorage(text: string, opts: ContinuityOptions = {}) {
     "harness.runDelay": "3000",
     "harness.trace": `${SEND - 200}:${200 + (opts.traceAfterSend ?? 1800)}`,
     "harness.then": steps.join(";"),
+    ...(opts.transcriptWidth ? { "pipi.prefs.v1": JSON.stringify({ transcriptWidth: opts.transcriptWidth }) } : {}),
     ...(opts.measureDelay ? { "harness.throwMeasureDelay": String(opts.measureDelay) } : {}),
     ...(opts.scrollSkew ? { "harness.throwScrollSkew": String(opts.scrollSkew) } : {}),
   };
@@ -261,7 +263,14 @@ test("typing after a send holds the burst 2.5s without collapsing the footer slo
 }, 120000);
 
 test("a 1280pt window's full-width stage throws and lands with the same continuity", async () => {
-  const result = await runContinuity("这是一条三十字左右的中文消息用来检查发送动画是否自然顺畅", { measureDelay: 40, width: 1280, height: 720 });
+  const result = await runContinuity("这是一条三十字左右的中文消息用来检查发送动画是否自然顺畅", { measureDelay: 40, width: 1280, height: 720, transcriptWidth: "full" });
   expectSharedContinuity(result);
   expect(result.telemetry.unitWidth).toBeGreaterThan(result.telemetry.targetWidth);
 }, 120000);
+
+for (const transcriptWidth of ["medium", "narrow"] as const) {
+  test(`a 1440pt window's centered ${transcriptWidth} stage throws and lands with the same continuity`, async () => {
+    const result = await runContinuity("这是一条三十字左右的中文消息用来检查发送动画是否自然顺畅", { measureDelay: 40, width: 1440, height: 820, transcriptWidth });
+    expectSharedContinuity(result);
+  }, 120000);
+}

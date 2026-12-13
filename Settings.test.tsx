@@ -966,6 +966,20 @@ test("General shows 3 Canvas appearance cards, de-trademarked palettes, dynamic 
   await app.keyboard.press("escape");
   await app.waitUntil(() => app.count("id:settings-nav-general") === 0);
   expect(Math.round(app.layout("id:composer-column")!.width)).toBeGreaterThan(1000);
+
+  await app.press("label:Settings");
+  await app.waitFor("id:settings-transcript-width-full");
+  await app.type("id:settings-nav-search", "全宽");
+  await app.waitFor("id:settings-search-hit-transcript-width");
+  await app.keyboard.press("enter");
+  await app.press("id:settings-transcript-width-full");
+  await app.waitUntil(() => JSON.parse(app.storage()[key] ?? "{}").transcriptWidth === "full");
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => app.count("id:settings-nav-general") === 0);
+  // Hide sidebar so the pane widens past 1160px on a 1440px window and full width fills past wide's cap.
+  await app.keyboard.press("mod+b");
+  await app.waitUntil(() => Math.round(app.layout("id:composer-column")!.width) > 1160, { timeout: 4000 });
+  expect(Math.round(app.layout("id:composer-column")!.width)).toBeGreaterThan(1160);
 });
 
 test("Sessions dims Can message in place when Let agents drive sessions is off", async () => {

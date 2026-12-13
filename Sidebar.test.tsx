@@ -54,7 +54,7 @@ test("the wide sidebar footer opens the command palette without a GitHub link", 
   expect(app.openedUrls()).toEqual([]);
 });
 
-test("expanding workspaces appends hidden folders without reordering the visible ones", async () => {
+test("Chat leads Workspaces, collapsed cap stays fixed at 6, and expanding appends hidden folders cleanly", async () => {
   const paths = Array.from({ length: 8 }, (_, i) => `/Users/pip/code/ws-${i + 1}`);
   const names = paths.map((path) => path.split("/").pop()!);
   const app = await open("./Harness.tsx", {
@@ -75,27 +75,30 @@ test("expanding workspaces appends hidden folders without reordering the visible
   });
   await app.waitFor("text:What are we building?");
 
-  // Flat row geometry owns the whole gap above a project row: the first two
-  // 28pt rows stand exactly one 32pt outer slot apart, with no second 4pt
-  // padding inside the row itself.
+  // Flat row geometry owns the whole gap above each row: Chat leads Workspaces,
+  // and consecutive 28pt rows stand exactly one 32pt outer slot apart with no
+  // second 4pt padding inside the row itself.
+  const chatRow = app.layout("id:sidebar-chat-workspace")!;
   const firstProject = app.layout("label:Expand ws-1")!;
   const secondProject = app.layout("label:Expand ws-2")!;
+  expect(chatRow.height).toBe(28);
   expect(firstProject.height).toBe(28);
   expect(secondProject.height).toBe(28);
+  expect(firstProject.y - chatRow.y).toBe(32);
   expect(secondProject.y - firstProject.y).toBe(32);
 
-  const labels = [...names, "Show more…", "Show less", "Chat"];
+  const labels = ["Chat", ...names, "Show more…", "Show less"];
   const rowOrder = () => {
     const texts = app.texts();
     const rows = texts.slice(texts.indexOf("Workspaces") + 1, texts.indexOf("Recent"));
     return labels.filter((label) => rows.includes(label)).sort((a, b) => rows.indexOf(a) - rows.indexOf(b));
   };
   const collapsed = rowOrder();
-  expect(collapsed).toEqual([...names.slice(0, 7), "Show more…", "Chat"]);
+  expect(collapsed).toEqual(["Chat", ...names.slice(0, 6), "Show more…"]);
 
   await app.press("id:sidebar-workspaces-more");
   const expanded = rowOrder();
-  expect(expanded).toEqual([...names, "Show less", "Chat"]);
+  expect(expanded).toEqual(["Chat", ...names, "Show less"]);
   const collapsedItems = collapsed.filter((label) => label !== "Show more…");
   expect(expanded.filter((label) => collapsedItems.includes(label))).toEqual(collapsedItems);
 
@@ -117,8 +120,9 @@ test("a collapsed group count shares the heading label's optical baseline", asyn
   expect(Math.abs(count.y - label.y)).toBeLessThanOrEqual(2.5);
 });
 
-test("the workspace fold control hides when the active last workspace already completes the list", async () => {
+test("selecting a Recent session from a folded workspace never expands Workspaces or shifts Recent", async () => {
   const paths = Array.from({ length: 7 }, (_, i) => `/Users/pip/code/ws-${i + 1}`);
+  const now = Date.now();
   const app = await open("./Harness.tsx", {
     width: 1180,
     height: 780,
@@ -127,18 +131,41 @@ test("the workspace fold control hides when the active last workspace already co
     reducedMotion: true,
     storage: {
       "harness.scenario": "welcome",
+      "harness.workspaceSessions": JSON.stringify({
+        [paths[0]!]: [],
+        [paths[6]!]: [
+          {
+            path: "/sessions/ws7-task.jsonl",
+            id: "ws7-1",
+            name: "Hidden workspace task",
+            firstMessage: "",
+            messageCount: 4,
+            created: now - 10_000,
+            modified: now - 10_000,
+          },
+        ],
+      }),
       "pipi.prefs.v1": JSON.stringify({
         workspaces: paths,
-        activeWorkspace: paths[6],
+        activeWorkspace: paths[0],
         collapsedWorkspaces: paths,
         sidebarOpen: true,
       }),
     },
   });
   await app.waitFor("text:What are we building?");
+  await app.waitFor("id:sidebar-recents >> text:Hidden workspace task");
 
-  expect(app.count("id:sidebar-workspaces >> text:ws-7")).toBe(1);
-  expect(app.count("id:sidebar-workspaces-more")).toBe(0);
+  expect(app.count("id:sidebar-workspaces >> text:ws-7")).toBe(0);
+  expect(app.count("id:sidebar-workspaces-more")).toBe(1);
+  const recentsYBefore = app.layout("id:sidebar-recents-heading-label")!.y;
+
+  await app.press("id:sidebar-recents >> text:Hidden workspace task");
+  await app.waitFor("text:Here is the plan.");
+
+  expect(app.count("id:sidebar-workspaces >> text:ws-7")).toBe(0);
+  expect(app.count("id:sidebar-workspaces-more")).toBe(1);
+  expect(app.layout("id:sidebar-recents-heading-label")!.y).toBe(recentsYBefore);
 });
 
 test("switching the engine keeps the open draft's row in place", async () => {

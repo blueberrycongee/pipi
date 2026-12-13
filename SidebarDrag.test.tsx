@@ -1504,3 +1504,150 @@ test("wide desktop sidebar requires exceeding DRAG_ARM_DISTANCE before handing o
   await app.waitFor("label:Release notes for 0.1");
   expect(app.count("id:split-pane")).toBe(0);
 });
+
+test("stale duplicate DropRow aliasing and recycling never orphan the live row's dragY or drop commit", async () => {
+  const list = "unit-stale-alias";
+  let order = ["A", "B", "C", "D"];
+  const frames = [
+    { id: "A", top: 200, height: 28 },
+    { id: "B", top: 228, height: 28 },
+    { id: "C", top: 256, height: 28 },
+    { id: "D", top: 284, height: 28 },
+  ];
+  registerSidebarDragScroll(fakeMeasureRef(120, 600) as unknown as ScrollRef);
+  registerDropList(list, fakeMeasureRef(200, 112));
+  configureSidebarDrag({
+    orderedIds: () => [...order],
+    writeOrder: (_l, _moved, ordered) => {
+      order = ordered;
+    },
+    framesForList: () => frames,
+  });
+
+  const unmountLive = mount(() => (
+    <>
+      <DropRow list={list} id="A" />
+      <DropRow list={list} id="B" />
+      <DropRow list={list} id="C" />
+      <DropRow list={list} id="D" />
+    </>
+  ));
+  let unmountStale: (() => void) | null = null;
+  try {
+    // Phase 1: A recycled/stale `<List>` cell temporarily aliases row D alongside the live visible cell.
+    unmountStale = mount(() => <DropRow list={list} id="D" />);
+    armMouseDrag({ list, id: "D" }, 120 + 298, 40);
+    sidebarDragMove(fakeMouseEvent(40, 120 + 286));
+    await flushAsync();
+    sidebarDragMove(fakeMouseEvent(40, 120 + 205));
+    expect(_sidebarDragDebug().target).toEqual({ list, before: "A" });
+    // Every mounted DropRow for D — including the original visible one — must track dragY!
+    const dStates = _sidebarDragRowStates(list).filter((r) => r.id === "D");
+    expect(dStates.length).toBe(2);
+    for (const st of dStates) {
+      expect(st.lifted).toBe(true);
+      expect(st.dragY).toBeLessThan(-60);
+    }
+    finishDrag(false);
+    await waitForSettleIdle();
+    expectAllRowsAtRest(list);
+
+    // Phase 2: The stale cell recycles to another row and unmounts its duplicate `DropRow(D)`
+    // while the live visible `DropRow(D)` remains mounted.
+    unmountStale();
+    unmountStale = null;
+    expect(_sidebarDragDebug().rowAnimKeys).toContain(`${list}\nD`);
+
+    // Dragging the live D upward must still move D's dragY, shift siblings, and commit reorder on release.
+    armMouseDrag({ list, id: "D" }, 120 + 298, 40);
+    sidebarDragMove(fakeMouseEvent(40, 120 + 286));
+    await flushAsync();
+    sidebarDragMove(fakeMouseEvent(40, 120 + 205));
+    expect(_sidebarDragDebug().target).toEqual({ list, before: "A" });
+    const liveD = _sidebarDragRowStates(list).filter((r) => r.id === "D");
+    expect(liveD.length).toBe(1);
+    expect(liveD[0].lifted).toBe(true);
+    expect(liveD[0].dragY).toBeLessThan(-60);
+
+    finishDrag(true);
+    expect(order).toEqual(["D", "A", "B", "C"]);
+    await waitForSettleIdle();
+    expectAllRowsAtRest(list);
+  } finally {
+    unmountStale?.();
+    cancelSidebarDrag();
+    unmountLive();
+    registerDropList(list, null);
+    registerSidebarDragScroll(null);
+  }
+});
+
+test("reordering Recent after collapsing and expanding Workspaces moves the lifted row and commits the new order", async () => {
+  const app = await open("./Harness.tsx", {
+    width: 1180,
+    height: 780,
+    platform: "macos",
+    locale: "en-US",
+    clock: {},
+    storage: {
+      "harness.scenario": "multi",
+      "harness.trace": "0:15000",
+      "harness.traceFilter": "^sidebar-drag:recents:",
+    },
+  });
+  await app.waitFor("text:What are we building?");
+  await app.press("id:sidebar-recents >> text:Release notes for 0.1");
+  await app.waitFor("text:Here is the plan.");
+  await app.wait(50);
+
+  // Collapsing Workspaces leaves stale `<List>` cells aliasing Recent rows; expanding Workspaces
+  // recycles those stale cells back to Workspaces, tearing down their duplicate `DropRow`s.
+  await app.press("id:sidebar-workspaces-heading");
+  await app.wait(80);
+  await app.press("id:sidebar-workspaces-heading");
+  await app.wait(80);
+
+  const titles = [
+    "Look around and tell me what this project is",
+    "Fix QuickJS GC mark phase",
+    "Refactor the transcript reducer",
+    "Benchmark native list recycling",
+    "Why does the build fail on Linux?",
+    "Release notes for 0.1",
+  ];
+  expect(recentOrder(app, titles)).toEqual(titles);
+
+  const row4 = "id:sidebar-recents >> text:Benchmark native list recycling";
+  const held = await holdOrDrag(app, row4, { x: 10, y: -110 });
+  if (held) {
+    await app.wait(250);
+    expect(app.count("id:sidebar-drag-lift")).toBe(1);
+    await app.drop();
+  }
+  await app.wait(300);
+  expect(recentOrder(app, titles)).toEqual([
+    "Benchmark native list recycling",
+    "Look around and tell me what this project is",
+    "Fix QuickJS GC mark phase",
+    "Refactor the transcript reducer",
+    "Why does the build fail on Linux?",
+    "Release notes for 0.1",
+  ]);
+
+  await app.waitUntil(() => Boolean(app.storage()["harness.traceOut"]), { timeout: 10000 });
+  const samples = JSON.parse(app.storage()["harness.traceOut"]) as { t: number; id: string; v: Record<string, number> }[];
+  const row4Samples = samples.filter((s) => s.id === "sidebar-drag:recents:/sessions/nsh-2.jsonl" && s.v.dragY !== undefined);
+  const row1Samples = samples.filter((s) => s.id === "sidebar-drag:recents:/sessions/one.jsonl" && s.v.shift !== undefined);
+  expect(row4Samples.length).toBeGreaterThan(0);
+  expect(row1Samples.length).toBeGreaterThan(0);
+  const minDragY = Math.min(...row4Samples.map((s) => s.v.dragY));
+  const maxLift = Math.max(...row4Samples.map((s) => s.v.lift));
+  // Dragged row actually followed the pointer upward (never frozen at dragY=0 while siblings shifted onto it).
+  if (held) {
+    expect(minDragY).toBeLessThan(-50);
+    expect(maxLift).toBeGreaterThan(0.1);
+  }
+  expect(Math.abs(row4Samples.at(-1)!.v.dragY)).toBeLessThan(0.5);
+  expect(Math.abs(row4Samples.at(-1)!.v.lift)).toBeLessThan(0.01);
+  expect(Math.abs(row1Samples.at(-1)!.v.shift)).toBeLessThan(0.5);
+});

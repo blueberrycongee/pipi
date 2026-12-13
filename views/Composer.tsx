@@ -2092,7 +2092,6 @@ export function Composer(props?: {
   const outerPadClass = () => {
     if (!platform.desktop) return "px-2 pt-2";
     if (props?.edgePadding) return `${props.edgePadding} pb-3 pt-2`;
-    if (isPersonaBar()) return `${chatStagePadding(true)} pb-3 pt-2`;
     return `${compactLayout() ? "px-3" : chatStagePadding(false)} pb-3 pt-2`;
   };
 

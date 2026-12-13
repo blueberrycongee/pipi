@@ -274,17 +274,11 @@ const findUnitIndex = (units: readonly FolderItem[][], file: string | undefined,
         (item.child && (item.child.id === daemonId || (item.child.file !== undefined && item.child.file === file))),
     ),
   );
-const collapsedLimit = computed(() => {
-  const all = projects();
-  const active = activeProjectPath();
-  const activeIndex = active && !isChatFolder(active) ? all.indexOf(active) : -1;
-  return Math.max(WORKSPACE_LIMIT, activeIndex + 1);
-});
 const shownProjects = computed(
   () => {
     const all = projects();
     if (workspacesExpanded()) return all;
-    return all.slice(0, collapsedLimit());
+    return all.slice(0, WORKSPACE_LIMIT);
   },
   { equals: sameItems },
 );
@@ -969,39 +963,35 @@ const sidebarFlatRows = computed<SidebarFlatRow[]>(
     const workspaceCount = allProjects.length + 1;
     if (!onlyFolders) add({ id: "group:workspaces", kind: "group", topPad: 4, group: "workspaces" });
     if ((onlyFolders || !isGroupCollapsed("workspaces")) && workspaceCount > 0) {
-      let firstContent = true;
-      for (const [index, cwd] of shown.entries()) {
-        add({
-          id: `project:${cwd}`,
-          kind: "project",
-          topPad: firstContent ? (onlyFolders ? 4 : 6) : 4,
-          scope: "sidebar-workspaces",
-          cwd,
-          first: index === 0,
-          dragList: "workspaces",
-          dragId: cwd,
-        });
-        firstContent = false;
-        const before = rows.length;
-        const content: SidebarFlatRow[] = [];
-        pushWorkspaceContent(content, cwd, false, allProjects);
-        for (const row of content) add(row);
-        void before;
-      }
-      if (allProjects.length > collapsedLimit()) {
-        add({ id: "workspaces-more", kind: "workspaces-more", topPad: firstContent ? 6 : 0, scope: "sidebar-workspaces" });
-        firstContent = false;
-      }
       add({
         id: `chat-workspace:${chatFolder()}`,
         kind: "chat-workspace",
-        topPad: firstContent ? 6 : 4,
+        topPad: onlyFolders ? 4 : 6,
         scope: "sidebar-workspaces",
-        first: shown.length === 0,
+        first: true,
       });
-      const content: SidebarFlatRow[] = [];
-      pushWorkspaceContent(content, chatFolder(), true, allProjects);
-      for (const row of content) add(row);
+      const chatContent: SidebarFlatRow[] = [];
+      pushWorkspaceContent(chatContent, chatFolder(), true, allProjects);
+      for (const row of chatContent) add(row);
+
+      for (const cwd of shown) {
+        add({
+          id: `project:${cwd}`,
+          kind: "project",
+          topPad: 4,
+          scope: "sidebar-workspaces",
+          cwd,
+          first: false,
+          dragList: "workspaces",
+          dragId: cwd,
+        });
+        const content: SidebarFlatRow[] = [];
+        pushWorkspaceContent(content, cwd, false, allProjects);
+        for (const row of content) add(row);
+      }
+      if (allProjects.length > WORKSPACE_LIMIT) {
+        add({ id: "workspaces-more", kind: "workspaces-more", topPad: 0, scope: "sidebar-workspaces" });
+      }
     }
 
     if (onlyFolders) {

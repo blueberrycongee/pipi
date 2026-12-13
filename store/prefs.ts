@@ -135,7 +135,7 @@ interface Prefs {
   themePreset: ThemePreset;
   /** Accent color choice; `"auto"` follows the active surface palette. */
   accentColor: AccentChoice;
-  /** Column width for coding conversations (`"narrow"` | `"medium"` | `"wide"`). */
+  /** Column width for conversations (`"narrow"` | `"medium"` | `"wide"` | `"full"`). */
   transcriptWidth: TranscriptWidth;
   fontSizes: Record<FontRole, number>;
   /** Which coat Pip wears: the same mascot in a different coat (`mascot/geometry.ts` → `COATS`). */

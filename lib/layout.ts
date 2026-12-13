@@ -218,37 +218,38 @@ export const bottomInset = () => Math.max(safeArea().bottom, keyboardFrame().hei
  */
 export const DOC_COLUMN = "mx-auto w-full max-w-192 px-6";
 
-/** Selectable column width presets for coding sessions (never affects Super Agent / Group SMS or Docs). */
-export const TRANSCRIPT_WIDTHS = ["narrow", "medium", "wide"] as const;
+/** Selectable column width presets for conversations (never affects Docs). */
+export const TRANSCRIPT_WIDTHS = ["narrow", "medium", "wide", "full"] as const;
 export type TranscriptWidth = (typeof TRANSCRIPT_WIDTHS)[number];
 export function isTranscriptWidth(value: unknown): value is TranscriptWidth {
-  return value === "narrow" || value === "medium" || value === "wide";
+  return value === "narrow" || value === "medium" || value === "wide" || value === "full";
 }
 
 export const TRANSCRIPT_WIDTH_SPECS: Record<
   TranscriptWidth,
-  { stageMaxWidth: number; stageClass: string; proseMeasure: string }
+  { stageMaxWidth: number | undefined; stageClass: string; proseMeasure: string }
 > = {
   narrow: { stageMaxWidth: 720, stageClass: "w-full max-w-[720px] self-center", proseMeasure: "max-w-[720px]" },
   medium: { stageMaxWidth: 960, stageClass: "w-full max-w-240 self-center", proseMeasure: "max-w-190" },
   wide: { stageMaxWidth: 1160, stageClass: "w-full max-w-[1160px] self-center", proseMeasure: "max-w-[920px]" },
+  full: { stageMaxWidth: undefined, stageClass: "w-full", proseMeasure: "max-w-[1040px]" },
 };
 
 /**
  * The conversation's stage: one rail every row, the
  * working footer and the composer share — 24pt off the pane's edges (20 in a split)
- * and capped by the chosen coding transcript width (default 960pt) —
- * so a session change never moves the composer's edges. Super Agent (SMS) stays full-width.
+ * and capped by the chosen transcript width (default 960pt, or full pane width) —
+ * so a session change never moves the composer's edges.
  */
-export const CHAT_STAGE_MAX_WIDTH = TRANSCRIPT_WIDTH_SPECS.medium.stageMaxWidth;
+export const CHAT_STAGE_MAX_WIDTH = TRANSCRIPT_WIDTH_SPECS.medium.stageMaxWidth as number;
 export const CHAT_STAGE = TRANSCRIPT_WIDTH_SPECS.medium.stageClass;
 export const chatStageMaxWidth = (width: TranscriptWidth = transcriptWidth()) =>
   TRANSCRIPT_WIDTH_SPECS[width].stageMaxWidth;
-/** Stage class for a conversation rail: full pane width for Super Agent (SMS), centered cap for coding sessions. */
-export const chatStage = (sms = false, width: TranscriptWidth = transcriptWidth()) =>
-  sms ? "w-full" : TRANSCRIPT_WIDTH_SPECS[width].stageClass;
-/** Horizontal padding class for a conversation stage: 16pt (`px-4`) for Super Agent (SMS), 24pt (`px-6`) for coding sessions. */
-export const chatStagePadding = (sms = false) => (sms ? "px-4" : "px-6");
+/** Stage class for a conversation rail: unified across coding, Super Agent, and group conversations. */
+export const chatStage = (_sms = false, width: TranscriptWidth = transcriptWidth()) =>
+  TRANSCRIPT_WIDTH_SPECS[width].stageClass;
+/** Horizontal padding class for a conversation stage: unified 24pt (`px-6`) on desktop panes. */
+export const chatStagePadding = (_sms = false) => "px-6";
 /** A coding reply's prose (paragraphs, headings, lists, quotes, reasoning): tracks transcript width; code, tables and tool output take the stage. */
 export const CHAT_PROSE_MEASURE = TRANSCRIPT_WIDTH_SPECS.medium.proseMeasure;
 export const chatProseMeasure = (width: TranscriptWidth = transcriptWidth()) =>
@@ -281,11 +282,12 @@ export const pipBubbleCaps = (wide: boolean, desktop = platform.desktop) => {
 export const chatStageWidth = (
   paneWidth: number,
   horizontalPadding: number,
-  sms = false,
+  _sms = false,
   width: TranscriptWidth = transcriptWidth(),
 ) => {
   const inner = Math.max(200, paneWidth - 2 * horizontalPadding);
-  return sms ? inner : Math.min(inner, chatStageMaxWidth(width));
+  const cap = chatStageMaxWidth(width);
+  return cap === undefined ? inner : Math.min(inner, cap);
 };
 
 /** The widest a sent SMS bubble stands on a stage `stageWidth` wide: `SMS_USER_BUBBLE_CAPS`, as a number. */

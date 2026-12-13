@@ -1,7 +1,7 @@
 {
   "generatedBy": "scripts/extract-i18n.mjs",
   "description": "Statically extracted English source messages and their Simplified Chinese baseline. Keys are exact English source strings; values are the existing zh translation.",
-  "count": 2256,
+  "count": 2257,
   "messages": {
     "  in {place}": "  于 {place}",
     " · selection": " · 选中的内容",
@@ -866,6 +866,7 @@
     "files": "文件",
     "Files": "文件",
     "Files over 20 MB can't be uploaded.": "超过 20 MB 的文件无法上传。",
+    "Fill": "全宽",
     "Filter agents": "筛选智能体",
     "Filter engines (Devin, Gemini, Grok…)": "搜索引擎（如 Devin、Gemini、Grok…）",
     "Filtered out": "已过滤",
@@ -968,7 +969,6 @@
     "How sessions run — and whether agents inside them may start, message, and stop sessions of their own.": "会话如何运行，以及会话里的智能体能否开会话、发消息、停止会话。",
     "How this automation is scheduled": "这个自动化如何调度",
     "How video wallpapers react when you click inside the workspace.": "在主界面点击时交互式视频壁纸的反馈方式。",
-    "How wide coding conversations and the message box can get.": "编码会话对话内容与输入框的最大宽度。",
     "https://relay.example.com": "https://relay.example.com",
     "Husky": "哈士奇",
     "I'll reproduce it in a loop first, then read the limiter.": "我先循环跑它几十遍复现，再看限流器的实现。",
@@ -1129,6 +1129,7 @@
     "Match wallpaper colors": "匹配壁纸配色",
     "Matches pattern": "匹配正则",
     "Max": "极高",
+    "Maximum width for conversations and the message box.": "所有对话内容与输入框的最大宽度。",
     "Med": "中",
     "Medium": "标准",
     "Meet your Super Agent": "认识你的 Super Agent",

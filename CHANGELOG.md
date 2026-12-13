@@ -11,6 +11,21 @@ Format guidelines for contributors and agents are defined in `AGENTS.md` (`## Re
 
 ### Fixed
 
+## v0.3.9 (2026-12-14)
+
+### New
+
+- **Unified conversation width & Fill (Full-width) option**: Unified the conversation stage and composer alignment across Super Agents, group chats, and coding sessions so switching between any chat keeps the input bar pixel-aligned with zero horizontal jump across wide and narrow windows; added a fourth **Fill** width option in Settings → General (stretching messages, code blocks, and the composer across the full pane while keeping coding prose capped at a comfortable `1040px` measure).
+
+### Improved
+
+- **Chat leads Workspaces & stable 6-folder fold**: Placed **Chat** first inside Workspaces so **Show more… / Show less** sits cleanly at the bottom of the section, and locked the collapsed workspace cap strictly to 6 folders so opening a **Recent** session from a folded workspace never expands Workspaces or shifts Recent downward.
+
+### Fixed
+
+- **Reliable sidebar drag-to-reorder after list recycling**: Stored mounted `DropRow` handles and measurement refs as per-key sets in `views/sidebar-drag.tsx` so transiently aliased stale `<List>` cells can never overwrite or erase a visible row's handle, eliminating frozen lifted rows, overlapping text, and dropped reorders when dragging Recent sessions after collapsing/expanding sections.
+- **Group chat alignment & docked-inspector throw accuracy**: Aligned group chat messages, `@` mention popups, and error banners to the shared conversation stage and measured the inner content width inside docked right inspectors so message throws land cleanly without offset.
+
 ## v0.3.8 (2026-12-13)
 
 ### Improved

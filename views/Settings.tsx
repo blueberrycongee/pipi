@@ -1373,6 +1373,8 @@ function transcriptWidthLabel(value: TranscriptWidth): string {
       return tr("Medium", "标准");
     case "wide":
       return tr("Wide", "宽松");
+    case "full":
+      return tr("Fill", "全宽");
   }
 }
 
@@ -1549,7 +1551,7 @@ function General() {
         <Rule />
         <SettingRow
           title={tr("Transcript width", "对话栏宽")}
-          description={tr("How wide coding conversations and the message box can get.", "编码会话对话内容与输入框的最大宽度。")}
+          description={tr("Maximum width for conversations and the message box.", "所有对话内容与输入框的最大宽度。")}
         >
           <Segmented
             testID="settings-transcript-width"
@@ -3210,7 +3212,7 @@ const SETTINGS_SEARCH_INDEX: readonly SettingsSearchEntry[] = [
   { id: "theme", section: "general", label: () => tr("Theme & appearance", "主题与外观"), keywords: "theme appearance light dark system 主题 外观 浅色 深色 跟随系统" },
   { id: "palette", section: "general", label: () => tr("Palette", "配色"), keywords: "palette color warm paper graphite nord tokyo night catppuccin 配色 暖纸 石墨 北欧 夜靛 柔雾" },
   { id: "accent", section: "general", label: () => tr("Accent color", "主题色"), keywords: "accent color cobalt frost violet rose terracotta emerald ink 强调色 主题色" },
-  { id: "transcript-width", section: "general", label: () => tr("Transcript width", "对话栏宽"), keywords: "transcript width column narrow medium wide 对话栏宽 栏宽 紧凑 标准 宽松" },
+  { id: "transcript-width", section: "general", label: () => tr("Transcript width", "对话栏宽"), keywords: "transcript width column narrow medium wide fill full 对话栏宽 栏宽 紧凑 标准 宽松 全宽" },
   { id: "language", section: "general", label: () => tr("Language", "语言"), keywords: "language locale english chinese japanese korean french german spanish 语言 中文 英文" },
   { id: "font-size", section: "general", label: () => tr("Font size", "字号"), keywords: "font size text interface body code reset 字号 字体 界面 正文 代码 恢复默认" },
   { id: "wallpaper", section: "general", label: () => tr("Background wallpaper", "背景壁纸"), keywords: "wallpaper background shader video folder shuffle 壁纸 背景 动态壁纸" },

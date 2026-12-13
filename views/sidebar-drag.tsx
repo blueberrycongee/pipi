@@ -199,8 +199,13 @@ function pointerEscapedViewport(y: number): boolean {
   );
 }
 
-/** Each droppable list's rows (`list` → row `id` → ref), for hit-testing a drag's pointer. */
-const dropRows = new Map<string, Map<string, ViewRef>>();
+/**
+ * Each droppable list's rows (`list` → row `id` → mounted refs), for hit-testing a drag's pointer.
+ * Stored as a set because `<List>` recycling can keep a hidden stale cell temporarily aliased
+ * to a surviving row's index until the slot is rebound; a singleton map would overwrite and later
+ * delete the visible cell's ref when the stale slot recycles.
+ */
+const dropRows = new Map<string, Map<string, Set<ViewRef>>>();
 /** Each droppable list's container ref, and whether it lives outside the scroll view. */
 const dropLists = new Map<string, ViewRef>();
 const dropListFixed = new Map<string, boolean>();
@@ -243,8 +248,19 @@ type RowAnim = {
   liftRun: Promise<{ finished: boolean }>;
 };
 
-const rowAnims = new Map<string, RowAnim>();
+/**
+ * Mounted `DropRow` animation handles keyed by `(list, id)`. Stored as a set so a transient
+ * duplicate mount (such as `<List>` leaving a hidden stale cell at a surviving row's index until
+ * recycled) never overwrites or deletes the live visible cell's handle.
+ */
+const rowAnims = new Map<string, Set<RowAnim>>();
 const animKey = (list: string, id: string) => `${list}\n${id}`;
+
+function* allRowAnims(): IterableIterator<RowAnim> {
+  for (const rows of rowAnims.values()) {
+    for (const row of rows) yield row;
+  }
+}
 
 function clearSettleWatchdog() {
   if (settleWatchdog !== undefined) clearTimeout(settleWatchdog);
@@ -315,30 +331,45 @@ function forceIdleSettle() {
     settlingLift.set(null);
     settleState.set(null);
   });
-  for (const row of rowAnims.values()) hardResetRow(row);
+  for (const row of allRowAnims()) hardResetRow(row);
 }
 
 function registerRowAnim(row: RowAnim) {
-  rowAnims.set(animKey(row.list, row.id), row);
+  const key = animKey(row.list, row.id);
+  let rows = rowAnims.get(key);
+  if (!rows) rowAnims.set(key, (rows = new Set()));
+  rows.add(row);
 }
 
 function unregisterRowAnim(row: RowAnim) {
   const key = animKey(row.list, row.id);
-  if (rowAnims.get(key) === row) rowAnims.delete(key);
+  const rows = rowAnims.get(key);
+  if (!rows) return;
+  rows.delete(row);
+  if (!rows.size) rowAnims.delete(key);
 }
 
 function registerDropRow(list: string, id: string, ref: ViewRef | null, expected?: ViewRef | null) {
   if (ref) {
     let rows = dropRows.get(list);
     if (!rows) dropRows.set(list, (rows = new Map()));
-    rows.set(id, ref);
+    let refs = rows.get(id);
+    if (!refs) rows.set(id, (refs = new Set()));
+    refs.add(ref);
     return;
   }
   const rows = dropRows.get(list);
-  if (rows && (expected === undefined || rows.get(id) === expected)) {
+  if (!rows) return;
+  if (expected === undefined) {
     rows.delete(id);
-    if (!rows.size) dropRows.delete(list);
+  } else if (expected) {
+    const refs = rows.get(id);
+    if (refs) {
+      refs.delete(expected);
+      if (!refs.size) rows.delete(id);
+    }
   }
+  if (!rows.size) dropRows.delete(list);
 }
 
 export function registerDropList(list: string, ref: ViewRef | null, options?: { fixed?: boolean }) {
@@ -584,7 +615,7 @@ async function beginDrag(spec: DragSpec, via: "pointer" | "pan") {
     dragFrames.set([]);
     dropTarget.set(null);
   });
-  for (const row of rowAnims.values()) hardResetRow(row);
+  for (const row of allRowAnims()) hardResetRow(row);
   resetDragGeometry();
   dragTargetSet = false;
   dragTargetBefore = null;
@@ -598,9 +629,16 @@ async function beginDrag(spec: DragSpec, via: "pointer" | "pan") {
   const [listBox, viewBox, ...measured] = await Promise.all([
     dropLists.get(spec.list)?.measure().catch(() => null),
     sidebarScroll?.measure().catch(() => null),
-    ...rows.map(async ([id, ref]) => {
-      const m = await ref.measure().catch(() => null);
-      return m ? { id, pageTop: m.pagePosition.y, height: m.bounds.size.height } : null;
+    ...rows.map(async ([id, refs]) => {
+      let fallback: { id: string; pageTop: number; height: number } | null = null;
+      for (const ref of refs) {
+        const m = await ref.measure().catch(() => null);
+        if (!m) continue;
+        const entry = { id, pageTop: m.pagePosition.y, height: m.bounds.size.height };
+        if (entry.height > 0) return entry;
+        fallback ??= entry;
+      }
+      return fallback;
     }),
   ]);
   if (activeStartGen === startGen) activeStartGen = 0;
@@ -682,11 +720,13 @@ async function beginDrag(spec: DragSpec, via: "pointer" | "pan") {
 function syncDragPosition() {
   const d = rowDrag();
   if (!d || !Number.isFinite(lastPointerY) || !Number.isFinite(dragStartPointerY)) return;
-  const row = rowAnims.get(animKey(d.list, d.id));
-  if (!row) return;
+  const rows = rowAnims.get(animKey(d.list, d.id));
+  if (!rows?.size) return;
   const nextY = lastPointerY - dragStartPointerY + (activeDragScrollY() - dragStartScrollY);
-  row.dragYValue = nextY;
-  row.dragY.set(nextY);
+  for (const row of rows) {
+    row.dragYValue = nextY;
+    row.dragY.set(nextY);
+  }
 }
 
 /** Where `pageY` would drop the row: the midpoint of each measured row cuts it in two. */
@@ -777,7 +817,7 @@ export function finishDrag(commit: boolean) {
   activeStartGen = 0;
   dragStartGen++;
   touchOwner = null;
-  for (const row of rowAnims.values()) row.resetPan();
+  for (const row of allRowAnims()) row.resetPan();
   stopEdgeScroll();
   dragListFixed = false;
   resetDragGeometry();
@@ -809,9 +849,9 @@ export function finishDrag(commit: boolean) {
   clearSettleWatchdog();
   let ids: string[] | null = null;
   let delta = 0;
-  const dragged = rowAnims.get(animKey(d.list, d.id));
+  const draggedRows = [...(rowAnims.get(animKey(d.list, d.id)) ?? [])];
   const draggedFrame = frames.find((f) => f.id === d.id);
-  if (commit && target?.list === d.list && targetTop !== null && dragged && draggedFrame) {
+  if (commit && target?.list === d.list && targetTop !== null && draggedRows.length > 0 && draggedFrame) {
     const others = frames.filter((f) => f.id !== d.id).map((f) => f.id);
     const at = target.before === null ? others.length : others.indexOf(target.before);
     if (at >= 0) {
@@ -822,20 +862,21 @@ export function finishDrag(commit: boolean) {
       if (ids.length === current.length && ids.every((id, i) => id === current[i])) ids = null;
     }
   }
-  if (ids && dragged) {
-    const rebased = new Map<string, RowAnim>();
+  if (ids && draggedRows.length > 0) {
+    const rebased = new Set<RowAnim>();
     for (const f of frames) {
-      const key = animKey(d.list, f.id);
-      const row = rowAnims.get(key);
-      if (!row) continue;
-      rebased.set(key, row);
-      if (f.id === d.id) {
-        row.dragYOffset = -delta;
-        row.dragY.setOffset(-delta);
-      } else {
-        const shiftOffset = -(shifts[f.id] ?? 0);
-        row.shiftOffset = shiftOffset;
-        row.shift.setOffset(shiftOffset);
+      const rows = rowAnims.get(animKey(d.list, f.id));
+      if (!rows) continue;
+      for (const row of rows) {
+        rebased.add(row);
+        if (f.id === d.id) {
+          row.dragYOffset = -delta;
+          row.dragY.setOffset(-delta);
+        } else {
+          const shiftOffset = -(shifts[f.id] ?? 0);
+          row.shiftOffset = shiftOffset;
+          row.shift.setOffset(shiftOffset);
+        }
       }
     }
     const settle = { list: d.list, targets: { ...shifts } };
@@ -852,40 +893,51 @@ export function finishDrag(commit: boolean) {
       rowDrag.set(null);
     });
     const currentDragged = rowAnims.get(animKey(d.list, d.id));
-    if (currentDragged === dragged) {
-      finishLift(dragged, delta, gen);
+    const survivingDragged: RowAnim[] = [];
+    if (currentDragged) {
+      for (const row of currentDragged) {
+        if (rebased.has(row)) survivingDragged.push(row);
+        else hardResetRow(row);
+      }
+    }
+    for (const row of draggedRows) {
+      if (!currentDragged?.has(row)) hardResetRow(row);
+    }
+    if (survivingDragged.length > 0) {
+      finishLift(survivingDragged, delta, gen);
     } else {
       settlingLift.set(null);
-      if (currentDragged) hardResetRow(currentDragged);
-      hardResetRow(dragged);
     }
     let targetsChanged = false;
     const jobs: Promise<unknown>[] = [];
     for (const f of frames) {
       if (f.id === d.id) continue;
-      const key = animKey(d.list, f.id);
-      const row = rowAnims.get(key);
-      if (!row) continue;
-      if (row !== rebased.get(key)) {
-        // The row remounted during `writeOrder()`, losing its `setOffset` rebase:
-        // keep it parked at its new natural slot instead of springing onto a neighbor.
-        hardResetRow(row);
-        if (settle.targets[f.id] !== 0) {
-          settle.targets[f.id] = 0;
-          targetsChanged = true;
+      const rows = rowAnims.get(animKey(d.list, f.id));
+      if (!rows?.size) continue;
+      let anyRebased = false;
+      for (const row of rows) {
+        if (!rebased.has(row)) {
+          // The row remounted during `writeOrder()`, losing its `setOffset` rebase:
+          // keep it parked at its new natural slot instead of springing onto a neighbor.
+          hardResetRow(row);
+          continue;
         }
-        continue;
+        anyRebased = true;
+        jobs.push(
+          rowSpring(row, shifts[f.id] ?? 0).then(() => {
+            if (gen !== settleGeneration) return;
+            row.shift.setOffset(0);
+            row.shift.set(0);
+            row.shiftOffset = 0;
+            row.shiftTarget = 0;
+            row.shiftRun = Promise.resolve({ finished: true });
+          }),
+        );
       }
-      jobs.push(
-        rowSpring(row, shifts[f.id] ?? 0).then(() => {
-          if (gen !== settleGeneration) return;
-          row.shift.setOffset(0);
-          row.shift.set(0);
-          row.shiftOffset = 0;
-          row.shiftTarget = 0;
-          row.shiftRun = Promise.resolve({ finished: true });
-        }),
-      );
+      if (!anyRebased && settle.targets[f.id] !== 0) {
+        settle.targets[f.id] = 0;
+        targetsChanged = true;
+      }
     }
     if (jobs.length) {
       if (!reduceMotion()) armSettleWatchdog(gen);
@@ -907,7 +959,7 @@ export function finishDrag(commit: boolean) {
   const homeTargets: Record<string, number> = {};
   for (const f of frames) if (f.id !== d.id) homeTargets[f.id] = 0;
   batch(() => {
-    settlingLift.set(dragged ? { list: d.list, id: d.id, gen } : null);
+    settlingLift.set(draggedRows.length > 0 ? { list: d.list, id: d.id, gen } : null);
     settleState.set(frames.some((f) => f.id !== d.id) ? { list: d.list, targets: homeTargets } : null);
     dragFrames.set([]);
     dragShifts.set({});
@@ -917,29 +969,40 @@ export function finishDrag(commit: boolean) {
     dropTarget.set(null);
     rowDrag.set(null);
   });
+  const draggedSet = new Set(draggedRows);
   const currentDragged = rowAnims.get(animKey(d.list, d.id));
-  if (dragged && currentDragged === dragged) {
-    finishLift(dragged, 0, gen);
+  const survivingDragged: RowAnim[] = [];
+  if (currentDragged) {
+    for (const row of currentDragged) {
+      if (draggedSet.has(row)) survivingDragged.push(row);
+      else hardResetRow(row);
+    }
+  }
+  for (const row of draggedRows) {
+    if (!currentDragged?.has(row)) hardResetRow(row);
+  }
+  if (survivingDragged.length > 0) {
+    finishLift(survivingDragged, 0, gen);
   } else {
     settlingLift.set(null);
-    if (currentDragged) hardResetRow(currentDragged);
-    if (dragged) hardResetRow(dragged);
   }
   const homeJobs: Promise<unknown>[] = [];
   for (const f of frames) {
     if (f.id === d.id) continue;
-    const row = rowAnims.get(animKey(d.list, f.id));
-    if (!row) continue;
-    homeJobs.push(
-      rowSpring(row, 0).then(() => {
-        if (gen !== settleGeneration) return;
-        row.shift.setOffset(0);
-        row.shift.set(0);
-        row.shiftOffset = 0;
-        row.shiftTarget = 0;
-        row.shiftRun = Promise.resolve({ finished: true });
-      }),
-    );
+    const rows = rowAnims.get(animKey(d.list, f.id));
+    if (!rows) continue;
+    for (const row of rows) {
+      homeJobs.push(
+        rowSpring(row, 0).then(() => {
+          if (gen !== settleGeneration) return;
+          row.shift.setOffset(0);
+          row.shift.set(0);
+          row.shiftOffset = 0;
+          row.shiftTarget = 0;
+          row.shiftRun = Promise.resolve({ finished: true });
+        }),
+      );
+    }
   }
   if (homeJobs.length) {
     if (!reduceMotion()) armSettleWatchdog(gen);
@@ -955,16 +1018,18 @@ export function finishDrag(commit: boolean) {
 }
 
 /** Lands the lifted row: the drop's spring and the lift's fade, then its offsets fold away in place. */
-function finishLift(row: RowAnim, delta: number, gen: number) {
-  const liftDone = rowLift(row, 0);
+function finishLift(rows: RowAnim[], delta: number, gen: number) {
+  const liftDone = Promise.all(rows.map((row) => rowLift(row, 0)));
   if (reduceMotion()) {
-    row.dragY.setOffset(0);
-    row.dragY.set(0);
-    row.dragYOffset = 0;
-    row.dragYValue = 0;
-    row.lift.set(0);
-    row.liftTarget = 0;
-    row.liftRun = Promise.resolve({ finished: true });
+    for (const row of rows) {
+      row.dragY.setOffset(0);
+      row.dragY.set(0);
+      row.dragYOffset = 0;
+      row.dragYValue = 0;
+      row.lift.set(0);
+      row.liftTarget = 0;
+      row.liftRun = Promise.resolve({ finished: true });
+    }
     if (gen === settleGeneration) {
       settlingLift.set(null);
       clearWatchdogIfIdle();
@@ -972,12 +1037,14 @@ function finishLift(row: RowAnim, delta: number, gen: number) {
     return;
   }
   armSettleWatchdog(gen);
-  void Promise.all([row.dragY.spring(delta, DROP_SPRING), liftDone]).then(() => {
+  void Promise.all([...rows.map((row) => row.dragY.spring(delta, DROP_SPRING)), liftDone]).then(() => {
     if (gen !== settleGeneration) return;
-    row.dragY.setOffset(0);
-    row.dragY.set(0);
-    row.dragYOffset = 0;
-    row.dragYValue = 0;
+    for (const row of rows) {
+      row.dragY.setOffset(0);
+      row.dragY.set(0);
+      row.dragYOffset = 0;
+      row.dragYValue = 0;
+    }
     settlingLift.set(null);
     clearWatchdogIfIdle();
   });
@@ -1148,7 +1215,7 @@ export function _sidebarDragDebug() {
 
 /** Test-only synchronous readout of each mounted `DropRow`'s live animation channels and flags. */
 export function _sidebarDragRowStates(list?: string) {
-  return [...rowAnims.values()]
+  return [...allRowAnims()]
     .filter((r) => list === undefined || r.list === list)
     .map((r) => ({
       list: r.list,
@@ -1165,7 +1232,13 @@ export function _sidebarDragRowStates(list?: string) {
 
 /** Test-only hook to override `dropRows` measurement refs when testing logical-vs-measured calibration. */
 export function _registerTestDropRow(list: string, id: string, ref: ViewRef | null) {
-  registerDropRow(list, id, ref);
+  if (ref) {
+    let rows = dropRows.get(list);
+    if (!rows) dropRows.set(list, (rows = new Map()));
+    rows.set(id, new Set([ref]));
+  } else {
+    registerDropRow(list, id, null);
+  }
 }
 
 /** Shared touch-responder wiring for `DropRow` (also exported for deterministic touch-escape regression tests). */

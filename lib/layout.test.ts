@@ -13,6 +13,7 @@ import {
   centeredBoxLeftInSafeSpan,
   CODING_USER_BUBBLE_CAPS,
   DOC_COLUMN,
+  isTranscriptWidth,
   MOBILE_TOP_BAR_HEIGHT,
   mobileUserBubbleCaps,
   nativeTitleBarHeight,
@@ -29,6 +30,7 @@ import {
   titleBarTopPadding,
   topBarHeight,
   trafficLightsOffset,
+  TRANSCRIPT_WIDTHS,
   TRANSCRIPT_WIDTH_SPECS,
 } from "./layout";
 
@@ -97,19 +99,19 @@ test("default strip line, traffic lights, and top bar height keep a constant 29p
   }
 });
 
-test("Super Agent (SMS) uses an edge-pinned full-width stage while Coding keeps its centered 960pt stage", () => {
+test("Super Agent (SMS) and Coding share the same centered 960pt stage and 24pt padding by default", () => {
   expect(chatStage()).toBe(CHAT_STAGE);
   expect(chatStage(false)).toBe(CHAT_STAGE);
-  expect(chatStage(true)).toBe("w-full");
+  expect(chatStage(true)).toBe(CHAT_STAGE);
 
   expect(chatStagePadding()).toBe("px-6");
   expect(chatStagePadding(false)).toBe("px-6");
-  expect(chatStagePadding(true)).toBe("px-4");
+  expect(chatStagePadding(true)).toBe("px-6");
 
   expect(chatStageWidth(1200, 24)).toBe(CHAT_STAGE_MAX_WIDTH);
   expect(chatStageWidth(1200, 24, false)).toBe(CHAT_STAGE_MAX_WIDTH);
-  expect(chatStageWidth(1200, 16, true)).toBe(1168);
-  expect(chatStageWidth(1200, 24, true)).toBe(1152);
+  expect(chatStageWidth(1200, 16, true)).toBe(CHAT_STAGE_MAX_WIDTH);
+  expect(chatStageWidth(1200, 24, true)).toBe(CHAT_STAGE_MAX_WIDTH);
   expect(chatStageWidth(180, 16, true)).toBe(200);
 });
 
@@ -136,28 +138,43 @@ test("collapsed sidebar rail width matches the 92pt symmetric rail contract", ()
   expect(SIDEBAR_RAIL_WIDTH).toBe(92);
 });
 
-test("transcript width presets resize coding stages and prose without changing Super Agent SMS or Docs", () => {
+test("transcript width presets resize all conversation stages and coding prose without changing Docs", () => {
+  expect(TRANSCRIPT_WIDTHS).toEqual(["narrow", "medium", "wide", "full"]);
+  expect(isTranscriptWidth("full")).toBe(true);
+  expect(isTranscriptWidth("max")).toBe(false);
   try {
     setTranscriptWidth("narrow");
     expect(chatStageMaxWidth()).toBe(720);
     expect(chatStage(false)).toBe(TRANSCRIPT_WIDTH_SPECS.narrow.stageClass);
+    expect(chatStage(true)).toBe(TRANSCRIPT_WIDTH_SPECS.narrow.stageClass);
     expect(chatProseMeasure()).toBe("max-w-[720px]");
     expect(chatStageWidth(1400, 24, false)).toBe(720);
-    expect(chatStage(true)).toBe("w-full");
-    expect(chatStageWidth(1400, 16, true)).toBe(1368);
+    expect(chatStageWidth(1400, 24, true)).toBe(720);
     expect(DOC_COLUMN).toBe("mx-auto w-full max-w-192 px-6");
 
     setTranscriptWidth("wide");
     expect(chatStageMaxWidth()).toBe(1160);
     expect(chatStage(false)).toBe(TRANSCRIPT_WIDTH_SPECS.wide.stageClass);
+    expect(chatStage(true)).toBe(TRANSCRIPT_WIDTH_SPECS.wide.stageClass);
     expect(chatProseMeasure()).toBe("max-w-[920px]");
     expect(chatStageWidth(1400, 24, false)).toBe(1160);
+    expect(chatStageWidth(1400, 24, true)).toBe(1160);
+
+    setTranscriptWidth("full");
+    expect(TRANSCRIPT_WIDTH_SPECS.full.stageMaxWidth).toBeUndefined();
+    expect(chatStageMaxWidth()).toBeUndefined();
+    expect(chatStage(false)).toBe("w-full");
     expect(chatStage(true)).toBe("w-full");
-    expect(chatStageWidth(1400, 16, true)).toBe(1368);
+    expect(chatProseMeasure()).toBe("max-w-[1040px]");
+    expect(chatStageWidth(1400, 24, false)).toBe(1352);
+    expect(chatStageWidth(1400, 24, true)).toBe(1352);
+    expect(chatStageWidth(180, 24, true)).toBe(200);
+    expect(DOC_COLUMN).toBe("mx-auto w-full max-w-192 px-6");
 
     setTranscriptWidth("medium");
     expect(chatStageMaxWidth()).toBe(CHAT_STAGE_MAX_WIDTH);
     expect(chatStage(false)).toBe(CHAT_STAGE);
+    expect(chatStage(true)).toBe(CHAT_STAGE);
     expect(chatProseMeasure()).toBe(CHAT_PROSE_MEASURE);
   } finally {
     setTranscriptWidth("medium");
