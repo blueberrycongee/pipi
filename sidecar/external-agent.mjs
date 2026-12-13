@@ -111,7 +111,16 @@ export const BUILTIN_ACP_PRESETS = {
   // Plain `acp`: --process-per-session wedged requests when the front exited and
   // a session worker inherited its pipes, and pipi already gives each session
   // its own agy process, so the extra isolation only added failure modes.
-  antigravity: { binary: "agy", fallbackBinaries: ["agy_acp_server"], args: ["acp"] },
+  antigravity: {
+    binary: "agy",
+    fallbackBinaries: ["agy_acp_server"],
+    args: ["acp"],
+    env: {
+      GOMEMLIMIT: "256MiB",
+      GOGC: "50",
+      ...(process.platform === "darwin" ? { MallocSpaceEfficient: "1" } : {}),
+    },
+  },
   hermes: { binary: "hermes", args: ["acp"] },
   kiro: { binary: "kiro-cli", fallbackBinaries: ["kiro"], args: ["acp"] },
   droid: { binary: "droid", args: ["acp"], envVar: "FACTORY_API_KEY" },
@@ -126,6 +135,11 @@ export const BUILTIN_ACP_PRESETS = {
   kilo: { binary: "kilo", fallbackBinaries: ["kilocode"], args: ["acp"], envVar: "KILO_API_KEY" },
   openhands: { binary: "openhands", args: ["acp"], envVar: "LLM_API_KEY" },
 };
+
+export function acpPresetEnv(preset, env = process.env) {
+  if (!preset?.env) return undefined;
+  return Object.fromEntries(Object.entries(preset.env).filter(([key]) => env[key] === undefined));
+}
 
 export const BUILTIN_ENV_VARS = {
   claude: "ANTHROPIC_API_KEY",
@@ -6617,9 +6631,7 @@ function handleAcpUpdate(u, params = undefined) {
 
 function spawnAcp(bin) {
   const preset = !config.customAgent ? BUILTIN_ACP_PRESETS[agentId] : undefined;
-  const presetEnv = preset?.env
-    ? Object.fromEntries(Object.entries(preset.env).filter(([k]) => process.env[k] === undefined))
-    : undefined;
+  const presetEnv = acpPresetEnv(preset);
   const child = spawnBinary(bin, resolveAcpArgs(bin), {
     cwd,
     env: agentRuntimeEnv(presetEnv),

@@ -8,6 +8,7 @@ import { automationOf, automationsReady, openAutomationDetail, openAutomationLin
 import { clip, clockTime, conversationTime, validTimestamp } from "../lib/format";
 import { chatProseMeasure, chatStage, CODING_USER_BUBBLE_CAPS, mobileUserBubbleCaps, SMS_USER_BUBBLE_CAPS } from "../lib/layout";
 import { activeLanguage, tr, tf, tp } from "../lib/i18n";
+import { lruGet, lruSet } from "../lib/lru-map";
 import { type DocPart, replyExcerpt, splitDocMessage } from "../lib/doc-wire";
 import { edgeFadeMask } from "../lib/scroll-mask";
 import {
@@ -1226,16 +1227,17 @@ export interface ReplyActionsRow {
   held?: boolean;
 }
 
+const ACTION_ROW_CACHE_LIMIT = 512;
 const replyActionRows = new Map<string, ReplyActionsRow>();
 const heldActionRows = new Map<string, ReplyActionsRow>();
 
 /** The actions row of a finished reply: the same object while the reply does not change, so the list leaves it alone. */
 export function replyActions(row: { id: string; text: string; at?: number }): ReplyActionsRow {
-  const before = replyActionRows.get(row.id);
+  const before = lruGet(replyActionRows, row.id);
   const at = validTimestamp(row.at);
   if (before && before.text === row.text && before.at === at) return before;
   const made: ReplyActionsRow = { kind: "actions", id: `${row.id}#actions`, rowId: row.id, text: row.text, ...(at !== undefined ? { at } : {}) };
-  replyActionRows.set(row.id, made);
+  lruSet(replyActionRows, row.id, made, ACTION_ROW_CACHE_LIMIT);
   return made;
 }
 
@@ -1245,10 +1247,10 @@ export function replyActions(row: { id: string; text: string; at?: number }): Re
  * where it stood — the reader at its foot is not pushed a line.
  */
 export function heldActions(row: { id: string }): ReplyActionsRow {
-  let held = heldActionRows.get(row.id);
+  let held = lruGet(heldActionRows, row.id);
   if (!held) {
     held = { kind: "actions", id: `${row.id}#actions`, rowId: row.id, text: "", held: true };
-    heldActionRows.set(row.id, held);
+    lruSet(heldActionRows, row.id, held, ACTION_ROW_CACHE_LIMIT);
   }
   return held;
 }

@@ -11,6 +11,13 @@ Format guidelines for contributors and agents are defined in `AGENTS.md` (`## Re
 
 ### Fixed
 
+## v0.3.8 (2026-12-13)
+
+### Improved
+
+- **Tactile magnetic-detent Effort Fader**: Upgraded the Bayer pixel-dither reasoning fader with continuous magnetic notch resistance, underdamped spring settle and flick momentum, elastomer rubber-band overscroll at track endpoints, velocity-reactive Bayer pixel surge, a breathing thumb capsule with recessed grip ridge, seamless `Off` ↔ active crossfade, and desktop hover notch highlighting — with zero idle CPU and full Reduced Motion support.
+- **Lower memory footprint & bounded session retention**: Bounded Antigravity (`agy acp`) Go heap (`GOMEMLIMIT=256MiB`, `GOGC=50`) and macOS `MallocSpaceEfficient=1` while honoring explicit environment overrides; accelerated idle unload for finished non-persona child sessions (`75s` TTL) while keeping the 8-minute hot window for Super Agents and top-level chats; tightened parked coding-surface slimming to `90s` without reducing the 6-persona instant hot-switch pool; and capped Markdown AST, action-row, and snapshot prefetch caches with bounded LRU limits.
+
 ## v0.3.7 (2026-12-13)
 
 ### New

@@ -1255,8 +1255,8 @@ interface SettledMarkdownParse {
  * not parse every settled reply again. The cached blocks are treated as
  * immutable, exactly as `TextView.parse` hands them out.
  */
-const SETTLED_MARKDOWN_CACHE_ENTRIES = 800;
-const SETTLED_MARKDOWN_CACHE_CHARS = 1_000_000;
+const SETTLED_MARKDOWN_CACHE_ENTRIES = 300;
+const SETTLED_MARKDOWN_CACHE_CHARS = 350_000;
 const settledMarkdownParses = new Map<string, SettledMarkdownParse>();
 let settledMarkdownParseChars = 0;
 

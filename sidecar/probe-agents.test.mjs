@@ -6,7 +6,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { tempDir } from "../tests/node-temp.mjs";
-import { AGENT_NAMES, BUILTIN_ACP_PRESETS, BUILTIN_ENV_VARS } from "./external-agent.mjs";
+import { acpPresetEnv, AGENT_NAMES, BUILTIN_ACP_PRESETS, BUILTIN_ENV_VARS } from "./external-agent.mjs";
 import { SPECS } from "./probe-agents-core.mjs";
 
 // The probe's install snippets are the ones its own platform can paste: POSIX
@@ -166,6 +166,18 @@ test("probe recognizes MiniMax Code, mcode fallback, API keys, and signed-out st
   writeBin("minimax-code");
   minimax = await probeMiniMax();
   assert.equal(minimax?.binaryPath, path.join(binDir, "minimax-code"));
+});
+
+test("Antigravity's ACP preset bounds Go and macOS malloc memory without replacing explicit env", () => {
+  const preset = BUILTIN_ACP_PRESETS.antigravity;
+  assert.equal(preset.env?.GOMEMLIMIT, "256MiB");
+  assert.equal(preset.env?.GOGC, "50");
+  if (process.platform === "darwin") assert.equal(preset.env?.MallocSpaceEfficient, "1");
+  else assert.equal(preset.env?.MallocSpaceEfficient, undefined);
+
+  const filtered = acpPresetEnv(preset, { GOMEMLIMIT: "512MiB", GOGC: "80" });
+  assert.deepEqual(filtered, process.platform === "darwin" ? { MallocSpaceEfficient: "1" } : {});
+  assert.deepEqual(acpPresetEnv(preset, { GOMEMLIMIT: "512MiB", GOGC: "80", MallocSpaceEfficient: "0" }), {});
 });
 
 test("all 29 built-in agents stay in parity across catalog, probe, external-agent, AgentLogo, theme, and nsh.json", () => {

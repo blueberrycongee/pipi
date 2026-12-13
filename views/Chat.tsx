@@ -13,6 +13,7 @@ import {
   COLD_SETTLE_MAX_MS,
   derivePresentation,
   finishCurtainPhase,
+  HIDDEN_CODING_SURFACE_EVICT_MS,
   HIDDEN_SURFACE_EVICT_MS,
   KEEP_ALIVE_CODING_LIMIT,
   KEEP_ALIVE_PARKED_ROW_BUDGET,
@@ -2982,7 +2983,7 @@ export function Chat(props?: { onAttachImage?: () => void; onAttachFile?: () => 
       const key = surface.key;
       if (surfaceMap.get(key) !== surface || key === activeSurfaceKey || key === untracked(presentedSurfaceKey)) return;
       if (dropSurface(key)) surfaceKeys.update((prev) => prev.filter((held) => held !== key));
-    }, HIDDEN_SURFACE_EVICT_MS);
+    }, surface.persona ? HIDDEN_SURFACE_EVICT_MS : HIDDEN_CODING_SURFACE_EVICT_MS);
   };
 
   const cancelSurfaceSlim = (surface: KeepAliveSurface) => {

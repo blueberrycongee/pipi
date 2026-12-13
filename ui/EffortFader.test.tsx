@@ -1,10 +1,13 @@
 import { expect, open, test } from "nsh/test";
 import {
+  axisProgressFromLocal,
   indexFromAxis,
   levelCenterOffset,
+  magneticDetentProgress,
   parseTokenColor,
   relativeLuma,
   resolveBayerDotColor,
+  rubberBandOverscroll,
   stepIndexForKey,
 } from "./EffortFader";
 
@@ -179,4 +182,51 @@ test("dark graphite theme renders high-contrast faders without error and support
   await app.waitUntil(() => app.accessibility("id:v-thinking-xhigh")?.selected === true);
   expect(readState(app).hCommits).toEqual(["xhigh"]);
   expect(readState(app).vCommits).toEqual(["xhigh"]);
+});
+
+test("magneticDetentProgress clings near notches, stays strictly monotonic, and preserves exact notch centers", () => {
+  for (const count of [2, 4, 6]) {
+    const steps = count - 1;
+    // Exact fixed points at every discrete notch.
+    for (let i = 0; i < count; i++) {
+      const notch = i / steps;
+      expect(Math.abs(magneticDetentProgress(notch, count) - notch)).toBeLessThan(1e-9);
+    }
+
+    // Strictly monotonic across [0, 1].
+    let prev = -1;
+    for (let s = 0; s <= 100; s++) {
+      const val = magneticDetentProgress(s / 100, count);
+      expect(val).toBeGreaterThanOrEqual(prev);
+      prev = val;
+    }
+
+    // Magnetic cling: slightly past a notch is pulled closer to that notch than linear.
+    const eps = 0.15 / steps;
+    expect(magneticDetentProgress(eps, count)).toBeLessThan(eps);
+    // Midpoint stays exact halfway (0.5 / steps) before briskly crossing to the next notch.
+    const mid = 0.5 / steps;
+    expect(Math.abs(magneticDetentProgress(mid, count) - mid)).toBeLessThan(1e-9);
+  }
+});
+
+test("axisProgressFromLocal and rubberBandOverscroll expose smooth bounded elastomer stretch past endpoints", () => {
+  expect(axisProgressFromLocal(-40, 200, 24, "horizontal")).toBeLessThan(0);
+  expect(axisProgressFromLocal(240, 200, 24, "horizontal")).toBeGreaterThan(1);
+  expect(axisProgressFromLocal(-40, 200, 22, "vertical")).toBeGreaterThan(1);
+  expect(axisProgressFromLocal(240, 200, 22, "vertical")).toBeLessThan(0);
+
+  // Zero inside [0, 1].
+  expect(rubberBandOverscroll(0)).toBe(0);
+  expect(rubberBandOverscroll(0.5)).toBe(0);
+  expect(rubberBandOverscroll(1)).toBe(0);
+
+  // Symmetric, monotonic, and strictly bounded outside [0, 1].
+  const smallOver = rubberBandOverscroll(1.1);
+  const bigOver = rubberBandOverscroll(3.0);
+  expect(smallOver).toBeGreaterThan(0);
+  expect(bigOver).toBeGreaterThan(smallOver);
+  expect(bigOver).toBeLessThan(0.14);
+  expect(Math.abs(rubberBandOverscroll(-0.1) + smallOver)).toBeLessThan(1e-9);
+  expect(Math.abs(rubberBandOverscroll(-2.0) + bigOver)).toBeLessThan(1e-9);
 });

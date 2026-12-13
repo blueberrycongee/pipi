@@ -27,8 +27,10 @@ export const KEEP_ALIVE_PERSONA_LIMIT = 6;
 export const KEEP_ALIVE_CODING_LIMIT = 4;
 /** Combined concrete-row ceiling across parked surfaces to cap memory on giant histories. */
 export const KEEP_ALIVE_PARKED_ROW_BUDGET = 2400;
-/** Idle duration (ms) before a parked surface slims down to its lightweight scroll anchor. */
+/** Idle duration (ms) before a parked persona surface slims down to its lightweight scroll anchor. */
 export const HIDDEN_SURFACE_EVICT_MS = 300_000;
+/** Shorter parked coding-surface retention: transcripts can remount while persona hot switching stays pooled. */
+export const HIDDEN_CODING_SURFACE_EVICT_MS = 90_000;
 /** Lightweight scroll anchors retained even after surface eviction. */
 export const SURFACE_SCROLL_ANCHOR_LIMIT = 32;
 

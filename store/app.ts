@@ -26,6 +26,7 @@ import { placePersona, type BoardTarget } from "../lib/persona-grid";
 import type { SettingsSection } from "../lib/settings-sections";
 import { answersTo, type ComposerCommand, parseSlashLine } from "../lib/slash";
 import { SWITCH_PATIENCE_MS } from "../lib/session-switch";
+import { lruSet } from "../lib/lru-map";
 import { markPacersSeeded } from "../lib/stream-pacer";
 import { hardBreakLines, roughUserLines, USER_FOLD_LINES, USER_PREFOLD_LINES } from "../lib/user-lines";
 import { markVeilsSeeded, reseedVeils } from "../lib/veil";
@@ -2461,7 +2462,11 @@ const visitedByDaemon = new Map<string, Transcript>();
 const dirtyVisitedFiles = new Set<string>();
 const dirtyVisitedDaemons = new Set<string>();
 /** One-shot snapshot handoff from `openSessionFile` agent detection to `headFor` to avoid reading disk twice. */
+const PREFETCHED_SNAPSHOT_LIMIT = 8;
 const prefetchedSnapshots = new Map<string, SessionSnapshot>();
+function rememberPrefetchedSnapshot(path: string, snapshot: SessionSnapshot) {
+  lruSet(prefetchedSnapshots, path, snapshot, PREFETCHED_SNAPSHOT_LIMIT);
+}
 /** How many file messages a tail-first transcript currently represents, for forward hydration. */
 const tailWindowMessageCounts = new WeakMap<Transcript, number>();
 /** The first message a tail window shows, so upward hydration finds its exact boundary after the file grew. */
@@ -8653,7 +8658,7 @@ async function openSessionFile(path: string, ownerAgentId?: string) {
   if (!neededAgent && path.endsWith(".pipi-agent.jsonl")) {
     const snap = await readSwitchSnapshot(path, Boolean(held?.loaded), Boolean(held?.persona) || isPersonaSessionPath(path))
       .catch(() => undefined);
-    if (snap) prefetchedSnapshots.set(path, snap);
+    if (snap) rememberPrefetchedSnapshot(path, snap);
     neededAgent = snap?.agentId;
   }
   neededAgent ||= currentAgentId();

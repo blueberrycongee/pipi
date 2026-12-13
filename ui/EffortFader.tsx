@@ -1,4 +1,4 @@
-import { Canvas, cleanup, colorScheme, effect, PanResponder, signal, token, untracked, View } from "nsh";
+import { Canvas, cleanup, colorScheme, effect, PanResponder, reduceMotion, signal, token, untracked, View } from "nsh";
 import type { CanvasRenderingContext2D, GestureResponderEvent, JSX, KeyEvent, ViewRef } from "nsh";
 import { Button as BaseButton } from "nsh/base";
 import { thinkingText, tr } from "../lib/i18n";
@@ -32,6 +32,20 @@ const THUMB_RADIUS = 4;
 const THUMB_INSET = 2.5;
 const DITHER_CELL = 2;
 const DRAG_THRESHOLD_PX = 4;
+
+/** Slightly underdamped spring for crisp click/release settle with playful micro-overshoot. */
+const SETTLE_SPRING_K = 440;
+const SETTLE_SPRING_C = 25;
+/** Tight magnetic-follow spring while actively dragging so pointer feels glued yet velvety. */
+const DRAG_SPRING_K = 820;
+const DRAG_SPRING_C = 44;
+/** Lively snap-back spring for end-cap rubber-band overscroll. */
+const RUBBER_SPRING_K = 380;
+const RUBBER_SPRING_C = 20;
+/** Strength of magnetic detent cling around each discrete notch (0 = linear, < 1 = monotonic). */
+const MAGNETIC_DETENT_STRENGTH = 0.56;
+/** Maximum normalized rubber-band stretch past track endpoints. */
+const RUBBER_MAX_STRETCH = 0.14;
 
 const readProp = <T,>(value: Read<T> | undefined, fallback: T): T =>
   typeof value === "function" ? (value as () => T)() : value ?? fallback;
@@ -118,6 +132,45 @@ export function levelCenterOffset(index: number, count: number, trackLen: number
   return pad + (clamped / (count - 1)) * span;
 }
 
+/** Maps a local coordinate along the track view (`localPos` from top-left) to continuous progress (0 = min, 1 = max; <0 or >1 = overscroll). */
+export function axisProgressFromLocal(
+  localPos: number,
+  trackLen: number,
+  trackCross: number,
+  orientation: EffortFaderOrientation,
+): number {
+  const pad = Math.round(trackCross / 2);
+  const span = Math.max(0, trackLen - pad * 2);
+  const fromOrigin = orientation === "vertical" ? trackLen - localPos : localPos;
+  if (span <= 0) return fromOrigin >= trackLen / 2 ? 1 : 0;
+  return (fromOrigin - pad) / span;
+}
+
+/** Smooth monotonic magnetic-detent curve: gently clings near discrete notches and briskly snaps across midpoints. */
+export function magneticDetentProgress(
+  rawProgress: number,
+  count: number,
+  strength: number = MAGNETIC_DETENT_STRENGTH,
+): number {
+  if (count <= 1) return 0;
+  const t = clamp(rawProgress, 0, 1);
+  const steps = count - 1;
+  const scaled = t * steps;
+  const nearest = Math.round(scaled);
+  const delta = scaled - nearest;
+  const s = clamp(strength, 0, 0.92);
+  const warped = delta - (s * Math.sin(2 * Math.PI * delta)) / (2 * Math.PI);
+  return clamp((nearest + warped) / steps, 0, 1);
+}
+
+/** Damped elastomer rubber-band stretch when dragging past either track endpoint, bounded strictly within (-maxStretch, +maxStretch). */
+export function rubberBandOverscroll(rawProgress: number, maxStretch: number = RUBBER_MAX_STRETCH): number {
+  if (rawProgress >= 0 && rawProgress <= 1) return 0;
+  const excess = rawProgress < 0 ? rawProgress : rawProgress - 1;
+  const mag = Math.abs(excess);
+  return Math.sign(excess) * maxStretch * (1 - 1 / (1 + mag * 3.2));
+}
+
 /** Maps a local coordinate along the track view (`localPos` from top-left) to the nearest discrete level index. */
 export function indexFromAxis(
   localPos: number,
@@ -127,11 +180,7 @@ export function indexFromAxis(
   orientation: EffortFaderOrientation,
 ): number {
   if (count <= 1) return 0;
-  const pad = Math.round(trackCross / 2);
-  const span = Math.max(0, trackLen - pad * 2);
-  const fromOrigin = orientation === "vertical" ? trackLen - localPos : localPos;
-  if (span <= 0) return fromOrigin >= trackLen / 2 ? count - 1 : 0;
-  const t = clamp((fromOrigin - pad) / span, 0, 1);
+  const t = clamp(axisProgressFromLocal(localPos, trackLen, trackCross, orientation), 0, 1);
   return clamp(Math.round(t * (count - 1)), 0, count - 1);
 }
 
@@ -172,6 +221,8 @@ export function EffortFader(props: {
   const vertical = props.orientation === "vertical";
   const trackCross = vertical ? TRACK_CROSS_VERTICAL : TRACK_CROSS_HORIZONTAL;
   const dragIndex = signal<number | null>(null);
+  const hoveredIndex = signal<number | null>(null);
+  const frameTick = signal(0);
 
   let trackRef: ViewRef | undefined;
   let trackWidth = vertical ? 36 : 0;
@@ -201,19 +252,180 @@ export function EffortFader(props: {
     return vertical ? mapped.reverse() : mapped;
   };
 
-  // Reset transient drag preview whenever the level ladder or disabled state changes.
+  const progressForIndex = (idx: number, count: number): number => {
+    if (count <= 1 || idx <= 0) return 0;
+    return clamp(idx / (count - 1), 0, 1);
+  };
+
+  // Continuous physics state driven by rAF only while moving/dragging (0 idle CPU).
+  const initialList = untracked(levels);
+  const initialIdx = untracked(activeIndex);
+  let springPos = progressForIndex(initialIdx, initialList.length);
+  let springVel = 0;
+  let rubber = 0;
+  let rubberVel = 0;
+  let grab = 0;
+  let grabTarget = 0;
+  let detentPulse = 0;
+  let pulseIdx = -1;
+  let isDragging = false;
+  let dragRaw = springPos;
+  let dragVel = 0;
+  let lastMoveRaw = springPos;
+  let lastMoveAt = 0;
+  let lastFrameAt = 0;
+  let rafId: ReturnType<typeof requestAnimationFrame> | undefined;
+  let prevSignature = `${initialList.join("|")}:${untracked(isDisabled) ? 1 : 0}`;
+  let prevActiveIdx = initialIdx;
+
+  const stopPhysics = () => {
+    if (rafId !== undefined) {
+      cancelAnimationFrame(rafId);
+      rafId = undefined;
+    }
+  };
+
+  const currentTargets = () => {
+    const list = untracked(levels);
+    const count = list.length;
+    if (isDragging && count > 1) {
+      return {
+        pos: magneticDetentProgress(dragRaw, count),
+        rubber: rubberBandOverscroll(dragRaw),
+      };
+    }
+    return {
+      pos: progressForIndex(untracked(activeIndex), count),
+      rubber: 0,
+    };
+  };
+
+  const snapPhysicsToRest = () => {
+    stopPhysics();
+    const targets = currentTargets();
+    springPos = targets.pos;
+    springVel = 0;
+    rubber = targets.rubber;
+    rubberVel = 0;
+    grab = isDragging ? 1 : 0;
+    detentPulse = 0;
+    frameTick.update((n) => n + 1);
+  };
+
+  const stepPhysics = () => {
+    rafId = undefined;
+    const now = Date.now();
+    const dt = clamp((now - lastFrameAt) / 1000, 0.004, 0.032);
+    lastFrameAt = now;
+
+    if (untracked(reduceMotion)) {
+      snapPhysicsToRest();
+      return;
+    }
+
+    const targets = currentTargets();
+    const k = isDragging ? DRAG_SPRING_K : SETTLE_SPRING_K;
+    const c = isDragging ? DRAG_SPRING_C : SETTLE_SPRING_C;
+
+    // 1. Primary travel spring
+    const accel = -k * (springPos - targets.pos) - c * springVel;
+    springVel += accel * dt;
+    springPos = clamp(springPos + springVel * dt, -0.22, 1.22);
+
+    // 2. Elastomer rubber-band overscroll
+    if (isDragging) {
+      const blend = 1 - Math.exp(-dt * 26);
+      rubber += (targets.rubber - rubber) * blend;
+      rubberVel = 0;
+    } else {
+      const rAccel = -RUBBER_SPRING_K * (rubber - targets.rubber) - RUBBER_SPRING_C * rubberVel;
+      rubberVel += rAccel * dt;
+      rubber = clamp(rubber + rubberVel * dt, -0.2, 0.2);
+    }
+
+    // 3. Tactile thumb grip breathing + detent snap pulse decay
+    const grabBlend = 1 - Math.exp(-dt * (grabTarget > grab ? 24 : 15));
+    grab += (grabTarget - grab) * grabBlend;
+    detentPulse *= Math.exp(-dt * 11);
+    if (detentPulse < 0.006) detentPulse = 0;
+
+    const settled =
+      !isDragging &&
+      Math.abs(springPos - targets.pos) < 0.0008 &&
+      Math.abs(springVel) < 0.004 &&
+      Math.abs(rubber - targets.rubber) < 0.0008 &&
+      Math.abs(rubberVel) < 0.004 &&
+      Math.abs(grab - grabTarget) < 0.004 &&
+      detentPulse === 0;
+
+    if (settled) {
+      springPos = targets.pos;
+      springVel = 0;
+      rubber = targets.rubber;
+      rubberVel = 0;
+      grab = grabTarget;
+      frameTick.update((n) => n + 1);
+      return;
+    }
+
+    frameTick.update((n) => n + 1);
+    rafId = requestAnimationFrame(stepPhysics);
+  };
+
+  const wakePhysics = () => {
+    if (untracked(reduceMotion)) {
+      snapPhysicsToRest();
+      return;
+    }
+    if (rafId === undefined) {
+      lastFrameAt = Date.now();
+      rafId = requestAnimationFrame(stepPhysics);
+    }
+  };
+
+  // Sync physics when the level ladder, disabled state, or selected level changes.
   effect(() => {
-    const signature = levels().join("|");
+    const list = levels();
     const off = isDisabled();
-    void signature;
-    void off;
-    if (untracked(dragIndex) !== null) {
-      dragIndex.set(null);
-      props.onPreviewChange?.(undefined);
+    const idx = activeIndex();
+    const signature = `${list.join("|")}:${off ? 1 : 0}`;
+    const ladderChanged = signature !== prevSignature;
+    prevSignature = signature;
+
+    if (ladderChanged) {
+      isDragging = false;
+      grabTarget = 0;
+      if (untracked(dragIndex) !== null) {
+        dragIndex.set(null);
+        props.onPreviewChange?.(undefined);
+      }
+      if (untracked(hoveredIndex) !== null) hoveredIndex.set(null);
+      prevActiveIdx = idx;
+      snapPhysicsToRest();
+      return;
+    }
+
+    if (idx !== prevActiveIdx) {
+      const dir = idx > prevActiveIdx ? 1 : -1;
+      prevActiveIdx = idx;
+      if (!isDragging) {
+        if (untracked(reduceMotion)) {
+          snapPhysicsToRest();
+        } else {
+          detentPulse = 1;
+          pulseIdx = idx;
+          grab = Math.max(grab, 0.45);
+          springVel += dir * 0.55;
+          wakePhysics();
+        }
+      }
     }
   });
 
   cleanup(() => {
+    stopPhysics();
+    isDragging = false;
+    grabTarget = 0;
     if (untracked(dragIndex) !== null) {
       props.onPreviewChange?.(undefined);
     }
@@ -232,12 +444,12 @@ export function EffortFader(props: {
     });
   };
 
-  const resolveIndexFromEvent = (e: GestureResponderEvent): number => {
+  const resolveRawProgressFromEvent = (e: GestureResponderEvent): number => {
     const list = levels();
     const count = list.length;
     if (count <= 1) return 0;
     const trackLen = vertical ? trackHeight : trackWidth;
-    if (trackLen <= 0) return clamp(activeIndex(), 0, count - 1);
+    if (trackLen <= 0) return progressForIndex(activeIndex(), count);
     const localPos = vertical
       ? pageOriginY !== null
         ? e.pageY - pageOriginY
@@ -245,31 +457,68 @@ export function EffortFader(props: {
       : pageOriginX !== null
         ? e.pageX - pageOriginX
         : e.locationX;
-    return indexFromAxis(localPos, trackLen, trackCross, count, props.orientation);
+    return axisProgressFromLocal(localPos, trackLen, trackCross, props.orientation);
+  };
+
+  const indexFromProgress = (rawProgress: number, count: number): number => {
+    if (count <= 1) return 0;
+    return clamp(Math.round(clamp(rawProgress, 0, 1) * (count - 1)), 0, count - 1);
+  };
+
+  const resolveIndexFromEvent = (e: GestureResponderEvent): number => {
+    const list = levels();
+    const count = list.length;
+    if (count <= 1) return 0;
+    const trackLen = vertical ? trackHeight : trackWidth;
+    if (trackLen <= 0) return clamp(activeIndex(), 0, count - 1);
+    return indexFromProgress(resolveRawProgressFromEvent(e), count);
   };
 
   const commitIndex = (idx: number) => {
     if (isDisabled()) return;
     const list = levels();
-    const level = list[clamp(idx, 0, list.length - 1)];
+    const clampedIdx = clamp(idx, 0, list.length - 1);
+    const level = list[clampedIdx];
     if (!level) return;
     if (level !== currentValue()) {
       props.onSelect(level);
+    } else if (!untracked(reduceMotion)) {
+      // Gentle tactile acknowledgement when tapping the already-active notch.
+      detentPulse = 0.7;
+      pulseIdx = clampedIdx;
+      grab = Math.max(grab, 0.35);
+      wakePhysics();
     }
   };
 
   const updateDragFromEvent = (e: GestureResponderEvent, triggerHapticOnChange: boolean) => {
     const list = levels();
     if (list.length <= 1) return;
-    const nextIdx = resolveIndexFromEvent(e);
+    const now = Date.now();
+    const raw = resolveRawProgressFromEvent(e);
+    if (lastMoveAt > 0) {
+      const dt = Math.max(0.006, (now - lastMoveAt) / 1000);
+      const instVel = clamp((raw - lastMoveRaw) / dt, -14, 14);
+      dragVel = dragVel * 0.55 + instVel * 0.45;
+    }
+    dragRaw = raw;
+    lastMoveRaw = raw;
+    lastMoveAt = now;
+
+    const nextIdx = indexFromProgress(raw, list.length);
     const prevIdx = untracked(dragIndex);
     if (nextIdx !== prevIdx) {
       dragIndex.set(nextIdx);
       props.onPreviewChange?.(list[nextIdx]);
-      if (triggerHapticOnChange && prevIdx !== null) {
-        hapticSelection();
+      if (prevIdx !== null) {
+        const dir = nextIdx > prevIdx ? 1 : -1;
+        springVel += dir * 0.9;
+        detentPulse = 1;
+        pulseIdx = nextIdx;
+        if (triggerHapticOnChange) hapticSelection();
       }
     }
+    wakePhysics();
   };
 
   const shouldCaptureMove = (_e: GestureResponderEvent, g: { dx: number; dy: number }) => {
@@ -284,12 +533,19 @@ export function EffortFader(props: {
     onPanResponderTerminationRequest: () => false,
     onPanResponderGrant: (e) => {
       refreshTrackMeasure();
+      isDragging = true;
+      grabTarget = 1;
+      dragVel = 0;
+      lastMoveAt = 0;
       const prevActive = activeIndex();
       updateDragFromEvent(e, false);
       const next = untracked(dragIndex);
       if (next !== null && next !== prevActive) {
+        detentPulse = 0.85;
+        pulseIdx = next;
         hapticSelection();
       }
+      wakePhysics();
     },
     onPanResponderMove: (e) => {
       updateDragFromEvent(e, true);
@@ -298,32 +554,62 @@ export function EffortFader(props: {
       const list = levels();
       const fallback = untracked(dragIndex);
       const finalIdx = list.length > 1 ? resolveIndexFromEvent(e) : fallback ?? activeIndex();
+      const recentFlick = lastMoveAt > 0 && Date.now() - lastMoveAt < 90;
+      isDragging = false;
+      grabTarget = 0;
+      if (recentFlick && !untracked(reduceMotion)) {
+        springVel += clamp(dragVel * 0.25, -2.6, 2.6);
+      }
+      dragVel = 0;
       dragIndex.set(null);
       props.onPreviewChange?.(undefined);
       if (finalIdx >= 0 && finalIdx < list.length) {
         commitIndex(finalIdx);
       }
+      wakePhysics();
     },
     onPanResponderTerminate: () => {
+      isDragging = false;
+      grabTarget = 0;
+      dragVel = 0;
       dragIndex.set(null);
       props.onPreviewChange?.(undefined);
+      wakePhysics();
     },
   });
 
   const handleKeyDown = (e: KeyEvent) => {
     if (isDisabled()) return;
     const list = levels();
-    const next = stepIndexForKey(e.key, activeIndex(), list.length);
+    const cur = activeIndex();
+    const next = stepIndexForKey(e.key, cur, list.length);
     if (next !== undefined) {
       commitIndex(next);
+      return;
+    }
+    // Playful end-cap cushion bump when nudging past the first or last level with arrow keys.
+    if (!untracked(reduceMotion) && list.length > 1) {
+      if ((e.key === "ArrowUp" || e.key === "ArrowRight") && cur >= list.length - 1) {
+        rubberVel += 1.15;
+        detentPulse = 0.55;
+        pulseIdx = cur;
+        wakePhysics();
+      } else if ((e.key === "ArrowDown" || e.key === "ArrowLeft") && cur <= 0) {
+        rubberVel -= 1.15;
+        detentPulse = 0.55;
+        pulseIdx = cur;
+        wakePhysics();
+      }
     }
   };
 
   const drawFader = (cx: CanvasRenderingContext2D, size: { width: number; height: number }) => {
-    // Subscribe to reactive scheme, theme preset, and accent so Canvas repaints immediately on theme switch.
+    // Subscribe to reactive scheme, theme preset, accent, hover state, and physics frames.
     const dark = colorScheme() === "dark";
     themePreset();
     accentColor();
+    frameTick();
+    const hoverIdx = hoveredIndex();
 
     const w = size.width;
     const h = size.height;
@@ -345,11 +631,25 @@ export function EffortFader(props: {
     const brandFgRaw = String(token("brand-foreground"));
 
     const fgRgba = parseTokenColor(fgRaw);
+    const cardRgba = parseTokenColor(cardRaw);
     const brandRgba = parseTokenColor(brandRaw);
     const brandFgRgba = parseTokenColor(brandFgRaw);
+    const hairlineHoverRgba = parseTokenColor(hairlineHoverRaw);
+
+    // Subtle elastomer cross-axis squeeze when rubber-banding or bouncing against either end cap.
+    const overshootExcess = springPos > 1 ? springPos - 1 : springPos < 0 ? springPos : 0;
+    const totalElastic = clamp(rubber + overshootExcess * 0.45, -0.18, 0.18);
+    const elasticAbs = Math.abs(totalElastic);
+    const squeeze = Math.min(2.2, elasticAbs * 11);
+
+    const trackX = vertical ? squeeze : 0;
+    const trackY = vertical ? 0 : squeeze;
+    const trackW = Math.max(8, w - (vertical ? squeeze * 2 : 0));
+    const trackH = Math.max(8, h - (vertical ? 0 : squeeze * 2));
+    const effectiveCross = Math.max(8, cross - squeeze * 2);
 
     // 1. Recessed pill track background + subtle 0.5px hairline outline
-    traceRoundedRect(cx, 0.25, 0.25, w - 0.5, h - 0.5, outerRadius);
+    traceRoundedRect(cx, trackX + 0.25, trackY + 0.25, trackW - 0.5, trackH - 0.5, outerRadius);
     cx.fillStyle = sunkenRaw;
     cx.fill();
     cx.strokeStyle = hairlineRaw;
@@ -359,29 +659,75 @@ export function EffortFader(props: {
     if (disabled || list.length <= 1 || idx < 0) return;
 
     const count = list.length;
-    const isOffZero = idx === 0 && isOffThinkingLevel(list[0]);
-    const tickColor = fgRgba ? rgbaCss(fgRgba, dark ? 0.3 : 0.24) : hairlineHoverRaw;
+    const hasOffZero = isOffThinkingLevel(list[0]);
+    const renderPos = clamp(springPos, 0, 1);
+    const activeMix = hasOffZero ? clamp(renderPos * (count - 1), 0, 1) : 1;
 
-    if (isOffZero) {
-      // Unfilled discrete ticks for levels 1..count-1
-      cx.fillStyle = tickColor;
-      cx.beginPath();
-      for (let i = 1; i < count; i++) {
-        const offset = levelCenterOffset(i, count, trackLen, cross);
+    // Dynamic capsule thumb dimensions: grip swell + velocity stretch + end-cap cushion + detent pop
+    const speed = Math.abs(springVel);
+    const velStretch = Math.min(1.6, speed * 0.22);
+    const velTrim = Math.min(0.7, speed * 0.1);
+    const capSquish = Math.min(2.4, elasticAbs * 14);
+    const capWiden = Math.min(1.5, elasticAbs * 8);
+    const gripSwell = grab * 1.6 + detentPulse * 0.7;
+
+    const thumbMain = clamp(THUMB_MAIN + velStretch - capSquish, 7.2, 12.2);
+    const thumbCross = clamp(THUMB_CROSS + gripSwell + capWiden - velTrim, 13.5, Math.max(13.5, effectiveCross - 3.6));
+    const thumbW = vertical ? thumbCross : thumbMain;
+    const thumbH = vertical ? thumbMain : thumbCross;
+
+    const pad = Math.round(cross / 2);
+    const offFill = thumbMain + THUMB_INSET * 2;
+    const minFill = Math.max(offFill, pad + THUMB_MAIN / 2 + THUMB_INSET);
+    const startFill = hasOffZero ? offFill + (minFill - offFill) * activeMix : minFill;
+    const baseFillLen = startFill + renderPos * Math.max(0, trackLen - startFill);
+    const fillLen = clamp(baseFillLen + totalElastic * 12, offFill, trackLen);
+
+    // 2. Discrete micro-ticks on the unfilled portion of the track (+ hover magnet & detent flash)
+    const baseTickAlpha = dark ? 0.3 : 0.24;
+    for (let i = hasOffZero ? 1 : 0; i < count; i++) {
+      const offset = levelCenterOffset(i, count, trackLen, cross);
+      if (activeMix > 0.05 && offset <= fillLen + 2.5) continue;
+
+      const isHovered = !isDragging && hoverIdx === i;
+      const isPulsing = detentPulse > 0.02 && pulseIdx === i;
+      const tickAlpha = clamp(
+        baseTickAlpha + (isHovered ? 0.32 : 0) + (isPulsing ? 0.45 * detentPulse : 0),
+        0,
+        0.9,
+      );
+      const tickSpan = (vertical ? 6 : 7) + (isHovered ? 3 : 0) + (isPulsing ? 2.5 * detentPulse : 0);
+      const tickThick = 1.2 + (isHovered ? 0.5 : 0) + (isPulsing ? 0.4 * detentPulse : 0);
+
+      if (isHovered && fgRgba) {
+        // Whisper-soft target halo behind hovered notch on desktop.
+        const haloLen = 9;
+        const haloCross = Math.min(effectiveCross - 4, tickSpan + 5);
         if (vertical) {
           const ty = trackLen - offset;
-          cx.rect((w - 6) / 2, ty - 0.6, 6, 1.2);
+          traceRoundedRect(cx, (w - haloCross) / 2, ty - haloLen / 2, haloCross, haloLen, 3.5);
         } else {
-          cx.rect(offset - 0.6, (h - 7) / 2, 1.2, 7);
+          traceRoundedRect(cx, offset - haloLen / 2, (h - haloCross) / 2, haloLen, haloCross, 3.5);
         }
+        cx.fillStyle = rgbaCss(fgRgba, dark ? 0.09 : 0.06);
+        cx.fill();
+      }
+
+      cx.fillStyle = fgRgba ? rgbaCss(fgRgba, tickAlpha) : hairlineHoverRaw;
+      if (vertical) {
+        const ty = trackLen - offset;
+        traceRoundedRect(cx, (w - tickSpan) / 2, ty - tickThick / 2, tickSpan, tickThick, tickThick / 2);
+      } else {
+        traceRoundedRect(cx, offset - tickThick / 2, (h - tickSpan) / 2, tickThick, tickSpan, tickThick / 2);
       }
       cx.fill();
+    }
 
-      // Restrained neutral thumb capsule parked at the origin without high-saturation fill
-      const thumbW = vertical ? THUMB_CROSS : THUMB_MAIN;
-      const thumbH = vertical ? THUMB_MAIN : THUMB_CROSS;
-      const thumbX = vertical ? (w - thumbW) / 2 : THUMB_INSET;
-      const thumbY = vertical ? h - THUMB_INSET - thumbH : (h - thumbH) / 2;
+    // Pure resting off-zero state (no brand fill)
+    if (activeMix <= 0.01) {
+      const endOffset = clamp(THUMB_INSET + totalElastic * 6, 1.5, 4.5);
+      const thumbX = vertical ? (w - thumbW) / 2 : endOffset;
+      const thumbY = vertical ? h - endOffset - thumbH : (h - thumbH) / 2;
       traceRoundedRect(cx, thumbX, thumbY, thumbW, thumbH, THUMB_RADIUS);
       cx.fillStyle = cardRaw;
       cx.fill();
@@ -391,51 +737,36 @@ export function EffortFader(props: {
       return;
     }
 
-    const pad = Math.round(cross / 2);
-    const minFill = Math.max(THUMB_MAIN + 5, pad + THUMB_MAIN / 2 + THUMB_INSET);
-    const t = count > 1 ? idx / (count - 1) : 1;
-    const fillLen = Math.min(trackLen, minFill + t * Math.max(0, trackLen - minFill));
-
-    // 2. Discrete micro-ticks on the unfilled portion of the track
-    cx.fillStyle = tickColor;
-    cx.beginPath();
-    for (let i = idx + 1; i < count; i++) {
-      const offset = levelCenterOffset(i, count, trackLen, cross);
-      if (offset <= fillLen + 2.5) continue;
-      if (vertical) {
-        const ty = trackLen - offset;
-        cx.rect((w - 6) / 2, ty - 0.6, 6, 1.2);
-      } else {
-        cx.rect(offset - 0.6, (h - 7) / 2, 1.2, 7);
-      }
-    }
-    cx.fill();
-
     // 3. Brand-filled pill + clipped 2pt 4x4 Bayer ordered dither gradient (single Path batch) + thumb capsule
-    const fillX = 0;
-    const fillY = vertical ? trackLen - fillLen : 0;
-    const fillW = vertical ? w : fillLen;
-    const fillH = vertical ? fillLen : h;
+    const fillX = trackX;
+    const fillY = vertical ? trackLen - fillLen : trackY;
+    const fillW = vertical ? trackW : fillLen;
+    const fillH = vertical ? fillLen : trackH;
 
     cx.save();
     traceRoundedRect(cx, fillX, fillY, fillW, fillH, outerRadius);
-    cx.fillStyle = brandRaw;
+    cx.fillStyle = brandRgba && activeMix < 0.995 ? rgbaCss(brandRgba, activeMix) : brandRaw;
     cx.fill();
     cx.clip();
 
-    const ditherSpan = Math.max(0, fillLen - THUMB_MAIN - THUMB_INSET - 1);
+    const ditherSpan = Math.max(0, fillLen - thumbMain - THUMB_INSET - 1);
     if (ditherSpan >= DITHER_CELL && brandRgba && brandFgRgba) {
-      const dotColor = rgbaCss(resolveBayerDotColor(brandRgba, brandFgRgba), 1);
+      const dotColor = rgbaCss(resolveBayerDotColor(brandRgba, brandFgRgba), activeMix);
+      // Velocity and detent snaps briefly surge Bayer foam right behind the thumb, then settle back calm.
+      const energySurge = Math.min(0.24, speed * 0.045 + detentPulse * 0.14 + elasticAbs * 0.45);
       cx.beginPath();
       if (vertical) {
         const rows = Math.ceil(ditherSpan / DITHER_CELL);
-        const cols = Math.ceil(w / DITHER_CELL);
+        const startCol = Math.floor(trackX / DITHER_CELL);
+        const endCol = Math.ceil((trackX + trackW) / DITHER_CELL);
         for (let row = 0; row < rows; row++) {
           const u = (row * DITHER_CELL + 1) / ditherSpan;
-          if (u <= 0.12) continue;
-          const density = Math.min(0.56, ((u - 0.12) / 0.88) * 0.56);
+          if (u <= 0.1) continue;
+          const baseDensity = ((u - 0.1) / 0.9) * 0.56;
+          const leadWeight = u > 0.35 ? (u - 0.35) / 0.65 : 0;
+          const density = Math.min(0.76, baseDensity + energySurge * leadWeight * leadWeight);
           const py = trackLen - (row + 1) * DITHER_CELL;
-          for (let col = 0; col < cols; col++) {
+          for (let col = startCol; col < endCol; col++) {
             const threshold = (BAYER_4X4[row & 3]![col & 3]! + 0.5) / 16;
             if (density > threshold) {
               cx.rect(col * DITHER_CELL, py, DITHER_CELL, DITHER_CELL);
@@ -444,13 +775,16 @@ export function EffortFader(props: {
         }
       } else {
         const cols = Math.ceil(ditherSpan / DITHER_CELL);
-        const rows = Math.ceil(h / DITHER_CELL);
+        const startRow = Math.floor(trackY / DITHER_CELL);
+        const endRow = Math.ceil((trackY + trackH) / DITHER_CELL);
         for (let col = 0; col < cols; col++) {
           const u = (col * DITHER_CELL + 1) / ditherSpan;
-          if (u <= 0.12) continue;
-          const density = Math.min(0.56, ((u - 0.12) / 0.88) * 0.56);
+          if (u <= 0.1) continue;
+          const baseDensity = ((u - 0.1) / 0.9) * 0.56;
+          const leadWeight = u > 0.35 ? (u - 0.35) / 0.65 : 0;
+          const density = Math.min(0.76, baseDensity + energySurge * leadWeight * leadWeight);
           const px = col * DITHER_CELL;
-          for (let row = 0; row < rows; row++) {
+          for (let row = startRow; row < endRow; row++) {
             const threshold = (BAYER_4X4[row & 3]![col & 3]! + 0.5) / 16;
             if (density > threshold) {
               cx.rect(px, row * DITHER_CELL, DITHER_CELL, DITHER_CELL);
@@ -462,14 +796,52 @@ export function EffortFader(props: {
       cx.fill();
     }
 
-    // 4. Inset thumb capsule in brand-foreground (pure white on light/vivid dark; dark ink on graphite dark)
-    const thumbW = vertical ? THUMB_CROSS : THUMB_MAIN;
-    const thumbH = vertical ? THUMB_MAIN : THUMB_CROSS;
-    const thumbX = vertical ? (w - thumbW) / 2 : fillLen - THUMB_INSET - thumbW;
-    const thumbY = vertical ? trackLen - fillLen + THUMB_INSET : (h - thumbH) / 2;
+    // 4. Inset tactile thumb capsule (smoothly morphs from neutral card when waking up from Off)
+    const activeInset = clamp(THUMB_INSET - elasticAbs * 3.5, 1.8, THUMB_INSET);
+    const thumbX = vertical ? (w - thumbW) / 2 : fillLen - activeInset - thumbW;
+    const thumbY = vertical ? trackLen - fillLen + activeInset : (h - thumbH) / 2;
     traceRoundedRect(cx, thumbX, thumbY, thumbW, thumbH, THUMB_RADIUS);
-    cx.fillStyle = brandFgRaw;
+    if (cardRgba && brandFgRgba && activeMix < 0.995) {
+      cx.fillStyle = rgbaCss(mixRgba(cardRgba, brandFgRgba, activeMix), 1);
+    } else {
+      cx.fillStyle = brandFgRaw;
+    }
     cx.fill();
+
+    if (activeMix < 0.98 && hairlineHoverRgba) {
+      cx.strokeStyle = rgbaCss(hairlineHoverRgba, (1 - activeMix) * hairlineHoverRgba.a);
+      cx.lineWidth = 0.75;
+      cx.stroke();
+    }
+
+    // Subtle recessed hardware grip ridge across the capsule center (brightens subtly when grabbed)
+    if (brandRgba && activeMix > 0.35) {
+      const ridgeAlpha = (0.16 + grab * 0.22 + detentPulse * 0.12) * activeMix;
+      const ridgeLen = Math.max(4, thumbCross * 0.44);
+      const ridgeThick = 1.2;
+      cx.fillStyle = rgbaCss(brandRgba, ridgeAlpha);
+      if (vertical) {
+        traceRoundedRect(
+          cx,
+          thumbX + (thumbW - ridgeLen) / 2,
+          thumbY + (thumbH - ridgeThick) / 2,
+          ridgeLen,
+          ridgeThick,
+          ridgeThick / 2,
+        );
+      } else {
+        traceRoundedRect(
+          cx,
+          thumbX + (thumbW - ridgeThick) / 2,
+          thumbY + (thumbH - ridgeLen) / 2,
+          ridgeThick,
+          ridgeLen,
+          ridgeThick / 2,
+        );
+      }
+      cx.fill();
+    }
+
     cx.restore();
   };
 
@@ -493,6 +865,9 @@ export function EffortFader(props: {
       tooltip={readProp(props.tooltip, undefined as JSX.Element | undefined)}
       captureKeys={!isDisabled() ? ["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Home", "End"] : undefined}
       onKeyDown={handleKeyDown}
+      onMouseLeave={() => {
+        if (untracked(hoveredIndex) !== null) hoveredIndex.set(null);
+      }}
       onLayout={(e) => {
         if (e.bounds.size.width > 0) trackWidth = e.bounds.size.width;
         if (e.bounds.size.height > 0) trackHeight = e.bounds.size.height;
@@ -521,6 +896,12 @@ export function EffortFader(props: {
                 role="radio"
                 selected={selected()}
                 accessibilityLabel={`${tr("Reasoning", "思考深度")}: ${info.label}`}
+                onMouseEnter={() => {
+                  if (!isDisabled()) hoveredIndex.set(idx);
+                }}
+                onMouseLeave={() => {
+                  if (untracked(hoveredIndex) === idx) hoveredIndex.set(null);
+                }}
                 onPress={() => commitIndex(idx)}
                 class="min-h-0 min-w-0 flex-1 bg-transparent"
               />

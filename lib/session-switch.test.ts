@@ -3,6 +3,8 @@ import {
   countOpacityValleys,
   derivePresentation,
   finishCurtainPhase,
+  HIDDEN_CODING_SURFACE_EVICT_MS,
+  HIDDEN_SURFACE_EVICT_MS,
   KEEP_ALIVE_CODING_LIMIT,
   KEEP_ALIVE_PARKED_ROW_BUDGET,
   KEEP_ALIVE_PERSONA_LIMIT,
@@ -233,6 +235,8 @@ test("surface pool eviction enforces per-kind caps, row budget, and protects bot
   expect(KEEP_ALIVE_PERSONA_LIMIT).toBe(6);
   expect(KEEP_ALIVE_CODING_LIMIT).toBe(4);
   expect(KEEP_ALIVE_PARKED_ROW_BUDGET).toBe(2400);
+  expect(HIDDEN_SURFACE_EVICT_MS).toBe(300_000);
+  expect(HIDDEN_CODING_SURFACE_EVICT_MS).toBe(90_000);
 
   // 7 personas -> evicts oldest non-protected persona only.
   const personas = Array.from({ length: 7 }, (_, i) => ({

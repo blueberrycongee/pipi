@@ -9,7 +9,16 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { connectDaemon } from "./daemon-client.mjs";
 import { CAPABILITIES_VERSION } from "./pipi-capabilities.mjs";
-import { applySnapshotByteBudget, ControlWebSocketConnection, conversationStarted, createWsFrameReader, splitFrameChunkBounds } from "./pipi-daemon.mjs";
+import {
+  applySnapshotByteBudget,
+  ControlWebSocketConnection,
+  conversationStarted,
+  createWsFrameReader,
+  idleUnloadDue,
+  idleUnloadMsFor,
+  isUnloadableIdleSession,
+  splitFrameChunkBounds,
+} from "./pipi-daemon.mjs";
 import { closeMemoryDb, openMemoryDb } from "./memory-db.mjs";
 
 /** A boot-time agent probe can still be writing its cache while a daemon test
@@ -933,6 +942,40 @@ async function configureMockAgents(ctrl, mockBin, extra = {}, extraAgents = []) 
     ...extra,
   });
 }
+
+test("idle unload gives non-persona children the short TTL while guarding attached and watched sessions", () => {
+  const ttls = { idleUnloadMs: 8 * 60_000, childIdleUnloadMs: 75_000 };
+  const base = {
+    loaded: true,
+    exitExpected: false,
+    starting: false,
+    stopping: false,
+    status: "idle",
+    backgroundWatch: false,
+    attached: new Set(),
+    pendingPrompts: new Set(),
+    deliverQueue: [],
+    lastActive: 1_000,
+    depth: 1,
+    persona: false,
+  };
+  const childDueAt = base.lastActive + ttls.childIdleUnloadMs + 1;
+  const idleDueAt = base.lastActive + ttls.idleUnloadMs + 1;
+
+  assert.equal(idleUnloadMsFor(base, ttls), ttls.childIdleUnloadMs);
+  assert.equal(idleUnloadDue(base, childDueAt, ttls), true);
+  assert.equal(idleUnloadDue({ ...base, persona: true }, childDueAt, ttls), false);
+  assert.equal(idleUnloadDue({ ...base, depth: 0 }, childDueAt, ttls), false);
+  assert.equal(idleUnloadDue({ ...base, persona: true }, idleDueAt, ttls), true);
+  assert.equal(idleUnloadDue({ ...base, depth: 0 }, idleDueAt, ttls), true);
+
+  const attached = { ...base, attached: new Set(["client"]) };
+  const watched = { ...base, backgroundWatch: true };
+  assert.equal(isUnloadableIdleSession(attached), false);
+  assert.equal(isUnloadableIdleSession(watched), false);
+  assert.equal(idleUnloadDue(attached, idleDueAt, ttls), false);
+  assert.equal(idleUnloadDue(watched, idleDueAt, ttls), false);
+});
 
 test("L1 rejects empty prompts at control, attach, MCP, and group entry points before anything reaches Pi", async (t) => {
   const tmp = tempDir("pipi-daemon-l1-empty-");

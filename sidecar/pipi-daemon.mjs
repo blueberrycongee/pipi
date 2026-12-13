@@ -148,7 +148,9 @@ const positiveEnvNumber = (name, fallback) => {
   return Number.isFinite(value) && value > 0 ? value : fallback;
 };
 
-const IDLE_UNLOAD_MS = positiveEnvNumber("PIPI_DAEMON_IDLE_UNLOAD_MS", 8 * 60_000);
+export const IDLE_UNLOAD_MS = positiveEnvNumber("PIPI_DAEMON_IDLE_UNLOAD_MS", 8 * 60_000);
+export const CHILD_IDLE_UNLOAD_MS = positiveEnvNumber("PIPI_DAEMON_CHILD_IDLE_UNLOAD_MS", 75_000);
+export const IDLE_UNLOAD_SWEEP_MS = Math.min(30_000, IDLE_UNLOAD_MS, CHILD_IDLE_UNLOAD_MS);
 const WINDOWLESS_EXIT_MS = positiveEnvNumber("PIPI_DAEMON_IDLE_EXIT_MS", 2 * 60_000);
 const HOME_WATCHDOG_MS = positiveEnvNumber("PIPI_DAEMON_HOME_WATCHDOG_MS", 60_000);
 const MAX_LOADED_PER_TREE = Math.floor(positiveEnvNumber("PIPI_DAEMON_MAX_LOADED_PER_TREE", 4));
@@ -12506,8 +12508,8 @@ async function loadRegistry() {
 
 // ── Idle unload ──────────────────────────────────────────────────────────────
 
-setInterval(() => {
-  const isUnloadableIdle = (s) =>
+export function isUnloadableIdleSession(s) {
+  return (
     s.loaded &&
     !s.exitExpected &&
     !s.starting &&
@@ -12516,30 +12518,42 @@ setInterval(() => {
     !s.backgroundWatch &&
     s.attached.size === 0 &&
     !(s.pendingPrompts?.size > 0) &&
-    s.deliverQueue.length === 0;
+    s.deliverQueue.length === 0
+  );
+}
+
+export function idleUnloadMsFor(s, { idleUnloadMs = IDLE_UNLOAD_MS, childIdleUnloadMs = CHILD_IDLE_UNLOAD_MS } = {}) {
+  return !s.persona && s.depth >= 1 ? childIdleUnloadMs : idleUnloadMs;
+}
+
+export function idleUnloadDue(s, at = now(), ttls = {}) {
+  return isUnloadableIdleSession(s) && s.lastActive < at - idleUnloadMsFor(s, ttls);
+}
+
+setInterval(() => {
   const roots = new Set([...sessions.values()].map((s) => rootOf(s).id));
-  const cutoff = now() - IDLE_UNLOAD_MS;
+  const at = now();
   for (const rootId of roots) {
     const root = sessions.get(rootId);
     if (!root) continue;
     const tree = [root, ...descendantsOf(root)];
     // An attached session (or one watching an autonomous background wake) is never the unload's.
-    const loaded = tree.filter(isUnloadableIdle);
-    for (const session of loaded.filter((s) => s.lastActive < cutoff)) killProcess(session);
-    const still = loaded.filter((s) => !s.exitExpected && s.lastActive >= cutoff);
+    const loaded = tree.filter(isUnloadableIdleSession);
+    for (const session of loaded.filter((s) => idleUnloadDue(s, at))) killProcess(session);
+    const still = loaded.filter((s) => !s.exitExpected && !idleUnloadDue(s, at));
     if (still.length > MAX_LOADED_PER_TREE) {
       still.sort((a, b) => a.lastActive - b.lastActive);
       for (const session of still.slice(0, still.length - MAX_LOADED_PER_TREE)) killProcess(session);
     }
   }
-  const globalIdle = [...sessions.values()].filter(isUnloadableIdle);
+  const globalIdle = [...sessions.values()].filter(isUnloadableIdleSession);
   if (globalIdle.length > MAX_LOADED_IDLE) {
     const graceCutoff = now() - IDLE_GRACE_MS;
     const candidates = globalIdle.filter((s) => s.lastActive < graceCutoff).sort((a, b) => a.lastActive - b.lastActive);
     const excess = globalIdle.length - MAX_LOADED_IDLE;
     for (const session of candidates.slice(0, excess)) killProcess(session);
   }
-}, 60_000).unref();
+}, IDLE_UNLOAD_SWEEP_MS).unref();
 
 // ── Idle storage maintenance ────────────────────────────────────────────────
 
