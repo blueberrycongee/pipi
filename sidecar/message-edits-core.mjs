@@ -102,6 +102,7 @@ const deliveryMessage = (message) =>
     messageText(message)
       .replace(/^<pipi-persona\b[^>]*>[\s\S]*?<\/pipi-persona>\s*/, "")
       .replace(/^<pipi-capabilities-update\b[^>]*>[\s\S]*?<\/pipi-capabilities-update>\s*/, "")
+      .replace(/^<pipi-memory-context\b[^>]*>[\s\S]*?<\/pipi-memory-context>\s*/, "")
       .trim(),
   );
 export const backgroundDelivery = (message) => deliveryMessage(message) && !messageText(message).includes('<pipi-message from="user"');

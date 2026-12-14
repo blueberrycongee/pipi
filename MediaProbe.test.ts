@@ -97,3 +97,39 @@ test("video load dimensions merge into file probes so a remount starts at the re
     await removeTree(dir);
   }
 }, 10000);
+
+test("inlineVideoFrameBox preserves exact aspect ratio across standard and compact video shapes", () => {
+  expect(inlineVideoFrameBox({ width: 2400, height: 1664 })).toEqual({ width: 490, height: 340 });
+  expect(inlineVideoFrameBox({ width: 1600, height: 1200 })).toEqual({ width: 453, height: 340 });
+  expect(inlineVideoFrameBox({ width: 1080, height: 1080 })).toEqual({ width: 340, height: 340 });
+  expect(inlineVideoFrameBox({ width: 1080, height: 1920 })).toEqual({ width: 214, height: 380 });
+  expect(inlineVideoFrameBox({ width: 1080, height: 2400 })).toEqual({ width: 171, height: 380 });
+  expect(inlineVideoFrameBox({ width: 2560, height: 600 })).toEqual({ width: 520, height: 122 });
+
+  const tiny = inlineVideoFrameBox({ width: 180, height: 120 });
+  expect(Math.abs(tiny.width / tiny.height - 180 / 120)).toBeLessThan(0.02);
+
+  expect(inlineVideoFrameBox(undefined, true)).toEqual({ width: 224, height: 126 });
+  expect(inlineVideoFrameBox({ width: 2400, height: 1664 }, true)).toEqual({ width: 231, height: 160 });
+  expect(inlineVideoFrameBox({ width: 1080, height: 1920 }, true)).toEqual({ width: 90, height: 160 });
+});
+
+test("useFileProbe with video mode extracts MP4 header dimensions before native load", async () => {
+  const dir = tempDir("pipi-video-probe-mp4");
+  const path = `${dir}/wide.mp4`;
+  await fs.mkdir(dir, { recursive: true });
+  const wideUrl = (await import("./dev/media-fixture-wide.mp4")).default;
+  await fs.writeFile(path, new Uint8Array(await (await fetch(wideUrl)).arrayBuffer()));
+
+  try {
+    const probe = useFileProbe(() => path, () => "video");
+    expect(await until(() => probe()?.width !== undefined)).toBe(true);
+    expect(probe()?.exists).toBe(true);
+    expect(probe()?.width).toBe(1920);
+    expect(probe()?.height).toBe(1080);
+    expect(inlineVideoNaturalDims({ path })).toEqual({ width: 1920, height: 1080 });
+  } finally {
+    await fs.unlink(path).catch(() => undefined);
+    await removeTree(dir);
+  }
+}, 10000);

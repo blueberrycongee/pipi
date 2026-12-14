@@ -287,6 +287,7 @@ function stripPersonaPreambles(text) {
   return String(text ?? "")
     .replace(/^<pipi-persona\b[^>]*>[\s\S]*?<\/pipi-persona>\s*/, "")
     .replace(/^<pipi-capabilities-update\b[^>]*>[\s\S]*?<\/pipi-capabilities-update>\s*/, "")
+    .replace(/^<pipi-memory-context\b[^>]*>[\s\S]*?<\/pipi-memory-context>\s*/, "")
     .trim();
 }
 

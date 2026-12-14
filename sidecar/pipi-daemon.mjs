@@ -360,6 +360,35 @@ function memoryPersonaIdForCaller(caller, explicit) {
   return memoryPersonaIdForSession(caller);
 }
 
+function canonicalMemoryProject(rawPath, baseCwd) {
+  if (typeof rawPath !== "string" || !rawPath.trim()) return undefined;
+  const resolved = normalizeLocalPathInput(rawPath, baseCwd);
+  if (!resolved) return undefined;
+  const mapped = pipiProjectListPath(resolved);
+  if (!mapped || isPersonaDir(mapped) || isChatDir(mapped)) return undefined;
+  return mapped;
+}
+
+function sessionMemoryProject(session) {
+  if (!session || session.persona) return undefined;
+  for (const candidate of [session.worktree?.baseCwd, session.worktree?.path, session.cwd]) {
+    const project = canonicalMemoryProject(candidate);
+    if (project) return project;
+  }
+  return undefined;
+}
+
+function allowedGroupIdsForPersona(personaId) {
+  const pid = normalizePersonaId(personaId);
+  const allowed = [];
+  for (const group of groupStore.groups ?? []) {
+    if (!group?.id) continue;
+    const members = Array.isArray(group.memberPersonaIds) ? group.memberPersonaIds : [];
+    if (members.some((member) => normalizePersonaId(member) === pid)) allowed.push(group.id);
+  }
+  return allowed;
+}
+
 function memorySessionSnapshot(session) {
   return {
     sessionId: session.id,
@@ -367,6 +396,7 @@ function memorySessionSnapshot(session) {
     personaId: memoryPersonaIdForSession(session),
     agentId: session.agentId,
     cwd: session.cwd,
+    project: sessionMemoryProject(session),
     filePath: session.file,
   };
 }
@@ -387,10 +417,17 @@ function queueSessionMemoryIndex(session) {
   else if (session?.discoveringFile) void session.discoveringFile.then(enqueueForSession);
 }
 
-function queueGroupMemoryIndex(groupId, message) {
+function queueGroupMemoryIndex(groupId, message, group) {
   if (!groupId || !message) return;
+  const liveGroup = group ?? getGroup(groupStore, groupId);
+  const memberPersonaIds = Array.isArray(liveGroup?.memberPersonaIds) ? [...liveGroup.memberPersonaIds] : [];
+  const recipientPersonaId = typeof message.targetPersonaId === "string" && message.targetPersonaId.trim()
+    ? normalizePersonaId(message.targetPersonaId)
+    : typeof message.recipientPersonaId === "string" && message.recipientPersonaId.trim()
+      ? normalizePersonaId(message.recipientPersonaId)
+      : undefined;
   enqueueMemoryWork(`index group ${groupId}`, () =>
-    withMemoryDb((db, mod) => mod.indexGroupMessage(db, { groupId, message })),
+    withMemoryDb((db, mod) => mod.indexGroupMessage(db, { groupId, message, memberPersonaIds, recipientPersonaId })),
   );
 }
 
@@ -548,14 +585,33 @@ async function importPersonaMemoryBody(personaId, memoryBody) {
 }
 
 function memoryToolPersonaProject(caller, args) {
-  if (typeof args.project === "string" && args.project.trim()) return normalizeLocalPathInput(args.project, caller?.cwd);
+  if (typeof args.project === "string" && args.project.trim()) {
+    const baseCwd = caller && !caller.persona && !isPersonaDir(caller.cwd) && !isChatDir(caller.cwd) ? caller.cwd : undefined;
+    const resolved = normalizeLocalPathInput(args.project, baseCwd);
+    if (!resolved) return undefined;
+    return pipiWorktreeBaseCwd(resolved) ?? resolved;
+  }
   return undefined;
+}
+
+function assertSessionCanModifyMemory(caller, callerPersonaId, existing, id) {
+  if (!caller || !existing) return;
+  const owner = normalizePersonaId(existing.persona_id);
+  if (existing.scope === "global" || owner === "global" || owner === callerPersonaId) return;
+  throw new Error(`session caller cannot modify memory "${id}" owned by persona "${owner}"`);
 }
 
 async function callMemoryTool(caller, args = {}) {
   const action = typeof args.action === "string" ? args.action.trim() : "";
   if (!MEMORY_ACTIONS.has(action)) throw new Error('memory action must be one of "schema", "sql", "search", "list", "remember", "forget", "compact"');
-  const personaId = memoryPersonaIdForCaller(caller, args.personaId);
+  const callerPersonaId = caller ? memoryPersonaIdForSession(caller) : undefined;
+  if (caller && typeof args.personaId === "string" && args.personaId.trim()) {
+    const requested = normalizePersonaId(args.personaId);
+    if (requested !== callerPersonaId) {
+      throw new Error(`session caller cannot access memory for persona "${requested}"`);
+    }
+  }
+  const personaId = caller ? callerPersonaId : memoryPersonaIdForCaller(caller, args.personaId);
   const allPersonas = !caller && args.allPersonas === true;
   if (action === "sql" || action === "search") await primeMemoryIndex(caller);
   // Opening the memory panel must first fold any newly edited legacy MEMORY.md
@@ -571,6 +627,7 @@ async function callMemoryTool(caller, args = {}) {
       await warmPersonaMemory(personaId);
     }
   }
+  const allowedGroupIds = allowedGroupIdsForPersona(personaId);
   // Mutations and reads share the same memory queue as transcript indexing and
   // persona purges. Without that serialization a tool call that is still in
   // withMemoryDb's async open phase can commit after persona_delete's purge.
@@ -584,6 +641,7 @@ async function callMemoryTool(caller, args = {}) {
           ...mod.queryMemorySql(db, args.sql, {
             params: args.params,
             maxRows: Number.isFinite(Number(args.limit)) ? Number(args.limit) : undefined,
+            ...(caller ? { scope: { personaId: callerPersonaId, allowedGroupIds } } : {}),
           }),
           personaId,
         };
@@ -594,6 +652,12 @@ async function callMemoryTool(caller, args = {}) {
           ...mod.searchMemory(db, args.query, {
             personaId,
             project: memoryToolPersonaProject(caller, args),
+            projectOnly: args.projectOnly === true,
+            includeGlobal: args.includeGlobal,
+            includeArchived: args.includeArchived === true,
+            includeSuperseded: args.includeSuperseded === true,
+            includeExcluded: !caller && args.includeExcluded === true,
+            allowedGroupIds,
             limit: args.limit,
             includeMessages: args.includeMessages !== false,
           }),
@@ -608,8 +672,13 @@ async function callMemoryTool(caller, args = {}) {
             query: args.query,
             kind: args.kind,
             scope: args.scope,
+            project: memoryToolPersonaProject(caller, args),
+            projectOnly: args.projectOnly === true,
+            includeGlobal: args.includeGlobal,
             pinnedOnly: args.pinnedOnly === true,
             includeArchived: args.includeArchived === true,
+            includeSuperseded: args.includeSuperseded === true,
+            supersedesId: typeof args.supersedesId === "string" && args.supersedesId.trim() ? args.supersedesId.trim() : undefined,
             limit: args.limit,
             offset: args.offset,
           }),
@@ -618,10 +687,21 @@ async function callMemoryTool(caller, args = {}) {
       case "remember": {
         const scope = typeof args.scope === "string" && args.scope.trim() ? args.scope.trim() : undefined;
         const optional = (key, value) => (value === undefined ? {} : { [key]: value });
-        const updating = typeof args.id === "string" && args.id.trim();
-        const project = memoryToolPersonaProject(caller, args) ?? (scope === "project" ? normalizeLocalPathInput(caller?.cwd) : undefined);
+        const updating = typeof args.id === "string" && args.id.trim() ? args.id.trim() : undefined;
+        const supersedesId = typeof args.supersedesId === "string" && args.supersedesId.trim() ? args.supersedesId.trim() : undefined;
+        if (caller && updating) {
+          assertSessionCanModifyMemory(caller, callerPersonaId, mod.getMemoryById(db, updating), updating);
+        }
+        if (caller && supersedesId) {
+          assertSessionCanModifyMemory(caller, callerPersonaId, mod.getMemoryById(db, supersedesId), supersedesId);
+        }
+        // Prefer an explicit project argument; when inferring from the caller,
+        // fold pipi worktrees back to their primary repo and never treat a
+        // Super Agent's persona dir or workspace-free Chat dir as a project.
+        const project = memoryToolPersonaProject(caller, args) ?? (scope === "project" ? sessionMemoryProject(caller) : undefined);
         const write = mod.rememberMemory(db, {
-          ...(updating ? { id: args.id.trim() } : {}),
+          ...(updating ? { id: updating } : {}),
+          ...(supersedesId ? { supersedesId } : {}),
           ...optional("title", args.title),
           ...optional("content", args.content),
           ...optional("kind", args.kind),
@@ -630,10 +710,13 @@ async function callMemoryTool(caller, args = {}) {
           ...optional("tags", args.tags),
           ...optional("pinned", args.pinned),
           ...optional("dedupe", args.dedupe),
+          ...optional("sourceKind", args.sourceKind),
+          ...optional("sourceMessageId", args.sourceMessageId),
+          ...optional("sourceGroupId", args.sourceGroupId),
           // A partial update/restore must not silently transfer ownership or
           // overwrite the original provenance merely because the caller is the
           // one pressing undo/pin in the control surface.
-          ...(updating && typeof args.personaId !== "string" ? {} : { personaId }),
+          ...((updating || supersedesId) && typeof args.personaId !== "string" ? {} : { personaId }),
           ...(updating ? {} : { sourceSessionId: caller?.id }),
         });
         const memory = write.memory ?? write;
@@ -641,12 +724,23 @@ async function callMemoryTool(caller, args = {}) {
         memoryMutationCommitted(ownerPersonaId, "remember");
         cachePinnedMemories(db, mod, ownerPersonaId);
         const result = { memory, personaId: ownerPersonaId };
-        for (const key of ["deduped", "replacedId", "similar"]) if (write[key] !== undefined) result[key] = write[key];
+        for (const key of ["deduped", "replacedId", "supersededId", "possibleRelated", "similar"]) {
+          if (write[key] !== undefined) result[key] = write[key];
+        }
         return result;
       }
       case "forget": {
         if (typeof args.id !== "string" || !args.id.trim()) throw new Error("memory forget requires id");
-        const result = mod.forgetMemory(db, args.id.trim(), { hard: args.hard === true });
+        const targetId = args.id.trim();
+        if (caller) {
+          assertSessionCanModifyMemory(caller, callerPersonaId, mod.getMemoryById(db, targetId), targetId);
+        }
+        const result = mod.forgetMemory(db, targetId, {
+          hard: args.hard === true,
+          excludeSource: args.excludeSource !== false,
+          sourceMessageId: args.sourceMessageId,
+          sourceGroupId: args.sourceGroupId,
+        });
         const ownerPersonaId = normalizePersonaId(result.personaId ?? personaId);
         memoryMutationCommitted(ownerPersonaId, "forget");
         cachePinnedMemories(db, mod, ownerPersonaId);
@@ -891,7 +985,7 @@ const sessionsByFile = new Map(); // file path -> session id
 // `unlinkSession` and every reparent, so a subtree walk costs its own size
 // instead of a scan of every session (`descendantsOf` below).
 const childrenByParent = new Map();
-const pairCounts = new Map(); // "from->to" -> delivered messages since last user turn
+const pairCounts = new Map(); // "from->to" -> delivered messages since last human message on either end
 
 const configuredSyncCapacity = Number(process.env.PIPI_SYNC_LOG_CAPACITY);
 const syncLog = new SyncLog({
@@ -2040,7 +2134,7 @@ function publishGroupMessage(groupId, input) {
   const group = getGroup(groupStore, groupId);
   if (message && group) {
     broadcastGroupFrame("group_message", { groupId, message, group: groupActivityRecord(group) });
-    queueGroupMemoryIndex(groupId, message);
+    queueGroupMemoryIndex(groupId, message, group);
   }
   return { message, group };
 }
@@ -5915,6 +6009,7 @@ function observeWrite(session, line, writer) {
     if (typeof record.id === "string") session.pendingPrompts?.add(record.id);
     // A prompt written by an attached client (the UI) or the daemon itself.
     if (!String(record.id ?? "").startsWith(INTERNAL_PREFIX)) {
+      noteHumanIntervention(session.id, record.message);
       if (!groupInitiatorId(session.initiator)) {
         blockMessageEdit(session, record.message);
         session.initiator = "user";
@@ -5927,9 +6022,6 @@ function observeWrite(session, line, writer) {
         session.turnNoop = false;
         session.turnProtocolSilent = false;
         session.turnRawAnswer = "";
-        pairCounts.forEach((_, key) => {
-          if (key.endsWith(`->${session.id}`) || key.startsWith(`${session.id}->`)) pairCounts.delete(key);
-        });
       }
     }
   }
@@ -6061,14 +6153,47 @@ function onSettled(session, record) {
 // ── Delivery ─────────────────────────────────────────────────────────────────
 
 const ANSWER_BUDGET = 6000;
-const envelope = (session, text, status) => {
-  const body =
+const envelope = (session, text, status, { prefix } = {}) => {
+  const clipped =
     text.length > ANSWER_BUDGET
       ? `${clip(text, ANSWER_BUDGET)}\n\n… (truncated — read the full reply with session_read, session "${session.id}")`
       : text;
+  const body = prefix ? (clipped ? `${prefix}\n\n${clipped}` : prefix) : clipped;
   return `<pipi-message from="${session.id}" title="${xml(session.title)}" agent="${xml(session.agentName)}" status="${status}" at="${now()}">\n${body}\n</pipi-message>`;
 };
 const xml = (text) => String(text).replace(/[<>&"']/g, (c) => ({ "<": "&lt;", ">": "&gt;", "&": "&amp;", '"': "&quot;", "'": "&apos;" })[c]);
+
+const NON_HUMAN_DELIVERY_RE = /^(?:<pipi-(message|event)\b(?:[^>"']|"[^"]*"|'[^']*')*>[\s\S]*?<\/pipi-\1>\s*)+$/;
+
+/**
+ * Whether raw prompt text is a daemon protocol envelope (`<pipi-message>` or
+ * `<pipi-event>`) rather than a genuine human message. Prevents automated
+ * events, heartbeats, or relayed agent envelopes from resetting pair guards.
+ */
+function isNonHumanEnvelopeText(text) {
+  if (typeof text !== "string") return false;
+  const stripped = text
+    .replace(/^<pipi-persona\b[^>]*>[\s\S]*?<\/pipi-persona>\s*/, "")
+    .replace(/^<pipi-capabilities-update\b[^>]*>[\s\S]*?<\/pipi-capabilities-update>\s*/, "")
+    .replace(/^<pipi-memory-context\b[^>]*>[\s\S]*?<\/pipi-memory-context>\s*/, "")
+    .trim();
+  return NON_HUMAN_DELIVERY_RE.test(stripped);
+}
+
+/** Clears every directed pair exchange counter involving `sessionId` (either direction). */
+function resetPairCountsForSession(sessionId) {
+  if (!sessionId) return;
+  const fromPrefix = `${sessionId}->`;
+  const toSuffix = `->${sessionId}`;
+  for (const key of pairCounts.keys()) {
+    if (key.startsWith(fromPrefix) || key.endsWith(toSuffix)) pairCounts.delete(key);
+  }
+}
+
+/** Resets `sessionId`'s pair exchange counters only when the inbound text is a real human message. */
+function noteHumanIntervention(sessionId, text) {
+  if (!isNonHumanEnvelopeText(text)) resetPairCountsForSession(sessionId);
+}
 
 /** Increments one directed session-to-session edge and reports the ping-pong refusal, if it tripped. */
 function pairExchangeError(caller, target) {
@@ -6205,9 +6330,7 @@ async function deferClientPromptBehindGroup(session, conn, line, streamId) {
     ...(images ? { images } : {}),
   });
   persistDeliveries(session);
-  pairCounts.forEach((_, key) => {
-    if (key.endsWith(`->${session.id}`) || key.startsWith(`${session.id}->`)) pairCounts.delete(key);
-  });
+  noteHumanIntervention(session.id, record.message);
   if (typeof record.id === "string" && record.id) {
     send(conn, {
       type: "out",
@@ -6760,6 +6883,7 @@ const channelRegistry = createChannelRegistry({
   deliverInbound: async ({ target, text, initiator, attachments }) => {
     if (!validatePromptPayload({ text, attachments }).ok) return;
     const imageSupport = attachments?.images?.length ? await resolveImageSupport(target) : undefined;
+    noteHumanIntervention(target.id, text);
     await deliverMessage(target, text, initiator, attachments, imageSupport);
   },
   onStatusChange: (channelType, status) => broadcastChannelStatus(channelType, status),
@@ -7131,16 +7255,25 @@ const SESSION_TOOLS = [
         content: { type: "string", description: "remember: memory body." },
         kind: { type: "string", enum: ["preference", "decision", "fact", "thread", "person"], description: "remember: memory kind (default fact); list: optional kind filter." },
         scope: { type: "string", enum: ["global", "persona", "project"], description: "remember: visibility scope (default persona); list: optional scope filter." },
-        project: { type: "string", description: "Optional project path/key for project-scoped memories and searches." },
+        project: { type: "string", description: "Optional project path/key for project-scoped memories, lists, and searches." },
+        projectOnly: { type: "boolean", description: "search/list: restrict strictly to the specified project without including matching global rules (default false)." },
+        includeGlobal: { type: "boolean", description: "search/list: set false to exclude global rules when filtering by project (alias for projectOnly: true)." },
         tags: { type: "array", items: { type: "string" }, description: "remember: optional tags." },
         pinned: { type: "boolean", description: "remember: pin into future Super Agent openings (bounded to 4 KB total)." },
-        dedupe: { type: "boolean", description: "remember: set false to force a new row instead of merging high-confidence duplicates (default true)." },
+        dedupe: { type: "boolean", description: "remember: set false to force a new row instead of merging exact conservative duplicates (default true)." },
+        supersedesId: { type: "string", description: "remember: existing memory id that this new decision explicitly supersedes in one transaction." },
+        sourceKind: { type: "string", enum: ["user", "assistant", "subagent", "automation"], description: "remember: provenance class of the recorded evidence (default user)." },
+        sourceMessageId: { type: "string", description: "remember/forget: optional indexed message id linking this memory to its source quote." },
+        sourceGroupId: { type: "string", description: "remember/forget: optional group id when the evidence originated from a group chat." },
         hard: { type: "boolean", description: "forget: permanently delete instead of the default soft archive." },
+        excludeSource: { type: "boolean", description: "forget: exclude linked source quotes from automatic recall and default search (default true)." },
         personaId: { type: "string", description: "Optional Super Agent id; defaults to the calling session's owning Super Agent, then default." },
         limit: { type: "number", description: "search/sql/list row limit (bounded; list defaults to 100, maximum 500)." },
         includeMessages: { type: "boolean", description: "search: include indexed session/group messages (default true)." },
         pinnedOnly: { type: "boolean", description: "list: return only pinned memories." },
-        includeArchived: { type: "boolean", description: "list: include archived memories instead of only active rows." },
+        includeArchived: { type: "boolean", description: "list/search: include archived memories instead of only active rows." },
+        includeSuperseded: { type: "boolean", description: "list/search: include superseded historical versions instead of only current active rows." },
+        includeExcluded: { type: "boolean", description: "search: control-plane option to include previously excluded source messages." },
         offset: { type: "number", description: "list: skip this many matching memories for pagination (default 0)." },
       },
       required: ["action"],
@@ -8503,7 +8636,36 @@ async function callSessionTool(caller, name, args = {}, options = {}) {
           return;
         }
         const imageSupport = hasAttachments ? await resolveImageSupport(session, args.model) : undefined;
-        const text = envelope(caller ?? { id: "user", title: "you", agentName: "you" }, args.message || "", "idle");
+        let memoryContextBlock = "";
+        if (
+          caller?.persona === true &&
+          typeof args.cwd === "string" &&
+          args.cwd.trim() &&
+          typeof args.message === "string" &&
+          args.message.trim() &&
+          (memoryDb || fs.existsSync(path.join(home, "memory.sqlite")))
+        ) {
+          const relayProject = sessionMemoryProject(session);
+          if (relayProject) {
+            const relayPersonaId = memoryPersonaIdForSession(caller);
+            const relay = await enqueueMemoryWork(`relay memory ${session.id}`, () =>
+              withMemoryDb((db, mod) =>
+                mod.selectProjectRelayMemories(db, {
+                  personaId: relayPersonaId,
+                  project: relayProject,
+                  taskText: args.message,
+                }),
+              ),
+            );
+            if (relay?.block) memoryContextBlock = relay.block;
+          }
+        }
+        const text = envelope(
+          caller ?? { id: "user", title: "you", agentName: "you" },
+          args.message || "",
+          "idle",
+          memoryContextBlock ? { prefix: memoryContextBlock } : undefined,
+        );
         const outgoing = composeMessageWithAttachments(text, attachments, imageSupport);
         const sent = writePrompt(session, outgoing.text, session.initiator, outgoing.images);
         finishDelivery(sent ? imageSupport : { supported: false, reason: "the agent process closed before the first prompt" });
@@ -11284,9 +11446,7 @@ async function controlOp(conn, msg) {
       if (isRootPersonaSession(session)) session.upstreamInitiator = "user";
       if (sender.kind === "user") {
         // A message from the person resets the ping-pong guard for this session.
-        pairCounts.forEach((_, key) => {
-          if (key.endsWith(`->${session.id}`) || key.startsWith(`${session.id}->`)) pairCounts.delete(key);
-        });
+        noteHumanIntervention(session.id, body);
       }
       const delivery = deliverMessage(session, controlMessageText(sender, body), deliveryInitiator, attachments, imageSupport, undefined, validImages);
       const queued = delivery !== false;
@@ -11671,6 +11831,7 @@ async function controlOp(conn, msg) {
           mentions,
           at: Date.now(),
         });
+        noteHumanIntervention(target.id, body);
         const delivery = deliverMessage(target, enrichedText, groupInitiator(group.id), attachments, undefined);
         setGroupResponding(group.id, targetPersonaId, delivery === false ? "working" : "queued");
         respond(conn, id, "group_send", { delivered: delivery === false, delivery: delivery || "delivered", targetPersonaId });

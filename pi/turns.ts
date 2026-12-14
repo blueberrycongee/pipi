@@ -176,11 +176,19 @@ export interface AutomationReceiptDisplayRow {
   afterTime?: boolean;
 }
 
-/** A run of directly adjacent delivered answers, folded into one quiet divider. */
+/** A run of directly adjacent delivered answers on the same local day, folded into one quiet capsule. */
 export interface DeliveryGroupRow {
   kind: "delivery-group";
   id: string;
   items: Extract<Row, { kind: "delivery" }>[];
+  afterTime?: boolean;
+}
+
+/** A run of directly adjacent trigger events on the same local day, folded into one quiet capsule. */
+export interface EventGroupRow {
+  kind: "event-group";
+  id: string;
+  items: Extract<Row, { kind: "event" }>[];
   afterTime?: boolean;
 }
 
@@ -200,6 +208,7 @@ export type DisplayRow =
   | PersonaCardDisplayRow
   | AutomationReceiptDisplayRow
   | DeliveryGroupRow
+  | EventGroupRow
   | TimeDividerRow;
 
 // ── Tool Classification & Copywriting ────────────────────────────────────────
@@ -1195,27 +1204,42 @@ function mediaItemKey(item: MediaItem): string | undefined {
 }
 
 /**
- * Folds a run of deliveries that are adjacent in the final display flow. A lone
- * delivery keeps its original row untouched; two or more share one stable row
- * with the first delivery's own id, so a report arriving beside them grows the row in place.
+ * Folds runs of directly adjacent deliveries or trigger events on the same local
+ * calendar day into quiet aggregate rows. A lone row keeps its original row
+ * untouched; two or more share one stable row with the first item's own id, so
+ * subsequent quiet wakes grow the row in place without bridging across days.
  */
-function aggregateDeliveryRows(rows: readonly DisplayRow[]): DisplayRow[] {
+function aggregateQuietWakeRows(rows: readonly DisplayRow[]): DisplayRow[] {
   const out: DisplayRow[] = [];
   let i = 0;
   while (i < rows.length) {
     const row = rows[i];
-    if (row.kind !== "delivery") {
+    if (row.kind !== "delivery" && row.kind !== "event") {
       out.push(row);
       i++;
       continue;
     }
-    const items: Extract<Row, { kind: "delivery" }>[] = [];
-    while (i < rows.length && rows[i].kind === "delivery") {
-      items.push(rows[i] as Extract<Row, { kind: "delivery" }>);
+    const kind = row.kind;
+    let lastValidAt: number | undefined;
+    const start = i;
+    while (i < rows.length && rows[i].kind === kind) {
+      const cur = rows[i] as Extract<Row, { kind: "delivery" | "event" }>;
+      const curAt = validTimestamp(cur.at);
+      if (curAt !== undefined && lastValidAt !== undefined && !isSameLocalDay(lastValidAt, curAt)) {
+        break;
+      }
+      if (curAt !== undefined) lastValidAt = curAt;
       i++;
     }
-    if (items.length === 1) out.push(items[0]);
-    else out.push({ kind: "delivery-group", id: items[0].id, items });
+    if (i - start === 1) {
+      out.push(rows[start]);
+    } else if (kind === "delivery") {
+      const items = rows.slice(start, i) as Extract<Row, { kind: "delivery" }>[];
+      out.push({ kind: "delivery-group", id: items[0].id, items });
+    } else {
+      const items = rows.slice(start, i) as Extract<Row, { kind: "event" }>[];
+      out.push({ kind: "event-group", id: items[0].id, items });
+    }
   }
   return out;
 }
@@ -1683,7 +1707,8 @@ function withAfterTime(row: DisplayRow): DisplayRow {
     row.kind === "automation-receipt" ||
     row.kind === "delivery" ||
     row.kind === "delivery-group" ||
-    row.kind === "event"
+    row.kind === "event" ||
+    row.kind === "event-group"
   ) {
     return { ...row, afterTime: true };
   }
@@ -1721,19 +1746,30 @@ function insertTimeDividers(display: DisplayRow[]): DisplayRow[] {
       result.push(maybeEmitDivider(row, `time:${row.id}`, validTimestamp(row.at)));
       continue;
     }
-    if (row.kind === "delivery" || row.kind === "delivery-group") {
-      sawPromptInTurn = true;
-      inAssistantTurn = false;
-      curTurnHadHeader = false;
-      const at = row.kind === "delivery" ? validTimestamp(row.at) : validTimestamp(row.items[0]?.at);
-      result.push(maybeEmitDivider(row, `time:${row.id}`, at));
-      continue;
-    }
-    if (row.kind === "event") {
+    if (row.kind === "delivery" || row.kind === "event") {
       sawPromptInTurn = true;
       inAssistantTurn = false;
       curTurnHadHeader = false;
       result.push(maybeEmitDivider(row, `time:${row.id}`, validTimestamp(row.at)));
+      continue;
+    }
+    if (row.kind === "delivery-group" || row.kind === "event-group") {
+      sawPromptInTurn = true;
+      inAssistantTurn = false;
+      curTurnHadHeader = false;
+      let firstValidAt: number | undefined;
+      let lastValidAt: number | undefined;
+      for (const item of row.items) {
+        const ts = validTimestamp(item.at);
+        if (ts !== undefined) {
+          if (firstValidAt === undefined) firstValidAt = ts;
+          lastValidAt = ts;
+        }
+      }
+      result.push(maybeEmitDivider(row, `time:${row.id}`, firstValidAt));
+      if (firstValidAt !== undefined && lastValidAt !== undefined) {
+        prevTurnTs = lastValidAt;
+      }
       continue;
     }
     if (row.kind === "bash" || row.kind === "notice" || row.kind === "summary") {
@@ -1766,7 +1802,7 @@ function insertTimeDividers(display: DisplayRow[]): DisplayRow[] {
 }
 
 function finishDisplayRows(out: DisplayRow[], persona: boolean, sessionRunning: boolean): DisplayRow[] {
-  const display = insertTimeDividers(aggregateDeliveryRows(out));
+  const display = insertTimeDividers(aggregateQuietWakeRows(out));
   // In Pip SMS mode, tag consecutive user bubbles with cluster boundaries and
   // show a quiet delivery/read receipt under the trailing user message before Pip replies.
   // Pip shows no queue: a message the engine holds is as sent as any, so the
@@ -2370,7 +2406,33 @@ function sameDeliveryAttachments(a: Extract<Row, { kind: "delivery" }>["attachme
 }
 
 function sameDelivery(a: Extract<Row, { kind: "delivery" }>, b: Extract<Row, { kind: "delivery" }>): boolean {
-  return a === b || (a.from === b.from && a.fromTitle === b.fromTitle && a.agent === b.agent && a.status === b.status && a.text === b.text && sameDeliveryAttachments(a.attachments, b.attachments));
+  return (
+    a === b ||
+    (a.from === b.from &&
+      a.fromTitle === b.fromTitle &&
+      a.agent === b.agent &&
+      a.status === b.status &&
+      a.text === b.text &&
+      a.at === b.at &&
+      sameDeliveryAttachments(a.attachments, b.attachments))
+  );
+}
+
+function sameEvent(a: Extract<Row, { kind: "event" }>, b: Extract<Row, { kind: "event" }>): boolean {
+  return (
+    a === b ||
+    (a.eventId === b.eventId &&
+      a.trigger === b.trigger &&
+      a.name === b.name &&
+      a.source === b.source &&
+      a.topic === b.topic &&
+      a.summary === b.summary &&
+      a.count === b.count &&
+      a.text === b.text &&
+      a.test === b.test &&
+      a.at === b.at &&
+      sameDeliveryAttachments(a.attachments, b.attachments))
+  );
 }
 
 function sameRow(a: DisplayRow, b: DisplayRow): boolean {
@@ -2413,11 +2475,12 @@ function sameRow(a: DisplayRow, b: DisplayRow): boolean {
   if (a.kind === "persona-card" && b.kind === "persona-card") return a.card === b.card && a.afterTime === b.afterTime && samePipSlot(a.pip, b.pip);
   if (a.kind === "automation-receipt" && b.kind === "automation-receipt") return a.receipt.eventId === b.receipt.eventId && a.afterTime === b.afterTime && samePipSlot(a.pip, b.pip);
   if (a.kind === "delivery" && b.kind === "delivery") return a.afterTime === b.afterTime && sameDelivery(a, b);
-  if (a.kind === "event" && b.kind === "event") {
-    return a.afterTime === b.afterTime && a.eventId === b.eventId && a.name === b.name && a.source === b.source && a.summary === b.summary && a.text === b.text && a.test === b.test && sameDeliveryAttachments(a.attachments, b.attachments);
-  }
+  if (a.kind === "event" && b.kind === "event") return a.afterTime === b.afterTime && sameEvent(a, b);
   if (a.kind === "delivery-group" && b.kind === "delivery-group") {
     return a.afterTime === b.afterTime && a.items.length === b.items.length && a.items.every((item, at) => sameDelivery(item, b.items[at]));
+  }
+  if (a.kind === "event-group" && b.kind === "event-group") {
+    return a.afterTime === b.afterTime && a.items.length === b.items.length && a.items.every((item, at) => sameEvent(item, b.items[at]));
   }
   if (a.kind === "activity" && b.kind === "activity") return a.live === b.live && a.mayGrow === b.mayGrow && sameList(a.steps, b.steps);
   if (a.kind === "turn" && b.kind === "turn") {

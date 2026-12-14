@@ -62,6 +62,21 @@ async function launch(paneWidth: number, extraStorage: Record<string, string> = 
   return app;
 }
 
+test("the welcome hero keeps 18pt over the workspace capsule and its 34pt foot share below", async () => {
+  const app = await launch(860);
+  await app.wait(300);
+
+  const composer = box(app, "id:composer-message-bar");
+  const project = box(app, "label:Project this session works in");
+  near(project.y - (composer.y + composer.height), 18);
+
+  // `launch` keeps the pane 900pt tall: the hero's foot joins the lower flex share.
+  const hero = box(app, "id:composer-hero");
+  const free = 900 - hero.height - 136 - 34;
+  near(hero.y, 136 + (free * 9) / 20);
+  near(900 - (hero.y + hero.height), 34 + (free * 11) / 20);
+});
+
 for (const paneWidth of [520, 860, 1200]) {
   test(`a ${paneWidth}pt pane: coding and Pip share the exact same centered 960pt stage`, async () => {
     const app = await launch(paneWidth);

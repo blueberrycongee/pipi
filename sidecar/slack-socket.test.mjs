@@ -868,6 +868,97 @@ process.stdin.on("data", (chunk) => {
   assert.equal(mock.state.postMessages[1].thread_ts, undefined);
   assert.match(mock.state.postMessages[1].text, /Echo:/);
 
+  // Slack human messages reset session_send exchange limits whether Slack companion is `from` or `to`,
+  // while Slack bot messages do not.
+  const peer = (await full.call("start_session", { input: { title: "Peer", agentId: "pi", cwd: home, message: "ready-peer" } })).session;
+  await full.call("wait", { sessionId: peer.id });
+  const slackSession = adopted.session;
+
+  // Exhaust `slackSession -> peer` (8 sends -> 9th trips exchange limit).
+  for (let i = 1; i <= 8; i++) {
+    await full.call("send", { sessionId: peer.id, message: `slack-from-${i}`, fromSessionId: slackSession.id });
+    await full.call("wait", { sessionId: peer.id });
+  }
+  await assert.rejects(
+    full.call("send", { sessionId: peer.id, message: "slack-from-9", fromSessionId: slackSession.id }),
+    /exchange limit reached between these two sessions/,
+  );
+
+  // Bot message on Slack is dropped and must NOT reset `(slackSession, peer)`.
+  mock.sendFrame({
+    envelope_id: "env-e2e-bot-no-reset",
+    type: "events_api",
+    payload: {
+      event_id: "EvE2EBotNoReset",
+      event: {
+        type: "message",
+        channel_type: "im",
+        channel: "D_ALICE",
+        user: "U_ALICE",
+        bot_id: "B_OTHER",
+        text: "automated bot alert",
+        ts: "1700099.6001",
+      },
+    },
+  });
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  await assert.rejects(
+    full.call("send", { sessionId: peer.id, message: "slack-from-after-bot", fromSessionId: slackSession.id }),
+    /exchange limit reached between these two sessions/,
+  );
+
+  // Real human Slack DM to `slackSession` (`from`) resets `(slackSession, peer)`.
+  const beforeFromResetPosts = mock.state.postMessages.length;
+  mock.sendFrame({
+    envelope_id: "env-e2e-human-from-reset",
+    type: "events_api",
+    payload: {
+      event_id: "EvE2EHumanFromReset",
+      event: {
+        type: "message",
+        channel_type: "im",
+        channel: "D_ALICE",
+        user: "U_ALICE",
+        text: "human resets sender",
+        ts: "1700099.6002",
+      },
+    },
+  });
+  await waitFor(() => mock.state.postMessages.length > beforeFromResetPosts, 8000, "Slack human reset on sender");
+  const afterSlackFromReset = await full.call("send", { sessionId: peer.id, message: "slack-from-after-human", fromSessionId: slackSession.id });
+  assert.equal(afterSlackFromReset.attributedFrom, slackSession.id);
+  await full.call("wait", { sessionId: peer.id });
+
+  // Exhaust `peer -> slackSession` to MAX_PAIR_DEPTH (8): `peer`'s settled reply to `slack-from-after-human`
+  // already counted as edge #1 on `peer -> slackSession`, so 7 more sends reach 8 and the 9th trips the limit.
+  for (let i = 2; i <= 8; i++) {
+    await full.call("send", { sessionId: slackSession.id, message: `slack-to-${i}`, fromSessionId: peer.id });
+    await full.call("wait", { sessionId: slackSession.id });
+  }
+  await assert.rejects(
+    full.call("send", { sessionId: slackSession.id, message: "slack-to-9", fromSessionId: peer.id }),
+    /exchange limit reached between these two sessions/,
+  );
+  const beforeToResetPosts = mock.state.postMessages.length;
+  mock.sendFrame({
+    envelope_id: "env-e2e-human-to-reset",
+    type: "events_api",
+    payload: {
+      event_id: "EvE2EHumanToReset",
+      event: {
+        type: "message",
+        channel_type: "im",
+        channel: "D_ALICE",
+        user: "U_ALICE",
+        text: "human resets receiver",
+        ts: "1700099.6003",
+      },
+    },
+  });
+  await waitFor(() => mock.state.postMessages.length > beforeToResetPosts, 8000, "Slack human reset on receiver");
+  const afterSlackToReset = await full.call("send", { sessionId: slackSession.id, message: "slack-to-after-human", fromSessionId: peer.id });
+  assert.equal(afterSlackToReset.attributedFrom, peer.id);
+
   // Disconnect cleans up state and transitions to unlinked
   await full.call("channel_disconnect", { channelType: "slack" });
   const afterDisconnect = await full.call("channel_status", { channelType: "slack" });

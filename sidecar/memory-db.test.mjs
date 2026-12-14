@@ -1,27 +1,37 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import {
   checkpointMemoryDb,
+  classifyMessageSourceKind,
   compactMemories,
   describeMemorySchema,
   detachString,
+  excludeMemorySource,
   forgetMemory,
+  getMemoryHistory,
   importLegacyMemoryMd,
   indexGroupMessage,
   indexSessionTranscript,
+  isConservativeDuplicate,
   listMemories,
   listPinnedMemories,
   memoryDbPath,
+  normalizeConservativeText,
+  normalizeProjectKey,
   openMemoryDb,
   pruneIndexedMessages,
   pruneOrphanSessionIndexes,
   queryMemorySql,
   rememberMemory,
   searchMemory,
+  selectProjectRelayMemories,
 } from "./memory-db.mjs";
+
+const requireCore = createRequire(import.meta.url);
 
 function tmpHome(t) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-memory-db-"));
@@ -65,11 +75,19 @@ test("openMemoryDb creates an owner-only WAL database with the memory schema and
   assert.equal(db.prepare("PRAGMA mmap_size").get().mmap_size, 0);
   assert.equal(db.prepare("PRAGMA temp_store").get().temp_store, 1);
   assert.equal(db.prepare("PRAGMA journal_size_limit").get().journal_size_limit, 8388608);
-  assert.equal(db.prepare("PRAGMA user_version").get().user_version, 2);
+  assert.equal(db.prepare("PRAGMA user_version").get().user_version, 3);
   assert.deepEqual(checkpointMemoryDb(db), { checkpointed: true });
 
+  const memoryColumns = new Set(db.prepare("PRAGMA table_info(memories)").all().map((row) => row.name));
+  for (const column of ["source_kind", "source_message_id", "source_group_id", "supersedes_id", "superseded_at", "superseded_by"]) {
+    assert.ok(memoryColumns.has(column), `memories.${column} missing`);
+  }
   const sessionColumns = new Set(db.prepare("PRAGMA table_info(indexed_sessions)").all().map((row) => row.name));
-  for (const column of ["indexed_offset", "indexed_lines", "header_hash"]) assert.ok(sessionColumns.has(column), `${column} missing`);
+  for (const column of ["project", "indexed_offset", "indexed_lines", "header_hash"]) assert.ok(sessionColumns.has(column), `${column} missing`);
+  const messageColumns = new Set(db.prepare("PRAGMA table_info(indexed_messages)").all().map((row) => row.name));
+  for (const column of ["source_kind", "recipient_persona_id", "visible_persona_ids", "text_hash"]) {
+    assert.ok(messageColumns.has(column), `indexed_messages.${column} missing`);
+  }
 
   const tables = new Set(db.prepare("SELECT name FROM sqlite_master WHERE type IN ('table', 'trigger')").all().map((row) => row.name));
   for (const name of [
@@ -77,6 +95,7 @@ test("openMemoryDb creates an owner-only WAL database with the memory schema and
     "memories_fts",
     "indexed_sessions",
     "indexed_messages",
+    "excluded_sources",
     "messages_fts",
     "memories_ai",
     "memories_ad",
@@ -314,7 +333,7 @@ test("rememberMemory normalizes project keys, supports partial pin/restore updat
   });
   const merged = rememberMemory(db, {
     title: "  tea   preference ",
-    content: "User likes jasmine tea after meals",
+    content: "user   likes jasmine tea\n",
     personaId: "pip",
     tags: ["drink"],
   });
@@ -322,16 +341,29 @@ test("rememberMemory normalizes project keys, supports partial pin/restore updat
   assert.equal(merged.memory.id, original.id);
   assert.equal(merged.deduped, true);
   assert.equal(merged.replacedId, original.id);
-  assert.equal(merged.pinned, 1, "dedupe merge never clears an existing pin");
+  assert.equal(merged.pinned, 1, "exact conservative dedupe merge never clears an existing pin");
   assert.equal(merged.tags, "tea drink");
   assert.equal(db.prepare("SELECT COUNT(*) AS count FROM memories WHERE persona_id = 'pip' AND title LIKE '%preference%'").get().count, 1);
+
+  const sameTitleDifferentCondition = rememberMemory(db, {
+    title: "Tea preference",
+    content: "User likes jasmine tea after meals",
+    personaId: "pip",
+    tags: ["evening"],
+  });
+  assert.notEqual(sameTitleDifferentCondition.id, original.id, "same title with different content must not overwrite");
+  assert.equal(sameTitleDifferentCondition.deduped, undefined);
+  assert.equal(sameTitleDifferentCondition.pinned, 0, "distinct entry must not inherit pin");
+  assert.equal(sameTitleDifferentCondition.possibleRelated?.[0]?.id, original.id);
+  assert.equal(sameTitleDifferentCondition.possibleRelated?.[0]?.reason, "same_title");
 
   rememberMemory(db, { id: "similar-base", title: "alpha beta gamma", content: "one two three four", personaId: "pip", dedupe: false });
   const hinted = rememberMemory(db, { title: "alpha beta delta", content: "one two three five", personaId: "pip" });
   assert.notEqual(hinted.id, "similar-base");
   assert.equal(hinted.deduped, undefined);
+  assert.equal(hinted.possibleRelated?.[0]?.id, "similar-base");
   assert.equal(hinted.similar?.[0]?.id, "similar-base");
-  assert.ok(hinted.similar[0].score >= 0.6 && hinted.similar[0].score < 0.85);
+  assert.ok(hinted.similar[0].score >= 0.55);
   const forced = rememberMemory(db, { title: "Tea preference", content: "User likes jasmine tea", personaId: "pip", dedupe: false });
   assert.notEqual(forced.id, original.id);
   assert.equal(forced.deduped, undefined);
@@ -341,7 +373,8 @@ test("compactMemories soft-archives duplicate active rows, keeps newest represen
   const { db } = openTestDb(t);
   const base = { personaId: "pip", scope: "project", project: "/repo/pipi" };
   rememberMemory(db, { id: "dup-old", title: "Release milestone", content: "shared release body", ...base, dedupe: false });
-  rememberMemory(db, { id: "dup-new", title: "Release milestone", content: "shared release body with the newest details", ...base, dedupe: false });
+  rememberMemory(db, { id: "dup-new", title: "  release   milestone ", content: "shared   release body", ...base, dedupe: false });
+  rememberMemory(db, { id: "same-title-distinct", title: "Release milestone", content: "shared release body with the newest details", ...base, dedupe: false });
   rememberMemory(db, { id: "dup-pinned", title: "Pinned invariant", content: "pinned shared invariant", ...base, pinned: true, dedupe: false });
   rememberMemory(db, { id: "dup-unpinned", title: "Pinned invariant", content: "pinned shared invariant", ...base, dedupe: false });
   rememberMemory(db, { id: "other-persona-dup-a", title: "Release milestone", content: "shared release body", personaId: "other", scope: "project", project: "/repo/pipi", dedupe: false });
@@ -353,13 +386,15 @@ test("compactMemories soft-archives duplicate active rows, keeps newest represen
   assert.deepEqual([...result.archivedIds].sort(), ["dup-old", "dup-unpinned"]);
   assert.equal(result.archivedCount, 2);
   assert.equal(result.keptCount, 2);
-  const rows = Object.fromEntries(db.prepare("SELECT id, archived_at, pinned FROM memories").all().map((row) => [row.id, row]));
+  const rows = Object.fromEntries(db.prepare("SELECT id, archived_at, pinned, updated_at FROM memories").all().map((row) => [row.id, row]));
   assert.equal(rows["dup-new"].archived_at, null);
+  assert.equal(rows["same-title-distinct"].archived_at, null, "same-title row with different content is never archived by compact");
   assert.equal(rows["dup-pinned"].archived_at, null, "pinned duplicates are immune");
-  assert.notEqual(rows["dup-old"].archived_at, null, "older duplicate is only soft-archived");
+  assert.notEqual(rows["dup-old"].archived_at, null, "older exact duplicate is only soft-archived");
+  assert.equal(rows["dup-old"].updated_at, 100, "compact archiving preserves original fact effective timestamp");
   assert.notEqual(rows["dup-unpinned"].archived_at, null, "unpinned duplicate of a pinned row is archived");
   assert.equal(rows["other-persona-dup-a"].archived_at, null, "persona-scoped compact does not touch another persona");
-  assert.equal(db.prepare("SELECT COUNT(*) AS count FROM memories").get().count, 6, "compact never hard-deletes");
+  assert.equal(db.prepare("SELECT COUNT(*) AS count FROM memories").get().count, 7, "compact never hard-deletes");
 });
 
 test("importLegacyMemoryMd imports useful MEMORY.md points once and skips boilerplate", (t) => {
@@ -430,7 +465,27 @@ test("listMemories filters, sorts, paginates, escapes LIKE terms, and reports pe
   assert.deepEqual(firstPage.stats, { activeMemories: 5, pinnedMemories: 2, archivedMemories: 1, pinnedBytes: 145, pinnedBudgetBytes: 4096, indexedSessions: 1, indexedMessages: 1 });
   assert.deepEqual(
     Object.keys(firstPage.memories[0]).sort(),
-    ["archived_at", "content", "created_at", "id", "kind", "persona_id", "pinned", "project", "scope", "source_session_id", "tags", "title", "updated_at"].sort(),
+    [
+      "archived_at",
+      "content",
+      "created_at",
+      "id",
+      "kind",
+      "persona_id",
+      "pinned",
+      "project",
+      "scope",
+      "source_group_id",
+      "source_kind",
+      "source_message_id",
+      "source_session_id",
+      "superseded_at",
+      "superseded_by",
+      "supersedes_id",
+      "tags",
+      "title",
+      "updated_at",
+    ].sort(),
     "list rows expose exactly the plain memory columns the UI needs",
   );
 
@@ -958,4 +1013,466 @@ test("pruneOrphanSessionIndexes treats unreadable stat races conservatively inst
   assert.equal(result.deletedSessions, 0);
   assert.equal(db.prepare("SELECT COUNT(*) AS count FROM indexed_sessions WHERE session_id = 'race'").get().count, 1);
   assert.equal(db.prepare("SELECT COUNT(*) AS count FROM indexed_messages WHERE session_id = 'race'").get().count, 1);
+});
+
+test("same-title different-condition memories never overwrite, never inherit pin, return possibleRelated, and survive compact", (t) => {
+  const { db } = openTestDb(t);
+  const prod = rememberMemory(db, {
+    title: "发布流程",
+    content: "正式版必须手动确认",
+    personaId: "pip",
+    scope: "project",
+    project: "/repo/pipi",
+    kind: "decision",
+    pinned: true,
+  });
+  const beta = rememberMemory(db, {
+    title: "发布流程",
+    content: "测试版每晚自动发布",
+    personaId: "pip",
+    scope: "project",
+    project: "/repo/pipi",
+    kind: "preference",
+    pinned: false,
+  });
+
+  assert.notEqual(beta.id, prod.id, "same title with distinct conditions keeps two independent IDs");
+  assert.equal(beta.deduped, undefined);
+  assert.equal(beta.pinned, 0, "second entry never inherits the first entry's pin");
+  assert.equal(beta.kind, "preference");
+  assert.equal(beta.possibleRelated?.[0]?.id, prod.id);
+  assert.equal(beta.possibleRelated?.[0]?.reason, "same_title");
+
+  const prodReloaded = db.prepare("SELECT * FROM memories WHERE id = ?").get(prod.id);
+  assert.equal(prodReloaded.content, "正式版必须手动确认", "original content is untouched");
+  assert.equal(prodReloaded.kind, "decision", "original kind is untouched");
+  assert.equal(prodReloaded.pinned, 1, "original pin is untouched");
+
+  const compacted = compactMemories(db, { personaId: "pip" });
+  assert.equal(compacted.archivedCount, 0, "compact shares conservative dedupe and retains both entries");
+  assert.equal(db.prepare("SELECT COUNT(*) AS count FROM memories WHERE archived_at IS NULL").get().count, 2);
+
+  // Conservative normalization preserves code tokens, paths, numbers, and negation words.
+  assert.equal(normalizeConservativeText("Use /Users/App/V2 with FooBar and MAX=3"), "use /Users/App/V2 with FooBar and MAX=3");
+  assert.equal(isConservativeDuplicate(
+    { persona_id: "pip", scope: "persona", project: null, kind: "decision", title: "Deploy", content: "Do not deploy automatically" },
+    { persona_id: "pip", scope: "persona", project: null, kind: "decision", title: "Deploy", content: "Do deploy automatically" },
+  ), false);
+  assert.equal(isConservativeDuplicate(
+    { persona_id: "pip", scope: "persona", project: null, kind: "decision", title: "Retries", content: "Set MAX_RETRIES=3" },
+    { persona_id: "pip", scope: "persona", project: null, kind: "decision", title: "Retries", content: "Set MAX_RETRIES=5" },
+  ), false);
+  assert.equal(isConservativeDuplicate(
+    { persona_id: "pip", scope: "persona", project: null, kind: "decision", title: "Path", content: "Write to /Users/App" },
+    { persona_id: "pip", scope: "persona", project: null, kind: "decision", title: "Path", content: "Write to /users/app" },
+  ), false);
+  assert.equal(isConservativeDuplicate(
+    { persona_id: "pip", scope: "persona", project: null, kind: "decision", title: "Rule", content: "Keep FooBar" },
+    { persona_id: "pip", scope: "persona", project: null, kind: "preference", title: "Rule", content: "Keep FooBar" },
+  ), false, "different kind never merges");
+});
+
+test("explicit supersession transactionally retires old versions, preserves history, and pin/restore do not refresh updated_at", (t) => {
+  const { db } = openTestDb(t);
+  const oldTime = 1_700_000_000_000;
+  const prodV1 = rememberMemory(db, {
+    title: "发布流程",
+    content: "正式版必须手动确认",
+    personaId: "pip",
+    scope: "project",
+    project: "/repo/pipi",
+    kind: "decision",
+    pinned: true,
+    sourceKind: "user",
+  });
+  db.prepare("UPDATE memories SET created_at = ?, updated_at = ? WHERE id = ?").run(oldTime, oldTime, prodV1.id);
+
+  // Management operations (pin toggle, soft-archive, restore) must NOT bump updated_at.
+  const unpinned = rememberMemory(db, { id: prodV1.id, pinned: false });
+  assert.equal(unpinned.pinned, 0);
+  assert.equal(unpinned.updated_at, oldTime, "unpinning must not refresh fact effective time");
+  const repinned = rememberMemory(db, { id: prodV1.id, pinned: true });
+  assert.equal(repinned.pinned, 1);
+  assert.equal(repinned.updated_at, oldTime, "pinning must not refresh fact effective time");
+  forgetMemory(db, prodV1.id, { excludeSource: false });
+  assert.equal(db.prepare("SELECT updated_at FROM memories WHERE id = ?").get(prodV1.id).updated_at, oldTime, "soft-archiving preserves effective time");
+  const restored = rememberMemory(db, { id: prodV1.id });
+  assert.equal(restored.archived_at, null);
+  assert.equal(restored.updated_at, oldTime, "restoring from archive must not refresh fact effective time");
+
+  // Explicit supersession replaces v1 with v2 atomically.
+  const prodV2 = rememberMemory(db, {
+    supersedesId: prodV1.id,
+    title: "发布流程",
+    content: "以后正式版也自动发布",
+    kind: "decision",
+    sourceKind: "user",
+  });
+  assert.equal(prodV2.supersededId, prodV1.id);
+  assert.equal(prodV2.supersedes_id, prodV1.id);
+  assert.equal(prodV2.project, "/repo/pipi", "superseding inherits omitted project key");
+  assert.equal(prodV2.pinned, 1, "superseding preserves omitted pin state from superseded decision");
+
+  const v1After = db.prepare("SELECT * FROM memories WHERE id = ?").get(prodV1.id);
+  assert.notEqual(v1After.archived_at, null);
+  assert.notEqual(v1After.superseded_at, null);
+  assert.equal(v1After.superseded_by, prodV2.id);
+  assert.equal(v1After.updated_at, oldTime, "superseded row keeps its original effective timestamp");
+
+  // Default search, list, and pinned injection only return the active v2 decision.
+  const defaultSearch = searchMemory(db, "发布流程 正式版", { personaId: "pip", project: "/repo/pipi", includeMessages: false });
+  assert.deepEqual(defaultSearch.results.map((hit) => hit.id), [prodV2.id]);
+  const defaultList = listMemories(db, { personaId: "pip", project: "/repo/pipi" });
+  assert.deepEqual(defaultList.memories.map((row) => row.id), [prodV2.id]);
+  const pinnedNow = listPinnedMemories(db, "pip", { project: "/repo/pipi" });
+  assert.deepEqual(pinnedNow.memories.map((row) => row.id), [prodV2.id]);
+
+  // History can be traced cleanly on demand.
+  const history = getMemoryHistory(db, prodV2.id);
+  assert.equal(history.found, true);
+  assert.equal(history.currentId, prodV2.id);
+  assert.deepEqual(history.versions.map((v) => v.id), [prodV1.id, prodV2.id]);
+  const historicalSearch = searchMemory(db, "手动确认", { personaId: "pip", project: "/repo/pipi", includeMessages: false, includeSuperseded: true });
+  assert.ok(historicalSearch.results.some((hit) => hit.id === prodV1.id));
+  const historicalList = listMemories(db, { personaId: "pip", supersedesId: prodV1.id });
+  assert.deepEqual(historicalList.memories.map((row) => row.id).sort(), [prodV1.id, prodV2.id].sort());
+
+  // Re-superseding an already superseded id or self-superseding is rejected cleanly.
+  assert.throws(() => rememberMemory(db, { supersedesId: prodV1.id, title: "dup", content: "fork" }), /already superseded/);
+  assert.throws(() => rememberMemory(db, { id: prodV2.id, supersedesId: prodV2.id, title: "self", content: "self" }), /cannot supersede itself/);
+});
+
+test("evidence source_kind is classified before stripping protocol shells and <pipi-memory-context> is stripped from indexing", async (t) => {
+  const { home, db } = openTestDb(t);
+  assert.equal(classifyMessageSourceKind("直接用户要求", "user"), "user");
+  assert.equal(classifyMessageSourceKind('<pipi-persona name="Pip" dir="/p">id</pipi-persona>\n\n用户原话', "user"), "user");
+  assert.equal(classifyMessageSourceKind('<pipi-message from="s_child1" title="Build" agent="Codex" status="idle">子任务回报</pipi-message>', "user"), "subagent");
+  assert.equal(classifyMessageSourceKind('<pipi-event trigger="nightly" source="schedule">CI 报警</pipi-event>', "user"), "automation");
+  assert.equal(classifyMessageSourceKind("助手总结", "assistant"), "assistant");
+
+  const file = path.join(home, "sources.jsonl");
+  writeLines(file, [
+    { type: "message", message: { role: "user", content: '<pipi-persona name="Pip" dir="/p">persona</pipi-persona>\n\n请保留第一列订单号', timestamp: 1 } },
+    { type: "message", message: { role: "assistant", content: "好的，已记录导出规则", timestamp: 2 } },
+    { type: "message", message: { role: "user", content: '<pipi-message from="s_worker" title="CSV" agent="Codex" status="idle">\n<pipi-memory-context project="/repo/app">\nBackground injected sentinel-loop-token\n</pipi-memory-context>\n\n子任务测试全部通过\n</pipi-message>', timestamp: 3 } },
+    { type: "message", message: { role: "user", content: '<pipi-event trigger="ci" source="webhook">夜间构建告警事件</pipi-event>', timestamp: 4 } },
+  ]);
+  await indexSessionTranscript(db, { sessionId: "s-src", personaId: "pip", agentId: "pi", cwd: "/repo/app", filePath: file });
+  const rows = db.prepare("SELECT role, source_kind, text FROM indexed_messages WHERE session_id = 's-src' ORDER BY at").all();
+  assert.deepEqual(rows.map((r) => [r.role, r.source_kind, r.text]), [
+    ["user", "user", "请保留第一列订单号"],
+    ["assistant", "assistant", "好的，已记录导出规则"],
+    ["user", "subagent", "子任务测试全部通过"],
+    ["user", "automation", "夜间构建告警事件"],
+  ]);
+  assert.equal(searchMemory(db, "sentinel-loop-token", { personaId: "pip" }).results.length, 0, "<pipi-memory-context> must never be indexed");
+  const subagentHit = searchMemory(db, "子任务测试全部通过", { personaId: "pip" }).results.find((hit) => hit.source === "message");
+  assert.equal(subagentHit?.source_kind, "subagent");
+  const autoHit = searchMemory(db, "夜间构建告警事件", { personaId: "pip" }).results.find((hit) => hit.source === "message");
+  assert.equal(autoHit?.source_kind, "automation");
+});
+
+test("project context search includes matching global rules, projectOnly stays strict, and worktree paths fold to primary repo", async (t) => {
+  const { home, db } = openTestDb(t);
+  const projectA = "/repo/alpha";
+  const projectB = "/repo/beta";
+  const worktreeA = "/repo/.pipi-worktrees/alpha/task-42";
+
+  assert.equal(normalizeProjectKey(worktreeA), projectA);
+  const ruleA = rememberMemory(db, {
+    title: "Alpha 构建规则",
+    content: "Alpha 构建前必须执行 lint",
+    personaId: "pip",
+    scope: "project",
+    project: worktreeA,
+    kind: "decision",
+  });
+  assert.equal(ruleA.project, projectA, "writing from a pipi worktree folds to the primary repo");
+  const ruleB = rememberMemory(db, {
+    title: "Beta 构建规则",
+    content: "Beta 构建使用 bazel",
+    personaId: "pip",
+    scope: "project",
+    project: projectB,
+    kind: "decision",
+  });
+  const globalRule = rememberMemory(db, {
+    title: "全局构建规则",
+    content: "所有仓库构建前禁止跳过单测",
+    scope: "global",
+    kind: "decision",
+  });
+
+  // Assembling context for Project A includes Project A + matching Global rules, never Project B.
+  const ctxA = searchMemory(db, "构建", { personaId: "pip", project: projectA, includeMessages: false });
+  assert.deepEqual(ctxA.results.map((hit) => hit.id).sort(), [globalRule.id, ruleA.id].sort());
+  assert.equal(ctxA.results.some((hit) => hit.id === ruleB.id), false);
+
+  // Strict single-project query excludes Global and Project B.
+  const onlyA = searchMemory(db, "构建", { personaId: "pip", project: projectA, projectOnly: true, includeMessages: false });
+  assert.deepEqual(onlyA.results.map((hit) => hit.id), [ruleA.id]);
+  const noGlobalA = searchMemory(db, "构建", { personaId: "pip", project: projectA, includeGlobal: false, includeMessages: false });
+  assert.deepEqual(noGlobalA.results.map((hit) => hit.id), [ruleA.id]);
+
+  // Searching via worktree path also resolves to Project A.
+  const viaWorktree = searchMemory(db, "构建", { personaId: "pip", project: worktreeA, projectOnly: true, includeMessages: false });
+  assert.deepEqual(viaWorktree.results.map((hit) => hit.id), [ruleA.id]);
+
+  // listMemories honors the same project vs projectOnly layering.
+  assert.deepEqual(listMemories(db, { personaId: "pip", project: projectA }).memories.map((row) => row.id).sort(), [globalRule.id, ruleA.id].sort());
+  assert.deepEqual(listMemories(db, { personaId: "pip", project: projectA, projectOnly: true }).memories.map((row) => row.id), [ruleA.id]);
+
+  // Transcript indexed under a worktree cwd is searchable by primary repository project filter.
+  const wtFile = path.join(home, "wt-session.jsonl");
+  writeLines(wtFile, [
+    { type: "message", message: { role: "user", content: "worktree-primary-merge-anchor", timestamp: 10 } },
+  ]);
+  await indexSessionTranscript(db, { sessionId: "s-wt", personaId: "pip", cwd: worktreeA, filePath: wtFile });
+  const wtHit = searchMemory(db, "worktree-primary-merge-anchor", { personaId: "pip", project: projectA });
+  assert.ok(wtHit.results.some((hit) => hit.source === "message" && hit.session_id === "s-wt" && hit.project === projectA));
+});
+
+test("group visibility isolation, persona-scoped SQL, and forget/exclude-source survive full index rebuilds", async (t) => {
+  const { home, db } = openTestDb(t);
+  const groupMsg = {
+    id: "gm-pnpm-1",
+    role: "user",
+    senderName: "Alice",
+    text: "群里确定后端统一使用 pnpm 禁止 yarn",
+    at: 100,
+  };
+  const indexedGroup = indexGroupMessage(db, {
+    groupId: "g-backend",
+    message: groupMsg,
+    memberPersonaIds: ["pip", "researcher"],
+  });
+  assert.equal(indexedGroup.indexed, true);
+  assert.equal(indexedGroup.sourceKind, "user");
+
+  // Members can search the group message; a non-member persona cannot.
+  assert.equal(searchMemory(db, "pnpm yarn", { personaId: "pip" }).results.some((hit) => hit.id === indexedGroup.id), true);
+  assert.equal(searchMemory(db, "pnpm yarn", { personaId: "researcher" }).results.some((hit) => hit.id === indexedGroup.id), true);
+  assert.equal(searchMemory(db, "pnpm yarn", { personaId: "outsider" }).results.length, 0, "non-member persona must not see another group's messages");
+
+  // Persona-scoped SQL hides other personas' private memories and non-member group messages.
+  rememberMemory(db, { id: "pip-secret", title: "Pip secret", content: "private-token-alpha", personaId: "pip" });
+  const scopedPip = queryMemorySql(db, "SELECT id FROM memories WHERE id = 'pip-secret'", { scope: { personaId: "pip", allowedGroupIds: ["g-backend"] } });
+  assert.equal(scopedPip.rowCount, 1);
+  const scopedOutsider = queryMemorySql(db, "SELECT id FROM memories WHERE id = 'pip-secret'", { scope: { personaId: "outsider", allowedGroupIds: [] } });
+  assert.equal(scopedOutsider.rowCount, 0);
+  const scopedOutsiderGroup = queryMemorySql(db, "SELECT id FROM indexed_messages WHERE group_id = 'g-backend'", { scope: { personaId: "outsider", allowedGroupIds: [] } });
+  assert.equal(scopedOutsiderGroup.rowCount, 0);
+  assert.throws(() => queryMemorySql(db, "SELECT * FROM main.memories", { scope: { personaId: "outsider" } }), /schema-qualified/);
+  assert.throws(() => queryMemorySql(db, "SELECT * FROM memories_fts", { scope: { personaId: "outsider" } }), /must join memories on rowid/);
+  assert.throws(() => queryMemorySql(db, "SELECT * FROM memories_fts_content", { scope: { personaId: "outsider" } }), /FTS shadow tables/);
+
+  // Forget closes BOTH the structured memory AND its linked group message — even after re-indexing!
+  const groupMem = rememberMemory(db, {
+    title: "包管理器偏好",
+    content: "群里确定后端统一使用 pnpm 禁止 yarn",
+    personaId: "pip",
+    sourceGroupId: "g-backend",
+    sourceMessageId: indexedGroup.id,
+  });
+  const forgotGroup = forgetMemory(db, groupMem.id);
+  assert.equal(forgotGroup.forgotten, true);
+  assert.ok(forgotGroup.excludedSources >= 1);
+  assert.equal(searchMemory(db, "pnpm yarn", { personaId: "pip" }).results.length, 0, "forgetting excludes both memory and linked group quote");
+
+  // Full group message re-index must NOT resurface the forgotten source.
+  db.prepare("DELETE FROM indexed_messages WHERE id = ?").run(indexedGroup.id);
+  indexGroupMessage(db, { groupId: "g-backend", message: groupMsg, memberPersonaIds: ["pip", "researcher"] });
+  assert.equal(searchMemory(db, "pnpm yarn", { personaId: "pip" }).results.length, 0, "excluded group source stays hidden after re-indexing");
+
+  // Restoring the soft-archived memory cleanly reverses the exclusion.
+  rememberMemory(db, { id: groupMem.id });
+  assert.ok(searchMemory(db, "pnpm yarn", { personaId: "pip" }).results.some((hit) => hit.id === groupMem.id));
+
+  // Session transcript exclusion also survives a full transcript rewrite/re-index.
+  const file = path.join(home, "forget-rebuild.jsonl");
+  writeLines(file, [
+    { type: "message", message: { role: "user", content: "临时偏好：本周禁用缓存层 cacheforgetalpha", timestamp: 1 } },
+    { type: "message", message: { role: "user", content: "正常保留的其他对话内容 keepretainbeta", timestamp: 2 } },
+  ], 1_700_000_100);
+  await indexSessionTranscript(db, { sessionId: "s-forget", personaId: "pip", cwd: "/repo/app", filePath: file });
+  const sessionMem = rememberMemory(db, {
+    title: "禁用缓存",
+    content: "临时偏好：本周禁用缓存层 cacheforgetalpha",
+    personaId: "pip",
+    sourceSessionId: "s-forget",
+  });
+  forgetMemory(db, sessionMem.id);
+  assert.equal(searchMemory(db, "cacheforgetalpha", { personaId: "pip" }).results.length, 0);
+  assert.equal(searchMemory(db, "keepretainbeta", { personaId: "pip" }).results.length, 1, "unrelated session turns stay searchable");
+  // Force full transcript rescan (rewrite header + different line position).
+  writeLines(file, [
+    { type: "session", id: "s-forget-rebuilt" },
+    { type: "message", message: { role: "user", content: "临时偏好：本周禁用缓存层 cacheforgetalpha", timestamp: 1 } },
+    { type: "message", message: { role: "user", content: "正常保留的其他对话内容 keepretainbeta", timestamp: 2 } },
+  ], 1_700_000_200);
+  await indexSessionTranscript(db, { sessionId: "s-forget", personaId: "pip", cwd: "/repo/app", filePath: file });
+  assert.equal(searchMemory(db, "cacheforgetalpha", { personaId: "pip" }).results.length, 0, "excluded transcript quote stays hidden even after full rewrite rebuild");
+  assert.equal(searchMemory(db, "keepretainbeta", { personaId: "pip" }).results.length, 1);
+
+  // Explicit excludeMemorySource also works directly.
+  excludeMemorySource(db, { personaId: "pip", sourceSessionId: "s-forget", text: "正常保留的其他对话内容 keepretainbeta" });
+  assert.equal(searchMemory(db, "keepretainbeta", { personaId: "pip" }).results.length, 0);
+});
+
+test("selectProjectRelayMemories packs whole relevant decisions within budget, skips oversized items, and omits unrelated tasks", (t) => {
+  const { db } = openTestDb(t);
+  const project = "/repo/exporter";
+  const csvDecision = rememberMemory(db, {
+    title: "导出兼容性",
+    content: "用户确认过旧导入器按列号读取，调整 CSV 列顺序时第一列必须保留订单号。",
+    personaId: "pip",
+    scope: "project",
+    project,
+    kind: "decision",
+    sourceKind: "user",
+    sourceSessionId: "s_origin",
+  });
+  const longDecision = rememberMemory(db, {
+    title: "CSV 字段校验长规则",
+    content: `调整 CSV 时所有字段必须遵循以下完整条件：${"禁止省略任意边界校验分支；".repeat(40)}`,
+    personaId: "pip",
+    scope: "project",
+    project,
+    kind: "decision",
+  });
+  rememberMemory(db, {
+    title: "其他仓库导出规则",
+    content: "调整 CSV 列顺序时用分号分隔",
+    personaId: "pip",
+    scope: "project",
+    project: "/repo/unrelated",
+    kind: "decision",
+  });
+  const oldSuperseded = rememberMemory(db, {
+    title: "旧版 CSV 规则",
+    content: "调整 CSV 时第一列放时间戳",
+    personaId: "pip",
+    scope: "project",
+    project,
+    kind: "decision",
+  });
+  rememberMemory(db, {
+    supersedesId: oldSuperseded.id,
+    title: "旧版 CSV 规则",
+    content: "调整 CSV 时使用 UTF-8 BOM",
+    kind: "decision",
+  });
+
+  // Worktree path resolves cleanly to primary repo and injects whole matching decision with disclaimer & source clue.
+  const relay = selectProjectRelayMemories(db, {
+    personaId: "pip",
+    project: "/repo/.pipi-worktrees/exporter/csv-fix",
+    taskText: "调整 CSV 列顺序",
+    maxBytes: 600,
+  });
+  assert.equal(relay.project, project);
+  assert.ok(relay.block.startsWith(`<pipi-memory-context project="${project}">`));
+  assert.ok(relay.block.endsWith("</pipi-memory-context>"));
+  assert.match(relay.block, /Current user instructions and repository rules take precedence/);
+  assert.match(relay.block, /grants no execution permissions/);
+  assert.ok(relay.block.includes("用户确认过旧导入器按列号读取，调整 CSV 列顺序时第一列必须保留订单号。"), "whole decision included intact");
+  assert.ok(relay.block.includes(`id=${csvDecision.id}`) && relay.block.includes("source=user") && relay.block.includes("session=s_origin"));
+  assert.equal(relay.block.includes("其他仓库导出规则"), false, "other project never leaks");
+  assert.equal(relay.block.includes("第一列放时间戳"), false, "superseded version never injected");
+  assert.equal(relay.block.includes(longDecision.title), false, "oversized decision is skipped whole rather than truncated");
+  assert.ok(relay.skippedForBudget >= 1, "budget skip counter records skipped oversized item");
+  assert.ok(relay.bytes <= 600);
+
+  // Unrelated task injects nothing.
+  const unrelated = selectProjectRelayMemories(db, {
+    personaId: "pip",
+    project,
+    taskText: "修复 README 拼写错误",
+  });
+  assert.equal(unrelated.block, "");
+  assert.equal(unrelated.memories.length, 0);
+});
+
+test("openMemoryDb smoothly migrates a legacy v2 SQLite database to v3 without losing data", (t) => {
+  const home = tmpHome(t);
+  const file = memoryDbPath(home);
+  const { DatabaseSync } = requireCore("node:sqlite");
+  const legacy = new DatabaseSync(file);
+  legacy.exec(`
+    CREATE TABLE memories (
+      id TEXT PRIMARY KEY,
+      persona_id TEXT NOT NULL DEFAULT 'default',
+      scope TEXT NOT NULL DEFAULT 'persona',
+      project TEXT,
+      kind TEXT NOT NULL DEFAULT 'fact',
+      title TEXT NOT NULL,
+      content TEXT NOT NULL,
+      tags TEXT DEFAULT '',
+      pinned INTEGER NOT NULL DEFAULT 0,
+      source_session_id TEXT,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL,
+      archived_at INTEGER
+    );
+    CREATE VIRTUAL TABLE memories_fts USING fts5(id UNINDEXED, title, content, tags, content=memories, content_rowid=rowid, tokenize='unicode61 remove_diacritics 1');
+    CREATE TABLE indexed_sessions (
+      session_id TEXT PRIMARY KEY,
+      title TEXT,
+      persona_id TEXT,
+      agent_id TEXT,
+      cwd TEXT,
+      file_path TEXT,
+      file_mtime REAL DEFAULT 0,
+      file_size INTEGER DEFAULT 0,
+      indexed_offset INTEGER NOT NULL DEFAULT 0,
+      indexed_lines INTEGER NOT NULL DEFAULT 0,
+      header_hash TEXT NOT NULL DEFAULT '',
+      updated_at INTEGER
+    );
+    CREATE TABLE indexed_messages (
+      id TEXT PRIMARY KEY,
+      session_id TEXT NOT NULL,
+      group_id TEXT,
+      role TEXT NOT NULL,
+      sender TEXT,
+      sender_persona_id TEXT,
+      text TEXT NOT NULL,
+      at INTEGER NOT NULL
+    );
+    CREATE VIRTUAL TABLE messages_fts USING fts5(id UNINDEXED, session_id UNINDEXED, group_id UNINDEXED, text, content=indexed_messages, content_rowid=rowid, tokenize='unicode61 remove_diacritics 1');
+    INSERT INTO memories (id, persona_id, scope, project, kind, title, content, tags, pinned, created_at, updated_at)
+      VALUES ('legacy-v2', 'pip', 'project', '/repo/pipi', 'decision', 'Legacy v2 rule', 'Keep SQLite zero-dep', 'sqlite', 1, 100, 200);
+    INSERT INTO memories_fts(rowid, id, title, content, tags)
+      SELECT rowid, id, title, content, tags FROM memories;
+    INSERT INTO indexed_sessions (session_id, title, persona_id, cwd, updated_at)
+      VALUES ('s-v2', 'Legacy session', 'pip', '/repo/.pipi-worktrees/pipi/task-1', 150);
+    INSERT INTO indexed_messages (id, session_id, role, text, at)
+      VALUES ('m-v2', 's-v2', 'user', 'legacy message body', 150);
+    INSERT INTO messages_fts(rowid, id, session_id, group_id, text)
+      SELECT rowid, id, session_id, group_id, text FROM indexed_messages;
+    PRAGMA user_version = 2;
+  `);
+  legacy.close();
+
+  const migrated = openMemoryDb(home);
+  t.after(() => {
+    try {
+      migrated.close();
+    } catch {}
+  });
+  assert.equal(migrated.prepare("PRAGMA user_version").get().user_version, 3);
+  const mem = migrated.prepare("SELECT * FROM memories WHERE id = 'legacy-v2'").get();
+  assert.equal(mem.content, "Keep SQLite zero-dep");
+  assert.equal(mem.source_kind, "user");
+  assert.equal(mem.supersedes_id, null);
+  const sess = migrated.prepare("SELECT project FROM indexed_sessions WHERE session_id = 's-v2'").get();
+  assert.equal(sess.project, "/repo/pipi", "legacy worktree session project is backfilled");
+  const msg = migrated.prepare("SELECT source_kind, text_hash FROM indexed_messages WHERE id = 'm-v2'").get();
+  assert.equal(msg.source_kind, "user");
+  assert.ok(typeof msg.text_hash === "string" && msg.text_hash.length === 64, "legacy message text_hash is backfilled");
+
+  // Supersession and exclusion work smoothly on migrated rows.
+  const v3 = rememberMemory(migrated, { supersedesId: "legacy-v2", content: "Keep SQLite zero-dep and versioned" });
+  assert.equal(v3.supersedes_id, "legacy-v2");
+  assert.equal(getMemoryHistory(migrated, v3.id).versions.length, 2);
 });

@@ -710,10 +710,51 @@ test("pipi-daemon registers imessage channel in channels_status, preset_probe, a
   t.after(() => fixture.close());
 
   const prevDbEnv = process.env.PIPI_IMESSAGE_DB_PATH;
+  const prevImsgEnv = process.env.PIPI_IMESSAGE_IMSG_PATH;
+  const fakeImsg = path.join(home, "fake-imsg.sh");
+  fs.writeFileSync(fakeImsg, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+  const fakePi = path.join(home, "fake-pi.mjs");
+  fs.writeFileSync(
+    fakePi,
+    `#!/usr/bin/env node
+let messages = [];
+function emit(x) { process.stdout.write(JSON.stringify(x) + "\\n"); }
+async function handle(cmd) {
+  if (cmd.type === "get_state") emit({ id: cmd.id, type: "response", command: "get_state", success: true, data: { sessionId: "mock", sessionFile: ${JSON.stringify(home)} + "/mock-" + process.pid + ".jsonl", isStreaming: false, isCompacting: false, messageCount: messages.length, pendingMessageCount: 0, thinkingLevel: "medium", steeringMode: "one-at-a-time", followUpMode: "one-at-a-time", autoCompactionEnabled: true, model: { id: "mock-1", name: "Mock", api: "mock", provider: "mock", reasoning: false, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } } } });
+  else if (cmd.type === "get_messages") emit({ id: cmd.id, type: "response", command: "get_messages", success: true, data: { messages } });
+  else if (cmd.type === "get_entries") emit({ id: cmd.id, type: "response", command: "get_entries", success: true, data: { entries: [], leafId: null } });
+  else if (cmd.type === "prompt") {
+    emit({ id: cmd.id, type: "response", command: "prompt", success: true, data: { disposition: "started" } });
+    const text = String(cmd.message || "");
+    const user = { role: "user", content: text, timestamp: Date.now() };
+    const asst = { role: "assistant", content: [{ type: "text", text: "echo:" + text }], stopReason: "stop", timestamp: Date.now() };
+    messages.push(user, asst);
+    emit({ type: "agent_start" }); emit({ type: "turn_start" }); emit({ type: "message_start", message: user }); emit({ type: "message_end", message: user });
+    emit({ type: "message_start", message: asst }); emit({ type: "message_end", message: asst }); emit({ type: "turn_end" }); emit({ type: "agent_end", willRetry: false }); emit({ type: "agent_settled", aborted: false });
+  } else emit({ id: cmd.id, type: "response", command: cmd.type, success: true, data: { cancelled: false } });
+}
+let buf = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk) => {
+  buf += chunk;
+  for (;;) {
+    const at = buf.indexOf("\\n");
+    if (at < 0) break;
+    const line = buf.slice(0, at);
+    buf = buf.slice(at + 1);
+    if (line) void handle(JSON.parse(line));
+  }
+});
+`,
+    { mode: 0o755 },
+  );
   process.env.PIPI_IMESSAGE_DB_PATH = fixture.dbPath;
+  process.env.PIPI_IMESSAGE_IMSG_PATH = fakeImsg;
   t.after(() => {
     if (prevDbEnv === undefined) delete process.env.PIPI_IMESSAGE_DB_PATH;
     else process.env.PIPI_IMESSAGE_DB_PATH = prevDbEnv;
+    if (prevImsgEnv === undefined) delete process.env.PIPI_IMESSAGE_IMSG_PATH;
+    else process.env.PIPI_IMESSAGE_IMSG_PATH = prevImsgEnv;
   });
 
   const client = await connectDaemon({ home });
@@ -753,8 +794,8 @@ test("pipi-daemon registers imessage channel in channels_status, preset_probe, a
   assert.ok(hello.channels?.imessage, "daemon hello includes imessage channel status");
 
   await call("config", {
-    agents: [{ id: "pi", name: "Pi", driver: "pi", available: true, enabled: true, supportedRuntimeModes: ["auto-accept-edits", "full-access"] }],
-    overrides: {},
+    agents: [{ id: "pi", name: "Pi", driver: "pi", available: true, enabled: true, binaryPath: fakePi, supportedRuntimeModes: ["auto-accept-edits", "full-access"] }],
+    overrides: { pi: { binaryPath: fakePi } },
     allowAgentTools: true,
     sendScope: "all",
     maxDepth: 2,
@@ -786,6 +827,28 @@ test("pipi-daemon registers imessage channel in channels_status, preset_probe, a
     });
     assert.equal(connected.status, "connected");
     assert.equal(connected.meta.allowedHandlesCount, 1);
+
+    // Inbound human iMessage resets `(imessage-companion, peer)` exchange limits on either end.
+    const peer = (await call("start_session", { input: { title: "Peer", agentId: "pi", cwd: home, message: "ready-peer" } })).session;
+    await call("wait", { sessionId: peer.id });
+    const imsgSession = adopted.session;
+    for (let i = 1; i <= 8; i++) {
+      await call("send", { sessionId: peer.id, message: `imsg-from-${i}`, fromSessionId: imsgSession.id });
+      await call("wait", { sessionId: peer.id });
+    }
+    await assert.rejects(
+      call("send", { sessionId: peer.id, message: "imsg-from-9", fromSessionId: imsgSession.id }),
+      /exchange limit reached between these two sessions/,
+    );
+    fixture.insertMessage({ handle: "+15551234567", text: "imessage human reset" });
+    const deadline = Date.now() + 8000;
+    while (Date.now() < deadline) {
+      const snap = (await call("read", { sessionId: imsgSession.id })).session;
+      if (snap.status === "idle" && snap.lastAnswer?.includes("imessage human reset")) break;
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    const afterImsgReset = await call("send", { sessionId: peer.id, message: "imsg-from-after-reset", fromSessionId: imsgSession.id });
+    assert.equal(afterImsgReset.attributedFrom, imsgSession.id);
 
     await call("channel_disconnect", { channelType: "imessage" });
     const afterDisconnect = await call("channel_status", { channelType: "imessage" });

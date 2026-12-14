@@ -1146,6 +1146,142 @@ test("an unchanged delivery group keeps its row object, and growth keeps its row
   expect(grown[1].kind === "delivery-group" && grown[1].items).toHaveLength(3);
 });
 
+const eventRow = (
+  id: string,
+  trigger: string,
+  name: string,
+  text = `${name} fired`,
+  over: Partial<Extract<Row, { kind: "event" }>> = {},
+): Extract<Row, { kind: "event" }> => ({
+  kind: "event",
+  id,
+  eventId: `ev_${id}`,
+  trigger,
+  name,
+  source: "session",
+  text,
+  ...over,
+});
+
+test("adjacent same-day trigger events fold into one stable event-group across silent noop turns, while lone or separated events stay single", () => {
+  const day1 = new Date(2026, 11, 13, 20, 25, 0).getTime();
+  const lone = eventRow("e0", "t_watch", "Watch Super Agents", "Pip finished", { at: day1 });
+  const single = buildDisplayRows([lone], false);
+  expect(single.map((row) => row.kind)).toEqual(["time", "event"]);
+  expect(single[1]).toMatchObject({ kind: "event", id: "e0", afterTime: true });
+
+  const noop: Row = { kind: "text", id: "t_noop", text: "<pipi-noop/>", streaming: false, final: true };
+  const rows: Row[] = [
+    eventRow("e1", "t_watch", "Watch Super Agents", "Pip finished", { at: day1, summary: "Pip finished" }),
+    noop,
+    eventRow("e2", "t_watch", "Watch Super Agents", "Designer finished", { at: day1 + 5 * 60_000, summary: "Designer finished" }),
+    noop,
+    eventRow("e3", "t_watch", "Watch Super Agents", "Researcher finished", { at: day1 + 10 * 60_000, summary: "Researcher finished" }),
+  ];
+  const grouped = buildDisplayRows(rows, false, {}, undefined, { persona: true, lang: "en" });
+  expect(grouped.map((row) => row.kind)).toEqual(["time", "event-group"]);
+  expect(grouped[1]).toMatchObject({ kind: "event-group", id: "e1", afterTime: true });
+  expect(grouped[1].kind === "event-group" && grouped[1].items.map((item) => item.id)).toEqual(["e1", "e2", "e3"]);
+
+  const separated = buildDisplayRows(
+    [
+      eventRow("e4", "t_watch", "Watch Super Agents", "A", { at: day1 }),
+      { kind: "user", id: "u_mid", text: "visible note", images: 0, at: day1 + 60_000 },
+      eventRow("e5", "t_watch", "Watch Super Agents", "B", { at: day1 + 120_000 }),
+    ],
+    false,
+  );
+  expect(separated.map((row) => row.kind)).toEqual(["time", "event", "user", "event"]);
+});
+
+test("quiet wake aggregation splits both events and deliveries at local calendar day boundaries without bridging across untimestamped items", () => {
+  const day1Late = new Date(2026, 11, 13, 23, 50, 0).getTime();
+  const day2Early = new Date(2026, 11, 14, 0, 10, 0).getTime();
+
+  const eventsCrossDay = buildDisplayRows(
+    [
+      eventRow("e1", "t_watch", "Watch", "Before midnight", { at: day1Late }),
+      eventRow("e2", "t_watch", "Watch", "No timestamp"),
+      eventRow("e3", "t_watch", "Watch", "After midnight", { at: day2Early }),
+      eventRow("e4", "t_watch", "Watch", "After midnight 2", { at: day2Early + 60_000 }),
+    ],
+    false,
+  );
+  expect(eventsCrossDay.map((row) => row.kind)).toEqual(["time", "event-group", "time", "event-group"]);
+  expect(eventsCrossDay[1].kind === "event-group" && eventsCrossDay[1].items.map((it) => it.id)).toEqual(["e1", "e2"]);
+  expect(eventsCrossDay[3].kind === "event-group" && eventsCrossDay[3].items.map((it) => it.id)).toEqual(["e3", "e4"]);
+  expect(eventsCrossDay[2].kind === "time" && eventsCrossDay[2].sameDayOmitDay).toBe(false);
+
+  const deliveriesCrossDay = buildDisplayRows(
+    [
+      { ...deliveryRow("d1", "s_a", "Audit API"), at: day1Late },
+      deliveryRow("d2", "s_a", "Audit API"),
+      { ...deliveryRow("d3", "s_a", "Audit API"), at: day2Early },
+    ],
+    false,
+  );
+  expect(deliveriesCrossDay.map((row) => row.kind)).toEqual(["time", "delivery-group", "time", "delivery"]);
+  expect(deliveriesCrossDay[1].kind === "delivery-group" && deliveriesCrossDay[1].items.map((it) => it.id)).toEqual(["d1", "d2"]);
+  expect(deliveriesCrossDay[3]).toMatchObject({ kind: "delivery", id: "d3", afterTime: true });
+});
+
+test("insertTimeDividers scans first and last valid timestamps for event-group and delivery-group so following messages measure from group end", () => {
+  const start = new Date(2026, 11, 13, 20, 25, 0).getTime();
+  const end = new Date(2026, 11, 13, 20, 58, 0).getTime();
+  const soonAfter = new Date(2026, 11, 13, 21, 0, 0).getTime();
+
+  const eventFlow = buildDisplayRows(
+    [
+      eventRow("e0", "t_watch", "Watch", "Untimestamped lead"),
+      eventRow("e1", "t_watch", "Watch", "Start", { at: start }),
+      eventRow("e2", "t_watch", "Watch", "End", { at: end }),
+      { kind: "user", id: "u1", text: "just 2 minutes later", images: 0, at: soonAfter },
+    ],
+    false,
+  );
+  // Divider sits before the group at `start`, and `prevTurnTs` advances to `end` so no 15-min divider fires before `u1`.
+  expect(eventFlow.map((row) => row.kind)).toEqual(["time", "event-group", "user"]);
+  expect(eventFlow[0].kind === "time" && eventFlow[0].at).toBe(start);
+
+  const deliveryFlow = buildDisplayRows(
+    [
+      deliveryRow("d0", "s_a", "Audit API"),
+      { ...deliveryRow("d1", "s_a", "Audit API"), at: start },
+      { ...deliveryRow("d2", "s_a", "Audit API"), at: end },
+      { kind: "user", id: "u2", text: "just 2 minutes later", images: 0, at: soonAfter },
+    ],
+    false,
+  );
+  expect(deliveryFlow.map((row) => row.kind)).toEqual(["time", "delivery-group", "user"]);
+  expect(deliveryFlow[0].kind === "time" && deliveryFlow[0].at).toBe(start);
+});
+
+test("stableDisplayRows preserves unchanged event-group identity and refreshes on event or delivery timestamp/field changes", () => {
+  const ts = new Date(2026, 11, 13, 20, 25, 0).getTime();
+  const e1 = eventRow("e1", "t_watch", "Watch", "First", { at: ts, summary: "First" });
+  const e2 = eventRow("e2", "t_watch", "Watch", "Second", { at: ts + 60_000, summary: "Second" });
+  const user: Row = { kind: "user", id: "u1", text: "before", images: 0, at: ts - 60_000 };
+  const stabilize = stableDisplayRows();
+
+  const first = stabilize(buildDisplayRows([user, e1, e2], false));
+  const second = stabilize(buildDisplayRows([{ ...user, text: "edited" }, e1, e2], false));
+  expect(second[2]).toBe(first[2]);
+
+  const bumpedCount = stabilize(buildDisplayRows([{ ...user, text: "edited" }, e1, { ...e2, count: 3 }], false));
+  expect(bumpedCount[2]).not.toBe(second[2]);
+  expect(bumpedCount[2].id).toBe(second[2].id);
+
+  const bumpedAt = stabilize(buildDisplayRows([{ ...user, text: "edited" }, e1, { ...e2, count: 3, at: ts + 120_000 }], false));
+  expect(bumpedAt[2]).not.toBe(bumpedCount[2]);
+
+  const stabilizeDel = stableDisplayRows();
+  const d1 = { ...deliveryRow("d1", "s_a", "Audit API"), at: ts };
+  const d2 = { ...deliveryRow("d2", "s_a", "Audit API"), at: ts + 60_000 };
+  const delBefore = stabilizeDel(buildDisplayRows([d1, d2], false));
+  const delAfter = stabilizeDel(buildDisplayRows([d1, { ...d2, at: ts + 180_000 }], false));
+  expect(delAfter[1]).not.toBe(delBefore[1]);
+});
+
 test("a stopped run leaves nothing streaming or running", () => {
   const t = new Transcript();
   t.apply({ type: "message_start", message: { role: "assistant", content: [] } as never });

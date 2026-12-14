@@ -7430,3 +7430,188 @@ test("/control WebSocket frameChunk splits > 8 MiB frames under 2 MiB and reasse
   assert.equal(legacyWs.chunkFramesSeen(), 0, "legacy client without frameChunk never receives frame_chunk frames");
   assert.equal(JSON.parse(legacyOut.line).data.entries[1].message.content[0].text, giantBody);
 });
+
+test("session_send exchange limit resets on real human input at either end and ignores non-human traffic", async (t) => {
+  const tmp = tempDir("pipi-pair-reset-");
+  const homeDir = path.join(tmp, "home");
+  const workDir = path.join(tmp, "work");
+  fs.mkdirSync(workDir, { recursive: true });
+  const mockBin = writeMockAgent(tmp);
+
+  const ctrl = await openControl(homeDir, { HOME: tmp });
+  t.after(async () => {
+    ctrl.client.close();
+    try {
+      const info = JSON.parse(fs.readFileSync(path.join(homeDir, "daemon.json"), "utf8"));
+      process.kill(info.pid, "SIGTERM");
+    } catch {}
+    await new Promise((r) => setTimeout(r, 100));
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+  await configureMockAgents(ctrl, mockBin);
+
+  const sender = (await ctrl.call("start_session", { input: { title: "Sender", agentId: "pi", cwd: workDir, message: "ready-sender" } })).session;
+  const receiver = (await ctrl.call("start_session", { input: { title: "Receiver", agentId: "pi", cwd: workDir, message: "ready-receiver" } })).session;
+  const thirdParty = (await ctrl.call("start_session", { input: { title: "ThirdParty", agentId: "pi", cwd: workDir, message: "ready-third" } })).session;
+  await ctrl.call("wait", { sessionId: sender.id });
+  await ctrl.call("wait", { sessionId: receiver.id });
+  await ctrl.call("wait", { sessionId: thirdParty.id });
+
+  // Helper: instruct `fromSession` via a non-human external harness envelope to invoke MCP `session_send` to `toSession`.
+  let harnessSeq = 0;
+  const readJsonlLines = (sid) => {
+    const file = ctrl.sessions.get(sid)?.file;
+    if (!file || !fs.existsSync(file)) return [];
+    return fs.readFileSync(file, "utf8").split("\n").filter(Boolean).flatMap((line) => {
+      try {
+        return [JSON.parse(line)];
+      } catch {
+        return [];
+      }
+    });
+  };
+  const mcpSessionSend = async (fromSession, toSession, message) => {
+    const tag = `${message}#${++harnessSeq}`;
+    const beforeLines = readJsonlLines(fromSession.id).length;
+    const cmd = `mcp:session_send:${JSON.stringify({ session: toSession.id, message: tag })}`;
+    await ctrl.call("send", { sessionId: fromSession.id, message: cmd, fromLabel: "test-harness" });
+    let parsed;
+    await ctrl.waitUntil(() => {
+      const entries = readJsonlLines(fromSession.id);
+      for (let i = entries.length - 1; i >= beforeLines; i--) {
+        const msg = entries[i]?.message;
+        if (msg?.role !== "assistant") continue;
+        const text = Array.isArray(msg.content) ? msg.content.map((b) => b.text || "").join("") : String(msg.content || "");
+        try {
+          const candidate = JSON.parse(text);
+          if (typeof candidate.isError === "boolean" && typeof candidate.text === "string") {
+            parsed = candidate;
+            return true;
+          }
+        } catch {}
+      }
+      return false;
+    }, 10_000);
+    await ctrl.call("wait", { sessionId: toSession.id });
+    await ctrl.call("wait", { sessionId: fromSession.id });
+    return parsed;
+  };
+
+  // Scenario 4: unattended continuous agent-to-agent sends hit MAX_PAIR_DEPTH (8) and refuse on the 9th.
+  for (let i = 1; i <= 8; i++) {
+    const res = await mcpSessionSend(sender, receiver, `auto-${i}`);
+    assert.equal(res.isError, false, `unattended send #${i} should succeed: ${res.text}`);
+    await ctrl.call("wait", { sessionId: receiver.id });
+  }
+  const blocked = await mcpSessionSend(sender, receiver, "auto-9");
+  assert.equal(blocked.isError, true, "9th unattended send must trip exchange limit");
+  assert.match(blocked.text, /exchange limit reached between these two sessions/);
+
+  // Scenario 5: non-human messages (third-party agent, external label, automation <pipi-event>, raw protocol envelopes)
+  // must NEVER reset the `(sender, receiver)` pair counter.
+  await ctrl.call("send", { sessionId: sender.id, message: "from-third-party", fromSessionId: thirdParty.id });
+  await ctrl.call("send", { sessionId: receiver.id, message: "from-third-party", fromSessionId: thirdParty.id });
+  await ctrl.call("wait", { sessionId: sender.id });
+  await ctrl.call("wait", { sessionId: receiver.id });
+  let stillBlocked = await mcpSessionSend(sender, receiver, "after-third-party");
+  assert.equal(stillBlocked.isError, true, "third-party agent message must not reset pair counter");
+  assert.match(stillBlocked.text, /exchange limit reached between these two sessions/);
+
+  await ctrl.call("send", { sessionId: sender.id, message: "external-ping", fromLabel: "ci-watcher" });
+  await ctrl.call("send", { sessionId: receiver.id, message: "external-ping", fromLabel: "ci-watcher" });
+  await ctrl.call("wait", { sessionId: sender.id });
+  await ctrl.call("wait", { sessionId: receiver.id });
+  stillBlocked = await mcpSessionSend(sender, receiver, "after-external-label");
+  assert.equal(stillBlocked.isError, true, "external labelled message must not reset pair counter");
+  assert.match(stillBlocked.text, /exchange limit reached between these two sessions/);
+
+  // Automation trigger firing `<pipi-event>` into both `sender` and `receiver` must NOT reset the counter.
+  const triggerSender = (await ctrl.call("create_trigger", {
+    trigger: {
+      name: "Heartbeat Sender",
+      source: { type: "topic", topic: "hb.sender" },
+      target: { type: "session", sessionId: sender.id },
+      prompt: "heartbeat-sender",
+    },
+  })).trigger;
+  const triggerReceiver = (await ctrl.call("create_trigger", {
+    trigger: {
+      name: "Heartbeat Receiver",
+      source: { type: "topic", topic: "hb.receiver" },
+      target: { type: "session", sessionId: receiver.id },
+      prompt: "heartbeat-receiver",
+    },
+  })).trigger;
+  await ctrl.call("test_trigger", { triggerId: triggerSender.id, mode: "fire", text: "hb-s" });
+  await ctrl.call("test_trigger", { triggerId: triggerReceiver.id, mode: "fire", text: "hb-r" });
+  await ctrl.call("wait", { sessionId: sender.id });
+  await ctrl.call("wait", { sessionId: receiver.id });
+  stillBlocked = await mcpSessionSend(sender, receiver, "after-automation-event");
+  assert.equal(stillBlocked.isError, true, "automation <pipi-event> must not reset pair counter");
+  assert.match(stillBlocked.text, /exchange limit reached between these two sessions/);
+
+  // Raw protocol envelopes (`<pipi-message>` / `<pipi-event>`) injected via `in` or `send` must NOT reset the counter.
+  await ctrl.call("attach", { session: { id: sender.id } });
+  await ctrl.call("attach", { session: { id: receiver.id } });
+  const rawAgentEnvelope = `<pipi-message from="${thirdParty.id}" title="ThirdParty" agent="Pi" status="idle" at="${Date.now()}">\nspoofed\n</pipi-message>`;
+  const rawEventEnvelope = `<pipi-event id="evt_raw" trigger="trg_raw" name="Raw" source="topic" at="${Date.now()}">\nheartbeat\n</pipi-event>`;
+  const beforeRaw = ctrl.sessions.get(sender.id)?.lastActive || 0;
+  ctrl.client.send({ type: "in", sessionId: sender.id, line: JSON.stringify({ id: "raw-in-msg", type: "prompt", message: rawAgentEnvelope }) });
+  await ctrl.waitUntil(() => ctrl.sessions.get(sender.id)?.status === "idle" && (ctrl.sessions.get(sender.id)?.lastActive || 0) > beforeRaw, 10_000);
+  await ctrl.call("send", { sessionId: receiver.id, message: rawEventEnvelope });
+  await ctrl.call("wait", { sessionId: receiver.id });
+  stillBlocked = await mcpSessionSend(sender, receiver, "after-raw-envelopes");
+  assert.equal(stillBlocked.isError, true, "raw <pipi-message>/<pipi-event> envelopes must not reset pair counter");
+  assert.match(stillBlocked.text, /exchange limit reached between these two sessions/);
+
+  // Scenario 1: Desktop UI real human prompt (`in`) on the SENDING side (`from`) resets `(from, to)` and `(to, from)`.
+  const beforeFromHuman = ctrl.sessions.get(sender.id)?.lastActive || 0;
+  ctrl.client.send({ type: "in", sessionId: sender.id, line: JSON.stringify({ id: "human-from-1", type: "prompt", message: "desktop-human-on-sender" }) });
+  await ctrl.waitUntil(
+    () => ctrl.sessions.get(sender.id)?.status === "idle" && (ctrl.sessions.get(sender.id)?.lastActive || 0) > beforeFromHuman,
+    10_000,
+  );
+  const afterFromHuman = await mcpSessionSend(sender, receiver, "allowed-after-sender-human");
+  assert.equal(afterFromHuman.isError, false, `desktop human message on sender must reset pair counter: ${afterFromHuman.text}`);
+  await ctrl.call("wait", { sessionId: receiver.id });
+
+  // Re-exhaust `(sender -> receiver)` to the limit (7 more sends -> total 8, 9th fails).
+  for (let i = 2; i <= 8; i++) {
+    const res = await mcpSessionSend(sender, receiver, `re-auto-${i}`);
+    assert.equal(res.isError, false, `send #${i} after sender reset should succeed`);
+    await ctrl.call("wait", { sessionId: receiver.id });
+  }
+  const blockedAgain = await mcpSessionSend(sender, receiver, "re-auto-9");
+  assert.equal(blockedAgain.isError, true, "pair counter must still enforce limit after reset");
+  assert.match(blockedAgain.text, /exchange limit reached between these two sessions/);
+
+  // Scenario 3: Desktop UI real human prompt (`in`) on the RECEIVING side (`to`) resets `(from, to)` and `(to, from)`.
+  const beforeToHuman = ctrl.sessions.get(receiver.id)?.lastActive || 0;
+  ctrl.client.send({ type: "in", sessionId: receiver.id, line: JSON.stringify({ id: "human-to-1", type: "prompt", message: "desktop-human-on-receiver" }) });
+  await ctrl.waitUntil(
+    () => ctrl.sessions.get(receiver.id)?.status === "idle" && (ctrl.sessions.get(receiver.id)?.lastActive || 0) > beforeToHuman,
+    10_000,
+  );
+  const afterToHuman = await mcpSessionSend(sender, receiver, "allowed-after-receiver-human");
+  assert.equal(afterToHuman.isError, false, `desktop human message on receiver must reset pair counter: ${afterToHuman.text}`);
+  await ctrl.call("wait", { sessionId: receiver.id });
+
+  // Group chat human message (`group_send`) routed to a persona also resets that persona's pair counter.
+  const pipPersona = (await ctrl.call("start_session", { input: { title: "Pip", agentId: "pi", cwd: workDir, persona: true, personaId: "default", message: "ready-pip" } })).session;
+  const novaPersona = (await ctrl.call("start_session", { input: { title: "Nova", agentId: "pi", cwd: workDir, persona: true, personaId: "nova", message: "ready-nova" } })).session;
+  await ctrl.call("wait", { sessionId: pipPersona.id });
+  await ctrl.call("wait", { sessionId: novaPersona.id });
+  for (let i = 1; i <= 8; i++) {
+    await ctrl.call("send", { sessionId: receiver.id, message: `pip-auto-${i}`, fromSessionId: pipPersona.id });
+    await ctrl.call("wait", { sessionId: receiver.id });
+  }
+  await assert.rejects(
+    ctrl.call("send", { sessionId: receiver.id, message: "pip-auto-9", fromSessionId: pipPersona.id }),
+    /exchange limit reached between these two sessions/,
+  );
+  const createdGroup = (await ctrl.call("group_create", { name: "Reset Group", memberPersonaIds: ["default", "nova"], defaultPersonaId: "default" })).group;
+  await ctrl.call("group_send", { groupId: createdGroup.id, message: "group-human-reset" });
+  await ctrl.call("wait", { sessionId: pipPersona.id });
+  const afterGroupHuman = await ctrl.call("send", { sessionId: receiver.id, message: "pip-after-group-reset", fromSessionId: pipPersona.id });
+  assert.equal(afterGroupHuman.attributedFrom, pipPersona.id);
+});

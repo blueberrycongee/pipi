@@ -129,23 +129,45 @@ test("a split-pane identity keeps the quick engine popover and Open Details open
   expect(app.count("id:persona-inspector-overlay")).toBe(0);
 
   await app.press("id:persona-open-space");
-  await app.waitFor("id:split-pane >> id:persona-inspector-overlay");
+  await app.waitFor("id:persona-inspector-overlay");
   expect(app.count("id:split-persona-run-engine-panel")).toBe(0);
-  expect(app.count("id:split-pane >> id:agent-settings-name-button >> text:Researcher")).toBe(1);
+  expect(app.count("id:persona-inspector-overlay >> id:agent-settings-name-button >> text:Researcher")).toBe(1);
   expect(app.count("id:split-pane")).toBe(1);
+  const splitBackdrop = app.layout("id:persona-inspector-backdrop")!;
+  expect(Math.round(splitBackdrop.x)).toBe(0);
+  expect(Math.round(splitBackdrop.width)).toBe(1180);
 
   await app.press("id:persona-inspector-close");
   await app.waitUntil(() => app.count("id:persona-inspector") === 0);
   expect(app.count("id:split-pane")).toBe(1);
 });
 
-test("narrow pane (< 820px) opens RightInspector as a frosted Overlay drawer", async () => {
+test("narrow pane (< 820px) opens RightInspector as a frosted Overlay drawer with full-window scrim over the sidebar", async () => {
   const app = await launch({}, { width: 920, height: 780 });
   await openPip(app);
   // With 240px sidebar open, primary pane width is ~680px (< 820px threshold) -> Overlay mode.
+  const sidebar = app.layout("id:sidebar-container")!;
+  expect(sidebar.width).toBeGreaterThan(150);
+
   await app.press("id:persona-header-capsule");
   await app.waitFor("id:persona-inspector-overlay");
   expect(app.count("id:persona-inspector-docked")).toBe(0);
-  await app.press("id:persona-inspector-backdrop");
+
+  // Scrim is portaled to Shell's RightInspectorOverlayHost so it spans the full window including the left sidebar.
+  const backdrop = app.layout("id:persona-inspector-backdrop")!;
+  expect(Math.round(backdrop.x)).toBe(0);
+  expect(Math.round(backdrop.y)).toBe(0);
+  expect(Math.round(backdrop.width)).toBe(920);
+  expect(Math.round(backdrop.height)).toBe(780);
+  expect(backdrop.x).toBeLessThanOrEqual(sidebar.x);
+  expect(backdrop.x + backdrop.width).toBeGreaterThanOrEqual(sidebar.x + sidebar.width);
+
+  // Pressing over the left sidebar region hits the full-window scrim and dismisses the drawer.
+  await app.press("id:persona-inspector-backdrop", {
+    position: {
+      x: Math.round(sidebar.x + sidebar.width / 2),
+      y: Math.round(sidebar.y + sidebar.height / 2),
+    },
+  });
   await app.waitUntil(() => app.count("id:persona-inspector") === 0);
 });

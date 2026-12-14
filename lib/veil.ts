@@ -4,18 +4,26 @@
 // - Each rendered element inside a row (`ElemVeil`) tracks its own previously
 //   committed flat text independently, so multiple paragraphs, headings, list
 //   items, blockquotes, and code blocks never clobber each other's fade state.
-// - Per-chunk fade duration adapts to stream cadence via EMA (`clamp(ema * 3, 120, 400)`),
+// - Per-chunk fade duration adapts to stream cadence via EMA (`clamp(ema * 3, 220, 340)`),
 //   with a fast-stream boost when 3+ chunks are fading concurrently.
 // - Attach baseline seeding prevents re-fading already-streamed content when
 //   switching back to a session or recycling a `List` cell.
 
 /** EMA seed for the inter-append gap (`VEIL_EMA_SEED_MS`). */
-export const VEIL_EMA_SEED_MS = 90;
+export const VEIL_EMA_SEED_MS = 92;
 /** Duration clamp (`VEIL_MIN_FADE_MS` / `VEIL_MAX_FADE_MS`). */
-export const VEIL_MIN_FADE_MS = 100;
-export const VEIL_MAX_FADE_MS = 240;
-/** Dissolve exponent (`1 - (1 - p)^1.6`). */
-export const VEIL_CURVE_POW = 1.6;
+export const VEIL_MIN_FADE_MS = 220;
+export const VEIL_MAX_FADE_MS = 340;
+/** Dissolve exponent (`1 - (1 - p)^3`, cubic ease-out). */
+export const VEIL_CURVE_POW = 3;
+/** Normalized progress at which the blurred mist overlay finishes focusing into the crisp base layer. */
+export const VEIL_MIST_CUTOFF = 0.55;
+/** Light-mode mist optical weight (balances perceived density across crisp + blurred layers). */
+export const VEIL_MIST_WEIGHT_LIGHT = 0.90;
+/** Dark-mode mist optical weight (slightly calmer to prevent halo glare on dark surfaces). */
+export const VEIL_MIST_WEIGHT_DARK = 0.84;
+/** Below this mist alpha, a span is skipped in the blur layer and the layer unmounts once all spans fall under it. */
+export const VEIL_MIST_EPSILON = 0.005;
 /** Gap clamp feeding the EMA (`min(gap, 1000)`). */
 const VEIL_GAP_CLAMP_MS = 1000;
 /** First-seen text longer than this indicates re-attaching mid-reply: seed baseline. */
@@ -29,15 +37,40 @@ export const VEIL_ATTACH_SEED_CHARS = 240;
  * long chunk is a sweep and not a crawl, and so no chunk outlives its fade by
  * more than this.
  */
-export const VEIL_WAVE_MS = 36;
+export const VEIL_WAVE_MS = 44;
 
-/** Text alpha for fade progress `p` (0..1): `1 - (1 - p)^1.6`. */
+/** Text alpha for fade progress `p` (0..1): `1 - (1 - p)^3`. */
 export function veilOpacity(p: number): number {
   const q = Math.min(1, Math.max(0, p));
   return 1 - Math.pow(1 - q, VEIL_CURVE_POW);
 }
 
-/** Chunk fade duration from inter-append EMA (`clamp(ema * 3, 120, 400)`). */
+/** Exact Porter-Duff Source-Over decomposition of perceived opacity into crisp base + blurred mist layers. */
+export interface VeilSplit {
+  /** Total target perceived opacity: `1 - (1 - p)^3`. Used for inline backgrounds & settled check. */
+  target: number;
+  /** Crisp base layer text opacity. */
+  crisp: number;
+  /** Blurred mist overlay text opacity (`0` at `p <= 0` and `p >= VEIL_MIST_CUTOFF`). */
+  mist: number;
+}
+
+/** Splits normalized progress `p` (0..1) into crisp + mist layer opacities conserving `crisp + mist * (1 - crisp) === target`. */
+export function veilSplit(p: number, dark = false): VeilSplit {
+  const q = Math.min(1, Math.max(0, p));
+  if (q <= 0) return { target: 0, crisp: 0, mist: 0 };
+  if (q >= 1) return { target: 1, crisp: 1, mist: 0 };
+  const target = veilOpacity(q);
+  if (q >= VEIL_MIST_CUTOFF) return { target, crisp: target, mist: 0 };
+  const fog = 1 - q / VEIL_MIST_CUTOFF;
+  const weight = dark ? VEIL_MIST_WEIGHT_DARK : VEIL_MIST_WEIGHT_LIGHT;
+  const mist = target * fog * fog * weight;
+  // Exact Porter-Duff Source-Over conservation: crisp + mist * (1 - crisp) === target
+  const crisp = Math.min(1, Math.max(0, (target - mist) / (1 - mist)));
+  return { target, crisp, mist };
+}
+
+/** Chunk fade duration from inter-append EMA (`clamp(ema * 3, 220, 340)`). */
 export function veilDurationMs(emaMs: number): number {
   return Math.min(VEIL_MAX_FADE_MS, Math.max(VEIL_MIN_FADE_MS, emaMs * 3));
 }
@@ -389,9 +422,8 @@ function progressOf(c: VeilChunk, now: number, boost: number): number {
   return ((spent - c.wave.last) * boost) / c.durationMs;
 }
 
-/** The text alpha (0..1) of `chunk` at `now`, one of the element's `chunks`: a
- * backed-up stream (3+ fading at once) runs its fades faster. 1 once settled. */
-export function chunkAlpha(chunks: VeilChunk[], chunk: VeilChunk, now: number, offset?: number): number {
+/** Normalized progress (0..1) of `chunk` inside `chunks` at `now` (monotonic across retiring boosts). */
+export function chunkProgress(chunks: VeilChunk[], chunk: VeilChunk, now: number, offset?: number): number {
   const boost = pruneSettledChunks(chunks, now);
   if (chunk.settled) return 1;
   // The last word's progress is the chunk's: what it has done, never undone by a later frame.
@@ -403,12 +435,59 @@ export function chunkAlpha(chunks: VeilChunk[], chunk: VeilChunk, now: number, o
     if (idx >= 0) chunks.splice(idx, 1);
     return 1;
   }
-  if (offset === undefined || !chunk.wave) return veilOpacity(tail);
-  // A word is ahead of the last one by the turns between them: the wave's head leads, its tail follows.
-  // The lead is fixed at arrival; multiplying it by the live boost would pull a lit word back down
-  // whenever older chunks retire and the boost drops.
-  const ahead = (chunk.wave.last - waveDelay(chunk, offset)) / chunk.durationMs;
-  return veilOpacity(tail + ahead);
+  const raw =
+    offset === undefined || !chunk.wave
+      ? tail
+      : tail + (chunk.wave.last - waveDelay(chunk, offset)) / chunk.durationMs;
+  return Math.min(1, Math.max(0, raw));
+}
+
+/** The text alpha (0..1) of `chunk` at `now`, one of the element's `chunks`: a
+ * backed-up stream (3+ fading at once) runs its fades faster. 1 once settled. */
+export function chunkAlpha(chunks: VeilChunk[], chunk: VeilChunk, now: number, offset?: number): number {
+  return veilOpacity(chunkProgress(chunks, chunk, now, offset));
+}
+
+/** Crisp + blurred mist opacity split of `chunk` at `now`. */
+export function chunkSplit(chunks: VeilChunk[], chunk: VeilChunk, now: number, offset?: number, dark = false): VeilSplit {
+  return veilSplit(chunkProgress(chunks, chunk, now, offset), dark);
+}
+
+/**
+ * Whether any chunk in `chunks` currently has a word with visible mist (`mist > VEIL_MIST_EPSILON`)
+ * at `now`. Returns `false` at `p === 0` (arrival frame) and immediately once past `VEIL_MIST_CUTOFF`.
+ */
+export function chunksHaveActiveMist(chunks: VeilChunk[], now: number, dark = false): boolean {
+  if (chunks.length === 0) return false;
+  const boost = pruneSettledChunks(chunks, now);
+  for (const c of chunks) {
+    if (c.settled) continue;
+    const tail = Math.max(c.peak ?? Number.NEGATIVE_INFINITY, progressOf(c, now, boost));
+    if (tail >= 1) continue;
+    const wave = c.wave;
+    if (!wave || wave.at.size === 0) {
+      if (veilSplit(tail, dark).mist > VEIL_MIST_EPSILON) return true;
+      continue;
+    }
+    const head = tail + wave.last / c.durationMs;
+    if (head <= 0 || tail >= VEIL_MIST_CUTOFF) continue;
+    const spanLen = c.end - c.start;
+    let checked = false;
+    let firstWord = Number.POSITIVE_INFINITY;
+    for (const [wordOffset, delay] of wave.at) {
+      if (wordOffset < firstWord) firstWord = wordOffset;
+      if (wordOffset >= spanLen) continue;
+      checked = true;
+      const p = tail + (wave.last - delay) / c.durationMs;
+      if (veilSplit(p, dark).mist > VEIL_MIST_EPSILON) return true;
+    }
+    // Leading whitespace before the first word (or a chunk truncated before its first word)
+    // maps via `waveDelay` to `wave.last`, whose progress is `tail`.
+    if ((!checked || firstWord > 0) && veilSplit(tail, dark).mist > VEIL_MIST_EPSILON) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /** Upper bound on when the last of `chunks` finishes fading — its last word, counted (0 when empty). */

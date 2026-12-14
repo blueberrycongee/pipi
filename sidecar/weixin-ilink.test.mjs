@@ -2121,3 +2121,185 @@ test("multiple WeChat companions leave an unbound channel untouched on boot and 
   const state = JSON.parse(fs.readFileSync(path.join(home, "channels", "weixin.json"), "utf8"));
   assert.equal(state.boundPersonaId, null);
 });
+
+test("WeChat human messages reset session_send exchange limit whether companion is sender or receiver", async (t) => {
+  const { createServer } = await import("node:http");
+  const tmp = tempDir("pipi-weixin-pair-reset-");
+  const home = path.join(tmp, "home");
+  const work = path.join(tmp, "work");
+  fs.mkdirSync(work, { recursive: true });
+  writeState(home, {
+    boundPersonaId: "wechat-companion",
+    pairedPeers: ["peer-human"],
+    lastPeerId: "peer-human",
+    contextTokens: { "peer-human": { token: "ctx-human", updatedAt: Date.now() } },
+  });
+
+  const inboundQueue = [];
+  const outbound = [];
+  let cursorSeq = 0;
+  const server = createServer((req, res) => {
+    let raw = "";
+    req.on("data", (chunk) => (raw += chunk));
+    req.on("end", () => {
+      let body = {};
+      try { body = raw ? JSON.parse(raw) : {}; } catch { body = {}; }
+      const pathname = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
+      const answer = (payload) => {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify(payload));
+      };
+      if (pathname === "/ilink/bot/getupdates") {
+        if (inboundQueue.length > 0) {
+          answer({ ret: 0, get_updates_buf: `buf-${++cursorSeq}`, msgs: inboundQueue.splice(0) });
+        } else {
+          setTimeout(() => answer({ ret: 0, get_updates_buf: body.get_updates_buf || "", msgs: [] }), 25);
+        }
+        return;
+      }
+      if (pathname === "/ilink/bot/sendmessage") {
+        outbound.push(body);
+        answer({ ret: 0 });
+        return;
+      }
+      answer({ ret: 0 });
+    });
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+
+  const mock = path.join(tmp, "mock-pi.mjs");
+  fs.writeFileSync(mock, `#!/usr/bin/env node
+let messages=[];let streaming=false;let seq=0;
+function emit(x){process.stdout.write(JSON.stringify(x)+"\\n")}
+async function callMcp(name,args){
+ const res=await fetch(process.env.PIPI_ORCHESTRATOR_URL,{method:"POST",headers:{"content-type":"application/json",authorization:"Bearer "+process.env.PIPI_ORCHESTRATOR_TOKEN},body:JSON.stringify({jsonrpc:"2.0",id:++seq,method:"tools/call",params:{name,arguments:args}})});
+ return res.json();
+}
+function unwrap(text){
+ let out=String(text||"");
+ if(out.startsWith("<pipi-persona")){const end=out.indexOf("</pipi-persona>");if(end>=0)out=out.slice(end+"</pipi-persona>".length).trim();}
+ if(out.startsWith("<pipi-message")){const gt=out.indexOf(">");const end=out.lastIndexOf("</pipi-message>");if(gt>=0&&end>gt)out=out.slice(gt+1,end).trim();}
+ return out;
+}
+async function answerFor(text){
+ const clean=unwrap(text);
+ if(clean.startsWith("relay:")){
+  const at=clean.indexOf(":",6);
+  const target=clean.slice(6,at);
+  const msg=clean.slice(at+1);
+  const res=await callMcp("session_send",{session:target,message:msg});
+  if(res&&res.result&&res.result.isError)return "relay-error:"+(res.result.content?.[0]?.text||"failed");
+  return "relayed:"+msg;
+ }
+ return "echo:"+clean;
+}
+async function reply(text){
+ const user={role:"user",content:text,timestamp:Date.now()};messages.push(user);
+ emit({type:"agent_start"});emit({type:"turn_start"});emit({type:"message_start",message:user});emit({type:"message_end",message:user});
+ const output=await answerFor(text);
+ const asst={role:"assistant",content:[{type:"text",text:output}],stopReason:"stop",timestamp:Date.now()};messages.push(asst);
+ emit({type:"message_start",message:asst});emit({type:"message_end",message:asst});emit({type:"turn_end"});emit({type:"agent_end",willRetry:false});streaming=false;emit({type:"agent_settled",aborted:false});
+}
+async function handle(cmd){
+ if(cmd.type==="get_state")emit({id:cmd.id,type:"response",command:"get_state",success:true,data:{sessionId:"mock",sessionFile:${JSON.stringify(tmp)}+"/mock-"+process.pid+".jsonl",isStreaming:streaming,isCompacting:false,messageCount:messages.length,pendingMessageCount:0,thinkingLevel:"medium",steeringMode:"one-at-a-time",followUpMode:"one-at-a-time",autoCompactionEnabled:true,model:{id:"mock-1",name:"Mock",api:"mock",provider:"mock",reasoning:false,input:["text"],cost:{input:0,output:0,cacheRead:0,cacheWrite:0}}}});
+ else if(cmd.type==="get_messages")emit({id:cmd.id,type:"response",command:"get_messages",success:true,data:{messages}});
+ else if(cmd.type==="get_entries")emit({id:cmd.id,type:"response",command:"get_entries",success:true,data:{entries:[],leafId:null}});
+ else if(cmd.type==="prompt"){streaming=true;emit({id:cmd.id,type:"response",command:"prompt",success:true,data:{disposition:"started"}});await reply(String(cmd.message||""))}
+ else emit({id:cmd.id,type:"response",command:cmd.type,success:true,data:{cancelled:false}});
+}
+let buf="";process.stdin.setEncoding("utf8");process.stdin.on("data",chunk=>{buf+=chunk;for(;;){const at=buf.indexOf("\\n");if(at<0)break;const line=buf.slice(0,at);buf=buf.slice(at+1);if(!line)continue;void handle(JSON.parse(line))}});
+`, { mode: 0o755 });
+
+  const ctrl = await openWechatDaemonControl(home, baseUrl);
+  cleanupWechatDaemonTest(t, tmp, home, ctrl, {
+    async close() {
+      server.closeAllConnections?.();
+      await new Promise((resolve) => server.close(resolve));
+    },
+  });
+
+  await ctrl.call("config", {
+    agents: [{ id: "pi", name: "Pi", driver: "pi", available: true, enabled: true, binaryPath: mock, models: [{ id: "mock-1", name: "Mock", provider: "mock", input: ["text"] }], supportedRuntimeModes: ["full-access"], supportsWorktree: false }],
+    overrides: { pi: { binaryPath: mock } },
+    allowAgentTools: true,
+    sendScope: "all",
+    maxDepth: 2,
+    maxRunning: 6,
+    worktreeDefault: false,
+    linger: false,
+  });
+
+  const companion = (await ctrl.call("persona_adopt_preset", { input: { presetId: "wechat-companion", name: "WeChat Assistant", agentId: "pi", runtimeMode: "full-access" } })).session;
+  const pip = (await ctrl.call("start_session", { input: { title: "Pip", agentId: "pi", cwd: work, persona: true, personaId: "default", message: "ready-pip" } })).session;
+  await ctrl.call("wait", { sessionId: pip.id });
+
+  const outboundText = (body) => body?.msg?.item_list?.[0]?.text_item?.text || "";
+  const pushHumanWechat = (id, text) => {
+    inboundQueue.push({
+      message_id: id,
+      from_user_id: "peer-human",
+      message_type: 1,
+      context_token: "ctx-human",
+      item_list: [{ type: 1, text_item: { text } }],
+    });
+  };
+
+  // Exhaust `companion -> pip` unattended (8 sends, 9th fails).
+  for (let i = 1; i <= 8; i++) {
+    await ctrl.call("send", { sessionId: pip.id, message: `auto-w2p-${i}`, fromSessionId: companion.id });
+    await ctrl.call("wait", { sessionId: pip.id });
+  }
+  await assert.rejects(
+    ctrl.call("send", { sessionId: pip.id, message: "auto-w2p-9", fromSessionId: companion.id }),
+    /exchange limit reached between these two sessions/,
+  );
+
+  // Scenario 2: Real human WeChat messages to the SENDING side (`from` = companion) reset `(companion, pip)`
+  // on every turn, allowing > 8 consecutive human-driven WeChat -> companion -> Pip relays without tripping.
+  for (let round = 1; round <= 10; round++) {
+    const tag = `cmd-${round}`;
+    pushHumanWechat(`wx-relay-${round}`, `relay:${pip.id}:${tag}`);
+    await ctrl.until(() => outbound.some((body) => outboundText(body) === `relayed:${tag}`), `WeChat relay round ${round}`);
+    await ctrl.call("wait", { sessionId: companion.id });
+    await ctrl.call("wait", { sessionId: pip.id });
+  }
+  assert.equal(
+    outbound.some((body) => outboundText(body).includes("exchange limit reached")),
+    false,
+    "human-driven WeChat commands must never hit exchange limit",
+  );
+
+  // Scenario 3: External WeChat human message on the RECEIVING side (`to` = companion) resets `(pip, companion)`.
+  // Round 10's settled reply from `pip` back to `companion` already counted as edge #1 on `pip -> companion`,
+  // so 7 more sends reach MAX_PAIR_DEPTH (8) and the 8th additional send (9th total) trips the limit.
+  for (let i = 2; i <= 8; i++) {
+    await ctrl.call("send", { sessionId: companion.id, message: `auto-p2w-${i}`, fromSessionId: pip.id });
+    await ctrl.call("wait", { sessionId: companion.id });
+  }
+  await assert.rejects(
+    ctrl.call("send", { sessionId: companion.id, message: "auto-p2w-9", fromSessionId: pip.id }),
+    /exchange limit reached between these two sessions/,
+  );
+
+  // Bot echo (`message_type: 2`) must be ignored and must NOT reset `(pip, companion)`.
+  inboundQueue.push({
+    message_id: "wx-bot-echo",
+    from_user_id: "peer-human",
+    message_type: 2,
+    context_token: "ctx-human",
+    item_list: [{ type: 1, text_item: { text: "bot-self-echo" } }],
+  });
+  await wait(120);
+  await assert.rejects(
+    ctrl.call("send", { sessionId: companion.id, message: "auto-p2w-after-bot-echo", fromSessionId: pip.id }),
+    /exchange limit reached between these two sessions/,
+  );
+
+  // Real human WeChat message to `companion` (`to`) immediately resets `(pip, companion)`.
+  pushHumanWechat("wx-human-on-to", "continue-on-wechat");
+  await ctrl.until(() => outbound.some((body) => outboundText(body) === "echo:continue-on-wechat"), "WeChat human reset on receiver");
+  await ctrl.call("wait", { sessionId: companion.id });
+  const afterWechatToReset = await ctrl.call("send", { sessionId: companion.id, message: "p2w-after-wechat-reset", fromSessionId: pip.id });
+  assert.equal(afterWechatToReset.attributedFrom, pip.id);
+});

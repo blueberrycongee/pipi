@@ -1108,14 +1108,249 @@ test("split Super Agent right inspector opens and closes while primary displays 
   await app.press("id:split-pane >> id:persona-header-capsule");
   await app.waitFor("id:persona-open-space");
   await app.press("id:persona-open-space");
-  await app.waitFor("id:split-pane >> id:persona-inspector-overlay");
+  await app.waitFor("id:persona-inspector-overlay");
+  const splitOverlayBackdrop = app.layout("id:persona-inspector-backdrop")!;
+  expect(Math.round(splitOverlayBackdrop.x)).toBe(0);
   await app.press("id:persona-inspector-close");
   await app.waitUntil(() => app.count("id:persona-inspector-overlay") === 0);
 
   // Focusing the split Super Agent and pressing Cmd+Shift+I also toggles its inspector.
   await app.press("id:split-composer-input");
   await app.keyboard.press("mod+shift+i");
-  await app.waitFor("id:split-pane >> id:persona-inspector-overlay");
+  await app.waitFor("id:persona-inspector-overlay");
   await app.keyboard.press("mod+shift+i");
   await app.waitUntil(() => app.count("id:persona-inspector-overlay") === 0);
 }, 30000);
+
+const SPLIT_TOOLCALL_HISTORY = [
+  { role: "user", content: "Investigate window glass brightness change across video frames", timestamp: 1000 },
+  {
+    role: "assistant",
+    content: [
+      { type: "toolCall", id: "tc_skill", name: "skill", arguments: { name: "reverse-engineer-anything" } },
+      { type: "text", text: "I'll align the video frames to the window and compare the glass against nearby pixels." },
+      { type: "toolCall", id: "tc_bash_1", name: "bash", arguments: { command: "cat /Users/pip/.agents/skills/reverse-engineer-anything/SKILL.md" } },
+      { type: "toolCall", id: "tc_bash_2", name: "bash", arguments: { command: "ls -l /tmp/nsh-video-frames" } },
+      { type: "toolCall", id: "tc_bash_3", name: "bash", arguments: { command: "rg -n 'glass|island' views/Shell.tsx" } },
+      { type: "toolCall", id: "tc_bash_4", name: "bash", arguments: { command: "python3 -c 'import cv2; print(cv2.__version__)'" } },
+      { type: "toolCall", id: "tc_bash_5", name: "bash", arguments: { command: "sed -n '1,90p' AGENTS.md" } },
+      { type: "toolCall", id: "tc_bash_6", name: "bash", arguments: { command: "rg -n 'TopChrome' views/TopChrome.tsx" } },
+    ],
+    provider: "anthropic",
+    model: "claude-sonnet-4-5",
+    stopReason: "toolUse",
+    timestamp: 2000,
+  },
+  { role: "toolResult", toolCallId: "tc_skill", toolName: "skill", content: [{ type: "text", text: "loaded skill" }], isError: false, timestamp: 2100 },
+  { role: "toolResult", toolCallId: "tc_bash_1", toolName: "bash", content: [{ type: "text", text: "skill docs" }], isError: false, timestamp: 2200 },
+  { role: "toolResult", toolCallId: "tc_bash_2", toolName: "bash", content: [{ type: "text", text: "frame_001.png" }], isError: false, timestamp: 2300 },
+  { role: "toolResult", toolCallId: "tc_bash_3", toolName: "bash", content: [{ type: "text", text: "views/Shell.tsx:42" }], isError: false, timestamp: 2400 },
+  { role: "toolResult", toolCallId: "tc_bash_4", toolName: "bash", content: [{ type: "text", text: "4.10.0" }], isError: false, timestamp: 2500 },
+  { role: "toolResult", toolCallId: "tc_bash_5", toolName: "bash", content: [{ type: "text", text: "# pipi" }], isError: false, timestamp: 2600 },
+  { role: "toolResult", toolCallId: "tc_bash_6", toolName: "bash", content: [{ type: "text", text: "views/TopChrome.tsx:18" }], isError: false, timestamp: 2700 },
+  {
+    role: "assistant",
+    content: [
+      { type: "text", text: "The first brightness shift happens at 0.33s while the window is still stationary." },
+      { type: "toolCall", id: "tc_bash_7", name: "bash", arguments: { command: "nl -ba views/App.tsx | head -n 40" } },
+      { type: "thinking", thinking: "Investigating UI changes across Shell and TopChrome glass layers." },
+      { type: "toolCall", id: "tc_bash_8", name: "bash", arguments: { command: "nl -ba views/TopChrome.tsx | sed -n '1,60p'" } },
+      { type: "toolCall", id: "tc_mcp", name: "mcp_list_tools", arguments: { server: "pipi" } },
+      { type: "toolCall", id: "tc_bash_9", name: "bash", arguments: { command: "nl -ba views/SessionPill.tsx | sed -n '1,40p'" } },
+    ],
+    provider: "anthropic",
+    model: "claude-sonnet-4-5",
+    stopReason: "toolUse",
+    timestamp: 3000,
+  },
+  { role: "toolResult", toolCallId: "tc_bash_7", toolName: "bash", content: [{ type: "text", text: "App.tsx lines" }], isError: false, timestamp: 3100 },
+  { role: "toolResult", toolCallId: "tc_bash_8", toolName: "bash", content: [{ type: "text", text: "TopChrome lines" }], isError: false, timestamp: 3200 },
+  { role: "toolResult", toolCallId: "tc_mcp", toolName: "mcp_list_tools", content: [{ type: "text", text: "sessions_list" }], isError: false, timestamp: 3300 },
+  { role: "toolResult", toolCallId: "tc_bash_9", toolName: "bash", content: [{ type: "text", text: "SessionPill lines" }], isError: false, timestamp: 3400 },
+  {
+    role: "assistant",
+    content: [{ type: "text", text: "Root cause confirmed: the glass tint shifts before the frame drag starts." }],
+    provider: "anthropic",
+    model: "claude-sonnet-4-5",
+    stopReason: "stop",
+    timestamp: 4500,
+  },
+];
+
+test("a historical coding session opened in right or left split folds multi-step tool calls and expands on press", async () => {
+  const app = await open("./Harness.tsx", {
+    width: 1220,
+    height: 1100,
+    platform: "macos",
+    locale: "en-US",
+    clock: {},
+    storage: {
+      "harness.scenario": "history",
+      "harness.history": JSON.stringify(SPLIT_TOOLCALL_HISTORY),
+      "pipi.prefs.v1": "{}",
+    },
+  });
+  const answer = "Root cause confirmed: the glass tint shifts before the frame drag starts.";
+  const commentary1 = "I'll align the video frames to the window and compare the glass against nearby pixels.";
+  const commentary2 = "The first brightness shift happens at 0.33s while the window is still stationary.";
+  await app.waitFor(`label:Conversation >> text:${answer}`);
+
+  // Switch primary to another session, then open the multi-toolcall history in the right split.
+  await app.press(row(NOTES));
+  await app.waitFor("label:Conversation >> text:Here is the plan.");
+  await app.rightClick(row(LOOK));
+  await app.chooseMenuItem("Split Right");
+  await app.waitFor("id:split-pane");
+  await app.waitFor(`label:Split conversation >> text:${answer}`);
+
+  // Completed turn is folded behind its TurnHeaderRow — no raw tool calls or commentary sprawl flat across the pane.
+  expect(app.count("id:split-pane >> id:turn-process-header")).toBe(1);
+  expect(app.count(`label:Split conversation >> text:${commentary1}`)).toBe(0);
+  expect(app.count(`label:Split conversation >> text:${commentary2}`)).toBe(0);
+  expect(app.count("label:Split conversation >> text:SKILL.md")).toBe(0);
+  expect(app.count("label:Split conversation >> text:AGENTS.md")).toBe(0);
+  expect(app.count("label:Split conversation >> text:SessionPill.tsx")).toBe(0);
+
+  // Expanding the turn header reveals commentary paragraphs plus compact grouped activity summaries (still collapsed).
+  const splitTurnHeader = "label:Split conversation >> text:Finished in 3 seconds";
+  await app.press(splitTurnHeader);
+  await app.waitFor(`label:Split conversation >> text:${commentary1}`);
+  await app.waitFor(`label:Split conversation >> text:${commentary2}`);
+  expect(app.count("label:Split conversation >> text:Ran 6 commands")).toBe(1);
+  expect(app.count("label:Split conversation >> text:SKILL.md")).toBe(0);
+  expect(app.count("label:Split conversation >> text:AGENTS.md")).toBe(0);
+  expect(app.count("label:Split conversation >> text:SessionPill.tsx")).toBe(0);
+
+  // Clicking the grouped activity summary unfolds its individual tool calls inside activity-details, then collapses again.
+  await app.press("label:Split conversation >> text:Ran 6 commands");
+  await app.waitFor("id:split-pane >> id:activity-details");
+  await app.waitFor("label:Split conversation >> text:sed -n '1,90p' AGENTS.md");
+  await app.press("label:Split conversation >> text:Ran 6 commands");
+  await app.waitUntil(() => app.count("label:Split conversation >> text:sed -n '1,90p' AGENTS.md") === 0);
+
+  // Swapping right -> left keeps fold state intact and symmetric.
+  await app.press("id:split-swap");
+  await app.waitFor("label:Left split pane");
+  expect(app.count(`label:Split conversation >> text:${commentary1}`)).toBe(1);
+  expect(app.count("label:Split conversation >> text:Ran 6 commands")).toBe(1);
+
+  // Collapsing the turn header hides commentary and activity rows again.
+  await app.press(splitTurnHeader);
+  await app.waitUntil(() => app.count(`label:Split conversation >> text:${commentary1}`) === 0);
+  expect(app.count("label:Split conversation >> text:Ran 6 commands")).toBe(0);
+
+  // Closing and opening directly in Left Split starts folded cleanly as well.
+  await app.press("id:split-close");
+  await app.waitUntil(() => app.count("id:split-pane") === 0);
+  await app.dragAndHold(row(LOOK), { x: 260, y: 120 });
+  await app.waitFor("id:split-drop-left");
+  await app.drop();
+  await app.waitFor("label:Left split pane");
+  await app.waitFor(`label:Split conversation >> text:${answer}`);
+  expect(app.count("id:split-pane >> id:turn-process-header")).toBe(1);
+  expect(app.count(`label:Split conversation >> text:${commentary1}`)).toBe(0);
+  expect(app.count("label:Split conversation >> text:SKILL.md")).toBe(0);
+}, 40000);
+
+test("a running coding session in split folds tool-call groups without polluting primary folds", async () => {
+  const app = await open("./Harness.tsx", {
+    width: 1220,
+    height: 1400,
+    platform: "macos",
+    locale: "en-US",
+    clock: {},
+    storage: { "harness.scenario": "stream", "harness.distinct": "1", "pipi.prefs.v1": "{}" },
+  });
+  const looked = "Let me take a look around.";
+  const firstStep = "I'll start by looking at how the project is laid out.";
+  const secondStep = "The list follows by hand. Let me check the tests before changing it.";
+  const stepsAnswer = "Everything else is as it was, and the tests pass.";
+
+  await app.waitFor("text:What are we building?");
+  await app.press(row(REFACTOR));
+  await app.waitFor("label:Conversation >> text:Here is the plan.");
+  expect(app.count(`label:Conversation >> text:${looked}`)).toBe(0);
+
+  // Open another historical coding session in right split: both panes start folded independently.
+  await app.rightClick(row(NOTES));
+  await app.chooseMenuItem("Split Right");
+  await app.waitFor("id:split-pane");
+  await app.waitFor("label:Split conversation >> text:Here is the plan.");
+  expect(app.count(`label:Split conversation >> text:${looked}`)).toBe(0);
+
+  // Toggling a turn in split must not open primary's turn; toggling primary must survive split close/reopen.
+  await app.press("label:Split conversation >> text:Finished in under 1 second");
+  await app.waitFor(`label:Split conversation >> text:${looked}`);
+  expect(app.count(`label:Conversation >> text:${looked}`)).toBe(0);
+  await app.press("label:Conversation >> text:Finished in under 1 second");
+  await app.waitFor(`label:Conversation >> text:${looked}`);
+
+  // Start a multi-step streaming run inside the split pane.
+  await app.type("id:split-composer-input", "make a plan in steps");
+  await app.press("id:split-send");
+  await app.waitFor(`label:Split conversation >> text:${secondStep}`, { timeout: 20000 });
+  expect(app.count("id:split-stop")).toBe(1);
+  expect(app.count("id:split-pane >> text:Working")).toBeGreaterThan(0);
+
+  // While running, the first wave's 3 tool calls [read, read, grep] stay grouped into one compact activity row instead of flat rows.
+  expect(app.count("label:Split conversation >> text:Read 2 files, Searched scrollToEnd")).toBe(1);
+  expect(app.count("label:Split conversation >> text:views/Chat.tsx")).toBe(0);
+
+  // Clicking the grouped activity row expands its step list mid-run.
+  await app.press("label:Split conversation >> text:Read 2 files, Searched scrollToEnd");
+  await app.waitFor("id:split-pane >> id:activity-details");
+  await app.waitFor("label:Split conversation >> text:views/Chat.tsx");
+
+  // Folding the running turn's header hides its process rows cleanly while the run continues.
+  await app.press("id:split-pane >> text:Working");
+  await app.waitUntil(() => app.count(`label:Split conversation >> text:${firstStep}`) === 0);
+
+  // Once the run finishes, its process remains folded behind Finished, while primary's fold choice is untouched.
+  await app.waitFor(`label:Split conversation >> text:${stepsAnswer}`, { timeout: 60000 });
+  await app.waitFor("id:split-send", { timeout: 20000 });
+  expect(app.count(`label:Split conversation >> text:${firstStep}`)).toBe(0);
+  expect(app.count(`label:Split conversation >> text:${secondStep}`)).toBe(0);
+  expect(app.count(`label:Conversation >> text:${looked}`)).toBe(1);
+
+  // Closing the split pane never clears or mutates primary's expanded turn.
+  await app.press("id:split-close");
+  await app.waitUntil(() => app.count("id:split-pane") === 0);
+  expect(app.count(`label:Conversation >> text:${looked}`)).toBe(1);
+}, 60000);
+
+test("moving an already-running coding session into right split keeps tool calls folded while running", async () => {
+  const app = await open("./Harness.tsx", {
+    width: 1220,
+    height: 1400,
+    platform: "macos",
+    locale: "en-US",
+    clock: {},
+    storage: { "harness.scenario": "slow", "harness.distinct": "1", "pipi.prefs.v1": "{}" },
+  });
+  const secondStep = "The list follows by hand. Let me check the tests before changing it.";
+
+  await app.waitFor("text:What are we building?");
+  await app.press(row(REFACTOR));
+  await app.waitFor(`label:Conversation >> text:${REFACTOR}`);
+  await app.type("label:Message", "make a plan in steps");
+  await app.submit("label:Message");
+  await app.waitFor(`label:Conversation >> text:${secondStep}`, { timeout: 30000 });
+  expect(app.count("id:composer-stop")).toBe(1);
+
+  // Open the actively running session into the right split pane mid-run.
+  await app.rightClick(row(REFACTOR));
+  await app.chooseMenuItem("Split Right");
+  await app.waitFor("id:split-pane");
+  await app.waitFor(`label:Split conversation >> text:${secondStep}`, { timeout: 15000 });
+  expect(app.count("id:split-stop")).toBe(1);
+  expect(app.count("id:split-pane >> text:Working")).toBeGreaterThan(0);
+
+  // Consecutive tool calls remain grouped in a single collapsed activity row rather than sprawling flat.
+  expect(app.texts().some((text) => text.startsWith("Read 2 files, Searched"))).toBe(true);
+  expect(app.count("label:Split conversation >> text:views/Chat.tsx")).toBe(0);
+  expect(app.count("label:Split conversation >> text:package.json")).toBe(0);
+
+  // Clicking the running header folds the process cleanly inside the split pane.
+  await app.press("id:split-pane >> text:Working");
+  await app.waitUntil(() => app.count(`label:Split conversation >> text:${secondStep}`) === 0);
+}, 60000);

@@ -962,6 +962,8 @@ const HANDOFF_PREFIX = /^<conversation_handoff\b[^>]*>[\s\S]*?<\/conversation_ha
 const PERSONA_PREFIX = /^<pipi-persona\b[^>]*>[\s\S]*?<\/pipi-persona>\s*/;
 /** One-time cross-version capability refresh injected by `withPersona` when an existing Super Agent wakes after an upgrade. */
 const CAPABILITIES_UPDATE_PREFIX = /^<pipi-capabilities-update\b[^>]*>[\s\S]*?<\/pipi-capabilities-update>\s*/;
+/** Project decision block injected by the daemon when a Super Agent dispatches a project-scoped coding task. */
+const MEMORY_CONTEXT_PREFIX = /^<pipi-memory-context\b[^>]*>[\s\S]*?<\/pipi-memory-context>\s*/;
 
 interface StagedUserEntry {
   row: Extract<Row, { kind: "user" }>;
@@ -1034,6 +1036,7 @@ class UserEchoHistory {
 export function withoutPreamble(text: string, options?: { keepReply?: boolean }): string {
   let said = text.startsWith("<pipi-persona") ? text.replace(PERSONA_PREFIX, "") : text;
   if (said.startsWith("<pipi-capabilities-update")) said = said.replace(CAPABILITIES_UPDATE_PREFIX, "");
+  if (said.startsWith("<pipi-memory-context")) said = said.replace(MEMORY_CONTEXT_PREFIX, "");
   const clean = said.startsWith("<conversation_handoff") ? said.replace(HANDOFF_PREFIX, "") : said;
   return options?.keepReply ? clean : splitReplyMessage(clean).said;
 }

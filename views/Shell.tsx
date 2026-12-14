@@ -88,7 +88,7 @@ import { AgentSpace, toggleAgentSpaceHere } from "./AgentSpace";
 import { AutomationsStage } from "./AutomationsStage";
 import { Onboarding } from "./Onboarding";
 import { Chat } from "./Chat";
-import { RightInspector } from "./RightInspector";
+import { RightInspector, RightInspectorOverlayHost } from "./RightInspector";
 import { mobileBetaEnabled } from "../store/mobile-beta";
 import { AccessRequestDialog } from "./Devices";
 import { DocDeck, notifyDocPointerUp } from "./DocEditor";
@@ -833,6 +833,7 @@ export function Shell() {
         <CompactMobileChrome />
         <SplitDropOverlay />
       </SidebarSplit>
+      <RightInspectorOverlayHost />
       <PersonaBirthLayer />
       <LazyMount when={createSheetOpen() || currentView().name === "create"}>
         <CreateSheet />

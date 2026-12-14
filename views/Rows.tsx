@@ -1,5 +1,5 @@
-import { Animated, cleanup, createAnimatedValue, effect, Image, Keyboard, openUrl, platform, reduceMotion, Scroll, signal, Text, untracked, View } from "nsh";
-import type { JSX, ScrollEvent, ViewRef } from "nsh";
+import { Animated, cleanup, context, createAnimatedValue, effect, Image, Keyboard, openUrl, platform, reduceMotion, Scroll, signal, Text, untracked, View } from "nsh";
+import type { JSX, ScrollEvent, Signal, ViewRef } from "nsh";
 import { Button as BaseButton, Collapsible, TextView } from "nsh/base";
 import { Menu } from "nsh/desktop";
 import { sourceIcon } from "../lib/automation";
@@ -40,11 +40,13 @@ import {
   type DiffStats,
   type DisplayRow,
   type DisplayUserRow,
+  type EventGroupRow,
   type PipRowSlot,
   type TimeDividerRow,
   thinkingLabel,
   type TurnHeaderRow,
 } from "../pi/turns";
+import type { Mood } from "../mascot/geometry";
 import { Pip } from "../mascot/Pip";
 import { openMobileBubbleSheet } from "../mobile/BubbleSheet";
 import {
@@ -65,6 +67,7 @@ import {
   transcriptRows,
   earlierHistoryState,
   retryEarlierRows,
+  wallpaper,
   workspacePath,
 } from "../store/app";
 import { backend } from "../store/backend";
@@ -82,7 +85,7 @@ import { currentSmsBubbleInnerWidth, invalidateSmsThrowTarget, isSmsBubbleFlying
 import { RollingText } from "../ui/RollingText";
 import { FOCUS_RING, HOVER_REVEAL, PRESS, PRESS_SCALE } from "../ui/styles";
 import { tip } from "../ui/Tip";
-import { bubbleLeading, bubbleType, readingType, codeType, uiHeight, uiType } from "../ui/typography";
+import { bubbleLeading, bubbleType, readingType, codeType, uiHeight, uiMinHeight, uiType } from "../ui/typography";
 import { readingSize, FONT_SIZES } from "../store/prefs";
 import { MediaGallery, MediaStreamContext, mediaZoomOptions, openMediaZoom } from "./Media";
 import { PersonaCreatedCard } from "./PersonaCreatedCard";
@@ -113,51 +116,283 @@ const choices = signal<Record<number, Record<string, boolean>>>({});
 /** What the reader said on a fold, if they pressed it. */
 const chosen = (id: string): boolean | undefined => choices()[conversationKey()]?.[id];
 
-function choose(id: string, open: boolean, also?: string) {
-  const key = untracked(conversationKey);
-  choices.update((all) => ({ ...all, [key]: { ...all[key], [id]: open, ...(also ? { [also]: open } : {}) } }));
-}
-
-/** Whether a disclosure shows its body: explicit user choice wins, else `fallback`. */
-const isOpen = (id: string, fallback: boolean) => chosen(id) ?? fallback;
-/**
- * What the chat does before a fold the reader pressed opens or closes: it lets
- * go of the end, so the list keeps its offset and the row pressed stays under
- * the pointer while what follows it moves (the folds). Following, the list
- * would keep its end in place and push the pressed row up instead.
- */
-let anchorFold: () => void = () => {};
-export function onFoldToggle(anchor: () => void) {
-  anchorFold = anchor;
-}
-
-const toggle = (id: string, fallback: boolean) => {
-  anchorFold();
-  choose(id, !untracked(() => isOpen(id, fallback)));
-};
-
-let foldSettled: () => void = () => {};
-export function onFoldSettled(fn: () => void) {
-  foldSettled = fn;
-}
-
-/** The rows each turn's fold shows, by row id, with their place among them: set by the chat with every projection. */
-let processTurns = new Map<string, { turn: string; at: number }>();
-export function setProcessTurns(rows: ReadonlyMap<string, { turn: string; at: number }>) {
-  processTurns = rows as Map<string, { turn: string; at: number }>;
-}
-
 /**
  * Automatic folds commit once the reply is lit. Only reader-initiated folds
  * use a scoped spring: even a scoped layout animation moves the virtualized
  * list's sibling cells, leaving the finished reply shifted while it settles.
  */
 const FOLD_SETTLE_MS = 275;
-const closingTurns = signal<Record<string, "arming" | "collapsing">>({});
-const openingTurns = signal<Record<string, "arming" | "expanding">>({});
-const pendingAutoClose = new Set<string>();
-const autoFoldCommit = signal(0);
-const foldTimers = new Map<string, ReturnType<typeof setTimeout>[]>();
+/** How many conversations' folds are kept: those left longest ago go first. */
+const CHOICES_KEPT = 32;
+/** Under what a press on the working turn is kept as the reader's say on the work, beside their say on the turn. */
+const workOf = (id: string) => `work:${id}`;
+
+/** Isolated per-pane fold controller shared identically by the primary and split transcripts. */
+export interface FoldController {
+  chosen: (id: string) => boolean | undefined;
+  said: (id: string) => boolean | undefined;
+  byDefault: (id: string, working: boolean, hasDetails?: boolean) => boolean;
+  isOpen: (id: string, fallback: boolean) => boolean;
+  toggle: (id: string, fallback: boolean) => void;
+  toggleTurn: (id: string, open: boolean, running: boolean) => void;
+  isTurnClosing: (id: string) => boolean;
+  trackFoldState: () => void;
+  foldProjectionToken: () => unknown;
+  processTurns: () => ReadonlyMap<string, { turn: string; at: number }>;
+  setProcessTurns: (rows: ReadonlyMap<string, { turn: string; at: number }>) => void;
+  closingPhase: (turnId: string) => "arming" | "collapsing" | undefined;
+  openingPhase: (turnId: string) => "arming" | "expanding" | undefined;
+  trackPhases: () => void;
+  onFoldToggle: (anchor: () => void) => void;
+  onFoldSettled: (fn: () => void) => void;
+  enterConversation: (key: number) => void;
+  dispose: () => void;
+}
+
+/**
+ * Creates a pane-scoped fold controller keyed by a monotonic conversation key
+ * (never a lagging session id). Primary and split panes each own one so
+ * toggling, auto-folding, switching, or closing one pane never perturbs the other.
+ */
+export function createFoldController(
+  keyOf: () => number,
+  store?: Signal<Record<number, Record<string, boolean>>>,
+  readChosen?: (id: string) => boolean | undefined,
+): FoldController {
+  const foldChoices = store ?? signal<Record<number, Record<string, boolean>>>({});
+  const getChosen = readChosen ?? ((id: string): boolean | undefined => foldChoices()[keyOf()]?.[id]);
+
+  function choose(id: string, open: boolean, also?: string) {
+    const key = untracked(keyOf);
+    foldChoices.update((all) => ({ ...all, [key]: { ...all[key], [id]: open, ...(also ? { [also]: open } : {}) } }));
+  }
+
+  /** Whether a disclosure shows its body: explicit user choice wins, else `fallback`. */
+  const isOpen = (id: string, fallback: boolean) => getChosen(id) ?? fallback;
+
+  /**
+   * What the chat does before a fold the reader pressed opens or closes: it lets
+   * go of the end, so the list keeps its offset and the row pressed stays under
+   * the pointer while what follows it moves (the folds). Following, the list
+   * would keep its end in place and push the pressed row up instead.
+   */
+  let anchorFold: () => void = () => {};
+  let foldSettled: () => void = () => {};
+  let processTurns = new Map<string, { turn: string; at: number }>();
+
+  const closingTurns = signal<Record<string, "arming" | "collapsing">>({});
+  const openingTurns = signal<Record<string, "arming" | "expanding">>({});
+  const pendingAutoClose = new Set<string>();
+  const autoFoldCommit = signal(0);
+  const foldTimers = new Map<string, ReturnType<typeof setTimeout>[]>();
+  let watched = { key: -1, seen: new Set<string>() };
+  let shownKeys: number[] = [];
+  let foldToken: { key: number; choices?: Record<string, boolean>; closing: Record<string, "arming" | "collapsing">; commit: number } | undefined;
+
+  function clearTurnTimers(id: string) {
+    const timers = foldTimers.get(id);
+    if (timers) {
+      for (const timer of timers) clearTimeout(timer);
+      foldTimers.delete(id);
+    }
+    pendingAutoClose.delete(id);
+  }
+
+  function scheduleAutoFold(id: string) {
+    clearTurnTimers(id);
+    pendingAutoClose.add(id);
+    // Wait for the last word, then remove the process in one layout pass.
+    // A Collapsible reveal here interpolates sibling list cells at run settle.
+    const collapse = () => {
+      clearTurnTimers(id);
+      autoFoldCommit.update((n) => n + 1);
+      foldSettled();
+    };
+    const tCollapse = setTimeout(() => {
+      const wait = proseVeilUntil() - Date.now();
+      if (wait <= 0) {
+        collapse();
+        return;
+      }
+      foldTimers.set(id, [setTimeout(collapse, wait)]);
+    }, 16);
+    foldTimers.set(id, [tCollapse]);
+  }
+
+  const toggle = (id: string, fallback: boolean) => {
+    anchorFold();
+    choose(id, !untracked(() => isOpen(id, fallback)));
+  };
+
+  /**
+   * Opens or closes a turn's fold (the process fold): opening, its rows mount
+   * at 0pt and spring open with staggered opacity/glide; closing, they spring to
+   * 0pt and fade out before leaving the list, so nothing pops or blinks out.
+   *
+   * The press is the reader's say on the turn. On the turn the run is on it is
+   * also their say on the work (`said`): folded, the work stays folded as it
+   * goes on past a message sent into it. A press on a turn that is over says
+   * nothing on the work: a look inside an earlier part opens that part alone.
+   */
+  function toggleTurn(id: string, open: boolean, running: boolean) {
+    anchorFold();
+    const wasPendingClose = !running && pendingAutoClose.has(id);
+    clearTurnTimers(id);
+    // The turn is the reader's from here on: no fold of its own is left to make.
+    watched.seen.delete(id);
+    const work = running ? workOf(id) : undefined;
+    if (reduceMotion() || wasPendingClose) {
+      closingTurns.update(({ [id]: _, ...rest }) => rest);
+      openingTurns.update(({ [id]: _, ...rest }) => rest);
+      choose(id, wasPendingClose ? true : !open, work);
+      if (wasPendingClose) foldSettled();
+      return;
+    }
+    if (!open) {
+      const wasClosing = closingTurns()[id] !== undefined;
+      closingTurns.update(({ [id]: _, ...rest }) => rest);
+      if (wasClosing) {
+        openingTurns.update((all) => ({ ...all, [id]: "expanding" }));
+        choose(id, true, work);
+        const tDone = setTimeout(() => {
+          clearTurnTimers(id);
+          openingTurns.update(({ [id]: _, ...rest }) => rest);
+          foldSettled();
+        }, FOLD_SETTLE_MS);
+        foldTimers.set(id, [tDone]);
+        return;
+      }
+      openingTurns.update((all) => ({ ...all, [id]: "arming" }));
+      choose(id, true, work);
+      const tExpand = setTimeout(() => {
+        openingTurns.update((all) => (all[id] ? { ...all, [id]: "expanding" } : all));
+      }, 20);
+      const tDone = setTimeout(() => {
+        clearTurnTimers(id);
+        openingTurns.update(({ [id]: _, ...rest }) => rest);
+        foldSettled();
+      }, 20 + FOLD_SETTLE_MS);
+      foldTimers.set(id, [tExpand, tDone]);
+      return;
+    }
+    openingTurns.update(({ [id]: _, ...rest }) => rest);
+    closingTurns.update((all) => ({ ...all, [id]: "collapsing" }));
+    choose(id, false, work);
+    const tDone = setTimeout(() => {
+      clearTurnTimers(id);
+      closingTurns.update(({ [id]: _, ...rest }) => rest);
+      foldSettled();
+    }, FOLD_SETTLE_MS);
+    foldTimers.set(id, [tDone]);
+  }
+
+  function byDefault(id: string, working: boolean, hasDetails = true): boolean {
+    const key = keyOf();
+    if (watched.key !== key) watched = { key, seen: new Set() };
+    if (working) {
+      watched.seen.add(id);
+      return true;
+    }
+    if (!watched.seen.has(id)) return pendingAutoClose.has(id);
+    watched.seen.delete(id);
+    if (!hasDetails || untracked(reduceMotion)) return false;
+    scheduleAutoFold(id);
+    // The header holds its open frame until the fold's own pass: head and body
+    // fold in one commit — never a folded head over a still-open process.
+    return pendingAutoClose.has(id);
+  }
+
+  function enter(key: number) {
+    for (const id of [...foldTimers.keys()]) clearTurnTimers(id);
+    pendingAutoClose.clear();
+    if (Object.keys(untracked(closingTurns)).length > 0) closingTurns.set({});
+    if (Object.keys(untracked(openingTurns)).length > 0) openingTurns.set({});
+    // What was watched in the conversation left is not watched any more (one with no turn to show, an empty
+    // chat, asks `turnDefault` nothing and would leave it standing): coming back finds no fold left to play.
+    if (watched.key !== key) watched = { key: -1, seen: new Set() };
+
+    shownKeys = [...shownKeys.filter((shown) => shown !== key), key];
+    if (shownKeys.length > CHOICES_KEPT) {
+      const gone = shownKeys.splice(0, shownKeys.length - CHOICES_KEPT);
+      foldChoices.update((all) => {
+        const kept = { ...all };
+        for (const old of gone) delete kept[old];
+        return kept;
+      });
+    }
+  }
+
+  function dispose() {
+    for (const id of [...foldTimers.keys()]) clearTurnTimers(id);
+    pendingAutoClose.clear();
+    watched = { key: -1, seen: new Set() };
+    processTurns = new Map();
+  }
+
+  return {
+    chosen: getChosen,
+    said: (id: string) => getChosen(workOf(id)),
+    byDefault,
+    isOpen,
+    toggle,
+    toggleTurn,
+    isTurnClosing: (id: string) => pendingAutoClose.has(id) || closingTurns()[id] !== undefined,
+    trackFoldState: () => {
+      closingTurns();
+      autoFoldCommit();
+    },
+    foldProjectionToken: () => {
+      const key = keyOf();
+      const chosenForConversation = foldChoices()[key];
+      const closing = closingTurns();
+      const commit = autoFoldCommit();
+      if (
+        foldToken &&
+        foldToken.key === key &&
+        foldToken.choices === chosenForConversation &&
+        foldToken.closing === closing &&
+        foldToken.commit === commit
+      ) {
+        return foldToken;
+      }
+      foldToken = { key, choices: chosenForConversation, closing, commit };
+      return foldToken;
+    },
+    processTurns: () => processTurns,
+    setProcessTurns: (rows: ReadonlyMap<string, { turn: string; at: number }>) => {
+      processTurns = rows as Map<string, { turn: string; at: number }>;
+    },
+    closingPhase: (turnId: string) => closingTurns()[turnId],
+    openingPhase: (turnId: string) => openingTurns()[turnId],
+    trackPhases: () => {
+      closingTurns();
+      openingTurns();
+    },
+    onFoldToggle: (anchor: () => void) => {
+      anchorFold = anchor;
+    },
+    onFoldSettled: (fn: () => void) => {
+      foldSettled = fn;
+    },
+    enterConversation: enter,
+    dispose,
+  };
+}
+
+const primaryFolds = createFoldController(conversationKey, choices, chosen);
+
+export function onFoldToggle(anchor: () => void) {
+  primaryFolds.onFoldToggle(anchor);
+}
+
+export function onFoldSettled(fn: () => void) {
+  primaryFolds.onFoldSettled(fn);
+}
+
+/** The rows each turn's fold shows, by row id, with their place among them: set by the chat with every projection. */
+export function setProcessTurns(rows: ReadonlyMap<string, { turn: string; at: number }>) {
+  primaryFolds.setProcessTurns(rows);
+}
 
 const horizonPromptId = signal<string | undefined>(undefined);
 let horizonPromptNodeCallback: (node: ViewRef | undefined) => void = () => {};
@@ -180,6 +415,33 @@ export function setHorizonPrompt(id: string | undefined, onNode: (node: ViewRef 
   if (!id) currentHorizon = undefined;
   horizonPromptId.set(id);
 }
+
+/** Pane-local transcript context so secondary split panes share `TranscriptRow` with zero primary state leakage. */
+export interface TranscriptPaneScope {
+  folds: FoldController;
+  isPersona: () => boolean;
+  cwd: () => string;
+  mood: () => Mood;
+  rows: () => readonly Row[];
+  horizonPromptId: () => string | undefined;
+  reportHorizon: (id: string, node: ViewRef | undefined) => void;
+  codingUserBubbleCaps?: readonly [string, string];
+  allowPrimaryActions?: boolean;
+}
+
+const PRIMARY_TRANSCRIPT_SCOPE: TranscriptPaneScope = {
+  folds: primaryFolds,
+  isPersona: isPersonaSession,
+  cwd: workspacePath,
+  mood: pipMood,
+  rows: transcriptRows,
+  horizonPromptId: () => horizonPromptId(),
+  reportHorizon,
+  codingUserBubbleCaps: CODING_USER_BUBBLE_CAPS,
+  allowPrimaryActions: true,
+};
+
+export const TranscriptScopeContext = context<TranscriptPaneScope>(PRIMARY_TRANSCRIPT_SCOPE);
 
 const RECALL_MS = 210;
 const recallingUsers = signal<Record<string, { row: Extract<Row, { kind: "user" }>; prevId?: string }>>({});
@@ -217,126 +479,17 @@ function recallQueuedRow(row: Extract<Row, { kind: "user" }>, edit: boolean) {
 
 /** Read inside `displayRows` so projection re-runs when a turn finishes collapsing. */
 export function trackFoldState() {
-  closingTurns();
-  autoFoldCommit();
+  primaryFolds.trackFoldState();
 }
-
-let foldToken: { key: number; choices?: Record<string, boolean>; closing: Record<string, "arming" | "collapsing">; commit: number } | undefined;
 
 /** Opaque, identity-stable projection token for every signal-backed fold input. */
 export function foldProjectionToken() {
-  const key = conversationKey();
-  const chosenForConversation = choices()[key];
-  const closing = closingTurns();
-  const commit = autoFoldCommit();
-  if (
-    foldToken &&
-    foldToken.key === key &&
-    foldToken.choices === chosenForConversation &&
-    foldToken.closing === closing &&
-    foldToken.commit === commit
-  ) {
-    return foldToken;
-  }
-  foldToken = { key, choices: chosenForConversation, closing, commit };
-  return foldToken;
+  return primaryFolds.foldProjectionToken();
 }
 
 /** Whether `id`'s process rows stay mounted in `displayRows` while collapsing to 0pt. */
 export function isTurnClosing(id: string): boolean {
-  return pendingAutoClose.has(id) || closingTurns()[id] !== undefined;
-}
-
-function clearTurnTimers(id: string) {
-  const timers = foldTimers.get(id);
-  if (timers) {
-    for (const timer of timers) clearTimeout(timer);
-    foldTimers.delete(id);
-  }
-  pendingAutoClose.delete(id);
-}
-
-function scheduleAutoFold(id: string) {
-  clearTurnTimers(id);
-  pendingAutoClose.add(id);
-  // Wait for the last word, then remove the process in one layout pass.
-  // A Collapsible reveal here interpolates sibling list cells at run settle.
-  const collapse = () => {
-    clearTurnTimers(id);
-    autoFoldCommit.update((n) => n + 1);
-    foldSettled();
-  };
-  const tCollapse = setTimeout(() => {
-    const wait = proseVeilUntil() - Date.now();
-    if (wait <= 0) {
-      collapse();
-      return;
-    }
-    foldTimers.set(id, [setTimeout(collapse, wait)]);
-  }, 16);
-  foldTimers.set(id, [tCollapse]);
-}
-
-/**
- * Opens or closes a turn's fold (the process fold): opening, its rows mount
- * at 0pt and spring open with staggered opacity/glide; closing, they spring to
- * 0pt and fade out before leaving the list, so nothing pops or blinks out.
- *
- * The press is the reader's say on the turn. On the turn the run is on it is
- * also their say on the work (`turnSay`): folded, the work stays folded as it
- * goes on past a message sent into it. A press on a turn that is over says
- * nothing on the work: a look inside an earlier part opens that part alone.
- */
-function toggleTurn(id: string, open: boolean, running: boolean) {
-  anchorFold();
-  const wasPendingClose = !running && pendingAutoClose.has(id);
-  clearTurnTimers(id);
-  // The turn is the reader's from here on: no fold of its own is left to make.
-  watched.seen.delete(id);
-  const work = running ? workOf(id) : undefined;
-  if (reduceMotion() || wasPendingClose) {
-    closingTurns.update(({ [id]: _, ...rest }) => rest);
-    openingTurns.update(({ [id]: _, ...rest }) => rest);
-    choose(id, wasPendingClose ? true : !open, work);
-    if (wasPendingClose) foldSettled();
-    return;
-  }
-  if (!open) {
-    const wasClosing = closingTurns()[id] !== undefined;
-    closingTurns.update(({ [id]: _, ...rest }) => rest);
-    if (wasClosing) {
-      openingTurns.update((all) => ({ ...all, [id]: "expanding" }));
-      choose(id, true, work);
-      const tDone = setTimeout(() => {
-        clearTurnTimers(id);
-        openingTurns.update(({ [id]: _, ...rest }) => rest);
-        foldSettled();
-      }, FOLD_SETTLE_MS);
-      foldTimers.set(id, [tDone]);
-      return;
-    }
-    openingTurns.update((all) => ({ ...all, [id]: "arming" }));
-    choose(id, true, work);
-    const tExpand = setTimeout(() => {
-      openingTurns.update((all) => (all[id] ? { ...all, [id]: "expanding" } : all));
-    }, 20);
-    const tDone = setTimeout(() => {
-      clearTurnTimers(id);
-      openingTurns.update(({ [id]: _, ...rest }) => rest);
-      foldSettled();
-    }, 20 + FOLD_SETTLE_MS);
-    foldTimers.set(id, [tExpand, tDone]);
-    return;
-  }
-  openingTurns.update(({ [id]: _, ...rest }) => rest);
-  closingTurns.update((all) => ({ ...all, [id]: "collapsing" }));
-  choose(id, false, work);
-  const tDone = setTimeout(() => {
-    clearTurnTimers(id);
-    closingTurns.update(({ [id]: _, ...rest }) => rest);
-    foldSettled();
-  }, FOLD_SETTLE_MS);
-  foldTimers.set(id, [tDone]);
+  return primaryFolds.isTurnClosing(id);
 }
 
 /**
@@ -345,7 +498,7 @@ function toggleTurn(id: string, open: boolean, running: boolean) {
  * without animating the recycled cell, while transitions of the bound row's
  * own turn animate height + opacity + `translateY`.
  */
-function useProcessFold(id: () => string) {
+function useProcessFold(id: () => string, folds: FoldController, trackRecall: boolean) {
   const cellOpen = signal(true);
   const reveal = signal(true);
   const opacity = createAnimatedValue(1);
@@ -355,11 +508,11 @@ function useProcessFold(id: () => string) {
   let rearmSeq = 0;
 
   const desiredState = (rowId: string): { open: boolean; phase: "steady" | "arming" | "expanding" | "collapsing"; at: number; recall?: boolean } => {
-    if (recallingUsers()[rowId]) return { open: false, phase: "collapsing", at: 0, recall: true };
-    const place = processTurns.get(rowId);
+    if (trackRecall && recallingUsers()[rowId]) return { open: false, phase: "collapsing", at: 0, recall: true };
+    const place = folds.processTurns().get(rowId);
     if (!place) return { open: true, phase: "steady", at: 0 };
-    if (closingTurns()[place.turn] === "collapsing") return { open: false, phase: "collapsing", at: place.at };
-    const openPhase = openingTurns()[place.turn];
+    if (folds.closingPhase(place.turn) === "collapsing") return { open: false, phase: "collapsing", at: place.at };
+    const openPhase = folds.openingPhase(place.turn);
     if (openPhase === "arming") return { open: false, phase: "arming", at: place.at };
     if (openPhase === "expanding") return { open: true, phase: "expanding", at: place.at };
     return { open: true, phase: "steady", at: place.at };
@@ -367,9 +520,8 @@ function useProcessFold(id: () => string) {
 
   effect(() => {
     const rowId = id();
-    recallingUsers();
-    closingTurns();
-    openingTurns();
+    if (trackRecall) recallingUsers();
+    folds.trackPhases();
     untracked(() => {
       const { open: nextOpen, phase, at, recall } = desiredState(rowId);
       const rebound = rowId !== trackedId;
@@ -427,32 +579,20 @@ function useProcessFold(id: () => string) {
     open: cellOpen,
     reveal,
     isFolding: () => {
-      if (recallingUsers()[id()]) return true;
-      const place = processTurns.get(id());
+      if (trackRecall && recallingUsers()[id()]) return true;
+      const place = folds.processTurns().get(id());
       if (!place) return false;
-      return closingTurns()[place.turn] !== undefined || openingTurns()[place.turn] !== undefined;
+      return folds.closingPhase(place.turn) !== undefined || folds.openingPhase(place.turn) !== undefined;
     },
     style: { opacity, transform: [{ translateY }] },
   };
 }
 
-/**
- * The turns of the conversation on screen as the reader watched them: those
- * `seen` working, whose process was open under their eyes and so folds when
- * the turn is over. Nothing here outlives the conversation's stay on screen:
- * one the reader comes back to shows each turn as it stands by then, with no
- * fold left to play.
- */
-let watched = { key: -1, seen: new Set<string>() };
-
 /** The reader's own say on a turn's fold, if they pressed its header. */
-export const turnChoice = chosen;
-
-/** Under what a press on the working turn is kept as the reader's say on the work, beside their say on the turn. */
-const workOf = (id: string) => `work:${id}`;
+export const turnChoice = primaryFolds.chosen;
 
 /** What the reader said on the work while the run was on this turn, if they pressed its header then. */
-export const turnSay = (id: string) => chosen(workOf(id));
+export const turnSay = primaryFolds.said;
 
 /**
  * Whether a turn's process shows when the reader said nothing on it: open
@@ -460,24 +600,8 @@ export const turnSay = (id: string) => chosen(workOf(id));
  * following the end and before one reading elsewhere alike.
  */
 export function turnDefault(id: string, working: boolean, hasDetails = true): boolean {
-  const key = conversationKey();
-  if (watched.key !== key) watched = { key, seen: new Set() };
-  if (working) {
-    watched.seen.add(id);
-    return true;
-  }
-  if (!watched.seen.has(id)) return pendingAutoClose.has(id);
-  watched.seen.delete(id);
-  if (!hasDetails || untracked(reduceMotion)) return false;
-  scheduleAutoFold(id);
-  // The header holds its open frame until the fold's own pass: head and body
-  // fold in one commit — never a folded head over a still-open process.
-  return pendingAutoClose.has(id);
+  return primaryFolds.byDefault(id, working, hasDetails);
 }
-
-/** How many conversations' folds are kept: those left longest ago go first. */
-const CHOICES_KEPT = 32;
-let shownKeys: number[] = [];
 
 /**
  * Another conversation fills the list (`key`). The reader's folds are kept by
@@ -486,27 +610,11 @@ let shownKeys: number[] = [];
  * in another conversation.
  */
 export function enterConversation(key: number) {
-  for (const id of [...foldTimers.keys()]) clearTurnTimers(id);
   for (const timer of recallTimers.values()) clearTimeout(timer);
   recallTimers.clear();
   if (Object.keys(untracked(recallingUsers)).length > 0) recallingUsers.set({});
   currentHorizon = undefined;
-  pendingAutoClose.clear();
-  if (Object.keys(untracked(closingTurns)).length > 0) closingTurns.set({});
-  if (Object.keys(untracked(openingTurns)).length > 0) openingTurns.set({});
-  // What was watched in the conversation left is not watched any more (one with no turn to show, an empty
-  // chat, asks `turnDefault` nothing and would leave it standing): coming back finds no fold left to play.
-  if (watched.key !== key) watched = { key: -1, seen: new Set() };
-
-  shownKeys = [...shownKeys.filter((shown) => shown !== key), key];
-  if (shownKeys.length > CHOICES_KEPT) {
-    const gone = shownKeys.splice(0, shownKeys.length - CHOICES_KEPT);
-    choices.update((all) => {
-      const kept = { ...all };
-      for (const old of gone) delete kept[old];
-      return kept;
-    });
-  }
+  primaryFolds.enterConversation(key);
 
   replyActionRows.clear();
   heldActionRows.clear();
@@ -524,13 +632,14 @@ function UserImages(props: {
   missing: number;
   onContextMenu: (e: { pagePosition: { x: number; y: number } }) => void;
 }) {
+  const scope = TranscriptScopeContext();
   const surfaceActive = SurfaceActiveContext().active;
   const getStream = MediaStreamContext();
   const totalCount = () => props.images.length + props.missing;
   const mediaItems = (): MediaItem[] =>
     props.images.map((img, idx) => {
       const local = img.cachePath ?? img.path;
-      const resolved = local ? resolveMediaTarget(local, workspacePath(), backend().home()) : undefined;
+      const resolved = local ? resolveMediaTarget(local, scope.cwd(), backend().home()) : undefined;
       return {
         id: `${props.rowId}:img:${idx}`,
         kind: "image",
@@ -609,8 +718,8 @@ function UserImages(props: {
   );
 }
 
-function fileAttachmentToMedia(file: FileAttachment, id: string): MediaItem {
-  const resolved = resolveMediaTarget(file.path, workspacePath(), backend().home());
+function fileAttachmentToMedia(file: FileAttachment, id: string, cwd = workspacePath()): MediaItem {
+  const resolved = resolveMediaTarget(file.path, cwd, backend().home());
   return {
     id,
     kind: file.kind,
@@ -748,14 +857,18 @@ function UserDeliveryRetry(props: { row: DisplayUserRow }) {
 }
 
 function UserRow(props: { row: DisplayUserRow; presence?: PipPresenceScope }) {
+  const scope = TranscriptScopeContext();
+  const isPersona = () => (props.presence?.isPersona ? props.presence.isPersona() : scope.isPersona());
+  const allowPrimary = () => scope.allowPrimaryActions !== false;
   // The fork command names a message by its place among the user's messages on screen.
   const ordinal = () =>
-    transcriptRows()
+    scope
+      .rows()
       .filter((row) => row.kind === "user")
       .findIndex((row) => row.id === props.row.id);
   const sms = () => props.row.sms;
   const isSms = () => Boolean(sms());
-  const open = () => isOpen(props.row.id, false);
+  const open = () => scope.folds.isOpen(props.row.id, false);
   /** The message as its words, attached documents, and attached files (`lib/doc-wire.ts`, `lib/media.ts`); read again only when the text is another. */
   let readText: string | undefined;
   let read: { said: string; docs: DocPart[]; files: FileAttachment[] } = { said: "", docs: [], files: [] };
@@ -770,7 +883,7 @@ function UserRow(props: { row: DisplayUserRow; presence?: PipPresenceScope }) {
     return read;
   };
   const said = () => parts().said;
-  const fileMedia = () => parts().files.map((file, idx) => fileAttachmentToMedia(file, `${props.row.id}:att:${idx}`));
+  const fileMedia = () => parts().files.map((file, idx) => fileAttachmentToMedia(file, `${props.row.id}:att:${idx}`, scope.cwd()));
   const applyMeasuredLines = (n: number) => {
     const wasFolded = folded();
     if (noteUserMeasuredLines(said(), readingSize(), n) && isSms() && folded() !== wasFolded) invalidateSmsThrowTarget(props.row.id, props.presence?.throwSurface);
@@ -781,7 +894,7 @@ function UserRow(props: { row: DisplayUserRow; presence?: PipPresenceScope }) {
     return hardBreakLines(said()) > USER_FOLD_LINES || roughUserLines(said(), currentSmsBubbleInnerWidth(props.presence?.throwSurface), readingSize() / FONT_SIZES.reading.default) >= USER_PREFOLD_LINES;
   };
   const folded = () => foldable() && !open();
-  const fold = () => toggle(props.row.id, false);
+  const fold = () => scope.folds.toggle(props.row.id, false);
   /** The queue still holds this message: its bubble stands where it was sent, but reads as waiting — not said into the run yet. */
   const queued = () => props.row.queued === true;
   /** The bubble's actions: a menu at the pointer on the desktops, a sheet under a held finger on a touch screen. */
@@ -790,12 +903,14 @@ function UserRow(props: { row: DisplayUserRow; presence?: PipPresenceScope }) {
       [
         { label: tr("Copy", "复制"), onSelect: () => void copyText(props.row.text) },
         // There is nothing in the session to fork at until the agent takes the message.
-        ...(queued()
-          ? [
-              { label: tr("Edit", "编辑"), onSelect: () => recallQueuedRow(props.row, true) },
-              { label: tr("Remove From Queue", "从队列中移除"), onSelect: () => recallQueuedRow(props.row, false) },
-            ]
-          : [{ label: tr("Fork From Here", "从此处创建分支"), onSelect: () => void forkFrom(ordinal()) }]),
+        ...(allowPrimary()
+          ? queued()
+            ? [
+                { label: tr("Edit", "编辑"), onSelect: () => recallQueuedRow(props.row, true) },
+                { label: tr("Remove From Queue", "从队列中移除"), onSelect: () => recallQueuedRow(props.row, false) },
+              ]
+            : [{ label: tr("Fork From Here", "从此处创建分支"), onSelect: () => void forkFrom(ordinal()) }]
+          : []),
       ],
       at,
     );
@@ -853,11 +968,11 @@ function UserRow(props: { row: DisplayUserRow; presence?: PipPresenceScope }) {
   const hostNode = signal<ViewRef | undefined>(undefined);
   effect(() => {
     const rowId = props.row.id;
-    const target = horizonPromptId();
+    const target = scope.horizonPromptId();
     const node = hostNode();
     if (target === rowId && node) {
-      untracked(() => reportHorizon(rowId, node));
-      cleanup(() => reportHorizon(rowId, undefined));
+      untracked(() => scope.reportHorizon(rowId, node));
+      cleanup(() => scope.reportHorizon(rowId, undefined));
     }
   });
 
@@ -871,8 +986,8 @@ function UserRow(props: { row: DisplayUserRow; presence?: PipPresenceScope }) {
     return slot ? smsOutgoingRadius(slot.first, slot.last) : "rounded-2xl rounded-br-md";
   };
 
-  const personaScope = () => `${activePersonaId() ?? "default"}:${currentDaemonSession()?.id ?? "unattached"}`;
-  const messageTarget = () => userAnchor(transcriptRows(), props.row.id) ?? props.row.id;
+  const personaScope = () => `${props.presence?.personaId?.() ?? activePersonaId() ?? "default"}:${props.presence?.daemonId?.() ?? currentDaemonSession()?.id ?? "unattached"}`;
+  const messageTarget = () => userAnchor(scope.rows(), props.row.id) ?? props.row.id;
   const messageSnapshot = () => ({
     scope: personaScope(),
     target: messageTarget(),
@@ -938,11 +1053,11 @@ function UserRow(props: { row: DisplayUserRow; presence?: PipPresenceScope }) {
   };
   const tapbackHighlighted = () => pipMessageMenu()?.tapbackOnly === true && pipMessageMenu()?.displayId === props.row.id;
   const openMobileActions = () => {
-    if (platform.desktop || !isPersonaSession() || !isSms()) return;
+    if (platform.desktop || !isPersona() || !isSms()) return;
     openMobileBubbleSheet(messageSnapshot());
   };
   const tapbackPress = createPipLongPress(() => {
-    if (!platform.desktop || !isPersonaSession() || !isSms()) return;
+    if (!platform.desktop || !isPersona() || !isSms()) return;
     void beginMeasuredPipLongPressFocus(messageSnapshot());
   });
   cleanup(() => tapbackPress.dispose());
@@ -961,7 +1076,7 @@ function UserRow(props: { row: DisplayUserRow; presence?: PipPresenceScope }) {
   };
 
   const contextMenu = (e: { pagePosition: { x: number; y: number } }) => {
-    if (isPersonaSession() && isSms()) {
+    if (isPersona() && isSms()) {
       if (!platform.desktop) {
         openMobileActions();
         return;
@@ -973,12 +1088,14 @@ function UserRow(props: { row: DisplayUserRow; presence?: PipPresenceScope }) {
       [
         ...(props.row.text ? [{ label: tr("Copy", "复制"), onSelect: () => void copyText(props.row.text) }] : []),
         // There is nothing in the session to fork at until the agent takes the message.
-        ...(queued()
-          ? [
-              { label: tr("Edit", "编辑"), onSelect: () => recallQueuedRow(props.row, true) },
-              { label: tr("Remove From Queue", "从队列中移除"), onSelect: () => recallQueuedRow(props.row, false) },
-            ]
-          : [{ label: tr("Fork From Here", "从此处创建分支"), onSelect: () => void forkFrom(ordinal()) }]),
+        ...(allowPrimary()
+          ? queued()
+            ? [
+                { label: tr("Edit", "编辑"), onSelect: () => recallQueuedRow(props.row, true) },
+                { label: tr("Remove From Queue", "从队列中移除"), onSelect: () => recallQueuedRow(props.row, false) },
+              ]
+            : [{ label: tr("Fork From Here", "从此处创建分支"), onSelect: () => void forkFrom(ordinal()) }]
+          : []),
       ],
       e.pagePosition,
     );
@@ -986,7 +1103,7 @@ function UserRow(props: { row: DisplayUserRow; presence?: PipPresenceScope }) {
 
   const caps = () => {
     if (!platform.desktop) return mobileUserBubbleCaps(hasImages() || fileMedia().length > 0);
-    return isSms() ? SMS_USER_BUBBLE_CAPS : CODING_USER_BUBBLE_CAPS;
+    return isSms() ? SMS_USER_BUBBLE_CAPS : (scope.codingUserBubbleCaps ?? CODING_USER_BUBBLE_CAPS);
   };
   const textType = () => (isSms() ? bubbleType() : `${readingType()} ${bubbleLeading()}`);
 
@@ -997,7 +1114,7 @@ function UserRow(props: { row: DisplayUserRow; presence?: PipPresenceScope }) {
         style={isSms() ? smsEntrance : undefined}
       >
         <View class={`${caps()[1]} items-end gap-1.5`} style={{ opacity: bubbleOpacity, transform: [{ translateY: deliveryLift }] }}>
-          {isPersonaSession() && props.row.reply ? <PipQuotePreview reply={props.row.reply} side="right" /> : null}
+          {isPersona() && props.row.reply ? <PipQuotePreview reply={props.row.reply} side="right" /> : null}
           <View
             ref={(node: ViewRef | undefined) => clusterNode.set(node)}
             class="max-w-full items-end gap-1.5"
@@ -1005,8 +1122,8 @@ function UserRow(props: { row: DisplayUserRow; presence?: PipPresenceScope }) {
           >
             <If when={!hasBubble() && (hasImages() || fileMedia().length > 0)}>
               <View ref={(node: ViewRef | undefined) => mediaNode.set(node)} class={`relative max-w-full ${tapbackHighlighted() ? "shadow-sm" : ""}`} onContextMenu={contextMenu} onLongPress={platform.desktop ? undefined : openMobileActions} onPressDown={platform.desktop ? tapbackPress.down : undefined} onMouseMove={platform.desktop ? tapbackPress.move : undefined} onMouseLeave={platform.desktop ? tapbackPress.cancel : undefined} onPressUp={platform.desktop ? tapbackPress.up : undefined} onPress={onBubblePress}>
-                {isPersonaSession() && isSms() ? <PipMessageAdornments scope={personaScope()} target={messageTarget()} side="right" /> : null}
-                {platform.desktop && isPersonaSession() && isSms() ? <PipMessageHoverActions side="right" onPress={openPersonaActions} /> : null}
+                {isPersona() && isSms() ? <PipMessageAdornments scope={personaScope()} target={messageTarget()} side="right" /> : null}
+                {platform.desktop && isPersona() && isSms() ? <PipMessageHoverActions side="right" onPress={openPersonaActions} /> : null}
                 <View class="items-end gap-1.5">
                   <If when={hasImages()}>
                     <UserImages rowId={props.row.id} images={imageBlocks()} missing={missingImages()} onContextMenu={contextMenu} />
@@ -1040,8 +1157,8 @@ function UserRow(props: { row: DisplayUserRow; presence?: PipPresenceScope }) {
                 onPressUp={platform.desktop ? tapbackPress.up : undefined}
                 onPress={onBubblePress}
               >
-                {isPersonaSession() && isSms() ? <PipMessageAdornments scope={personaScope()} target={messageTarget()} side="right" /> : null}
-                <If when={platform.desktop && isPersonaSession() && isSms() && props.row.deliveryState !== "failed" && props.row.deliveryState !== "retrying"}>
+                {isPersona() && isSms() ? <PipMessageAdornments scope={personaScope()} target={messageTarget()} side="right" /> : null}
+                <If when={platform.desktop && isPersona() && isSms() && props.row.deliveryState !== "failed" && props.row.deliveryState !== "retrying"}>
                   <PipMessageHoverActions side="right" onPress={openPersonaActions} />
                 </If>
                 {isSms() ? <UserDeliveryRetry row={props.row} /> : null}
@@ -1423,8 +1540,9 @@ function DiffBadge(props: { stats?: DiffStats }) {
 }
 
 function ThinkingRow(props: { row: Extract<Row, { kind: "thinking" }>; defaultOpen?: boolean; compact?: boolean }) {
+  const scope = TranscriptScopeContext();
   const fallback = () => Boolean(props.defaultOpen);
-  const open = () => isOpen(props.row.id, fallback());
+  const open = () => scope.folds.isOpen(props.row.id, fallback());
   const label = () => thinkingLabel(props.row, activeLanguage());
   const hasBody = () => Boolean(props.row.text.trim());
   const text = () => `min-w-0 shrink truncate ${uiType("sm")} text-muted-foreground`;
@@ -1433,7 +1551,7 @@ function ThinkingRow(props: { row: Extract<Row, { kind: "thinking" }>; defaultOp
   if (props.compact) {
     return (
       <Collapsible open={open() && hasBody()} reveal content={<ReasoningBody text={props.row.text} />}>
-        <Disclosure open={open() && hasBody()} compact onPress={() => hasBody() && toggle(props.row.id, fallback())}>
+        <Disclosure open={open() && hasBody()} compact onPress={() => hasBody() && scope.folds.toggle(props.row.id, fallback())}>
           <LeadGlyph id={props.row.id} running={props.row.streaming} error={false} icon="thinking" />
           <RollingText id={() => props.row.id} text={label} class={`min-w-0 shrink truncate ${uiType("sm")} text-muted-foreground`} />
         </Disclosure>
@@ -1443,7 +1561,7 @@ function ThinkingRow(props: { row: Extract<Row, { kind: "thinking" }>; defaultOp
 
   return (
     <Collapsible open={open() && hasBody()} reveal content={<ReasoningBody text={props.row.text} />}>
-      <ProcessLine open={open() && hasBody()} onPress={hasBody() ? () => toggle(props.row.id, fallback()) : undefined}>
+      <ProcessLine open={open() && hasBody()} onPress={hasBody() ? () => scope.folds.toggle(props.row.id, fallback()) : undefined}>
         <RollingText id={() => props.row.id} text={label} class={text()} />
       </ProcessLine>
     </Collapsible>
@@ -1493,9 +1611,10 @@ const diffOf = (row: ToolRow) => {
 
 /** What a call did, unfolded: the diff an edit made, media results returned/presented, else its output (a command's under its command line). */
 function ToolDetail(props: { row: ToolRow; insetClass?: string }) {
+  const scope = TranscriptScopeContext();
   const command = () => (classifyTool(props.row.name).category === "command" ? String(props.row.args?.command ?? props.row.args?.cmd ?? "").trim() : "");
-  const presented = () => extractPresentedMedia(props.row, workspacePath(), backend().home());
-  const media = () => presented()?.items ?? extractToolResultMedia(props.row, workspacePath(), backend().home());
+  const presented = () => extractPresentedMedia(props.row, scope.cwd(), backend().home());
+  const media = () => presented()?.items ?? extractToolResultMedia(props.row, scope.cwd(), backend().home());
   const suppressPresentDump = () => Boolean(presented()) && props.row.status !== "error";
   const detail = () => {
     if (suppressPresentDump()) return "";
@@ -1554,7 +1673,8 @@ function sessionIdOfTool(row: ToolRow): string | undefined {
 }
 
 function ToolCallRow(props: { row: ToolRow; compact?: boolean }) {
-  const open = () => isOpen(props.row.id, false);
+  const scope = TranscriptScopeContext();
+  const open = () => scope.folds.isOpen(props.row.id, false);
   const desc = () => describeToolCall(props.row, activeLanguage());
   const running = () => props.row.status === "call" || props.row.status === "queued" || props.row.status === "running";
   const targetSession = () => sessionIdOfTool(props.row);
@@ -1563,7 +1683,7 @@ function ToolCallRow(props: { row: ToolRow; compact?: boolean }) {
     <Collapsible open={open()} reveal content={<ToolDetail row={props.row} />}>
       <View class="flex-row items-center gap-1">
         <View class="min-w-0 flex-1">
-          <Disclosure open={open()} compact={props.compact} onPress={() => toggle(props.row.id, false)}>
+          <Disclosure open={open()} compact={props.compact} onPress={() => scope.folds.toggle(props.row.id, false)}>
             <LeadGlyph
               id={props.row.id}
               running={running()}
@@ -1612,7 +1732,8 @@ function ToolCallRow(props: { row: ToolRow; compact?: boolean }) {
  * step, else to each step in the order they happened.
  */
 function ActivityView(props: { row: ActivityRow; maxHeight: number }) {
-  const open = () => isOpen(props.row.id, false);
+  const scope = TranscriptScopeContext();
+  const open = () => scope.folds.isOpen(props.row.id, false);
   const title = () => describeActivity(props.row, activeLanguage());
   const only = () => (props.row.steps.length === 1 ? props.row.steps[0] : undefined);
   const onlySession = () => {
@@ -1712,7 +1833,7 @@ function ActivityView(props: { row: ActivityRow; maxHeight: number }) {
       }
     >
       <View class="flex-row items-center gap-1.5">
-        <ProcessLine open={open() && hasBody()} onPress={hasBody() ? () => toggle(props.row.id, false) : undefined}>
+        <ProcessLine open={open() && hasBody()} onPress={hasBody() ? () => scope.folds.toggle(props.row.id, false) : undefined}>
           <RollingText
             id={() => props.row.id}
             text={title}
@@ -1752,6 +1873,7 @@ function runningFor(ms: number): string {
 }
 
 function TurnHeaderView(props: { row: TurnHeaderRow }) {
+  const scope = TranscriptScopeContext();
 
   // The timer turns over as each second of the turn completes, not a second
   // after the header happened to mount: an interval of its own phase reads up
@@ -1785,11 +1907,11 @@ function TurnHeaderView(props: { row: TurnHeaderRow }) {
     <View testID="turn-process-header" class="pb-0.5">
       <ProcessLine
         open={props.row.open}
-        onPress={props.row.hasDetails ? () => toggleTurn(props.row.id, props.row.open, props.row.running) : undefined}
+        onPress={props.row.hasDetails ? () => scope.folds.toggleTurn(props.row.id, props.row.open, props.row.running) : undefined}
       >
         <If when={props.row.running}>
           <View class="mr-0.5 size-5 shrink-0 items-center justify-center">
-            <Pip size={19} mood={pipMood()} />
+            <Pip size={19} mood={scope.mood()} />
           </View>
         </If>
         <RollingText
@@ -1822,7 +1944,8 @@ function TurnHeaderView(props: { row: TurnHeaderRow }) {
 }
 
 function BashRow(props: { row: Extract<Row, { kind: "bash" }> }) {
-  const open = () => isOpen(props.row.id, true);
+  const scope = TranscriptScopeContext();
+  const open = () => scope.folds.isOpen(props.row.id, true);
   const running = () => props.row.running;
   const error = () => !props.row.running && (props.row.cancelled || (props.row.exitCode !== undefined && props.row.exitCode !== 0));
   const note = () =>
@@ -1835,7 +1958,7 @@ function BashRow(props: { row: Extract<Row, { kind: "bash" }> }) {
           : "";
   return (
     <Collapsible open={open()} reveal content={<Output text={props.row.output} standalone />}>
-      <Disclosure open={open()} onPress={() => toggle(props.row.id, true)}>
+      <Disclosure open={open()} onPress={() => scope.folds.toggle(props.row.id, true)}>
         <LeadGlyph id={props.row.id} running={running()} error={error()} icon="terminal" />
         <RollingText
           id={() => props.row.id}
@@ -1852,17 +1975,18 @@ function BashRow(props: { row: Extract<Row, { kind: "bash" }> }) {
 }
 
 function NoticeRow(props: { row: Extract<Row, { kind: "notice" }> }) {
+  const scope = TranscriptScopeContext();
   const tone = () => (props.row.tone === "error" ? "destructive" : props.row.tone === "warning" ? "warning" : "muted-foreground");
-  if (isPersonaSession()) {
+  if (scope.isPersona()) {
     const detailId = () => `notice-detail:${props.row.id}`;
-    const open = () => isOpen(detailId(), false);
+    const open = () => scope.folds.isOpen(detailId(), false);
     const error = () => props.row.tone === "error";
     return (
       <View class="flex-row max-w-[82%] self-center">
         <View selectable class={`shrink max-w-130 items-center rounded-2xl corner-squircle px-3 py-1.5 ${error() ? "bg-destructive/8" : "bg-muted/70"}`}>
           <View
             role={props.row.text ? "button" : undefined}
-            onPress={props.row.text ? () => toggle(detailId(), false) : undefined}
+            onPress={props.row.text ? () => scope.folds.toggle(detailId(), false) : undefined}
             accessibilityState={props.row.text ? { expanded: open() } : undefined}
             class="max-w-full select-none flex-row items-center gap-1.5"
           >
@@ -1910,7 +2034,8 @@ const detailProse = () => ({ ...proseClasses(), root: `gap-2 ${readingType("sm")
 
 /** A mark in the conversation's history: where context was compacted, a branch summarized. */
 function SummaryRow(props: { row: Extract<Row, { kind: "summary" }> }) {
-  const open = () => isOpen(props.row.id, false);
+  const scope = TranscriptScopeContext();
+  const open = () => scope.folds.isOpen(props.row.id, false);
   return (
     <Collapsible
       open={open()}
@@ -1921,7 +2046,7 @@ function SummaryRow(props: { row: Extract<Row, { kind: "summary" }> }) {
         </View>
       }
     >
-      <View role="button" onPress={() => toggle(props.row.id, false)} accessibilityState={{ expanded: open() }} class={`${isTouchLayout() ? "min-h-11 py-1" : uiHeight(28)} select-none flex-row items-center justify-center gap-3 rounded-md corner-squircle ${FOCUS_RING}`}>
+      <View role="button" onPress={() => scope.folds.toggle(props.row.id, false)} accessibilityState={{ expanded: open() }} class={`${isTouchLayout() ? "min-h-11 py-1" : uiHeight(28)} select-none flex-row items-center justify-center gap-3 rounded-md corner-squircle ${FOCUS_RING}`}>
         <Icon name="compact" size={14} tone="subtle" />
         <Text class={`${uiType("xs")} text-muted-foreground`}>{props.row.title}</Text>
       </View>
@@ -1950,12 +2075,125 @@ function extractDeliveryMedia(markdown: string, cwd?: string, home?: string, row
   return out;
 }
 
+/** Pure 24-hour `HH:MM` clock without date prefix; group capsules stay on one calendar day under `TimeDividerView`. */
+function shortClock(at: number | undefined): string {
+  const ts = validTimestamp(at);
+  if (ts === undefined) return "";
+  const d = new Date(ts);
+  return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+}
+
+/** Clock span for an adjacent same-day group: `"20:25–20:58"`, single `"20:58"`, or `""`. */
+function shortClockRange(items: readonly { at?: number }[]): string {
+  let firstAt: number | undefined;
+  let lastAt: number | undefined;
+  for (const item of items) {
+    const ts = validTimestamp(item.at);
+    if (ts !== undefined) {
+      if (firstAt === undefined) firstAt = ts;
+      lastAt = ts;
+    }
+  }
+  if (firstAt === undefined || lastAt === undefined) return "";
+  const start = shortClock(firstAt);
+  const end = shortClock(lastAt);
+  if (!start) return end;
+  if (!end || start === end) return start;
+  return `${start}–${end}`;
+}
+
+/** Centered quiet capsule shared by single and grouped system events and cross-session deliveries. */
+function QuietFoldCapsule(props: {
+  testID: string;
+  open: boolean;
+  label: string;
+  onPress: () => void;
+  trailing?: JSX.Element;
+  children?: JSX.Element;
+}) {
+  const surface = () =>
+    wallpaper()
+      ? "border-hairline bg-popover/72 hover:bg-popover/88 active:bg-popover dark:bg-popover/62 dark:hover:bg-popover/78"
+      : "border-hairline/75 bg-secondary/45 hover:bg-secondary/80 active:bg-secondary dark:bg-secondary/35 dark:hover:bg-secondary/65";
+  return (
+    <View class="w-full flex-row items-center justify-center gap-1.5">
+      <View
+        testID={props.testID}
+        role="button"
+        onPress={props.onPress}
+        accessibilityState={{ expanded: props.open }}
+        accessibilityLabel={props.label}
+        class={`${isTouchLayout() ? "min-h-9 py-1" : uiHeight(28)} min-w-0 max-w-full shrink overflow-hidden select-none flex-row items-center gap-2 rounded-full border-[0.5px] px-3 ${surface()} ${PRESS} ${FOCUS_RING}`}
+      >
+        {props.children}
+        <View class={`shrink-0 transition-all duration-200 ease-out-quint motion-reduce:transition-none ${props.open ? "rotate-90 opacity-100" : "opacity-60"}`}>
+          <Icon name="chevronRight" size={12} tone="subtle" class="shrink-0" />
+        </View>
+      </View>
+      {props.trailing}
+    </View>
+  );
+}
+
+/** Bounded centered drawer card unfolded beneath a `QuietFoldCapsule`. */
+function QuietFoldCard(props: { maxHeight: number; footer?: JSX.Element; children?: JSX.Element }) {
+  const detailsMask = signal<string | undefined>(undefined);
+  let detailsY = 0;
+  let detailsViewHeight = 0;
+  let detailsContentHeight = 0;
+  let lastQY = -1;
+  let lastQViewH = -1;
+  let lastQContentH = -1;
+  const syncDetailsMask = () => {
+    const qY = Math.round(detailsY);
+    const qViewH = Math.round(detailsViewHeight);
+    const qContentH = Math.round(detailsContentHeight);
+    if (qY === lastQY && qViewH === lastQViewH && qContentH === lastQContentH) return;
+    lastQY = qY;
+    lastQViewH = qViewH;
+    lastQContentH = qContentH;
+    const next = edgeFadeMask(qViewH, qY, qContentH - qViewH - qY);
+    if (next !== untracked(detailsMask)) detailsMask.set(next);
+  };
+  const detailsScrolled = (e: ScrollEvent) => {
+    detailsY = e.offset.y;
+    detailsViewHeight = e.size.height;
+    detailsContentHeight = e.contentSize.height;
+    syncDetailsMask();
+  };
+  return (
+    <View class="mx-auto mt-1.5 w-full max-w-[540px] overflow-hidden rounded-xl corner-squircle border-[0.5px] border-hairline bg-card/92 shadow-sidebar-row dark:shadow-sidebar-row-dark dark:bg-card/88">
+      <Scroll
+        style={{ maxHeight: Math.min(288, props.maxHeight), maskImage: detailsMask() }}
+        scrollEventThrottle={16}
+        onLayout={(e) => {
+          detailsViewHeight = e.bounds.size.height;
+          syncDetailsMask();
+        }}
+        onScroll={detailsScrolled}
+      >
+        <View
+          class="w-full"
+          onLayout={(e) => {
+            detailsContentHeight = e.bounds.size.height;
+            syncDetailsMask();
+          }}
+        >
+          {props.children}
+        </View>
+      </Scroll>
+      {props.footer}
+    </View>
+  );
+}
+
 type DeliveryItem = Extract<Row, { kind: "delivery" }>;
 
-/** An answer delivered back from another session (`<pipi-message>`): one labelled divider, its text unfolds. */
+/** An answer delivered back from another session (`<pipi-message>`): one quiet capsule, its text unfolds. */
 function DeliveryRow(props: { row: DeliveryItem }) {
+  const scope = TranscriptScopeContext();
   const getStream = MediaStreamContext();
-  const open = () => isOpen(props.row.id, false);
+  const open = () => scope.folds.isOpen(props.row.id, false);
   const sourceSession = () => (props.row.from === "external" ? undefined : daemonSessionOfId(props.row.from));
   const presetSetup = () => props.row.fromTitle === "Preset setup" || props.row.fromTitle === "预设初始化";
   const label = () => {
@@ -1968,8 +2206,8 @@ function DeliveryRow(props: { row: DeliveryItem }) {
   };
   const media = () => {
     const items = [
-      ...extractDeliveryMedia(props.row.text, workspacePath(), backend().home(), props.row.id),
-      ...(props.row.attachments ?? []).map((file, index) => fileAttachmentToMedia(file, `${props.row.id}:att:${index}`)),
+      ...extractDeliveryMedia(props.row.text, scope.cwd(), backend().home(), props.row.id),
+      ...(props.row.attachments ?? []).map((file, index) => fileAttachmentToMedia(file, `${props.row.id}:att:${index}`, scope.cwd())),
     ];
     const seen = new Set<string>();
     return items.filter((item) => {
@@ -1984,7 +2222,7 @@ function DeliveryRow(props: { row: DeliveryItem }) {
       open={open()}
       reveal
       content={
-        <View class="mt-2 gap-2 rounded-lg corner-squircle border border-border bg-card px-3 py-2.5">
+        <View class="mx-auto mt-1.5 w-full max-w-[540px] gap-2 rounded-xl corner-squircle border-[0.5px] border-hairline bg-card/92 px-3 py-2.5 shadow-sidebar-row dark:shadow-sidebar-row-dark dark:bg-card/88">
           <TextView
             markdown={props.row.text}
             selectable
@@ -1994,12 +2232,12 @@ function DeliveryRow(props: { row: DeliveryItem }) {
             classes={detailProse()}
             onLinkPress={({ url }) => {
               if (openAutomationLink(url)) return;
-              const resolved = resolveMediaTarget(url, workspacePath(), backend().home());
+              const resolved = resolveMediaTarget(url, scope.cwd(), backend().home());
               if (resolved?.path) void openLocalFile(resolved.path);
               else void openUrl(url);
             }}
             onImagePress={({ image }) => {
-              const resolved = resolveMediaTarget(image.src, workspacePath(), backend().home());
+              const resolved = resolveMediaTarget(image.src, scope.cwd(), backend().home());
               openMediaZoom(
                 {
                   id: `del-img:${image.src}`,
@@ -2021,52 +2259,90 @@ function DeliveryRow(props: { row: DeliveryItem }) {
         </View>
       }
     >
-      <View
+      <QuietFoldCapsule
         testID="delivery-row"
-        role="button"
-        onPress={() => toggle(props.row.id, false)}
-        accessibilityState={{ expanded: open() }}
-        accessibilityLabel={label()}
-        class={`${isTouchLayout() ? "min-h-11 py-1" : uiHeight(28)} select-none flex-row items-center justify-center gap-3 rounded-md corner-squircle ${FOCUS_RING}`}
+        open={open()}
+        label={label()}
+        onPress={() => scope.folds.toggle(props.row.id, false)}
+        trailing={
+          <If when={Boolean(sourceSession())}>
+            <IconButton
+              icon="external"
+              size="sm"
+              label={tf("Open {fromTitle}", "打开「{fromTitle}」", {"fromTitle": props.row.fromTitle})}
+              onPress={() => openDaemonSession(props.row.from)}
+            />
+          </If>
+        }
       >
-        <Icon name="agents" size={14} tone="brand-text" />
-        <Text class={`${isTouchLayout() ? "min-w-0 shrink" : "max-w-96"} truncate ${uiType("xs")} text-muted-foreground`}>{label()}</Text>
+        <Icon name="agents" size={13} tone="brand-text" class="shrink-0" />
+        <Text class={`min-w-0 max-w-96 shrink truncate ${uiType("xs")} text-muted-foreground`}>{label()}</Text>
         <If when={props.row.status === "blocked"}>
-          <View class="size-1.5 rounded-full bg-warning" />
+          <View class="size-1.5 shrink-0 rounded-full bg-warning" />
         </If>
-        <If when={Boolean(sourceSession())}>
-          <IconButton
-            icon="external"
-            size="sm"
-            label={tf("Open {fromTitle}", "打开「{fromTitle}」", {"fromTitle": props.row.fromTitle})}
-            onPress={() => openDaemonSession(props.row.from)}
-          />
-        </If>
-      </View>
+      </QuietFoldCapsule>
     </Collapsible>
   );
 }
 
 type EventItem = Extract<Row, { kind: "event" }>;
 
+interface EventTriggerSummary {
+  key: string;
+  trigger: string;
+  name: string;
+  source: TriggerSourceType;
+}
+
+/** Unique triggers inside an adjacent event run, in first-appearance order. */
+function eventTriggers(items: readonly EventItem[]): EventTriggerSummary[] {
+  const byKey = new Map<string, EventTriggerSummary>();
+  for (const item of items) {
+    const key = item.trigger || item.name;
+    const existing = byKey.get(key);
+    if (existing) {
+      if (!existing.name && item.name) existing.name = item.name;
+    } else {
+      byKey.set(key, {
+        key,
+        trigger: item.trigger,
+        name: item.name || item.trigger,
+        source: item.source as TriggerSourceType,
+      });
+    }
+  }
+  return [...byKey.values()];
+}
+
+/** One-line summary for an event item: explicit summary first, else first non-empty line of payload text. */
+function eventItemSummary(item: EventItem): string {
+  if (item.summary?.trim()) return item.summary.trim();
+  for (const line of item.text.trim().split(/\r?\n/)) {
+    const collapsed = line.replace(/\s+/g, " ").trim();
+    if (collapsed) return collapsed;
+  }
+  return "";
+}
+
 /**
- * What a trigger saw and woke this session with (`<pipi-event>`): one labelled
- * divider — where it came from, the trigger's name, when — and what it carried
+ * What a trigger saw and woke this session with (`<pipi-event>`): one quiet
+ * capsule — where it came from, the trigger's name, when — and what it carried
  * unfolds. The envelope is never shown; what it carried is from outside, so it
  * reads as plain text: no link, image or markup of its own is made of it.
  */
 function EventRow(props: { row: EventItem }) {
-  const open = () => isOpen(props.row.id, false);
+  const scope = TranscriptScopeContext();
+  const open = () => scope.folds.isOpen(props.row.id, false);
   const title = () => (props.row.test ? tf("{name} (test)", "{name}（测试）", { name: props.row.name }) : props.row.name);
-  const when = () => (props.row.at ? clockTime(props.row.at, Date.now(), activeLanguage()) : "");
+  const when = () => shortClock(props.row.at);
   const label = () => [title(), props.row.summary, when()].filter(Boolean).join(" · ");
-  const media = () => (props.row.attachments ?? []).map((file, index) => fileAttachmentToMedia(file, `${props.row.id}:att:${index}`));
+  const media = () => (props.row.attachments ?? []).map((file, index) => fileAttachmentToMedia(file, `${props.row.id}:att:${index}`, scope.cwd()));
   return (
     <Collapsible
       open={open()}
       reveal
       content={
-        <View testID="event-payload" selectable class="mt-2 gap-2 rounded-lg corner-squircle border border-border bg-card px-3 py-2.5">
+        <View testID="event-payload" selectable class="mx-auto mt-1.5 w-full max-w-[540px] gap-2 rounded-xl corner-squircle border-[0.5px] border-hairline bg-card/92 px-3 py-2.5 shadow-sidebar-row dark:shadow-sidebar-row-dark dark:bg-card/88">
           <Text class={`font-mono ${codeType()} leading-relaxed text-muted-foreground`}>
             {clip(props.row.text, 80).text}
           </Text>
@@ -2080,22 +2356,20 @@ function EventRow(props: { row: EventItem }) {
               class={`${uiHeight(22)} flex-row items-center gap-1 self-end rounded-md corner-squircle px-1.5 ${PRESS} ${FOCUS_RING} hover:bg-accent`}
             >
               <Text class={`${uiType("xs")} text-muted-foreground`}>{tr("View Automation", "查看自动化")}</Text>
-              <Icon name="external" size={11} tone="muted-foreground" />
+              <Icon name="external" size={11} tone="muted-foreground" class="shrink-0" />
             </BaseButton>
           </If>
         </View>
       }
     >
-      <View
+      <QuietFoldCapsule
         testID="event-row"
-        role="button"
-        onPress={() => toggle(props.row.id, false)}
-        accessibilityState={{ expanded: open() }}
-        accessibilityLabel={label()}
-        class={`${uiHeight(28)} select-none flex-row items-center justify-center gap-3 rounded-md corner-squircle ${FOCUS_RING}`}
+        open={open()}
+        label={label()}
+        onPress={() => scope.folds.toggle(props.row.id, false)}
       >
-        <Icon name={sourceIcon(props.row.source as TriggerSourceType)} size={14} tone="brand-text" />
-        <Text testID="event-name" class={`max-w-56 shrink-0 truncate ${uiType("xs")} font-medium text-muted-foreground`}>
+        <Icon name={sourceIcon(props.row.source as TriggerSourceType)} size={13} tone="brand-text" class="shrink-0" />
+        <Text testID="event-name" class={`min-w-0 max-w-52 shrink truncate ${uiType("xs")} font-medium text-foreground/80`}>
           {title()}
         </Text>
         <If when={props.row.summary}>
@@ -2106,10 +2380,166 @@ function EventRow(props: { row: EventItem }) {
         <If when={when()}>
           <Text class={`shrink-0 ${uiType("2xs")} tabular-nums text-subtle`}>{when()}</Text>
         </If>
-        <View class={`shrink-0 transition-all duration-200 ease-out-quint motion-reduce:transition-none ${open() ? "rotate-90 opacity-100" : "opacity-60"}`}>
-          <Icon name="chevronRight" size={12} tone="subtle" />
-        </View>
-      </View>
+      </QuietFoldCapsule>
+    </Collapsible>
+  );
+}
+
+/** Adjacent trigger events on the same local day folded into one quiet capsule with a bounded drill-down drawer. */
+function EventGroupRowView(props: { row: EventGroupRow; maxHeight: number }) {
+  const scope = TranscriptScopeContext();
+  const open = () => scope.folds.isOpen(props.row.id, false);
+  const triggers = () => eventTriggers(props.row.items);
+  const singleTrigger = () => (triggers().length === 1 ? triggers()[0] : undefined);
+  const totalRuns = () => props.row.items.reduce((sum, item) => sum + Math.max(1, item.count ?? 1), 0);
+  const when = () => shortClockRange(props.row.items);
+  const runsLabel = () => tp(totalRuns(), "{count} run", "{count} runs", "{count} 次触发");
+  const multiLabel = () =>
+    tf("{count} runs across {triggers} automations", "{triggers} 个自动化 · {count} 次触发", {
+      count: totalRuns(),
+      triggers: triggers().length,
+    });
+  const label = () => {
+    const one = singleTrigger();
+    const head = one ? `${one.name} · ${runsLabel()}` : multiLabel();
+    return [head, when()].filter(Boolean).join(" · ");
+  };
+  const singleAutomation = () => {
+    const one = singleTrigger();
+    return one && automationOf(one.trigger) ? one.trigger : undefined;
+  };
+  const footerSummary = () => {
+    const itemCount = props.row.items.length;
+    const base = tp(itemCount, "{count} event", "{count} events", "共 {count} 条记录");
+    return totalRuns() > itemCount ? `${base} · ${runsLabel()}` : base;
+  };
+  return (
+    <Collapsible
+      open={open()}
+      reveal
+      content={
+        <QuietFoldCard
+          maxHeight={props.maxHeight}
+          footer={
+            <If when={singleAutomation()}>
+              {(triggerId) => (
+                <View class="flex-row items-center justify-between border-t border-hairline/60 bg-sunken/40 px-3 py-1.5">
+                  <Text class={`min-w-0 shrink truncate ${uiType("2xs")} tabular-nums text-subtle`}>{footerSummary()}</Text>
+                  <BaseButton
+                    testID="event-open-automation"
+                    onPress={() => openAutomationDetail(triggerId())}
+                    class={`${uiHeight(22)} shrink-0 flex-row items-center gap-1 rounded-md corner-squircle px-1.5 ${PRESS} ${FOCUS_RING} hover:bg-accent`}
+                  >
+                    <Text class={`${uiType("xs")} text-muted-foreground`}>{tr("View Automation", "查看自动化")}</Text>
+                    <Icon name="external" size={11} tone="muted-foreground" class="shrink-0" />
+                  </BaseButton>
+                </View>
+              )}
+            </If>
+          }
+        >
+          <Each of={props.row.items} key={(item) => item.id}>
+            {(item, index) => {
+              const itemChoiceId = () => `event-item:${item().id}`;
+              const itemOpen = () => scope.folds.isOpen(itemChoiceId(), false);
+              const isMulti = () => triggers().length > 1;
+              const summary = () => eventItemSummary(item());
+              const itemWhen = () => shortClock(item().at);
+              const media = () => (item().attachments ?? []).map((file, i) => fileAttachmentToMedia(file, `${item().id}:att:${i}`, scope.cwd()));
+              const itemLabel = () => [isMulti() ? item().name : "", summary() || item().name, itemWhen()].filter(Boolean).join(" · ");
+              return (
+                <View class={index() > 0 ? "border-t border-hairline/40" : undefined}>
+                  <Collapsible
+                    open={itemOpen()}
+                    reveal
+                    content={
+                      <View testID="event-payload" selectable class="mx-2.5 mb-2 gap-2 rounded-lg corner-squircle border-[0.5px] border-hairline bg-sunken px-2.5 py-2">
+                        <Text class={`font-mono ${codeType()} leading-relaxed text-muted-foreground`}>
+                          {clip(item().text, 80).text}
+                        </Text>
+                        <If when={media().length > 0}>
+                          <MediaGallery items={media()} compact />
+                        </If>
+                        <If when={isMulti() && automationOf(item().trigger)}>
+                          <BaseButton
+                            testID="event-open-automation"
+                            onPress={() => openAutomationDetail(item().trigger)}
+                            class={`${uiHeight(22)} flex-row items-center gap-1 self-end rounded-md corner-squircle px-1.5 ${PRESS} ${FOCUS_RING} hover:bg-accent`}
+                          >
+                            <Text class={`${uiType("xs")} text-muted-foreground`}>{tr("View Automation", "查看自动化")}</Text>
+                            <Icon name="external" size={11} tone="muted-foreground" class="shrink-0" />
+                          </BaseButton>
+                        </If>
+                      </View>
+                    }
+                  >
+                    <View
+                      testID={`event-group-item-${item().id}`}
+                      role="button"
+                      onPress={() => scope.folds.toggle(itemChoiceId(), false)}
+                      accessibilityState={{ expanded: itemOpen() }}
+                      accessibilityLabel={itemLabel()}
+                      class={`${isTouchLayout() ? "min-h-10" : uiMinHeight(30)} select-none flex-row items-center gap-2 px-3 py-1 transition-colors hover:bg-accent/55 active:bg-accent/70 ${FOCUS_RING}`}
+                    >
+                      <Icon name={sourceIcon(item().source as TriggerSourceType)} size={12} tone="subtle" class="shrink-0" />
+                      <If when={isMulti()}>
+                        <Text class={`min-w-0 max-w-36 shrink-0 truncate ${uiType("xs")} font-medium text-foreground/80`}>
+                          {item().name}
+                        </Text>
+                      </If>
+                      <Text class={`min-w-0 flex-1 truncate ${uiType("xs")} text-muted-foreground`}>
+                        {summary() || item().name}
+                      </Text>
+                      <If when={(item().count ?? 1) > 1}>
+                        <Text class={`shrink-0 ${uiType("2xs")} tabular-nums text-subtle`}>{`×${item().count}`}</Text>
+                      </If>
+                      <If when={item().test}>
+                        <Text class={`shrink-0 rounded bg-secondary/80 px-1.5 py-0.5 ${uiType("2xs")} text-muted-foreground`}>
+                          {tr("Test", "测试")}
+                        </Text>
+                      </If>
+                      <If when={itemWhen()}>
+                        <Text class={`shrink-0 ${uiType("2xs")} tabular-nums text-subtle`}>{itemWhen()}</Text>
+                      </If>
+                      <View class={`shrink-0 transition-all duration-200 ease-out-quint motion-reduce:transition-none ${itemOpen() ? "rotate-90 opacity-100" : "opacity-55"}`}>
+                        <Icon name="chevronRight" size={11} tone="subtle" class="shrink-0" />
+                      </View>
+                    </View>
+                  </Collapsible>
+                </View>
+              );
+            }}
+          </Each>
+        </QuietFoldCard>
+      }
+    >
+      <QuietFoldCapsule
+        testID="event-group"
+        open={open()}
+        label={label()}
+        onPress={() => scope.folds.toggle(props.row.id, false)}
+      >
+        <If
+          when={singleTrigger()}
+          else={
+            <>
+              <Icon name="bolt" size={13} tone="brand-text" class="shrink-0" />
+              <Text class={`min-w-0 shrink truncate ${uiType("xs")} tabular-nums text-muted-foreground`}>{multiLabel()}</Text>
+            </>
+          }
+        >
+          {(one) => (
+            <>
+              <Icon name={sourceIcon(one().source)} size={13} tone="brand-text" class="shrink-0" />
+              <Text class={`min-w-0 max-w-52 shrink truncate ${uiType("xs")} font-medium text-foreground/80`}>{one().name}</Text>
+              <Text class={`shrink-0 ${uiType("xs")} tabular-nums text-muted-foreground`}>{`· ${runsLabel()}`}</Text>
+            </>
+          )}
+        </If>
+        <If when={when()}>
+          <Text class={`shrink-0 ${uiType("2xs")} tabular-nums text-subtle`}>{when()}</Text>
+        </If>
+      </QuietFoldCapsule>
     </Collapsible>
   );
 }
@@ -2180,70 +2610,76 @@ function deliverySessions(items: readonly DeliveryItem[]): DeliverySessionSummar
   return [...byId.values()];
 }
 
-/** Adjacent deliveries folded into one quiet rule; its expansion names the sessions, never a stack of cards. */
-function DeliveryGroupRowView(props: { row: Extract<DisplayRow, { kind: "delivery-group" }> }) {
+/** Adjacent deliveries folded into one quiet capsule; its drawer names the sessions cleanly. */
+function DeliveryGroupRowView(props: { row: Extract<DisplayRow, { kind: "delivery-group" }>; maxHeight: number }) {
+  const scope = TranscriptScopeContext();
   const choiceId = () => props.row.id;
-  const open = () => isOpen(choiceId(), false);
+  const open = () => scope.folds.isOpen(choiceId(), false);
   const sessions = () => deliverySessions(props.row.items);
   const single = () => (sessions().length === 1 ? sessions()[0] : undefined);
+  const when = () => shortClockRange(props.row.items);
   const label = () => {
     const count = props.row.items.length;
     const one = single();
     if (one) return tf("{count} replies from “{title}”", "「{title}」的 {count} 条回答", {"count": count, "title": one.title});
-    return tf("{count} replies from {sessions} sessions", "收到 {count} 个会话的 {sessions} 条回答", {"count": count, "sessions": sessions().length});
+    return tf("{count} replies from {sessions} sessions", "收到 {sessions} 个会话的 {count} 条回答", {"count": count, "sessions": sessions().length});
   };
   return (
     <Collapsible
       open={open()}
       reveal
       content={
-        <View class="mx-auto mt-1 w-full max-w-120 gap-0.5">
-          {sessions().map((session) => (
-            <View
-              testID={`delivery-group-open-${session.from}`}
-              role="button"
-              onPress={() => openDaemonSession(session.from)}
-              accessibilityLabel={tf("Open {title}", "打开「{title}」", {"title": session.title})}
-              class={`${uiHeight(24)} select-none flex-row items-center gap-2 rounded-md corner-squircle px-2 ${PRESS} ${FOCUS_RING} hover:bg-accent active:bg-accent`}
-            >
-              <Icon name="agents" size={12} tone="subtle" />
-              <Text class={`min-w-0 flex-1 truncate ${uiType("xs")} text-muted-foreground`}>{session.title}</Text>
-              <If when={session.count > 1}>
-                <Text class={`shrink-0 ${uiType("2xs")} tabular-nums text-subtle`}>×{session.count}</Text>
-              </If>
-              <If when={session.blocked}>
-                <View class="size-1.5 rounded-full bg-warning" />
-              </If>
-              <Icon name="external" size={12} tone="subtle" />
-            </View>
-          ))}
-        </View>
+        <QuietFoldCard maxHeight={props.maxHeight}>
+          <Each of={sessions()} key={(session) => session.from}>
+            {(session, index) => (
+              <View class={index() > 0 ? "border-t border-hairline/40" : undefined}>
+                <View
+                  testID={`delivery-group-open-${session().from}`}
+                  role="button"
+                  onPress={() => openDaemonSession(session().from)}
+                  accessibilityLabel={tf("Open {title}", "打开「{title}」", {"title": session().title})}
+                  class={`${isTouchLayout() ? "min-h-10" : uiMinHeight(30)} select-none flex-row items-center gap-2 px-3 py-1 transition-colors hover:bg-accent/55 active:bg-accent/70 ${PRESS} ${FOCUS_RING}`}
+                >
+                  <Icon name="agents" size={12} tone="subtle" class="shrink-0" />
+                  <Text class={`min-w-0 flex-1 truncate ${uiType("xs")} text-muted-foreground`}>{session().title}</Text>
+                  <If when={session().count > 1}>
+                    <Text class={`shrink-0 ${uiType("2xs")} tabular-nums text-subtle`}>×{session().count}</Text>
+                  </If>
+                  <If when={session().blocked}>
+                    <View class="size-1.5 shrink-0 rounded-full bg-warning" />
+                  </If>
+                  <Icon name="external" size={12} tone="subtle" class="shrink-0" />
+                </View>
+              </View>
+            )}
+          </Each>
+        </QuietFoldCard>
       }
     >
-      <View
+      <QuietFoldCapsule
         testID="delivery-group"
-        role="button"
-        onPress={() => toggle(choiceId(), false)}
-        accessibilityState={{ expanded: open() }}
-        accessibilityLabel={label()}
-        class={`${uiHeight(28)} select-none flex-row items-center justify-center gap-3 rounded-md corner-squircle ${FOCUS_RING}`}
+        open={open()}
+        label={[label(), when()].filter(Boolean).join(" · ")}
+        onPress={() => scope.folds.toggle(choiceId(), false)}
+        trailing={
+          <If when={single()}>
+            {(session) => (
+              <IconButton
+                icon="external"
+                size="sm"
+                label={tf("Open {title}", "打开「{title}」", {"title": session().title})}
+                onPress={() => openDaemonSession(session().from)}
+              />
+            )}
+          </If>
+        }
       >
-        <Icon name="agents" size={14} tone="brand-text" />
-        <Text class={`max-w-96 truncate ${uiType("xs")} tabular-nums text-muted-foreground`}>{label()}</Text>
-        <View class={`shrink-0 transition-all duration-200 ease-out-quint motion-reduce:transition-none ${open() ? "rotate-90 opacity-100" : "opacity-60"}`}>
-          <Icon name="chevronRight" size={12} tone="subtle" />
-        </View>
-        <If when={single()}>
-          {(session) => (
-            <IconButton
-              icon="external"
-              size="sm"
-              label={tf("Open {title}", "打开「{title}」", {"title": session().title})}
-              onPress={() => openDaemonSession(session().from)}
-            />
-          )}
+        <Icon name="agents" size={13} tone="brand-text" class="shrink-0" />
+        <Text class={`min-w-0 max-w-96 shrink truncate ${uiType("xs")} tabular-nums text-muted-foreground`}>{label()}</Text>
+        <If when={when()}>
+          <Text class={`shrink-0 ${uiType("2xs")} tabular-nums text-subtle`}>{when()}</Text>
         </If>
-      </View>
+      </QuietFoldCapsule>
     </Collapsible>
   );
 }
@@ -2307,34 +2743,38 @@ const SPACING: Record<ChatRow["kind"], string> = {
   bash: "py-0.5",
   notice: "py-2",
   summary: "py-3",
-  delivery: "py-3",
-  "delivery-group": "py-3",
-  event: "py-3",
+  delivery: "py-2.5",
+  "delivery-group": "py-2.5",
+  event: "py-2.5",
+  "event-group": "py-2.5",
   earlier: "py-0",
 };
 
 const ALWAYS_ACTIVE = () => true;
 
 /** One row of the transcript, wrapped in `SurfaceActiveContext` so hidden Keep-Alive cells suppress active-only testIDs and node anchors. */
-export function TranscriptRow(props: { row: ChatRow; activityMaxHeight: number; surfaceKey?: number; active?: () => boolean; presence?: PipPresenceScope }) {
-  return (
+export function TranscriptRow(props: { row: ChatRow; activityMaxHeight: number; surfaceKey?: number; active?: () => boolean; presence?: PipPresenceScope; scope?: TranscriptPaneScope }) {
+  const inner = (
     <SurfaceActiveContext.Provider value={{ key: props.surfaceKey ?? 0, active: props.active ?? ALWAYS_ACTIVE }}>
       <TranscriptRowInner row={props.row} activityMaxHeight={props.activityMaxHeight} presence={props.presence} />
     </SurfaceActiveContext.Provider>
   );
+  if (!props.scope) return inner;
+  return <TranscriptScopeContext.Provider value={props.scope}>{inner}</TranscriptScopeContext.Provider>;
 }
 
 function TranscriptRowInner(props: { row: ChatRow; activityMaxHeight: number; presence?: PipPresenceScope }) {
+  const scope = TranscriptScopeContext();
   const pipSlot = (): PipRowSlot | undefined => ("pip" in props.row ? props.row.pip : undefined);
-  const isPipProcess = () => isPersonaSession() && processTurns.has(props.row.id);
+  const isPipProcess = () => scope.isPersona() && scope.folds.processTurns().has(props.row.id);
   const isStreamingRow = () =>
     (props.row.kind === "turn" && props.row.running) ||
     (props.row.kind === "thinking" && props.row.streaming) ||
     (props.row.kind === "activity" && props.row.running);
-  const fold = useProcessFold(() => props.row.id);
+  const fold = useProcessFold(() => props.row.id, scope.folds, scope.allowPrimaryActions !== false);
   /** A row of a turn's process sits one indent in, its words aligned under the running header's own — the grouping is the indent and the quieter face, never a drawn line. */
   const indentedProcess = () =>
-    (props.row.kind === "activity" || props.row.kind === "thinking" || props.row.kind === "bash") && processTurns.has(props.row.id);
+    (props.row.kind === "activity" || props.row.kind === "thinking" || props.row.kind === "bash") && scope.folds.processTurns().has(props.row.id);
   const entrance = useRowEntrance(
     () => props.row.id,
     isStreamingRow,
@@ -2368,8 +2808,14 @@ function TranscriptRowInner(props: { row: ChatRow; activityMaxHeight: number; pr
     if (pipSlot()?.lead) return afterTime() ? "pt-1.5 pb-0.5" : "pt-3.5 pb-0.5";
     if (props.row.kind === "user" && afterTime()) return "pt-2";
     if (props.row.kind === "turn" && afterTime()) return "pt-1 pb-1";
-    if ((props.row.kind === "delivery" || props.row.kind === "delivery-group" || props.row.kind === "event") && afterTime()) {
-      return "pt-1.5 pb-3";
+    if (
+      (props.row.kind === "delivery" ||
+        props.row.kind === "delivery-group" ||
+        props.row.kind === "event" ||
+        props.row.kind === "event-group") &&
+      afterTime()
+    ) {
+      return "pt-1.5 pb-2.5";
     }
     return SPACING[props.row.kind];
   };
@@ -2387,11 +2833,11 @@ function TranscriptRowInner(props: { row: ChatRow; activityMaxHeight: number; pr
             presence={props.presence}
             processOpen={() => {
               const turnId = row().pip.meta?.turnId;
-              return turnId ? (chosen(turnId) ?? false) : false;
+              return turnId ? (scope.folds.chosen(turnId) ?? false) : false;
             }}
             onToggleProcess={() => {
               const turnId = row().pip.meta?.turnId;
-              if (turnId) toggleTurn(turnId, chosen(turnId) ?? false, false);
+              if (turnId) scope.folds.toggleTurn(turnId, scope.folds.chosen(turnId) ?? false, false);
             }}
             renderCopy={(id, text, cls) => <CopyButton id={id} text={text} label={tr("Copy reply", "复制回复")} class={cls} />}
           />
@@ -2408,7 +2854,8 @@ function TranscriptRowInner(props: { row: ChatRow; activityMaxHeight: number; pr
       <If when={of("summary")}>{(row) => <SummaryRow row={row()} />}</If>
       <If when={of("delivery")}>{(row) => <DeliveryRow row={row()} />}</If>
       <If when={of("event")}>{(row) => <EventRow row={row()} />}</If>
-      <If when={of("delivery-group")}>{(row) => <DeliveryGroupRowView row={row()} />}</If>
+      <If when={of("delivery-group")}>{(row) => <DeliveryGroupRowView row={row()} maxHeight={props.activityMaxHeight} />}</If>
+      <If when={of("event-group")}>{(row) => <EventGroupRowView row={row()} maxHeight={props.activityMaxHeight} />}</If>
     </>
   );
 
@@ -2420,7 +2867,7 @@ function TranscriptRowInner(props: { row: ChatRow; activityMaxHeight: number; pr
   const lag = useBubbleLag(
     () => props.row.id,
     props.presence?.throwSurface,
-    () => (props.presence?.isPersona ? props.presence.isPersona() : isPersonaSession()),
+    () => (props.presence?.isPersona ? props.presence.isPersona() : scope.isPersona()),
   );
   let cellNode: ViewRef | undefined;
   traceMotion(() => `${props.row.kind}:${props.row.id}`, { lag }, () => cellNode);
@@ -2429,12 +2876,12 @@ function TranscriptRowInner(props: { row: ChatRow; activityMaxHeight: number; pr
   // Only process-fold rows and non-SMS recalled queued bubbles use Collapsible;
   // sent/incoming chat bubbles render directly at full height with zero clipping.
   const canFold = () =>
-    processTurns.has(props.row.id) ||
-    Boolean(recallingUsers()[props.row.id]) ||
+    scope.folds.processTurns().has(props.row.id) ||
+    (scope.allowPrimaryActions !== false && Boolean(recallingUsers()[props.row.id])) ||
     (props.row.kind === "user" && !props.row.sms && props.row.queued === true);
 
   const isSmsStage = () =>
-    (props.presence?.isPersona ? props.presence.isPersona() : isPersonaSession()) ||
+    (props.presence?.isPersona ? props.presence.isPersona() : scope.isPersona()) ||
     props.row.kind === "pip-bubble" ||
     (props.row.kind === "user" && Boolean(props.row.sms));
 
@@ -2479,11 +2926,11 @@ function TranscriptRowInner(props: { row: ChatRow; activityMaxHeight: number; pr
                 turnMeta={() => pipSlot()?.meta}
                 processOpen={() => {
                   const turnId = pipSlot()?.meta?.turnId;
-                  return turnId ? (chosen(turnId) ?? false) : false;
+                  return turnId ? (scope.folds.chosen(turnId) ?? false) : false;
                 }}
                 onToggleProcess={() => {
                   const turnId = pipSlot()?.meta?.turnId;
-                  if (turnId) toggleTurn(turnId, chosen(turnId) ?? false, false);
+                  if (turnId) scope.folds.toggleTurn(turnId, scope.folds.chosen(turnId) ?? false, false);
                 }}
               />
             </View>

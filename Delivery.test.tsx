@@ -224,10 +224,11 @@ test("aggregate delivery copy localizes the same-session and cross-session count
   const crossBody = [
     envelope(one.id, one.title, "回答 1"),
     envelope(two.id, two.title, "回答 2"),
+    envelope(one.id, one.title, "回答 3"),
   ].join("\n");
   const cross = await launch([{ role: "user", content: crossBody, timestamp: 1 }], [one, two], "zh-CN");
   await openPip(cross);
-  await cross.waitFor("text:收到 2 个会话的 2 条回答");
+  await cross.waitFor("text:收到 2 个会话的 3 条回答");
 });
 
 

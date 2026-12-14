@@ -547,13 +547,14 @@ export function createSplitChatController(target: Extract<SplitTarget, { kind: "
     markPacersSeeded(ids);
   }
 
+  const initiallyRunning = held?.status === "working" || held?.status === "blocked";
   const s: SplitChatInternal = {
     key: target.file || target.ref,
     transcript: newTranscript(),
     rows: signal<Row[]>(warmRows ?? []),
     loading: signal(Boolean(target.file || target.daemonId) && !(warmRows && warmRows.length > 0)),
-    running: signal(false),
-    runStartedAt: signal(0),
+    running: signal(initiallyRunning),
+    runStartedAt: signal(initiallyRunning ? Date.now() : 0),
     activity: signal<SplitChatActivity>({ kind: "idle" }),
     cheer: signal(false),
     failedFlash: signal(false),
@@ -762,6 +763,8 @@ export function createSplitChatController(target: Extract<SplitTarget, { kind: "
               if (working) {
                 s.running.set(true);
                 if (!untracked(s.runStartedAt)) s.runStartedAt.set(Date.now());
+              } else {
+                s.running.set(false);
               }
               const loaded = s.transcript.rows();
               const ids = displayRowIds(loaded);

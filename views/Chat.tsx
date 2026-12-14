@@ -431,8 +431,8 @@ function Stage(props: {
           {words}
         </View>
         <If when={props.children}>
-          {/* The composer keeps 20 under its surface: 12 of it is left. */}
-          <View class="absolute inset-x-0 top-full -mt-2 items-center px-8" style={stagger(2)}>
+          {/* The composer keeps 12 under its surface; add 6 for 18 total breathing room under its shadow. */}
+          <View class="absolute inset-x-0 top-full mt-1.5 items-center px-8" style={stagger(2)}>
             <View class="pointer-events-auto items-center gap-6">{props.children}</View>
           </View>
         </If>
@@ -1006,7 +1006,7 @@ const EDGE_BEAT_MS = 250;
  * the composer, the project under it (`foot`) — a little more of it under (`rise` to `sink`), so the
  * figure sits just above the middle, where the eye puts the middle.
  */
-const HERO = { head: 136, foot: 20, rise: 9, sink: 11 } as const;
+const HERO = { head: 136, foot: 34, rise: 9, sink: 11 } as const;
 
 /** How the composer travels between the middle of the pane and its foot: as a spring with no bounce in it
  * moves, a little softer than a panel's — it goes a third of the window, and has all but landed in ~550ms. */
@@ -1262,7 +1262,7 @@ function chatRowsChangeIndex(rows: readonly ChatRow[]): number | undefined {
  * that turn. Streaming rewrites only the tail, so settled process rows are not
  * recounted or re-inserted into a fresh Map on every delta.
  */
-function processTurnTracker(): (rows: readonly ChatRow[], processOf: ReadonlyMap<string, string>, key: number) => Map<string, { turn: string; at: number }> {
+export function processTurnTracker(): (rows: readonly ChatRow[], processOf: ReadonlyMap<string, string>, key: number) => Map<string, { turn: string; at: number }> {
   let lastRows: readonly ChatRow[] | undefined;
   let rowIds: string[] = [];
   let trackedKey = -1;
@@ -1317,7 +1317,7 @@ function processTurnTracker(): (rows: readonly ChatRow[], processOf: ReadonlyMap
  * prefix rows are neither walked nor re-expanded on every streaming delta. The
  * flat array the list consumes structurally shares that stable prefix.
  */
-export function chatRowsExpansion(): (rows: readonly DisplayRow[], lastRowId: string | undefined, persona: boolean, leading?: ChatRow) => ChatRow[] {
+export function chatRowsExpansion(): (rows: readonly DisplayRow[], lastRowId: string | undefined, persona: boolean, leading?: ChatRow, proseBucket?: number) => ChatRow[] {
   const materialize = structuralRowMaterializer<ChatRow>();
   let lastInput: readonly DisplayRow[] | undefined;
   let lastOutput: ChatRow[] = [];
@@ -1327,11 +1327,11 @@ export function chatRowsExpansion(): (rows: readonly DisplayRow[], lastRowId: st
   let prevLastIdx = -1;
   /** The previous frame's `lastRowId` itself: `reuseArrays` rewrites `lastInput` in place, so its slots no longer say what last frame held. */
   let prevLastId: string | undefined;
-  return (rows, lastRowId, persona, leading) => {
+  return (rows, lastRowId, persona, leading, proseBucket) => {
     const shift = leading ? 1 : 0;
     // `lastRowId` stays out of the key: a tail append moves the seat, which the
     // `prevLastIdx` re-expansion below covers — a key change would re-expand everything.
-    const key = `${persona ? 1 : 0}:${leading?.id ?? ""}:${reduceMotion() ? 1 : 0}`;
+    const key = `${persona ? 1 : 0}:${leading?.id ?? ""}:${reduceMotion() ? 1 : 0}:${proseBucket ?? ""}`;
     // A streaming text row's pacer reveals more of it on drain ticks without
     // the transcript publishing a new array: the same rows then carry no change
     // hint at all, and only re-entering `proseRows` reads the newly shown text.
@@ -1387,13 +1387,14 @@ export function chatRowsExpansion(): (rows: readonly DisplayRow[], lastRowId: st
     for (let idx = prefix; idx < rows.length; idx++) {
       const row = rows[idx];
       if (row.id === lastRowId) seatIdx = idx;
+      const toProse = (textRow: Extract<DisplayRow, { kind: "text" }>) => (proseBucket !== undefined ? proseRows(textRow, proseBucket) : cachedProseRows(textRow));
       let part: readonly ChatRow[];
       if (row.kind !== "text") {
         part = idx <= consumedMediaThrough ? [] : [row];
       } else if (row.pip) {
-        part = pipBubbleRows(row);
+        part = proseBucket !== undefined ? pipBubbleRows(row, proseBucket) : pipBubbleRows(row);
       } else if (persona) {
-        part = cachedProseRows(row);
+        part = toProse(row);
       } else if (row.final) {
         const media: ChatRow[] = [];
         let next = idx + 1;
@@ -1402,11 +1403,11 @@ export function chatRowsExpansion(): (rows: readonly DisplayRow[], lastRowId: st
           next++;
         }
         consumedMediaThrough = Math.max(consumedMediaThrough, next - 1);
-        part = [...cachedProseRows(row), ...media, replyActions(row)];
+        part = [...toProse(row), ...media, replyActions(row)];
       } else if (row.id === lastRowId) {
-        part = [...cachedProseRows(row), heldActions(row)];
+        part = [...toProse(row), heldActions(row)];
       } else {
-        part = cachedProseRows(row);
+        part = toProse(row);
       }
       parts.push(part);
       count += part.length;

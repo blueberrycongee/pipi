@@ -30,6 +30,37 @@ const EXIT_UNMOUNT_MS = 210;
 const OVERLAY_SCRIM_OPACITY = 0.45;
 const IS_MAC = platform.os === "macos";
 
+interface PortalOverlayEntry {
+  id: number;
+  render: () => JSX.Element;
+}
+
+const overlayHostCount = signal(0);
+const portalOverlays = signal<readonly PortalOverlayEntry[]>([]);
+let nextPortalOverlayId = 1;
+
+/**
+ * Window-level portal host for `RightInspector` overlays.
+ * Mounted in `Shell` after `</SidebarSplit>` and before `z-40` dialogs so the
+ * scrim uniformly dims the full window (sidebar + primary + split panes) while
+ * staying strictly below Command Palette, Settings, CreateSheet, ZoomLayer,
+ * Toasts, and in-inspector popovers.
+ */
+export function RightInspectorOverlayHost() {
+  untracked(() => overlayHostCount.update((n) => n + 1));
+  cleanup(() => {
+    untracked(() => overlayHostCount.update((n) => Math.max(0, n - 1)));
+  });
+
+  return (
+    <View testID="right-inspector-overlay-host" class="pointer-events-none absolute inset-0 z-30">
+      <Each of={portalOverlays()} key={(entry) => entry.id}>
+        {(entry) => untracked(entry).render()}
+      </Each>
+    </View>
+  );
+}
+
 function dockedSurfaceClass(): string {
   if (!wallpaper()) return "bg-sunken dark:bg-sidebar";
   if (!WALLPAPER_FROST) return "bg-sunken dark:bg-sidebar";
@@ -274,36 +305,65 @@ export function RightInspector(props: {
     });
   });
 
+  const renderOverlay = (portaled: boolean) => (
+    <View
+      class={`absolute inset-0 ${portaled ? "" : "z-50 "}${overlayActive() ? "pointer-events-auto" : "pointer-events-none"}`}
+    >
+      <If when={overlayActive() && !props.escapeBlocked?.()}>
+        <Overlay onCancel={props.onClose} class="pointer-events-none" />
+      </If>
+      <View
+        testID={overlayActive() ? props.backdropTestID : undefined}
+        class="absolute inset-0 bg-scrim"
+        style={{ opacity: backdropOpacity }}
+        onPress={props.onClose}
+      />
+      <View
+        testID={overlayActive() ? props.overlayTestID : undefined}
+        class={`absolute bottom-0 right-0 top-0 w-[308px] max-w-[86%] border-l-[0.5px] border-hairline shadow-popover ${overlaySurfaceClass()}`}
+        style={{
+          transform: [{ translateX: overlaySlideX }],
+          ...(overlayGlassStyle() ?? {}),
+        }}
+      >
+        {props.inspector()}
+      </View>
+    </View>
+  );
+
+  const portalId = nextPortalOverlayId++;
+  let registeredPortal = false;
+  const unregisterPortal = () => {
+    if (!registeredPortal) return;
+    registeredPortal = false;
+    portalOverlays.update((list) => list.filter((entry) => entry.id !== portalId));
+  };
+
+  effect(() => {
+    const shouldPortal = overlayHostCount() > 0 && overlayMounted();
+    untracked(() => {
+      if (shouldPortal) {
+        if (!registeredPortal) {
+          registeredPortal = true;
+          portalOverlays.update((list) => [...list, { id: portalId, render: () => renderOverlay(true) }]);
+        }
+      } else {
+        unregisterPortal();
+      }
+    });
+  });
+
   cleanup(() => {
+    unregisterPortal();
     clearDockedTimer();
     clearOverlayTimer();
     dockedAnim?.stop();
     overlayAnim?.stop();
   });
 
-  const overlayNode = (
-    <If when={overlayMounted()}>
-      <View class={`absolute inset-0 z-50 ${overlayActive() ? "pointer-events-auto" : "pointer-events-none"}`}>
-        <If when={overlayActive() && !props.escapeBlocked?.()}>
-          <Overlay onCancel={props.onClose} class="pointer-events-none" />
-        </If>
-        <View
-          testID={overlayActive() ? props.backdropTestID : undefined}
-          class="absolute inset-0 bg-scrim"
-          style={{ opacity: backdropOpacity }}
-          onPress={props.onClose}
-        />
-        <View
-          testID={overlayActive() ? props.overlayTestID : undefined}
-          class={`absolute bottom-0 right-0 top-0 w-[308px] max-w-[86%] border-l-[0.5px] border-hairline shadow-popover ${overlaySurfaceClass()}`}
-          style={{
-            transform: [{ translateX: overlaySlideX }],
-            ...(overlayGlassStyle() ?? {}),
-          }}
-        >
-          {props.inspector()}
-        </View>
-      </View>
+  const inlineOverlayNode = (
+    <If when={overlayHostCount() === 0 && overlayMounted()}>
+      {renderOverlay(false)}
     </If>
   );
 
@@ -344,7 +404,7 @@ export function RightInspector(props: {
   if (props.overlayOnly) {
     return (
       <>
-        {overlayNode}
+        {inlineOverlayNode}
         {mobileNode}
       </>
     );
@@ -354,7 +414,7 @@ export function RightInspector(props: {
     <>
       <View class="relative min-w-0 flex-1">
         {props.children}
-        {overlayNode}
+        {inlineOverlayNode}
       </View>
       {dockedNode}
       {mobileNode}

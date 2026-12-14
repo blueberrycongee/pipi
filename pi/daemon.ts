@@ -143,6 +143,7 @@ export interface WorkspaceHealth {
 }
 
 export type MemoryScope = "persona" | "global" | "project";
+export type MemorySourceKind = "user" | "assistant" | "subagent" | "automation";
 
 /** One durable Super Agent memory row, in the daemon database's snake_case shape. */
 export interface MemoryRecord {
@@ -156,6 +157,12 @@ export interface MemoryRecord {
   tags?: string;
   pinned: number | boolean;
   source_session_id?: string;
+  source_kind?: MemorySourceKind | (string & {});
+  source_message_id?: string | null;
+  source_group_id?: string | null;
+  supersedes_id?: string | null;
+  superseded_at?: number | null;
+  superseded_by?: string | null;
   created_at: number;
   updated_at: number;
   archived_at?: number | null;
@@ -196,6 +203,10 @@ export interface MemoryRememberInput {
   scope?: MemoryScope;
   project?: string;
   pinned?: boolean;
+  supersedesId?: string;
+  sourceKind?: MemorySourceKind;
+  sourceMessageId?: string;
+  sourceGroupId?: string;
 }
 
 export interface MemoryRememberResult {
@@ -203,6 +214,8 @@ export interface MemoryRememberResult {
   personaId: string;
   deduped?: boolean;
   replacedId?: string;
+  supersededId?: string;
+  possibleRelated?: unknown[];
   similar?: unknown[];
 }
 
@@ -210,6 +223,7 @@ export interface MemoryForgetResult {
   id: string;
   hard: boolean;
   forgotten: boolean;
+  excludedSources?: number;
   archivedAt?: number;
   personaId?: string;
 }

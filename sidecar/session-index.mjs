@@ -131,6 +131,10 @@ function stripTrailingAttachments(text) {
 // The app side keeps the same reading in `lib/doc-wire.ts`.
 const PERSONA_WRAPPER = /^<pipi-persona\b[^>]*>[\s\S]*?<\/pipi-persona>\s*/;
 const CAPABILITIES_UPDATE_WRAPPER = /^<pipi-capabilities-update\b[^>]*>[\s\S]*?<\/pipi-capabilities-update>\s*/;
+const MEMORY_CONTEXT_WRAPPER = /<pipi-memory-context\b[^>]*>[\s\S]*?<\/pipi-memory-context>\s*/g;
+const MEMORY_CONTEXT_OPEN = /^\s*<pipi-memory-context\b[^>]*>\s*/;
+const MEMORY_CONTEXT_CLOSE = /\s*<\/pipi-memory-context>\s*$/;
+const MEMORY_CONTEXT_TRUNCATED = /^\s*<pipi-memory-context\b[^>]*$/;
 const HANDOFF_WRAPPER = /^<conversation_handoff\b[^>]*>[\s\S]*?<\/conversation_handoff>\s*(?:User message:\n)?/;
 const PIPI_MESSAGE_WRAPPER = /<pipi-message\b[^>]*>([\s\S]*?)<\/pipi-message>/g;
 const PIPI_MESSAGE_OPEN = /^\s*<pipi-message\b[^>]*>\s*/;
@@ -150,11 +154,14 @@ function withoutProtocolShells(text) {
     const before = out;
     out = out.replace(PERSONA_WRAPPER, "");
     out = out.replace(CAPABILITIES_UPDATE_WRAPPER, "");
+    out = out.replace(MEMORY_CONTEXT_WRAPPER, "");
     out = out.replace(HANDOFF_WRAPPER, "");
     out = out.replace(PIPI_REPLY_WRAPPER, "");
     out = out.replace(PIPI_MESSAGE_WRAPPER, (_tag, body) => body.trim());
     // An automation's event (`renderEnvelope` in `triggers.mjs`) is titled by what it asks, not its tag.
     out = out.replace(PIPI_EVENT_WRAPPER, (_tag, body) => body.trim());
+    out = out.replace(MEMORY_CONTEXT_OPEN, "").replace(MEMORY_CONTEXT_CLOSE, "");
+    if (MEMORY_CONTEXT_TRUNCATED.test(out)) out = "";
     out = out.replace(PIPI_EVENT_OPEN, "").replace(PIPI_EVENT_CLOSE, "");
     if (PIPI_EVENT_TRUNCATED.test(out)) out = "";
     // An old index or external header may already have clipped the envelope

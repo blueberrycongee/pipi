@@ -237,7 +237,7 @@ function adjustOwnerCount(counts: Record<string, number>, key: string, delta: nu
 export async function toggleMemoryPinned(memory: MemoryRecord): Promise<void> {
   const pinned = !memoryIsPinned(memory);
   const state = memoryBrowser();
-  const optimistic: MemoryRecord = { ...memory, pinned: pinned ? 1 : 0, updated_at: Date.now() };
+  const optimistic: MemoryRecord = { ...memory, pinned: pinned ? 1 : 0 };
   const nextStats = cloneStats(state.stats);
   nextStats.pinned = Math.max(0, nextStats.pinned + (pinned ? 1 : -1));
   memoryBrowser.set({

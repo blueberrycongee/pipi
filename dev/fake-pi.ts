@@ -1859,6 +1859,13 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
       const existing = memoryRows.find((candidate) => candidate.id === input.id);
       if (!existing) throw new Error(`No memory ${input.id}`);
       row = existing;
+      const before = {
+        title: row.title,
+        content: row.content,
+        kind: row.kind,
+        scope: row.scope,
+        project: row.project,
+      };
       if (input.title !== undefined) row.title = input.title.trim() || row.title;
       if (input.content !== undefined) row.content = input.content.trim() || row.content;
       if (input.kind !== undefined) row.kind = input.kind;
@@ -1866,7 +1873,13 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
       if (input.project !== undefined) row.project = input.project;
       if (input.pinned !== undefined) row.pinned = input.pinned ? 1 : 0;
       row.archived_at = null;
-      row.updated_at = now;
+      const factChanged =
+        row.title !== before.title ||
+        row.content !== before.content ||
+        row.kind !== before.kind ||
+        row.scope !== before.scope ||
+        row.project !== before.project;
+      if (factChanged) row.updated_at = now;
     } else {
       const content = input.content?.trim() ?? "";
       if (!content) throw new Error("memory remember requires content");

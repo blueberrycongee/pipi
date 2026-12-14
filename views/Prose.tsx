@@ -16,7 +16,7 @@
 //    chunk is fading (`veilClock`). A span inside a `<Text>` is a run of its
 //    attributed string, not a view, so it takes no native animated color.
 
-import { computed, createAnimatedValue, Image, openUrl, platform, reduceMotion, Scroll, signal, Text, token, View } from "nsh";
+import { colorScheme, computed, createAnimatedValue, Image, openUrl, platform, reduceMotion, Scroll, signal, Text, token, View } from "nsh";
 import type { AnimatedValue, JSX, TextStyle, ViewStyle } from "nsh";
 import { Button as BaseButton, TextView } from "nsh/base";
 import type { TextViewBlock, TextViewDocument, TextViewImage, TextViewInline, TextViewListItem } from "nsh/base";
@@ -31,6 +31,8 @@ import {
   advanceElemVeil,
   beginVeilPass,
   chunkAlpha,
+  chunksHaveActiveMist,
+  chunkSplit,
   clearVeils,
   evictVeilRows,
   finishVeilPass,
@@ -41,6 +43,7 @@ import {
   scheduleRowVeilRelease,
   settleVeil,
   sliceChunks,
+  VEIL_MIST_EPSILON,
   veilEnd,
   veilIsFading,
   type RowVeil,
@@ -108,6 +111,20 @@ const bubbleProseClasses = computed(() => ({
 
 /** Gentle opacity entrance for newly created structural blocks (tables, rules, code cards). */
 const BLOCK_FADE_MS = 220;
+
+const VEIL_BLUR_SUPPORTED =
+  platform.os === "macos" ||
+  platform.os === "windows" ||
+  platform.os === "linux" ||
+  platform.os === "web";
+
+/**
+ * macOS `nsh-platform-macos/src/visual.rs:1236` passes raw `radius.0` to
+ * `CIGaussianBlur.inputRadius` (backing pixels on 2x Retina), so `1.6` yields
+ * ~0.8pt logical Gaussian sigma — matching `0.8–0.9px` CSS blur on Win/Linux/Web.
+ */
+const VEIL_BLUR_RADIUS_PX = platform.os === "macos" ? 1.6 : 0.9;
+const VEIL_BLUR_FILTER = `blur(${VEIL_BLUR_RADIUS_PX}px)`;
 
 /** The table's typography inside the zoom layer: the same recipe, a step roomier. */
 const zoomTableClasses = computed(() => ({
@@ -385,13 +402,16 @@ export function proseVeilUntil(): number {
   return veilUntil;
 }
 
-/** Current opacity (0..1) of `chunk` inside `chunks` at `offset` characters past the chunk's start,
- * subscribing to `veilClock` only while active. */
-function activeChunkAlpha(chunks: VeilChunk[], chunk: VeilChunk, offset?: number): number {
-  const alpha = chunkAlpha(chunks, chunk, Date.now(), offset);
-  if (alpha < 1) veilClock();
-  return alpha;
+/** Samples one timestamp per frame for `chunks`, subscribing to `veilClock` while active and pruning once. */
+function sampleVeilFrameNow(chunks: VeilChunk[]): number {
+  if (chunks.length === 0) return 0;
+  const clockNow = veilClock();
+  const now = veilTicking && clockNow >= chunks[chunks.length - 1].startedAt ? clockNow : Date.now();
+  pruneSettledChunks(chunks, now);
+  return now;
 }
+
+type VeilRenderMode = "single" | "crisp" | "mist";
 
 function decorationLine(run: InlineRun): TextStyle["textDecorationLine"] {
   if (run.underline && run.strikethrough) return "underline line-through";
@@ -400,28 +420,38 @@ function decorationLine(run: InlineRun): TextStyle["textDecorationLine"] {
   return undefined;
 }
 
-/** Builds a paint-only `TextStyle` for `run` with foreground, inline background wash, and
- * underline/strikethrough colors all multiplied by the chunk's veil `alpha` (matching `apply_veil`). */
-function runVeiledStyle(run: InlineRun, chunks: VeilChunk[] | undefined, hit: VeilChunk | undefined, offset?: number, paintBackground = true): TextStyle {
+/** Builds a paint-only `TextStyle` for `run` on the crisp/single layer: foreground and
+ * decorations use `split.crisp` (when paired with the mist layer) or `split.target`, while
+ * inline-code/highlight backgrounds always follow `split.target` so pills fade without lag. */
+function runVeiledStyle(
+  run: InlineRun,
+  chunks: VeilChunk[] | undefined,
+  hit: VeilChunk | undefined,
+  now: number,
+  mode: "single" | "crisp",
+  dark: boolean,
+  offset?: number,
+  paintBackground = true,
+): TextStyle {
   const fgHex = resolvedToneHex(run.tone);
   const bgHex = run.bg ? resolvedBgHex(run.bg) : undefined;
   const decLine = decorationLine(run);
-  const alpha = chunks && hit ? activeChunkAlpha(chunks, hit, offset) : 1;
+  const split = chunks && hit ? chunkSplit(chunks, hit, now, offset, dark) : undefined;
+  const fgAlpha = split ? (mode === "crisp" ? split.crisp : split.target) : 1;
+  const bgAlpha = split ? split.target : 1;
 
-  if (alpha >= 1) {
-    return {
-      color: fgHex,
-      backgroundColor: paintBackground ? bgHex : undefined,
-      textDecorationLine: decLine,
-      textDecorationColor: decLine ? fgHex : undefined,
-    };
-  }
-  const veiledFg = withAlpha(fgHex, alpha);
+  const color = fgAlpha >= 1 ? fgHex : withAlpha(fgHex, fgAlpha);
+  const backgroundColor =
+    paintBackground && bgHex
+      ? bgAlpha >= 1
+        ? bgHex
+        : withAlpha(bgHex, bgAlpha)
+      : undefined;
   return {
-    color: veiledFg,
-    backgroundColor: paintBackground && bgHex ? withAlpha(bgHex, alpha) : undefined,
+    color,
+    backgroundColor,
     textDecorationLine: decLine,
-    textDecorationColor: decLine ? veiledFg : undefined,
+    textDecorationColor: decLine ? color : undefined,
   };
 }
 
@@ -453,8 +483,11 @@ export function renderVeiledInlines(
   inBubble = false,
   token: FontToken = "md",
   inTable = false,
+  now?: number,
+  mode: VeilRenderMode = "single",
+  dark = false,
 ): JSX.Element[] {
-  pruneSettledChunks(chunks, Date.now());
+  const frameNow = now !== undefined ? now : sampleVeilFrameNow(chunks);
   const runs: InlineRun[] = [];
   collectRuns(content, { cls: "", tone: baseTone }, runs, inBubble, token, inTable);
   const out: JSX.Element[] = [];
@@ -475,11 +508,60 @@ export function renderVeiledInlines(
           } as const)
         : undefined;
 
+    if (mode === "mist") {
+      if (local.length === 0) {
+        out.push(
+          <Text
+            class={cls}
+            style={[{ visibility: "hidden", color: "transparent" }, size]}
+          >
+            {run.text}
+          </Text>,
+        );
+        continue;
+      }
+
+      const cuts = veilCuts(local, start, run.text.length);
+      const pieces: { a: number; b: number; hit: (typeof local)[number] | undefined }[] = [];
+      for (let i = 0; i + 1 < cuts.length; i++) {
+        const a = cuts[i];
+        const b = cuts[i + 1];
+        if (a >= b) continue;
+        pieces.push({ a, b, hit: local.find((c) => a >= c.start && a < c.end) });
+      }
+
+      const fgHex = resolvedToneHex(run.tone);
+      // Outer shell must NEVER set `visibility: "hidden"` (nsh-core latches hidden onto all descendant spans)
+      // and must never paint `backgroundColor`, decorations, or `onPress`.
+      out.push(
+        <Text
+          class={cls}
+          style={[{ color: "transparent" }, size]}
+        >
+          {pieces.map(({ a, b, hit }) => {
+            const mist = hit ? chunkSplit(chunks, hit.chunk, frameNow, start + a - hit.chunk.start, dark).mist : 0;
+            return (
+              <Text
+                style={
+                  mist > VEIL_MIST_EPSILON
+                    ? { color: withAlpha(fgHex, mist) }
+                    : { visibility: "hidden", color: "transparent" }
+                }
+              >
+                {run.text.slice(a, b)}
+              </Text>
+            );
+          })}
+        </Text>,
+      );
+      continue;
+    }
+
     if (local.length === 0) {
       out.push(
         <Text
           class={cls}
-          style={[runVeiledStyle(run, undefined, undefined), size]}
+          style={[runVeiledStyle(run, undefined, undefined, frameNow, mode, dark), size]}
           onPress={clickableUrl ? () => openProseLink(clickableUrl) : undefined}
         >
           {run.text}
@@ -502,11 +584,11 @@ export function renderVeiledInlines(
     out.push(
       <Text
         class={cls}
-        style={[runVeiledStyle(run, chunks, shellHit?.chunk, shell && shellHit ? start + shell.a - shellHit.chunk.start : undefined), size]}
+        style={[runVeiledStyle(run, chunks, shellHit?.chunk, frameNow, mode, dark, shell && shellHit ? start + shell.a - shellHit.chunk.start : undefined), size]}
         onPress={clickableUrl ? () => openProseLink(clickableUrl) : undefined}
       >
         {pieces.map(({ a, b, hit }) => (
-          <Text style={runVeiledStyle(run, chunks, hit?.chunk, hit ? start + a - hit.chunk.start : undefined, false)}>
+          <Text style={runVeiledStyle(run, chunks, hit?.chunk, frameNow, mode, dark, hit ? start + a - hit.chunk.start : undefined, false)}>
             {run.text.slice(a, b)}
           </Text>
         ))}
@@ -515,6 +597,91 @@ export function renderVeiledInlines(
   }
 
   return out;
+}
+
+/**
+ * Dual-layer blur-in prose text: a permanent `<View class="relative">` keeps the base `<Text>`
+ * mounted (preserving selection) while an optional blurred mist `<Text>` overlays only during
+ * the active mist window (`~120ms`) and unmounts immediately afterwards. Bubbles, mobile
+ * platforms, reduced motion, and settled text stay strictly single-layer.
+ */
+function VeiledText(props: {
+  selectable?: boolean;
+  outerClass?: string;
+  role?: "header";
+  accessibilityLevel?: number;
+  textClass: string;
+  content: readonly TextViewInline[];
+  chunks: VeilChunk[];
+  baseTone: ToneRole;
+  inBubble?: boolean;
+  token?: FontToken;
+}) {
+  const frame = computed(() => {
+    const rawChunks = props.chunks;
+    const now = sampleVeilFrameNow(rawChunks);
+    const canMist = VEIL_BLUR_SUPPORTED && !props.inBubble && !reduceMotion() && rawChunks.length > 0;
+    const dark = canMist ? colorScheme() === "dark" : false;
+    const useMist = canMist && chunksHaveActiveMist(rawChunks, now, dark);
+    return { chunks: rawChunks, now, dark, useMist };
+  });
+
+  return (
+    <View selectable={props.selectable} class={props.outerClass ? `relative ${props.outerClass}` : "relative"}>
+      <Text
+        role={props.role}
+        accessibilityLevel={props.accessibilityLevel}
+        class={props.textClass}
+      >
+        {(() => {
+          const { chunks, now, dark, useMist } = frame();
+          return renderVeiledInlines(
+            props.content,
+            chunks,
+            props.baseTone,
+            props.inBubble,
+            props.token,
+            false,
+            now,
+            useMist ? "crisp" : "single",
+            dark,
+          );
+        })()}
+      </Text>
+      <If when={frame().useMist}>
+        <Text
+          testID="prose-mist-overlay"
+          importantForAccessibility="no-hide-descendants"
+          accessibilityElementsHidden
+          class={props.textClass}
+          style={{
+            position: "absolute",
+            top: 0,
+            left: 0,
+            right: 0,
+            pointerEvents: "none",
+            filter: VEIL_BLUR_FILTER,
+            userSelect: "none",
+          }}
+        >
+          {(() => {
+            const { chunks, now, dark } = frame();
+            return renderVeiledInlines(
+              props.content,
+              chunks,
+              props.baseTone,
+              props.inBubble,
+              props.token,
+              false,
+              now,
+              "mist",
+              dark,
+            );
+          })()}
+        </Text>
+      </If>
+    </View>
+  );
 }
 
 /* ── Single-Pass Document Veil Collector ─────────────────────────────────── */
@@ -596,20 +763,25 @@ const HEADING_TOKENS: Record<number, FontToken> = {
   6: "sm",
 };
 
-function headingClass(level: number, index: number, inBubble = false): string {
+function headingMarginClass(level: number, index: number, inBubble = false): string {
+  return inBubble ? (index === 0 ? "mt-0" : "mt-1") : level <= 2 ? "mt-2" : level === 3 ? "mt-1.5" : "mt-1";
+}
+
+function headingTextClass(level: number, inBubble = false): string {
   const token = HEADING_TOKENS[level] ?? "md";
-  const margin = inBubble ? (index === 0 ? "mt-0" : "mt-1") : level <= 2 ? "mt-2" : level === 3 ? "mt-1.5" : "mt-1";
   const type = inBubble ? bubbleType(token) : `${readingType(token)} leading-snug`;
   const weight = level === 6 ? "font-medium" : "font-semibold";
   const tracking = level <= 2 ? "tracking-tight" : "";
-  return `${margin} ${type} ${weight} ${tracking}`.replace(/\s+/g, " ").trim();
+  return `${type} ${weight} ${tracking}`.replace(/\s+/g, " ").trim();
 }
 
 function StreamingCodeCard(props: { code: string; chunks: VeilChunk[] }) {
   const codeSpans = () => {
     const text = props.code;
     if (!text) return [];
-    const local = sliceChunks(props.chunks, 0, text.length);
+    const chunks = props.chunks;
+    const now = sampleVeilFrameNow(chunks);
+    const local = sliceChunks(chunks, 0, text.length);
     const hex = token("foreground");
     if (local.length === 0) {
       return [<Text class={`font-mono ${codeType()} leading-relaxed`} style={{ color: hex }}>{text}</Text>];
@@ -621,7 +793,7 @@ function StreamingCodeCard(props: { code: string; chunks: VeilChunk[] }) {
       const b = cuts[i + 1];
       if (a >= b) continue;
       const hit = local.find((c) => a >= c.start && a < c.end);
-      const alpha = hit ? activeChunkAlpha(props.chunks, hit.chunk, a - hit.chunk.start) : 1;
+      const alpha = hit ? chunkAlpha(chunks, hit.chunk, now, a - hit.chunk.start) : 1;
       out.push(
         <Text
           class={`font-mono ${codeType()} leading-relaxed`}
@@ -717,9 +889,13 @@ function VeiledListView(props: {
                       <View>
                         <If when={child().type === "paragraph" ? (child() as Extract<TextViewBlock, { type: "paragraph" }>) : undefined}>
                           {(para) => (
-                            <Text class={typeClass()}>
-                              {renderVeiledInlines(para().content, props.chunks().get(key()) ?? [], props.baseTone, props.inBubble)}
-                            </Text>
+                            <VeiledText
+                              textClass={typeClass()}
+                              content={para().content}
+                              chunks={props.chunks().get(key()) ?? []}
+                              baseTone={props.baseTone}
+                              inBubble={props.inBubble}
+                            />
                           )}
                         </If>
                         <If when={child().type === "list" ? (child() as Extract<TextViewBlock, { type: "list" }>) : undefined}>
@@ -1796,8 +1972,7 @@ export function ProseBlock(props: { row: ProseRow; inBubble?: boolean }) {
     if (props.row.tail) return b;
     const codeChunks = chunksOf(`code:${index()}`);
     if (codeChunks.length === 0) return undefined;
-    veilClock();
-    const now = Date.now();
+    const now = sampleVeilFrameNow(codeChunks);
     const stillFading = codeChunks.some((c) => chunkAlpha(codeChunks, c, now) < 1);
     return stillFading ? b : undefined;
   };
@@ -1883,9 +2058,13 @@ export function ProseBlock(props: { row: ProseRow; inBubble?: boolean }) {
                                   <View>
                                     <If when={qChild().type === "paragraph" ? (qChild() as Extract<TextViewBlock, { type: "paragraph" }>) : undefined}>
                                       {(qp) => (
-                                        <Text class={`${props.inBubble ? bubbleType() : `${readingType()} ${readingLeading()}`} italic`}>
-                                          {renderVeiledInlines(qp().content, chunksOf(`bq:${index()}:${k()}`), "muted", props.inBubble)}
-                                        </Text>
+                                        <VeiledText
+                                          textClass={`${props.inBubble ? bubbleType() : `${readingType()} ${readingLeading()}`} italic`}
+                                          content={qp().content}
+                                          chunks={chunksOf(`bq:${index()}:${k()}`)}
+                                          baseTone="muted"
+                                          inBubble={props.inBubble}
+                                        />
                                       )}
                                     </If>
                                     <If when={qChild().type === "list" ? (qChild() as Extract<TextViewBlock, { type: "list" }>) : undefined}>
@@ -1924,11 +2103,18 @@ export function ProseBlock(props: { row: ProseRow; inBubble?: boolean }) {
                   {(heading) => {
                     const key = () => `h:${index()}`;
                     return (
-                      <View selectable>
-                        <Text role="header" accessibilityLevel={heading().level} class={headingClass(heading().level, index(), props.inBubble)}>
-                          {renderVeiledInlines(heading().content, chunksOf(key()), "fg", props.inBubble, HEADING_TOKENS[heading().level] ?? "md")}
-                        </Text>
-                      </View>
+                      <VeiledText
+                        selectable
+                        outerClass={headingMarginClass(heading().level, index(), props.inBubble)}
+                        role="header"
+                        accessibilityLevel={heading().level}
+                        textClass={headingTextClass(heading().level, props.inBubble)}
+                        content={heading().content}
+                        chunks={chunksOf(key())}
+                        baseTone="fg"
+                        inBubble={props.inBubble}
+                        token={HEADING_TOKENS[heading().level] ?? "md"}
+                      />
                     );
                   }}
                 </If>
@@ -1938,9 +2124,14 @@ export function ProseBlock(props: { row: ProseRow; inBubble?: boolean }) {
                 const key = () => `p:${index()}`;
                 return (
                   <View class="gap-2">
-                    <View selectable>
-                      <Text class={props.inBubble ? bubbleType() : `${readingType()} ${readingLeading()}`}>{renderVeiledInlines(para().block.content, chunksOf(key()), "fg", props.inBubble)}</Text>
-                    </View>
+                    <VeiledText
+                      selectable
+                      textClass={props.inBubble ? bubbleType() : `${readingType()} ${readingLeading()}`}
+                      content={para().block.content}
+                      chunks={chunksOf(key())}
+                      baseTone="fg"
+                      inBubble={props.inBubble}
+                    />
                     <If when={para().media.length > 0}>
                       <MediaGallery items={para().media} />
                     </If>

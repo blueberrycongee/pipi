@@ -11,6 +11,25 @@ Format guidelines for contributors and agents are defined in `AGENTS.md` (`## Re
 
 ### Fixed
 
+## v0.3.13 (2026-12-14)
+
+### New
+
+- **Gentle micro-fog streaming text**: Normal streaming replies now materialize through a GPU-accelerated dual-layer micro-fog fade that focuses softly, honors Reduce Motion, avoids dropped frames, and leaves Super Agent private-chat bubbles unchanged.
+- **Quiet folding for background activity**: Consecutive silent automation triggers and child-session replies now collapse into slim 28px capsules with bounded drill-down cards, independent per-item details, and natural-day grouping.
+- **Borderless inline video cards**: Inline MP4, MOV, and M4V videos now use edge-to-edge framing that reads aspect ratio and rotation from the first frame, removing gray pillars and list jumps while keeping a clean dark floating control capsule and aligned compact galleries.
+
+### Improved
+
+- **Smarter long-term memory**: Memory writes and compaction now use conservative deduplication, explicit supersession chains, persona/group-chat/SQL isolation, worktree-to-repository grouping, task handoff context injection, and reliable forget exclusions.
+- **Calmer welcome composer**: Refined the welcome input shadow and the breathing space around the bottom workspace capsule.
+
+### Fixed
+
+- **Split-pane coding transcripts fold correctly**: Fixed tool calls and thinking steps sprawling flat across split coding sessions; folding state and running tool-call grouping now match the primary pane while remaining independent in each split.
+- **Full-window right-details dimming**: Fixed narrow-window and split-pane right detail drawers leaving the sidebar undimmed; the whole window now dims consistently and clicking the sidebar closes the drawer.
+- **Human replies reset agent relay protection**: Fixed `session_send` loop prevention so a real human message from desktop, WeChat, Slack, iMessage, or a group chat resets the exchange counter while unattended circuit-breaker protection remains intact.
+
 ## v0.3.12 (2026-12-14)
 
 ### New

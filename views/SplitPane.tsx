@@ -2,18 +2,15 @@ import { batch, cleanup, computed, createAnimatedValue, effect, List, platform, 
 import { Button as BaseButton, Input, Popover } from "nsh/base";
 import { runtimeModeRank } from "../agents/catalog";
 import type { RuntimeMode } from "../agents/types";
-import { clip } from "../lib/format";
 import { activeLanguage, runtimeModeIcon, runtimeModeText, tr, tf } from "../lib/i18n";
 import { chatStage, SPLIT_USER_BUBBLE_CAPS, topBarHeight, topVeilHeight } from "../lib/layout";
 import { collectTranscriptImages } from "../lib/media";
 import { glassDuringResize, resizeBurstActive, setSplitSashResizing } from "../lib/resize";
 import { SWITCH_PATIENCE_MS } from "../lib/session-switch";
-import { structuralRowMaterializer } from "../lib/structural-rows";
 import { transcriptMask } from "../lib/scroll-mask";
 import { Pip } from "../mascot/Pip";
 import type { ExtensionUiDialog } from "../pi/protocol";
-import type { Row, ToolRow } from "../pi/transcript";
-import { describeToolCall, DisplayProjector, displayRowsChangeIndex, elapsedSeconds, reasoningPreview, stableDisplayRows, type DisplayRow } from "../pi/turns";
+import { DisplayProjector, stableDisplayRows } from "../pi/turns";
 import {
   availableAgents,
   closePersonaInspector,
@@ -25,6 +22,7 @@ import {
   isStageView,
   openAgentSpace,
   openPersonaInspector,
+  onStoreTeardown,
   personaInspector,
   personalAgents,
   placeLabel,
@@ -70,14 +68,15 @@ import {
 import { RollingText } from "../ui/RollingText";
 import { FOCUS_RING, GLASS_REGULAR, POPUP, PRESS, WALLPAPER_FROST } from "../ui/styles";
 import { tip } from "../ui/Tip";
-import { codeType, readingType, uiHeight, uiType } from "../ui/typography";
-import { FOLLOW_THRESHOLD, footOf, HORIZON_GAP, INPUT_WINDOW_MS, RELEASE_SETTLE_MS, ScrollToBottomPill, type ScrollMode, UPWARD_GUARD_MS } from "./chat-scroll";
+import { uiHeight, uiType } from "../ui/typography";
+import { FOLLOW_THRESHOLD, footOf, HORIZON_GAP, INPUT_WINDOW_MS, RELEASE_SETTLE_MS, scrollPillBottom, ScrollToBottomPill, type ScrollMode, UPWARD_GUARD_MS } from "./chat-scroll";
+import { chatRowsExpansion, processTurnTracker } from "./Chat";
 import { Composer, type ComposerStore } from "./Composer";
 import { DocEditor } from "./DocEditor";
 import { GroupChat } from "./GroupChat";
 import { isKnownMissingPath, MediaStreamContext } from "./Media";
-import { allocateProseConversation, evictProseConversation, pipBubbleRows, ProseBlock, proseRows, type ProseRow } from "./Prose";
-import { TranscriptRow, type ChatRow } from "./Rows";
+import { allocateProseConversation, evictProseConversation } from "./Prose";
+import { createFoldController, TranscriptRow, TranscriptScopeContext, type ChatRow, type TranscriptPaneScope } from "./Rows";
 import { AgentSettingsTab, isAgentInspectorEditing } from "./AgentSettingsTab";
 import { PersonaHeader } from "./PersonaHeader";
 import { PersonaQuestionBubble } from "./PersonaQuestion";
@@ -539,156 +538,7 @@ export function SplitResizeSash() {
   );
 }
 
-// ── Split chat transcript & pickers ─────────────────────────────────────────
-
-function SplitToolRow(props: { row: ToolRow }) {
-  const open = signal(false);
-  const info = () => describeToolCall({ ...props.row, name: props.row.name ?? "" }, activeLanguage());
-  const hasOutput = () => Boolean(props.row.output?.trim());
-
-  return (
-    <View class="w-full py-0.5">
-      <BaseButton
-        disabled={!hasOutput()}
-        onPress={() => open.update((v) => !v)}
-        class={`w-full flex-row items-center gap-1.5 rounded-md corner-squircle px-1.5 py-1 text-left ${
-          hasOutput() ? `${PRESS} hover:bg-accent` : ""
-        }`}
-      >
-        <Icon
-          name={props.row.status === "running" ? "clock" : props.row.status === "error" ? "alert" : info().icon}
-          size={13}
-          tone={props.row.status === "running" ? "brand" : props.row.status === "error" ? "destructive" : "subtle"}
-          class="shrink-0"
-        />
-        <Text class={`shrink-0 ${uiType("sm")} font-medium text-foreground`}>{info().verb}</Text>
-        <If when={info().target}>
-          <Text class={`min-w-0 flex-1 truncate font-mono ${uiType("xs")} text-muted-foreground`}>
-            {info().target}
-          </Text>
-        </If>
-        <If when={hasOutput()}>
-          <Icon name={open() ? "chevronDown" : "chevronRight"} size={12} tone="subtle" class="shrink-0" />
-        </If>
-      </BaseButton>
-      <If when={open() && hasOutput()}>
-        <View class="mt-1 rounded-lg corner-squircle border-[0.5px] border-border bg-sunken px-3 py-2">
-          <Text class={`select-text font-mono ${codeType()} leading-relaxed text-muted-foreground`}>
-            {clip(props.row.output ?? "", 24, 3000).text}
-          </Text>
-        </View>
-      </If>
-    </View>
-  );
-}
-
-function SplitThinkingRow(props: { text: string; streaming: boolean; durationMs?: number }) {
-  const open = signal(false);
-  const secs = () => (props.durationMs ? elapsedSeconds(props.durationMs) : 0);
-  const label = () => {
-    if (props.streaming) return tr("Thinking…", "正在思考…");
-    const s = secs();
-    return s > 0 ? tf("Thought for {s}s", "思考了 {s} 秒", {"s": s}) : tr("Thought", "已思考");
-  };
-  const preview = () => reasoningPreview(props.text);
-
-  return (
-    <View class="w-full py-0.5">
-      <BaseButton
-        onPress={() => open.update((v) => !v)}
-        class={`w-full flex-row items-center gap-1.5 rounded-md corner-squircle px-1.5 py-1 text-left ${PRESS} hover:bg-accent`}
-      >
-        <Icon name="thinking" size={13} tone="subtle" class="shrink-0" />
-        <Text class={`shrink-0 ${uiType("sm")} text-muted-foreground`}>{label()}</Text>
-        <If when={!open() && preview()}>
-          <Text class={`min-w-0 flex-1 truncate ${uiType("xs")} text-subtle`}>{preview()}</Text>
-        </If>
-        <Icon name={open() ? "chevronDown" : "chevronRight"} size={12} tone="subtle" class="shrink-0" />
-      </BaseButton>
-      <If when={open()}>
-        <View class="mt-1 border-l-2 border-border pl-3">
-          <Text class={`select-text ${readingType("sm")} leading-relaxed text-muted-foreground`}>
-            {props.text}
-          </Text>
-        </View>
-      </If>
-    </View>
-  );
-}
-
-type SplitListRow = Row | ProseRow | ChatRow;
-
-function SplitUserRow(props: { row: Extract<Row, { kind: "user" }>; anchor?: () => string | undefined; onAnchor?: (node: ViewRef | undefined) => void }) {
-  const hostNode = signal<ViewRef | undefined>(undefined);
-  effect(() => {
-    const target = props.anchor?.();
-    const node = hostNode();
-    if (target !== props.row.id || !node) return;
-    untracked(() => props.onAnchor?.(node));
-    cleanup(() => props.onAnchor?.(undefined));
-  });
-  if (!props.row.text.trim()) return null;
-  return (
-    <View ref={(node: ViewRef) => hostNode.set(node)} class="w-full items-end pt-3 pb-1.5">
-      <View class={SPLIT_USER_BUBBLE_CAPS[0]}>
-        <View class={`${SPLIT_USER_BUBBLE_CAPS[1]} rounded-2xl corner-squircle bg-secondary px-3.5 py-2`}>
-          <Text class={`select-text ${readingType()} leading-relaxed text-secondary-foreground`}>
-            {props.row.text}
-          </Text>
-        </View>
-      </View>
-    </View>
-  );
-}
-
-function SplitNoticeRow(props: { row: Extract<Row, { kind: "notice" }> }) {
-  const isErr = props.row.tone === "error";
-  return (
-    <View
-      class={`my-1.5 flex-row items-start gap-2 rounded-xl corner-squircle border px-3 py-2 ${
-        isErr ? "border-destructive/30 bg-destructive/8" : "border-border bg-card"
-      }`}
-    >
-      <Icon name={isErr ? "alert" : "info"} size={14} tone={isErr ? "destructive" : "subtle"} class="mt-0.5 shrink-0" />
-      <View class="min-w-0 flex-1 gap-0.5">
-        <Text class={`${uiType("sm")} font-medium ${isErr ? "text-destructive" : "text-foreground"}`}>{props.row.title}</Text>
-        <If when={props.row.text}>
-          <Text class={`select-text ${uiType("xs")} text-muted-foreground`}>
-            {props.row.text}
-          </Text>
-        </If>
-      </View>
-    </View>
-  );
-}
-
-function SplitRowItem(props: { row: SplitListRow; proseBucket: number; anchor?: () => string | undefined; onAnchor?: (node: ViewRef | undefined) => void }) {
-  const of = <K extends SplitListRow["kind"]>(kind: K) => (props.row.kind === kind ? (props.row as Extract<SplitListRow, { kind: K }>) : undefined);
-  return (
-    <View class="w-full">
-      <If when={of("user")}>{(row) => <SplitUserRow row={row()} anchor={props.anchor} onAnchor={props.onAnchor} />}</If>
-      <If when={of("prose")}>
-        {(row) => (
-          <View class="w-full py-1">
-            <ProseBlock row={row()} />
-          </View>
-        )}
-      </If>
-      <If when={of("text")}>
-        {(row) => (
-          <View class="w-full gap-1.5 py-1">
-            <Each of={proseRows({ id: row().id, text: row().text, streaming: row().streaming }, props.proseBucket)} key={(b) => b.id}>
-              {(b) => <ProseBlock row={b()} />}
-            </Each>
-          </View>
-        )}
-      </If>
-      <If when={of("thinking")}>{(row) => <SplitThinkingRow text={row().text} streaming={row().streaming} durationMs={row().durationMs} />}</If>
-      <If when={of("tool")}>{(row) => <SplitToolRow row={row()} />}</If>
-      <If when={of("notice")}>{(row) => <SplitNoticeRow row={row()} />}</If>
-    </View>
-  );
-}
+// ── Split chat prompts & pickers ────────────────────────────────────────────
 
 function SplitDialogPrompt(props: { dialog: ExtensionUiDialog; onAnswer: (id: string, answer: any) => void }) {
   const inputVal = signal("");
@@ -840,6 +690,38 @@ function splitPersonaEngineAdapter(chat: () => SplitChatController): PersonaEngi
 
 const SPLIT_PANE_THROW_KEY = "pane";
 
+/**
+ * Pane-local fold store for the split chat surface, keyed by a monotonic
+ * split-session sequence (never `sessionId`) so swapping left ↔ right keeps
+ * the reader's folds intact while staying 100% isolated from the primary pane.
+ */
+const splitFoldBucket = signal(0);
+const splitFolds = createFoldController(() => splitFoldBucket());
+let splitFoldOwnerKey = "";
+let splitFoldSeq = 0;
+
+function syncSplitFoldOwner(chatKey: string): number {
+  if (chatKey === splitFoldOwnerKey) return untracked(splitFoldBucket);
+  splitFoldOwnerKey = chatKey;
+  const next = ++splitFoldSeq;
+  splitFoldBucket.set(next);
+  splitFolds.enterConversation(next);
+  return next;
+}
+
+function resetSplitFolds() {
+  splitFoldOwnerKey = "";
+  splitFolds.dispose();
+  splitFoldBucket.set(++splitFoldSeq);
+}
+
+onStoreTeardown(() => {
+  splitFoldOwnerKey = "";
+  splitFoldSeq = 0;
+  splitFolds.dispose();
+  splitFoldBucket.set(0);
+});
+
 function SplitChatView(props: { chat: () => SplitChatController; proseBucket: () => number }) {
   const c = () => props.chat();
   const throwSurface = splitThrowSurfaceFor(SPLIT_PANE_THROW_KEY);
@@ -860,7 +742,18 @@ function SplitChatView(props: { chat: () => SplitChatController; proseBucket: ()
   const activePromptId = signal<string | undefined>(undefined);
   let stagedPromptSeen = "";
   let horizonNode: ViewRef | undefined;
+  let currentHorizon: { id: string; node: ViewRef } | undefined;
   let checkingHorizon = false;
+  const reportSplitHorizon = (id: string, node: ViewRef | undefined) => {
+    if (node) {
+      if (currentHorizon?.id === id && currentHorizon?.node === node) return;
+      currentHorizon = { id, node };
+      horizonNode = node;
+    } else if (currentHorizon?.id === id) {
+      currentHorizon = undefined;
+      horizonNode = undefined;
+    }
+  };
   let inputAt = 0;
   let releasedAt = 0;
   let lastUpwardInputAt = 0;
@@ -920,6 +813,7 @@ function SplitChatView(props: { chat: () => SplitChatController; proseBucket: ()
       activePromptId.set(undefined);
       stagedPromptSeen = "";
       horizonNode = undefined;
+      currentHorizon = undefined;
       checkingHorizon = false;
       inputAt = 0;
       releasedAt = 0;
@@ -946,9 +840,13 @@ function SplitChatView(props: { chat: () => SplitChatController; proseBucket: ()
     cleanup(() => clearTimeout(timer));
   });
 
+  const isSplitActive = () => c().running() || c().stopping();
+  const hasSaidRow = () => c().rows().some((row) => row.kind !== "user");
   const activityText = () => {
+    if (c().stopping()) return tr("Stopping…", "正在停止…");
     const dialog = c().pendingDialog();
     if (dialog) return tr("Waiting for confirmation", "等待确认");
+    const said = hasSaidRow();
     const act = c().activity();
     switch (act.kind) {
       case "compacting":
@@ -956,11 +854,11 @@ function SplitChatView(props: { chat: () => SplitChatController; proseBucket: ()
       case "retrying":
         return tf("Retrying ({attempt})", "正在重试（第 {attempt} 次）", {"attempt": act.attempt});
       case "writing":
-        return tr("Writing", "正在回复");
+        return said ? "" : tr("Writing", "正在回复");
       case "tool":
-        return tf("Running {name}", "正在执行 {name}", {"name": act.name});
+        return said ? "" : tf("Running {name}", "正在执行 {name}", {"name": act.name});
       case "thinking":
-        return tr("Thinking", "正在思考");
+        return said ? "" : tr("Thinking", "正在思考");
       default:
         return "";
     }
@@ -1311,120 +1209,86 @@ function SplitChatView(props: { chat: () => SplitChatController; proseBucket: ()
     });
   });
 
-  // Persona panes use the same display projection as the primary chat —
-  // per this pane's own session, never the global active-session predicate.
-  // The projector + stabilizer + incremental expansion share the settled prefix
-  // between frames, so a streaming delta re-projects only the trailing turn.
-  const projector = new DisplayProjector();
-  const stabilize = stableDisplayRows();
-  const expandPersona = (() => {
-    const materialize = structuralRowMaterializer<ChatRow>();
-    let lastInput: readonly DisplayRow[] | undefined;
-    let lastOutput: ChatRow[] = [];
-    let cumulative: number[] = [];
-    let lastReduced = false;
-    let lastBucket = -1;
-    return (rows: readonly DisplayRow[], bucket: number): ChatRow[] => {
-      const reduced = reduceMotion();
-      let streamingAt = -1;
-      for (let at = 0; at < rows.length; at++) {
-        const row = rows[at];
-        if (row.kind === "text" && row.streaming) {
-          streamingAt = at;
-          break;
-        }
-      }
-      if (rows === lastInput && reduced === lastReduced && bucket === lastBucket && streamingAt < 0 && displayRowsChangeIndex(rows) === undefined) return lastOutput;
-      let prefix = 0;
-      if (lastInput && reduced === lastReduced && bucket === lastBucket) {
-        const shared = Math.min(rows.length, lastInput.length);
-        const hinted = displayRowsChangeIndex(rows);
-        if (hinted !== undefined && hinted <= shared) prefix = hinted;
-        else while (prefix < shared && rows[prefix] === lastInput[prefix]) prefix++;
-      }
-      if (streamingAt >= 0) prefix = Math.min(prefix, streamingAt);
-      const prefixOut = prefix > 0 && cumulative.length >= prefix ? cumulative[prefix - 1] : 0;
-      const parts: ChatRow[][] = [];
-      const nextCumulative = cumulative;
-      nextCumulative.length = prefix;
-      let count = prefixOut;
-      for (let index = prefix; index < rows.length; index++) {
-        const row = rows[index];
-        const part: ChatRow[] = row.kind !== "text" ? [row] : row.pip ? pipBubbleRows(row, bucket) : proseRows(row, bucket);
-        parts.push(part);
-        count += part.length;
-        nextCumulative[index] = count;
-      }
-      const out = materialize(prefixOut, lastOutput, count, (at) => lastOutput[at]);
-      let outAt = prefixOut;
-      for (const part of parts) for (const item of part) out[outAt++] = item;
-      lastInput = rows;
-      lastOutput = out;
-      cumulative = nextCumulative;
-      lastReduced = reduced;
-      lastBucket = bucket;
-      return out;
-    };
-  })();
-  const personaRows = computed<ChatRow[]>(() => {
-    const bucket = props.proseBucket();
-    const projected = projector.project(c().rows(), c().running(), {}, undefined, {
-      cwd: c().cwd(),
-      home: backend().home(),
-      persona: true,
-      lang: activeLanguage(),
-    });
-    return expandPersona(stabilize(projected), bucket);
+  // Both coding and persona split panes use the exact same display projection
+  // and turn/activity folding pipeline as the primary chat, isolated behind this
+  // pane's own FoldController and TranscriptScopeContext so folds never leak
+  // across panes.
+  splitFolds.onFoldToggle(() => disengageFollow(false));
+  splitFolds.onFoldSettled(() => measureEnd());
+  cleanup(() => {
+    splitFolds.onFoldToggle(() => {});
+    splitFolds.onFoldSettled(() => {});
+    if (!untracked(isSplitOpen)) resetSplitFolds();
   });
 
-  const expandPlain = (() => {
-    const materialize = structuralRowMaterializer<SplitListRow>();
-    let lastInput: readonly Row[] | undefined;
-    let lastOutput: SplitListRow[] = [];
-    let cumulative: number[] = [];
-    let lastReduced = false;
-    let lastBucket = -1;
-    return (rows: readonly Row[], bucket: number): SplitListRow[] => {
-      const reduced = reduceMotion();
-      let streamingAt = -1;
-      for (let at = 0; at < rows.length; at++) {
-        const row = rows[at];
-        if (row.kind === "text" && row.streaming) {
-          streamingAt = at;
-          break;
-        }
-      }
-      if (rows === lastInput && reduced === lastReduced && bucket === lastBucket && streamingAt < 0) return lastOutput;
-      let prefix = 0;
-      if (reduced === lastReduced && bucket === lastBucket) {
-        const shared = Math.min(rows.length, lastInput?.length ?? 0);
-        while (prefix < shared && rows[prefix] === lastInput![prefix]) prefix++;
-      }
-      if (streamingAt >= 0) prefix = Math.min(prefix, streamingAt);
-      const prefixOut = prefix > 0 && cumulative.length >= prefix ? cumulative[prefix - 1] : 0;
-      const parts: SplitListRow[][] = [];
-      const nextCumulative = cumulative;
-      nextCumulative.length = prefix;
-      let count = prefixOut;
-      for (let index = prefix; index < rows.length; index++) {
-        const row = rows[index];
-        const part: SplitListRow[] = row.kind === "text" ? proseRows(row, bucket) : [row];
-        parts.push(part);
-        count += part.length;
-        nextCumulative[index] = count;
-      }
-      const out = materialize(prefixOut, lastOutput, count, (at) => lastOutput[at]);
-      let outAt = prefixOut;
-      for (const part of parts) for (const item of part) out[outAt++] = item;
-      lastInput = rows;
-      lastOutput = out;
-      cumulative = nextCumulative;
-      lastReduced = reduced;
-      lastBucket = bucket;
-      return out;
-    };
-  })();
-  const listRows = computed<SplitListRow[]>(() => (persona() ? personaRows() : expandPlain(c().rows(), props.proseBucket())));
+  const splitScope: TranscriptPaneScope = {
+    folds: splitFolds,
+    isPersona: persona,
+    cwd: () => c().cwd(),
+    mood: () => c().mood(),
+    rows: () => c().rows(),
+    horizonPromptId: () => activePromptId(),
+    reportHorizon: reportSplitHorizon,
+    codingUserBubbleCaps: SPLIT_USER_BUBBLE_CAPS,
+    allowPrimaryActions: false,
+  };
+
+  const trackProcessRows = processTurnTracker();
+  const makeDisplay = () => ({
+    projector: new DisplayProjector(),
+    processOf: new Map<string, string>(),
+    stable: stableDisplayRows(),
+    expand: chatRowsExpansion(),
+  });
+  let displayBucket = -1;
+  let display = makeDisplay();
+
+  const listRows = computed<ChatRow[]>(() => {
+    const bucket = props.proseBucket();
+    const chatKey = c().key;
+    const foldKey = untracked(() => syncSplitFoldOwner(chatKey));
+    if (bucket !== displayBucket) {
+      displayBucket = bucket;
+      display = makeDisplay();
+    }
+    splitFolds.trackFoldState();
+    const projected = display.projector.project(
+      c().rows(),
+      isSplitActive(),
+      {
+        chosen: splitFolds.chosen,
+        said: splitFolds.said,
+        byDefault: splitFolds.byDefault,
+        keepMounted: splitFolds.isTurnClosing,
+      },
+      display.processOf,
+      {
+        cwd: c().cwd(),
+        home: backend().home(),
+        persona: persona(),
+        lang: activeLanguage(),
+      },
+      { foldsToken: splitFolds.foldProjectionToken(), reuseArrays: true },
+    );
+    const stabilized = display.stable(projected);
+    const lastRowId = projected.at(-1)?.id;
+    const visibleRows = display.expand(stabilized, lastRowId, persona(), undefined, bucket);
+    splitFolds.setProcessTurns(trackProcessRows(visibleRows, display.processOf, foldKey));
+    return visibleRows;
+  });
+  const hasRunningTurn = computed(() => {
+    const rows = listRows();
+    for (let at = rows.length - 1; at >= 0; at--) {
+      if (rows[at].kind === "turn") return Boolean((rows[at] as Extract<ChatRow, { kind: "turn" }>).running);
+    }
+    return false;
+  });
+  const codingFooterActive = () => (isSplitActive() && (!hasRunningTurn() || activityText() !== "")) || c().mood() === "happy";
+  const activityMaxHeight = computed(() => {
+    const h = settledViewHeight();
+    if (h <= 0) return 180;
+    return Math.min(320, Math.max(140, (h - topBarHeight() - foot().end) / 2));
+  });
   const hasRows = () => listRows().length > 0;
   const showChannelBubble = () => hasChannelSetupBubble(splitChannelPersona(), listRows().length);
   const showTranscript = () => hasRows() || showChannelBubble();
@@ -1606,110 +1470,104 @@ function SplitChatView(props: { chat: () => SplitChatController; proseBucket: ()
             isolateGroups: () => persona(),
           }}
         >
-          <View class="min-h-0 flex-1" style={{ maskImage: transcriptMaskImage() }}>
-            <Each of={[c().key]} key={(k) => k}>
-              {() => (
-                <List
-                  ref={(node) => {
-                    list = node;
-                  }}
-                  each={listRows()}
-                  scrollValue={scrollFeed}
-                  initialScrollAtEnd
-                  estimatedItemSize={44}
-                  keyExtractor={(row) => row.id}
-                  onScroll={onScroll}
-                  scrollEventThrottle={16}
-                  onScrollDragStart={onDragStart}
-                  onScrollDragEnd={onDragEnd}
-                  onMomentumStart={() => {
-                    inputAt = Date.now();
-                  }}
-                  onWheel={onWheel}
-                  maintainVisibleContentPosition={bottomFollowing() && !followSuppressed() ? { autoscrollToBottomThreshold: FOLLOW_THRESHOLD, animated: !reduceMotion() && !resizeBurstActive() } : undefined}
-                  accessibilityLabel={tr("Split conversation", "分屏对话内容")}
-                  class="min-h-0 flex-1"
-                  contentStyle={{
-                    paddingHorizontal: 20,
-                    paddingTop: topVeilHeight(persona()),
-                    paddingBottom: foot().end,
-                  }}
-                  footer={
-                    <View class="w-full">
-                      <If when={splitChannelPersona()}>
-                        {(cp) => (
-                          <ChannelSetupBubble
-                            persona={cp}
+          <TranscriptScopeContext.Provider value={splitScope}>
+            <View class="min-h-0 flex-1" style={{ maskImage: transcriptMaskImage() }}>
+              <Each of={[c().key]} key={(k) => k}>
+                {() => (
+                  <List
+                    ref={(node) => {
+                      list = node;
+                    }}
+                    each={listRows()}
+                    scrollValue={scrollFeed}
+                    initialScrollAtEnd
+                    estimatedItemSize={44}
+                    keyExtractor={(row) => row.id}
+                    onScroll={onScroll}
+                    scrollEventThrottle={16}
+                    onScrollDragStart={onDragStart}
+                    onScrollDragEnd={onDragEnd}
+                    onMomentumStart={() => {
+                      inputAt = Date.now();
+                    }}
+                    onWheel={onWheel}
+                    maintainVisibleContentPosition={bottomFollowing() && !followSuppressed() ? { autoscrollToBottomThreshold: FOLLOW_THRESHOLD, animated: !reduceMotion() && !resizeBurstActive() } : undefined}
+                    accessibilityLabel={tr("Split conversation", "分屏对话内容")}
+                    class="min-h-0 flex-1"
+                    contentStyle={{
+                      paddingHorizontal: 20,
+                      paddingTop: topVeilHeight(persona()),
+                      paddingBottom: foot().end,
+                    }}
+                    footer={
+                      <View class="w-full">
+                        <If when={splitChannelPersona()}>
+                          {(cp) => (
+                            <ChannelSetupBubble
+                              persona={cp}
+                              presence={presence}
+                              active={() => isSplitOpen()}
+                              rowCount={() => listRows().length}
+                              availableWidth={personaPanelWidth}
+                              onHeightChange={onChannelFooterGrow}
+                            />
+                          )}
+                        </If>
+                        <If when={streamForm()}>
+                          {(dialog) => <PersonaQuestionBubble request={dialog()} onAnswer={(id, ans) => c().answerDialog(id, ans)} presence={presence} shortcuts={!isStageView() && focusedPane() === "split"} />}
+                        </If>
+                        {persona() ? (
+                          <PipWorkingFooter
                             presence={presence}
-                            active={() => isSplitOpen()}
-                            rowCount={() => listRows().length}
-                            availableWidth={personaPanelWidth}
-                            onHeightChange={onChannelFooterGrow}
+                            suppressed={() => streamForm() !== undefined}
+                            anchor={(node) => {
+                              ending = node;
+                            }}
+                            onSpaceOpenChange={() => {
+                              queueMicrotask(() => {
+                                if (bottomFollowing() && !isDragging) glideEndIntoPlace();
+                              });
+                            }}
                           />
+                        ) : (
+                          <View
+                            ref={(node: ViewRef) => {
+                              ending = node;
+                            }}
+                            class={`h-9 ${chatStage(false)} justify-center`}
+                          >
+                            <Presence show={codingFooterActive()} scaleFrom={0.96} duration={150}>
+                              <View class="flex-row items-center gap-2 pt-1">
+                                <Pip size={20} mood={c().mood()} />
+                                <If when={activityText()}>
+                                  <RollingText text={activityText} class={`${uiType("xs")} text-muted-foreground`} />
+                                </If>
+                              </View>
+                            </Presence>
+                          </View>
                         )}
-                      </If>
-                      <If when={streamForm()}>
-                        {(dialog) => <PersonaQuestionBubble request={dialog()} onAnswer={(id, ans) => c().answerDialog(id, ans)} presence={presence} shortcuts={!isStageView() && focusedPane() === "split"} />}
-                      </If>
-                      {persona() ? (
-                        <PipWorkingFooter
-                          presence={presence}
-                          suppressed={() => streamForm() !== undefined}
-                          anchor={(node) => {
-                            ending = node;
-                          }}
-                          onSpaceOpenChange={() => {
-                            queueMicrotask(() => {
-                              if (bottomFollowing() && !isDragging) glideEndIntoPlace();
-                            });
-                          }}
-                        />
-                      ) : (
-                        <View
-                          ref={(node: ViewRef) => {
-                            ending = node;
-                          }}
-                          class={`h-9 ${chatStage(false)} justify-center`}
-                        >
-                          <Presence show={c().running() || c().mood() === "happy"} scaleFrom={0.96} duration={150}>
-                            <View class="flex-row items-center gap-2 pt-1">
-                              <Pip size={20} mood={c().mood()} />
-                              <If when={activityText()}>
-                                <RollingText text={activityText} class={`${uiType("xs")} text-muted-foreground`} />
-                              </If>
-                            </View>
-                          </Presence>
-                        </View>
-                      )}
-                    </View>
-                  }
-                >
-                  {(row) =>
-                    persona() ? (
-                      <TranscriptRow row={row() as ChatRow} activityMaxHeight={180} presence={presence} />
-                    ) : (
-                      <View class={chatStage(false)}>
-                        <SplitRowItem
-                          row={row()}
-                          proseBucket={props.proseBucket()}
-                          anchor={() => activePromptId()}
-                          onAnchor={(node) => {
-                            horizonNode = node;
-                          }}
-                        />
                       </View>
-                    )
-                  }
-                </List>
-              )}
-            </Each>
-          </View>
+                    }
+                  >
+                    {(row) => (
+                      <TranscriptRow
+                        row={row()}
+                        activityMaxHeight={activityMaxHeight()}
+                        surfaceKey={props.proseBucket()}
+                        presence={persona() ? presence : undefined}
+                      />
+                    )}
+                  </List>
+                )}
+              </Each>
+            </View>
+          </TranscriptScopeContext.Provider>
         </MediaStreamContext.Provider>
       </If>
 
       <ScrollToBottomPill
         visible={showTranscript() && !bottomFollowing() && distanceFromEnd() > FOLLOW_THRESHOLD}
-        bottom={foot().end}
+        bottom={scrollPillBottom(foot().end)}
         onPress={() => {
           jumpToLatest();
         }}

@@ -1,5 +1,5 @@
 import * as fs from "fs/promises";
-import { AudioPlayer, cleanup, context, createAnimatedValue, effect, Image, openUrl, reduceMotion, signal, Text, untracked, Video, View, windowSize, type VideoRef } from "nsh";
+import { AudioPlayer, cleanup, context, createAnimatedValue, effect, Image, openUrl, PanResponder, platform, reduceMotion, signal, Text, untracked, Video, View, windowSize, type GestureResponderEvent, type VideoRef, type ViewRef } from "nsh";
 import { Button as BaseButton } from "nsh/base";
 import { Menu } from "nsh/desktop";
 import { createFileProbeCache, type FileProbe } from "../lib/file-probe-cache";
@@ -7,6 +7,7 @@ import { compactPath, tildePath } from "../lib/format";
 import { isEditorFile } from "../lib/editors";
 import { tr } from "../lib/i18n";
 import { fitImageBox, imageSizeFromBase64, type ImageDimensions } from "../lib/image-size";
+import { hapticLight } from "../lib/layout";
 import {
   collectTranscriptImages,
   extensionLabel,
@@ -20,6 +21,7 @@ import {
   type MediaItem,
   type MediaKind,
 } from "../lib/media";
+import { readVideoDimensions } from "../lib/video-size";
 import { remoteMediaEntry, type RemoteMediaEntry } from "../remote/media-cache";
 import { copyText, openLocalFile, revealLocalFile, transcriptRows, workspacePath } from "../store/app";
 import { backend } from "../store/backend";
@@ -29,8 +31,8 @@ import { Icon, type IconName } from "../ui/Icon";
 import { EASING } from "../ui/motion";
 import { FOCUS_RING, GLASS_CLEAR, GLASS_CONTROL_SURFACE, GLASS_PILL_SURFACE, GLASS_REGULAR, GLASS_SURFACE_WASH, HOVER_REVEAL, PRESS, PRESS_SCALE, surfaceForOs } from "../ui/styles";
 import { tip } from "../ui/Tip";
-import { uiType } from "../ui/typography";
-import { closeZoom, isZoomOpen, LIGHTBOX_HUD_INTERACTIVE, openZoom, zoomStageSafeY } from "../ui/Zoom";
+import { uiScale, uiType } from "../ui/typography";
+import { closeZoom, isZoomOpen, LIGHTBOX_HUD_INTERACTIVE, LIGHTBOX_HUD_SURFACE, openZoom, zoomStageSafeY } from "../ui/Zoom";
 import { EditorSplitButton, editorMenuItems } from "./EditorOpen";
 import { ZoomImage, type ZoomGalleryEntry } from "./ZoomImage";
 
@@ -52,6 +54,7 @@ export const MediaStreamContext = context<MediaStreamScope | undefined>(undefine
 
 const FILE_PROBE_CACHE_ENTRIES = 512;
 const probingPaths = new Set<string>();
+const videoDimsAttempted = new Set<string>();
 const fileProbes = createFileProbeCache(FILE_PROBE_CACHE_ENTRIES, (path) => probingPaths.has(path));
 const probeBackendIds = new WeakMap<object, number>();
 let probeBackendSeq = 0;
@@ -75,15 +78,18 @@ export function isKnownMissingPath(filePath: string): boolean {
 /** Active inline playback item id so starting one video/audio pauses any sibling player. */
 const activePlaybackId = signal<string | undefined>(undefined);
 
-export function useFileProbe(filePath: () => string | undefined, wantImageSize: () => boolean): () => FileProbe | undefined {
+export type FileProbeDimsMode = boolean | "image" | "video";
+
+export function useFileProbe(filePath: () => string | undefined, wantImageSize: () => FileProbeDimsMode): () => FileProbe | undefined {
   effect(() => {
     const target = filePath();
-    const wantDims = wantImageSize();
+    const rawDims = wantImageSize();
+    const dimsKind: false | "image" | "video" = rawDims === true ? "image" : rawDims;
     if (!target) return;
     const key = probeKey(target);
     const cached = fileProbes.peek(key);
     if (cached) {
-      const dimsReady = !wantDims || !cached.exists || cached.width !== undefined;
+      const dimsReady = !dimsKind || !cached.exists || cached.width !== undefined || (dimsKind === "video" && videoDimsAttempted.has(key));
       const statReady = !cached.exists || cached.size !== undefined;
       if (dimsReady && statReady) return;
     }
@@ -103,8 +109,12 @@ export function useFileProbe(filePath: () => string | undefined, wantImageSize: 
           const st = await fs.stat(target).catch(() => undefined);
           if (st?.isFile()) {
             let dims: { width: number; height: number } | undefined;
-            if (wantDims) {
+            if (dimsKind === "image") {
               dims = await Image.getSize(target).catch(() => undefined);
+            } else if (dimsKind === "video") {
+              dims = await readVideoDimensions(target).catch(() => undefined);
+              if (videoDimsAttempted.size > FILE_PROBE_CACHE_ENTRIES * 2) videoDimsAttempted.clear();
+              videoDimsAttempted.add(key);
             }
             next = {
               exists: true,
@@ -232,7 +242,7 @@ function ZoomActions(props: { item: MediaItem }) {
   );
 }
 
-function ZoomVideoPlayer(props: { src: string; title: string; startAt?: number; natural?: ImageDimensions }) {
+function ZoomVideoPlayer(props: { src: string; title: string; startAt?: number; natural?: ImageDimensions; onMeasureNatural?: (dims: ImageDimensions) => void }) {
   const paused = signal(false);
   const dims = signal<ImageDimensions | undefined>(props.natural);
   const win = untracked(windowSize);
@@ -287,7 +297,11 @@ function ZoomVideoPlayer(props: { src: string; title: string; startAt?: number; 
           class="size-full"
           style={{ width: box().width, height: box().height }}
           onLoad={(e) => {
-            if (e.size.width > 0 && e.size.height > 0) dims.set({ width: e.size.width, height: e.size.height });
+            if (e.size.width > 0 && e.size.height > 0) {
+              const next = { width: e.size.width, height: e.size.height };
+              dims.set(next);
+              props.onMeasureNatural?.(next);
+            }
             if (!sought && props.startAt && props.startAt > 0.25) {
               sought = true;
               videoRef?.seek(props.startAt);
@@ -376,18 +390,28 @@ export function openMediaZoom(item: MediaItem, startOrOptions?: number | MediaZo
   activePlaybackId.set(undefined);
   const videoSrc = item.kind === "video" && !item.remoteUrl ? mediaSource(item) : undefined;
   if (item.kind === "video" && videoSrc) {
-    const sizeText = formatBytes(item.size ?? (item.path ? fileProbes.read(probeKey(item.path))?.size : undefined));
+    const measuredVideoDims = signal<ImageDimensions | undefined>(untracked(() => inlineVideoNaturalDims(item)));
+    const currentVideoNatural = (): ImageDimensions | undefined => inlineVideoNaturalDims(item) ?? measuredVideoDims();
     openZoom({
       layout: "stage",
       title: item.title,
-      subtitle: sizeText || undefined,
+      subtitle: () => {
+        const nat = currentVideoNatural();
+        const sizeText = formatBytes(item.size ?? (item.path ? fileProbes.read(probeKey(item.path))?.size : undefined));
+        const dimText = nat ? `${nat.width} × ${nat.height}` : "";
+        return [dimText, sizeText].filter(Boolean).join(" · ") || undefined;
+      },
       actions: () => <ZoomActions item={item} />,
       render: () => (
         <ZoomVideoPlayer
           src={videoSrc}
           title={item.title}
           startAt={options?.startAtSeconds}
-          natural={item.width && item.height ? { width: item.width, height: item.height } : undefined}
+          natural={currentVideoNatural()}
+          onMeasureNatural={(dims) => {
+            measuredVideoDims.set(dims);
+            rememberInlineVideoDimensions(item.path, dims.width, dims.height);
+          }}
         />
       ),
     });
@@ -672,7 +696,7 @@ export function InlineImageCard(props: {
 
 export function inlineVideoNaturalDims(item: Pick<MediaItem, "path" | "width" | "height">): ImageDimensions | undefined {
   if (item.width && item.height) return { width: item.width, height: item.height };
-  const probe = item.path ? fileProbes.peek(probeKey(item.path)) : undefined;
+  const probe = item.path ? fileProbes.read(probeKey(item.path)) : undefined;
   if (probe?.width && probe?.height) return { width: probe.width, height: probe.height };
   return undefined;
 }
@@ -683,15 +707,33 @@ export function rememberInlineVideoDimensions(filePath: string | undefined, widt
 }
 
 export function inlineVideoFrameBox(natural: ImageDimensions | undefined, compact = false): ImageDimensions {
-  if (compact) return { width: 224, height: 126 };
-  return fitImageBox(natural, {
-    maxWidth: 520,
-    maxHeight: 320,
-    minWidth: 260,
-    minHeight: 156,
-    fallback: { width: 520, height: 293 },
-    upscale: false,
-  });
+  if (!natural || natural.width <= 0 || natural.height <= 0) {
+    return compact ? { width: 224, height: 126 } : { width: 520, height: 293 };
+  }
+  const { width: nw, height: nh } = natural;
+  const isPortrait = nh > nw;
+  if (compact) {
+    const maxW = isPortrait ? 160 : 240;
+    const maxH = 160;
+    let scale = Math.min(1, maxW / nw, maxH / nh);
+    if (nw * scale < 96 && nh * scale < 96) {
+      scale = Math.min(maxW / nw, maxH / nh, Math.max(96 / nw, 96 / nh));
+    }
+    return {
+      width: Math.max(1, Math.round(nw * scale)),
+      height: Math.max(1, Math.round(nh * scale)),
+    };
+  }
+  const maxW = isPortrait ? 320 : 520;
+  const maxH = isPortrait ? 380 : 340;
+  let scale = Math.min(1, maxW / nw, maxH / nh);
+  if (nw * scale < 200 && nh * scale < 136) {
+    scale = Math.min(maxW / nw, maxH / nh, Math.max(200 / nw, 136 / nh));
+  }
+  return {
+    width: Math.max(1, Math.round(nw * scale)),
+    height: Math.max(1, Math.round(nh * scale)),
+  };
 }
 
 export function scaleInlineVideoBox(base: ImageDimensions, measuredWidth: number): ImageDimensions {
@@ -702,19 +744,53 @@ export function scaleInlineVideoBox(base: ImageDimensions, measuredWidth: number
 
 export function InlineVideoCard(props: { item: MediaItem; compact?: boolean }) {
   const src = () => mediaSource(props.item);
-  const probe = useFileProbe(() => props.item.path, () => false);
+  const probe = useFileProbe(
+    () => props.item.path,
+    () => (props.item.path && !(props.item.width && props.item.height) ? "video" : false),
+  );
   const paused = signal(true);
   const muted = signal(false);
   const duration = signal(0);
   const currentTime = signal(0);
-  const videoDims = signal<ImageDimensions | undefined>(inlineVideoNaturalDims(props.item));
+  const videoDims = signal<ImageDimensions | undefined>(untracked(() => inlineVideoNaturalDims(props.item)));
   const errored = signal(false);
   const scrubWidth = signal(0);
   const measuredWidth = signal(0);
+  const hovered = signal(false);
+  const hudAwake = signal(false);
+  const dragging = signal(false);
   const videoOpacity = createAnimatedValue(0);
   let videoRef: VideoRef | undefined;
+  let scrubberRef: ViewRef | undefined;
+  let scrubberPageX: number | null = null;
+  let scrubberMeasuredW = 0;
+  let scrubberMeasureEpoch = 0;
+  let hudTimer: ReturnType<typeof setTimeout> | undefined;
+  let lastMoveWakeAt = 0;
   let trackedSrc = untracked(src);
   let frozenFrameBox: ImageDimensions | undefined;
+
+  const clearHudTimer = () => {
+    if (hudTimer !== undefined) {
+      clearTimeout(hudTimer);
+      hudTimer = undefined;
+    }
+  };
+
+  const scheduleHudHide = (delayMs: number) => {
+    clearHudTimer();
+    if (untracked(paused) || untracked(dragging)) return;
+    hudTimer = setTimeout(() => {
+      hudTimer = undefined;
+      if (!untracked(paused) && !untracked(dragging)) hudAwake.set(false);
+    }, delayMs);
+  };
+
+  const wakeHud = (delayMs = platform.desktop ? 1800 : 2500) => {
+    hudAwake.set(true);
+    if (!untracked(paused) && !untracked(dragging)) scheduleHudHide(delayMs);
+    else clearHudTimer();
+  };
 
   const resetVideoReveal = () => {
     void videoOpacity.stop();
@@ -740,9 +816,15 @@ export function InlineVideoCard(props: { item: MediaItem; compact?: boolean }) {
     if (nextSrc !== trackedSrc) {
       trackedSrc = nextSrc;
       frozenFrameBox = undefined;
+      scrubberPageX = null;
+      scrubberMeasuredW = 0;
+      clearHudTimer();
       untracked(() => {
         if (activePlaybackId() === props.item.id) activePlaybackId.set(undefined);
         paused.set(true);
+        hudAwake.set(false);
+        dragging.set(false);
+        hovered.set(false);
         duration.set(0);
         currentTime.set(0);
         videoDims.set(inlineVideoNaturalDims(props.item));
@@ -757,11 +839,17 @@ export function InlineVideoCard(props: { item: MediaItem; compact?: boolean }) {
   effect(() => {
     const active = activePlaybackId();
     if (active !== props.item.id && !untracked(paused)) {
-      untracked(() => paused.set(true));
+      clearHudTimer();
+      untracked(() => {
+        paused.set(true);
+        hudAwake.set(false);
+        dragging.set(false);
+      });
     }
   });
 
   cleanup(() => {
+    clearHudTimer();
     if (untracked(activePlaybackId) === props.item.id) activePlaybackId.set(undefined);
     void videoOpacity.stop();
   });
@@ -769,9 +857,14 @@ export function InlineVideoCard(props: { item: MediaItem; compact?: boolean }) {
   const isMissing = () => props.item.missing === true || (props.item.path !== undefined && probe()?.exists === false);
   const canRenderNative = () => Boolean(src()) && !props.item.remoteUrl && !isMissing() && !errored();
 
+  const naturalDims = (): ImageDimensions | undefined => inlineVideoNaturalDims(props.item) ?? videoDims();
+
   const frameBox = () => {
-    if (!frozenFrameBox) frozenFrameBox = inlineVideoFrameBox(videoDims(), props.compact);
-    return frozenFrameBox;
+    if (frozenFrameBox) return frozenFrameBox;
+    const nat = naturalDims();
+    const box = inlineVideoFrameBox(nat, props.compact);
+    if (nat) frozenFrameBox = box;
+    return box;
   };
 
   const mediaBox = (): ImageDimensions => scaleInlineVideoBox(frameBox(), measuredWidth());
@@ -785,21 +878,143 @@ export function InlineVideoCard(props: { item: MediaItem; compact?: boolean }) {
     if (paused()) {
       activePlaybackId.set(props.item.id);
       paused.set(false);
+      wakeHud(platform.desktop ? 1800 : 2500);
     } else {
+      clearHudTimer();
+      hudAwake.set(false);
+      dragging.set(false);
       paused.set(true);
       if (activePlaybackId() === props.item.id) activePlaybackId.set(undefined);
     }
   };
 
+  const handleFramePress = () => {
+    if (platform.desktop || paused()) {
+      togglePlay();
+      return;
+    }
+    if (hudAwake()) {
+      clearHudTimer();
+      hudAwake.set(false);
+    } else {
+      wakeHud(2500);
+    }
+  };
+
+  const handleMouseEnter = () => {
+    hovered.set(true);
+    if (!untracked(paused)) wakeHud(1800);
+  };
+
+  const handleMouseMove = () => {
+    if (untracked(paused) || untracked(dragging)) return;
+    const now = Date.now();
+    if (!untracked(hudAwake) || now - lastMoveWakeAt >= 150) {
+      lastMoveWakeAt = now;
+      wakeHud(1800);
+    }
+  };
+
+  const handleMouseLeave = () => {
+    hovered.set(false);
+    if (!untracked(paused) && !untracked(dragging)) scheduleHudHide(350);
+  };
+
+  const refreshScrubberMeasure = () => {
+    const node = scrubberRef;
+    if (!node) return;
+    const epoch = ++scrubberMeasureEpoch;
+    void node.measure().then((res) => {
+      if (!res || epoch !== scrubberMeasureEpoch) return;
+      scrubberPageX = res.pagePosition.x;
+      if (res.bounds.size.width > 0) {
+        scrubberMeasuredW = res.bounds.size.width;
+        if (Math.abs(scrubberMeasuredW - untracked(scrubWidth)) > 0.5) scrubWidth.set(scrubberMeasuredW);
+      }
+    });
+  };
+
+  const seekAtLocalX = (localX: number) => {
+    const dur = untracked(duration);
+    const w = scrubberMeasuredW || untracked(scrubWidth);
+    if (dur <= 0 || w <= 0) return;
+    const ratio = Math.max(0, Math.min(1, localX / w));
+    const nextSec = dur * ratio;
+    currentTime.set(nextSec);
+    videoRef?.seek(nextSec);
+  };
+
+  const seekFromEvent = (e: GestureResponderEvent) => {
+    const localX = scrubberPageX !== null ? e.pageX - scrubberPageX : e.locationX;
+    seekAtLocalX(localX);
+  };
+
+  const shouldCaptureScrubMove = (_e: GestureResponderEvent, g: { dx: number; dy: number }) =>
+    Math.abs(g.dx) >= 4 && Math.abs(g.dx) > Math.abs(g.dy);
+
+  const scrubberPan = PanResponder.create({
+    onStartShouldSetPanResponder: () => platform.desktop,
+    onMoveShouldSetPanResponderCapture: shouldCaptureScrubMove,
+    onMoveShouldSetPanResponder: shouldCaptureScrubMove,
+    onPanResponderTerminationRequest: () => false,
+    onPanResponderGrant: (e) => {
+      if (scrubberPageX === null && Number.isFinite(e.pageX) && Number.isFinite(e.locationX)) {
+        scrubberPageX = e.pageX - e.locationX;
+      }
+      refreshScrubberMeasure();
+      dragging.set(true);
+      clearHudTimer();
+      hudAwake.set(true);
+      seekFromEvent(e);
+    },
+    onPanResponderMove: (e) => {
+      seekFromEvent(e);
+    },
+    onPanResponderRelease: (e) => {
+      seekFromEvent(e);
+      dragging.set(false);
+      if (!untracked(paused)) wakeHud(platform.desktop ? 1800 : 2500);
+    },
+    onPanResponderTerminate: () => {
+      dragging.set(false);
+      if (!untracked(paused)) wakeHud(platform.desktop ? 1800 : 2500);
+    },
+  });
+
   const progress = () => (duration() > 0 ? Math.min(1, Math.max(0, currentTime() / duration())) : 0);
-  const sizeLabel = () => formatBytes(props.item.size ?? probe()?.size);
+  const narrowHud = () => mediaBox().width < 220;
+  const showTimeSlot = () => mediaBox().width >= 215;
+  const showDualTime = () => mediaBox().width >= 280;
+  const hasHours = () => duration() >= 3600;
+  const timeSlotWidth = () => Math.round((hasHours() ? 50 : 38) * uiScale());
+  const thumbLeft = () => {
+    const w = scrubWidth();
+    return Math.max(0, Math.min(Math.max(0, w - 10), Math.round(progress() * w) - 5));
+  };
+
+  const hudVisibilityClass = () => {
+    if (paused()) {
+      return platform.desktop
+        ? "opacity-0 group-hover:opacity-100 focus-within:opacity-100 pointer-events-none group-hover:pointer-events-auto focus-within:pointer-events-auto"
+        : "opacity-0 focus-within:opacity-100 pointer-events-none focus-within:pointer-events-auto";
+    }
+    if (hudAwake() || dragging()) return "opacity-100 pointer-events-auto";
+    return "opacity-0 focus-within:opacity-100 pointer-events-none focus-within:pointer-events-auto";
+  };
+
+  const frameAccessibilityLabel = () => {
+    const fallback = paused() ? tr("Play video", "播放视频") : tr("Pause video", "暂停视频");
+    const title = props.item.title?.trim();
+    if (!title || title === tr("Play", "播放") || title === tr("Pause", "暂停")) return fallback;
+    return title;
+  };
 
   if (props.compact) {
     return (
       <If when={canRenderNative()} else={<InlineFileCard item={props.item} compact statusNote={errored() ? tr("Cannot play", "无法播放") : undefined} />}>
         <View
           testID="media-video-card"
-          class="group min-w-0 max-w-full overflow-hidden rounded-xl corner-squircle border border-border bg-card"
+          class="group relative min-w-0 max-w-full self-start overflow-hidden rounded-xl corner-squircle bg-sunken"
           style={{ width: frameBox().width }}
           onLayout={measureCard}
           onContextMenu={(e: { pagePosition: { x: number; y: number } }) => showMediaPopup(props.item, e.pagePosition, true)}
@@ -807,7 +1022,7 @@ export function InlineVideoCard(props: { item: MediaItem; compact?: boolean }) {
           <BaseButton
             testID="media-video-frame"
             onPress={() => openMediaZoom(props.item)}
-            accessibilityLabel={props.item.title}
+            accessibilityLabel={frameAccessibilityLabel()}
             class={`relative w-full bg-sunken ${PRESS} ${FOCUS_RING}`}
             style={{ height: mediaBox().height }}
           >
@@ -824,18 +1039,19 @@ export function InlineVideoCard(props: { item: MediaItem; compact?: boolean }) {
               )}
             </Each>
             <View class="pointer-events-none absolute inset-0 items-center justify-center">
-              <View class={`size-9 items-center justify-center rounded-full ${GLASS_CONTROL_SURFACE}`} style={GLASS_CLEAR}>
-                <Icon name="play" size={14} tone="foreground" />
+              <View class={`size-9 items-center justify-center rounded-full ${LIGHTBOX_HUD_SURFACE} transition-colors duration-150 ease-out-quint group-hover:bg-lightbox-hud-hover motion-reduce:transition-none`}>
+                <Icon name="play" size={14} tone="lightbox-ink" class="ml-0.5" />
               </View>
             </View>
-          </BaseButton>
-          <View class="flex-row items-center gap-1.5 px-2.5 py-1.5">
-            <Icon name="video" size={13} tone="muted-foreground" class="shrink-0" />
-            <Text class={`min-w-0 flex-1 truncate ${uiType("xs")} font-medium text-foreground`}>{props.item.title}</Text>
-            <If when={sizeLabel()}>
-              {(sz) => <Text class={`shrink-0 ${uiType("2xs")} tabular-nums text-subtle`}>{sz()}</Text>}
+            <If when={duration() > 0}>
+              <View class={`pointer-events-none absolute bottom-1.5 right-1.5 rounded-full px-1.5 py-0.5 ${LIGHTBOX_HUD_SURFACE}`}>
+                <Text class={`${uiType("2xs")} font-medium tabular-nums whitespace-nowrap text-lightbox-ink`}>
+                  {formatMediaDuration(duration())}
+                </Text>
+              </View>
             </If>
-          </View>
+          </BaseButton>
+          <View class="pointer-events-none absolute inset-0 rounded-xl corner-squircle border-[0.5px] border-hairline-hover" />
         </View>
       </If>
     );
@@ -845,12 +1061,19 @@ export function InlineVideoCard(props: { item: MediaItem; compact?: boolean }) {
     <If when={canRenderNative()} else={<InlineFileCard item={props.item} statusNote={errored() ? tr("Cannot play", "无法播放") : undefined} />}>
       <View
         testID="media-video-card"
-        class="group min-w-0 max-w-full overflow-hidden rounded-xl corner-squircle border border-border bg-card"
+        class="group relative min-w-0 max-w-full self-start overflow-hidden rounded-xl corner-squircle bg-sunken"
         style={{ width: frameBox().width }}
         onLayout={measureCard}
         onContextMenu={(e: { pagePosition: { x: number; y: number } }) => showMediaPopup(props.item, e.pagePosition, true)}
       >
-        <View testID="media-video-frame" class="relative w-full bg-sunken" style={{ height: mediaBox().height }}>
+        <View
+          testID="media-video-frame"
+          class="relative w-full bg-sunken"
+          style={{ height: mediaBox().height }}
+          onMouseEnter={handleMouseEnter}
+          onMouseMove={handleMouseMove}
+          onMouseLeave={handleMouseLeave}
+        >
           <Each of={[src()!]} key={(s) => s}>
             {(videoSrc) => (
               <Video
@@ -869,10 +1092,13 @@ export function InlineVideoCard(props: { item: MediaItem; compact?: boolean }) {
                 }}
                 onLoad={handleVideoLoad}
                 onProgress={(e) => {
-                  currentTime.set(e.currentTime);
+                  if (!untracked(dragging)) currentTime.set(e.currentTime);
                   if (e.duration > 0) duration.set(e.duration);
                 }}
                 onEnd={() => {
+                  clearHudTimer();
+                  hudAwake.set(false);
+                  dragging.set(false);
                   paused.set(true);
                   currentTime.set(0);
                   videoRef?.seek(0);
@@ -883,62 +1109,40 @@ export function InlineVideoCard(props: { item: MediaItem; compact?: boolean }) {
             )}
           </Each>
           <BaseButton
-            onPress={togglePlay}
-            accessibilityLabel={paused() ? tr("Play video", "播放视频") : tr("Pause video", "暂停视频")}
-            class="absolute inset-0 items-center justify-center"
-          >
-            <If when={paused()}>
-              <View class={`size-11 items-center justify-center rounded-full ${GLASS_CONTROL_SURFACE} ${PRESS_SCALE}`} style={GLASS_CLEAR}>
-                <Icon name="play" size={18} tone="foreground" />
+            onPress={handleFramePress}
+            accessibilityLabel={frameAccessibilityLabel()}
+            class={`absolute inset-0 items-center justify-center ${FOCUS_RING}`}
+          />
+          <If when={paused()}>
+            <View class="pointer-events-none absolute inset-0 items-center justify-center">
+              <View class={`size-12 items-center justify-center rounded-full ${LIGHTBOX_HUD_SURFACE} transition-colors duration-150 ease-out-quint group-hover:bg-lightbox-hud-hover motion-reduce:transition-none`}>
+                <Icon name="play" size={18} tone="lightbox-ink" class="ml-0.5" />
               </View>
-            </If>
-          </BaseButton>
-        </View>
-        {/* Quiet sunken control bar beneath the video frame so controls never cover video pixels. */}
-        <View class="gap-1.5 border-t border-border bg-sunken/70 px-2.5 py-2">
-          <View class="min-w-0 flex-row flex-wrap items-center gap-2">
-            <IconButton
-              icon={paused() ? "play" : "pause"}
-              size="sm"
-              label={paused() ? tr("Play", "播放") : tr("Pause", "暂停")}
-              onPress={togglePlay}
-            />
-            <View testID="media-video-time" class="shrink-0 flex-row items-center">
-              <Text class={`w-11 text-center ${uiType("xs")} tabular-nums text-muted-foreground`}>{formatMediaDuration(currentTime())}</Text>
-              <Text class={`${uiType("xs")} text-muted-foreground`}> / </Text>
-              <Text class={`w-11 text-center ${uiType("xs")} tabular-nums text-muted-foreground`}>{formatMediaDuration(duration())}</Text>
             </View>
+          </If>
+          <If when={paused() && duration() > 0}>
             <View
-              testID="media-video-scrubber"
-              role="adjustable"
-              onLayout={(e) => scrubWidth.set(e.bounds.size.width)}
-              onPressDown={(e) => {
-                const dur = duration();
-                const w = scrubWidth();
-                if (dur <= 0 || w <= 0) return;
-                const ratio = Math.max(0, Math.min(1, e.position.x / w));
-                const nextSec = dur * ratio;
-                currentTime.set(nextSec);
-                videoRef?.seek(nextSec);
-              }}
-              accessibilityLabel={tr("Seek video", "调整播放进度")}
-              class="h-4 min-w-0 flex-1 justify-center"
+              class={`pointer-events-none absolute bottom-2.5 right-2.5 rounded-full px-2 py-0.5 ${LIGHTBOX_HUD_SURFACE} transition-opacity duration-150 ease-out-quint motion-reduce:transition-none ${
+                hovered() ? "opacity-0" : "opacity-100 group-hover:opacity-0"
+              }`}
             >
-              <View class="h-1.5 w-full overflow-hidden rounded-full bg-input">
-                <View class="h-full rounded-full bg-brand" style={{ width: `${Math.round(progress() * 1000) / 10}%` }} />
-              </View>
+              <Text class={`${uiType("2xs")} font-medium tabular-nums whitespace-nowrap text-lightbox-ink`}>
+                {formatMediaDuration(duration())}
+              </Text>
             </View>
-            <IconButton
-              icon={muted() ? "volumeOff" : "volume"}
-              size="sm"
-              label={muted() ? tr("Unmute", "取消静音") : tr("Mute", "静音")}
-              onPress={() => muted.update((v) => !v)}
-            />
+          </If>
+          <View
+            class={`absolute right-2 top-2 flex-row items-center gap-0.5 rounded-full p-0.5 ${LIGHTBOX_HUD_SURFACE} transition-opacity duration-150 ease-out-quint motion-reduce:transition-none ${hudVisibilityClass()}`}
+          >
             <IconButton
               icon="expand"
               size="sm"
+              tone="lightbox-ink"
+              class={`size-7 rounded-full ${LIGHTBOX_HUD_INTERACTIVE}`}
               label={tr("Expand", "放大")}
               onPress={() => {
+                clearHudTimer();
+                hudAwake.set(false);
                 paused.set(true);
                 openMediaZoom(props.item, currentTime());
               }}
@@ -948,18 +1152,99 @@ export function InlineVideoCard(props: { item: MediaItem; compact?: boolean }) {
                 <IconButton
                   icon="folder"
                   size="sm"
+                  tone="lightbox-ink"
+                  class={`size-7 rounded-full ${LIGHTBOX_HUD_INTERACTIVE}`}
                   label={revealLabel()}
                   onPress={() => void revealLocalFile(p())}
                 />
               )}
             </If>
           </View>
-          <View class="flex-row items-center gap-2 px-1">
-            <Text class={`min-w-0 flex-1 truncate ${uiType("xs")} font-medium text-foreground`}>{props.item.title}</Text>
-            <If when={sizeLabel()}>
-              {(sz) => <Text class={`shrink-0 ${uiType("2xs")} tabular-nums text-subtle`}>{sz()}</Text>}
+          <View
+            class={`absolute ${narrowHud() ? "inset-x-2 gap-1 px-1.5" : "inset-x-2.5 gap-1.5 px-2"} bottom-2.5 h-8 flex-row items-center rounded-full ${LIGHTBOX_HUD_SURFACE} transition-opacity duration-150 ease-out-quint motion-reduce:transition-none ${hudVisibilityClass()}`}
+          >
+            <BaseButton
+              onPress={() => {
+                hapticLight();
+                togglePlay();
+              }}
+              accessibilityLabel={paused() ? tr("Play", "播放") : tr("Pause", "暂停")}
+              tooltip={platform.desktop ? tip(paused() ? tr("Play", "播放") : tr("Pause", "暂停")) : undefined}
+              class={`size-6 shrink-0 items-center justify-center rounded-full ${PRESS} active:scale-[0.94] motion-reduce:active:scale-100 ${FOCUS_RING} ${LIGHTBOX_HUD_INTERACTIVE}`}
+            >
+              <Icon name={paused() ? "play" : "pause"} size={12} tone="lightbox-ink" class={paused() ? "ml-0.5" : undefined} />
+            </BaseButton>
+            <If when={showTimeSlot()}>
+              <View testID="media-video-time" class="shrink-0 flex-row items-center">
+                <If
+                  when={showDualTime()}
+                  else={
+                    <Text
+                      class={`shrink-0 whitespace-nowrap text-center ${uiType("2xs")} tabular-nums text-lightbox-ink`}
+                      style={{ width: timeSlotWidth() }}
+                    >
+                      {formatMediaDuration(paused() && currentTime() === 0 && duration() > 0 ? duration() : currentTime())}
+                    </Text>
+                  }
+                >
+                  <Text
+                    class={`shrink-0 whitespace-nowrap text-center ${uiType("2xs")} tabular-nums text-lightbox-ink`}
+                    style={{ width: timeSlotWidth() }}
+                  >
+                    {formatMediaDuration(currentTime())}
+                  </Text>
+                  <Text class={`shrink-0 whitespace-nowrap ${uiType("2xs")} text-lightbox-ink-muted`}>/</Text>
+                  <Text
+                    class={`shrink-0 whitespace-nowrap text-center ${uiType("2xs")} tabular-nums text-lightbox-ink-muted`}
+                    style={{ width: timeSlotWidth() }}
+                  >
+                    {formatMediaDuration(duration())}
+                  </Text>
+                </If>
+              </View>
             </If>
+            <View
+              ref={(node: ViewRef | undefined) => {
+                scrubberRef = node;
+              }}
+              testID="media-video-scrubber"
+              role="adjustable"
+              onLayout={(e) => {
+                const w = e.bounds.size.width;
+                if (w > 0) scrubWidth.set(w);
+                refreshScrubberMeasure();
+              }}
+              onPress={platform.desktop ? undefined : (e) => seekAtLocalX(e.position.x)}
+              {...scrubberPan.panHandlers}
+              accessibilityLabel={tr("Seek video", "调整播放进度")}
+              class="relative h-5 min-w-0 flex-1 justify-center"
+            >
+              <View class="h-1 w-full overflow-hidden rounded-full bg-lightbox-ink/25">
+                <View class="h-full rounded-full bg-lightbox-ink" style={{ width: `${Math.round(progress() * 1000) / 10}%` }} />
+              </View>
+              <If when={scrubWidth() >= 16}>
+                <View
+                  class={`pointer-events-none absolute top-[5px] size-2.5 rounded-full bg-lightbox-ink shadow-thumb transition-opacity duration-150 motion-reduce:transition-none ${
+                    dragging() ? "opacity-100" : "opacity-85 group-hover:opacity-100"
+                  }`}
+                  style={{ left: thumbLeft() }}
+                />
+              </If>
+            </View>
+            <BaseButton
+              onPress={() => {
+                hapticLight();
+                muted.update((v) => !v);
+                if (!untracked(paused)) wakeHud(platform.desktop ? 1800 : 2500);
+              }}
+              accessibilityLabel={muted() ? tr("Unmute", "取消静音") : tr("Mute", "静音")}
+              tooltip={platform.desktop ? tip(muted() ? tr("Unmute", "取消静音") : tr("Mute", "静音")) : undefined}
+              class={`size-6 shrink-0 items-center justify-center rounded-full ${PRESS} active:scale-[0.94] motion-reduce:active:scale-100 ${FOCUS_RING} ${LIGHTBOX_HUD_INTERACTIVE}`}
+            >
+              <Icon name={muted() ? "volumeOff" : "volume"} size={13} tone="lightbox-ink" />
+            </BaseButton>
           </View>
+          <View class="pointer-events-none absolute inset-0 rounded-xl corner-squircle border-[0.5px] border-hairline-hover" />
         </View>
       </View>
     </If>
