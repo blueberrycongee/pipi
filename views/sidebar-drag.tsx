@@ -464,6 +464,10 @@ function handoffSidebarToSplit(split: SplitDragInfo, x: number, y: number) {
 export function notifySidebarPointerMove(x: number, y: number, pressed: boolean) {
   if (splitDrag()) return;
   if (!pressed) {
+    // Any genuine pointer motion across the window ends the resting-pointer hold
+    // so tooltips outside the sidebar (TopChrome, AgentUpdateCard, Composer) work
+    // without first sweeping across the sidebar.
+    if (pointerResting() && !rowDrag()) pointerResting.set(false);
     // A window-level mouse move with no button pressed proves the mouse is released,
     // even if a macOS pan gesture or touch-start was active during the drag.
     touchOwner = null;

@@ -62,12 +62,29 @@ async function saveProbeCache(bins) {
 const probeCache = await loadProbeCache();
 let probeCacheDirty = false;
 
+/** Drops cached `--version` output for one binary (or all binaries) so the next probe re-executes `--version`. */
+export function invalidateVersionCache(bin) {
+  if (typeof bin === "string" && bin) {
+    if (bin in probeCache) {
+      delete probeCache[bin];
+      probeCacheDirty = true;
+    }
+    return;
+  }
+  for (const key of Object.keys(probeCache)) {
+    delete probeCache[key];
+    probeCacheDirty = true;
+  }
+}
+
 /** `bin`'s version line — the cached one while the binary's (size, mtime) stands. */
-export async function versionFor(bin) {
+export async function versionFor(bin, { bypassCache = false } = {}) {
   const stat = fs.existsSync(bin) ? fs.statSync(bin) : undefined;
   if (!stat) return undefined;
-  const hit = probeCache[bin];
-  if (hit && hit.size === stat.size && hit.mtimeMs === stat.mtimeMs) return hit.version;
+  if (!bypassCache) {
+    const hit = probeCache[bin];
+    if (hit && hit.size === stat.size && hit.mtimeMs === stat.mtimeMs) return hit.version;
+  }
   const version = await readVersion(bin);
   probeCache[bin] = { size: stat.size, mtimeMs: stat.mtimeMs, version };
   probeCacheDirty = true;

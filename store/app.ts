@@ -117,6 +117,12 @@ import {
 } from "./visited-cache";
 import { resetEditors, warmEditors } from "./editors";
 import { startAppUpdateChecks, stopAppUpdateChecks } from "./update";
+import {
+  bindAgentCliUpdateHooks,
+  receiveAgentUpdateProgress,
+  startAgentCliUpdateChecks,
+  stopAgentCliUpdateChecks,
+} from "./agent-updates";
 import { receiveMemoryChanged } from "./memory";
 import { receiveTriggers } from "./triggers";
 import {
@@ -4321,6 +4327,9 @@ async function ensureDaemon(): Promise<DaemonClient | undefined> {
           onMemoryChanged: (event) => {
             if (current()) receiveMemoryChanged(event);
           },
+          onAgentUpdateProgress: (event) => {
+            if (current()) receiveAgentUpdateProgress(event);
+          },
           onExit: () => {
             if (!current()) return;
             if (daemonClient === started) {
@@ -5083,6 +5092,7 @@ function teardownStore() {
   lastLaunchWasReopen = false;
   returnTarget.set(null);
   stopAppUpdateChecks();
+  stopAgentCliUpdateChecks();
   resetEditors();
 }
 
@@ -5155,6 +5165,15 @@ export async function boot() {
     if (backend() === owningBackend) void warmEditors();
   }, 3000);
   startAppUpdateChecks();
+  bindAgentCliUpdateHooks({
+    agents: availableAgents,
+    refreshAgents,
+    adoptAgent: (updated) => {
+      agents.update((list) => list.map((item) => (item.id === updated.id ? updated : item)));
+    },
+    toast,
+  });
+  startAgentCliUpdateChecks();
 }
 
 /**

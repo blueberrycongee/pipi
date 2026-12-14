@@ -57,8 +57,9 @@ import {
 } from "./pi-session-repair.mjs";
 import { extendSessionLineage, isSessionTranscriptPath, sanitizeSessionLineage } from "./session-lineage-core.mjs";
 import { listSessionsForCwds } from "./list-sessions-core.mjs";
-import { probeAgents, versionFor } from "./probe-agents-core.mjs";
+import { invalidateVersionCache, probeAgents, versionFor } from "./probe-agents-core.mjs";
 import { loadAcpRegistry } from "./acp-registry.mjs";
+import { AGENT_UPDATES_STATE_FILE, checkAgentUpdates, skipAgentUpdateVersion, upgradeAgentCli } from "./agent-updates.mjs";
 import { cachedDiffWorktree, evictWorktreeDiffCache, isGitRepository as probeIsGitRepository, worktreeStatus as probeWorktreeStatus } from "./worktree-core.mjs";
 import { probeEditors } from "./editors.mjs";
 import { discoverBots } from "./discover-bots.mjs";
@@ -128,6 +129,7 @@ const REGISTRY_EMPTY_MARKER = JSON.stringify({ type: "registry_meta", version: 1
 const EXTERNAL_FILE = path.join(home, "external.json");
 const CATALOG_CACHE_FILE = path.join(home, "catalog-cache.json");
 const ACP_REGISTRY_CACHE_FILE = path.join(home, "acp-registry-cache.json");
+const AGENT_UPDATES_FILE = path.join(home, AGENT_UPDATES_STATE_FILE);
 const PERSONA_DIR = path.join(home, "persona");
 const PERSONAS_ROOT = path.join(home, "personas");
 const DEFAULT_PERSONA_ID = "default";
@@ -10841,6 +10843,51 @@ async function controlOp(conn, msg) {
       // renderer has no network, and the cache lives beside `catalog-cache.json`.
       const result = await loadAcpRegistry({ refresh: msg.refresh === true, cacheFile: ACP_REGISTRY_CACHE_FILE });
       respond(conn, id, "acp_registry", result);
+      return;
+    }
+    case "agent_updates_check": {
+      const agents = Array.isArray(msg.agents)
+        ? msg.agents
+        : await probeAgentsRpc(msg.input && typeof msg.input === "object" ? msg.input : {});
+      const result = await checkAgentUpdates({
+        agents,
+        force: msg.force === true,
+        stateFile: AGENT_UPDATES_FILE,
+      });
+      respond(conn, id, "agent_updates", result);
+      return;
+    }
+    case "agent_update_skip": {
+      const result = await skipAgentUpdateVersion({
+        agentId: typeof msg.agentId === "string" ? msg.agentId : "",
+        version: typeof msg.version === "string" ? msg.version : "",
+        stateFile: AGENT_UPDATES_FILE,
+      });
+      respond(conn, id, "agent_update_skip", result);
+      return;
+    }
+    case "agent_update_run": {
+      const agentId = typeof msg.agentId === "string" ? msg.agentId : "";
+      const binaryPath = typeof msg.binaryPath === "string" ? msg.binaryPath : "";
+      const result = await upgradeAgentCli({
+        agentId,
+        binaryPath,
+        currentVersion: typeof msg.currentVersion === "string" ? msg.currentVersion : undefined,
+        latestVersion: typeof msg.latestVersion === "string" ? msg.latestVersion : undefined,
+        stateFile: AGENT_UPDATES_FILE,
+        onProgress: (progress) => {
+          const text = frameText({ type: "agent_update_progress", ...progress });
+          for (const client of controlClients) sendRaw(client, text);
+        },
+      });
+      if (result.ok) {
+        invalidateVersionCache(binaryPath);
+        agentProbeRpcCache.clear();
+        const refreshed = await probeAgentsRpc(msg.input && typeof msg.input === "object" ? msg.input : {}).catch(() => []);
+        const updatedAgent = refreshed.find((entry) => entry.id === agentId);
+        if (updatedAgent) result.agent = updatedAgent;
+      }
+      respond(conn, id, "agent_update_run", result);
       return;
     }
     case "editors_probe": {

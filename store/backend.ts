@@ -14,6 +14,8 @@ import {
 import { defaultAgentStatuses } from "../agents/catalog";
 import type {
   AcpRegistryResult,
+  AgentCliUpdateCheckResult,
+  AgentCliUpgradeResult,
   AgentHarnessStatus,
   AgentOverride,
   CustomAgentConfig,
@@ -151,6 +153,19 @@ export interface Backend {
   discoverBots?(options?: { refresh?: boolean }): Promise<DiscoveredBot[]>;
   /** The official Agent Client Protocol registry, fetched and normalized by the daemon (never by the UI). */
   acpRegistry?(options?: { refresh?: boolean }): Promise<AcpRegistryResult>;
+  /** Checks installed & enabled external coding-agent CLIs for newer versions via the daemon/sidecar. */
+  checkAgentCliUpdates?(options?: { force?: boolean; agents?: AgentHarnessStatus[] }): Promise<AgentCliUpdateCheckResult>;
+  /** Persists a skipped update version for one external agent CLI. */
+  skipAgentCliUpdate?(agentId: string, version: string): Promise<{ ok: boolean; skippedVersions: Record<string, string> }>;
+  /** Executes a safe, high-confidence upgrade for one external agent CLI. */
+  upgradeAgentCli?(input: {
+    agentId: string;
+    binaryPath: string;
+    currentVersion?: string;
+    latestVersion?: string;
+    overrides?: Record<string, AgentOverride>;
+    customAgents?: CustomAgentConfig[];
+  }): Promise<AgentCliUpgradeResult>;
   /** Opens a local file in one of the editors `probeEditors` found. */
   openInEditor?(editor: EditorInfo, path: string): Promise<void>;
   /** Asks the app's update source (`nsh.json` → `updater`) for a newer version; `null` when up to date or updates don't apply here. */
@@ -593,6 +608,77 @@ const system: Backend = {
     } catch (error) {
       return { ok: false, error: error instanceof Error ? error.message : String(error) };
     }
+  },
+  async checkAgentCliUpdates(options) {
+    if (activeDaemonClient) {
+      try {
+        return await activeDaemonClient.checkAgentCliUpdates(options);
+      } catch {}
+    }
+    try {
+      const home = await daemonHome(system.dataDir());
+      const out = await runHelper("agent-updates.mjs", [
+        "check",
+        JSON.stringify({
+          force: options?.force === true,
+          agents: options?.agents ?? [],
+          stateFile: `${home}/agent-updates.json`,
+        }),
+      ]);
+      const parsed: unknown = JSON.parse(out || "");
+      if (parsed && typeof parsed === "object" && "ok" in parsed && (parsed as { ok?: unknown }).ok === true) {
+        return parsed as AgentCliUpdateCheckResult;
+      }
+    } catch {}
+    return { ok: true, checkedAt: Date.now(), cached: true, updates: [], skippedVersions: {} };
+  },
+  async skipAgentCliUpdate(agentId, version) {
+    if (activeDaemonClient) {
+      try {
+        return await activeDaemonClient.skipAgentCliUpdate(agentId, version);
+      } catch {}
+    }
+    try {
+      const home = await daemonHome(system.dataDir());
+      const out = await runHelper("agent-updates.mjs", [
+        "skip",
+        JSON.stringify({ agentId, version, stateFile: `${home}/agent-updates.json` }),
+      ]);
+      const parsed: unknown = JSON.parse(out || "");
+      if (parsed && typeof parsed === "object" && "ok" in parsed) {
+        return parsed as { ok: boolean; skippedVersions: Record<string, string> };
+      }
+    } catch {}
+    return { ok: false, skippedVersions: {} };
+  },
+  async upgradeAgentCli(input) {
+    if (activeDaemonClient) {
+      return activeDaemonClient.upgradeAgentCli(input);
+    }
+    const home = await daemonHome(system.dataDir());
+    const out = await runHelper("agent-updates.mjs", [
+      "run",
+      JSON.stringify({
+        agentId: input.agentId,
+        binaryPath: input.binaryPath,
+        currentVersion: input.currentVersion,
+        latestVersion: input.latestVersion,
+        stateFile: `${home}/agent-updates.json`,
+      }),
+    ]);
+    const parsed: unknown = JSON.parse(out || "");
+    if (parsed && typeof parsed === "object" && "ok" in parsed) {
+      return parsed as AgentCliUpgradeResult;
+    }
+    return {
+      ok: false,
+      agentId: input.agentId,
+      channel: "unknown",
+      channelLabel: "Custom",
+      fallbackCommand: "",
+      logs: [],
+      error: tr("Could not parse the upgrade result.", "无法解析更新结果。"),
+    };
   },
   checkAppUpdate: () => checkForUpdate(),
   downloadAppUpdate: (onProgress) => downloadUpdate(onProgress),

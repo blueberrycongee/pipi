@@ -51,6 +51,7 @@ const FINGERPRINT_FILES = [
   "pipi-mcp-stdio.mjs",
   "acp-form.mjs",
   "acp-registry.mjs",
+  "agent-updates.mjs",
   "agent-usage.mjs",
   "pricing.mjs",
   "env-paths.mjs",

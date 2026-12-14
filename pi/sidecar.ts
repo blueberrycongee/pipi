@@ -14,6 +14,7 @@ import { stdinWriter } from "./stdin";
 // every `sidecar/*.mjs` file inside `Contents/Resources/nsh/assets/sidecar/`.
 import acpFormAsset from "../sidecar/acp-form.mjs?url";
 import acpRegistryAsset from "../sidecar/acp-registry.mjs?url";
+import agentUpdatesAsset from "../sidecar/agent-updates.mjs?url";
 import agentUsageAsset from "../sidecar/agent-usage.mjs?url";
 import channelRegistryAsset from "../sidecar/channel-registry.mjs?url";
 import cliInstallAsset from "../sidecar/cli-install.mjs?url";
@@ -78,6 +79,7 @@ import wsAsset from "../sidecar/ws.mjs?url";
 export const SIDECAR_ASSETS: Record<string, string> = {
   "acp-form.mjs": acpFormAsset,
   "acp-registry.mjs": acpRegistryAsset,
+  "agent-updates.mjs": agentUpdatesAsset,
   "agent-usage.mjs": agentUsageAsset,
   "channel-registry.mjs": channelRegistryAsset,
   "cli-install.mjs": cliInstallAsset,
@@ -565,6 +567,7 @@ export const SIDECAR_FINGERPRINT_FILES = [
   "pipi-mcp-stdio.mjs",
   "acp-form.mjs",
   "acp-registry.mjs",
+  "agent-updates.mjs",
   "agent-usage.mjs",
   "pricing.mjs",
   "env-paths.mjs",

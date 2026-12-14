@@ -11,6 +11,16 @@ Format guidelines for contributors and agents are defined in `AGENTS.md` (`## Re
 
 ### Fixed
 
+## v0.3.12 (2026-12-14)
+
+### New
+
+- **Automatic update checks & one-click upgrades for installed Agent CLIs**: Quietly checks installed and enabled coding agent CLIs (Codex, Claude Code, Devin, Pi, Gemini, Copilot, OpenCode, and more) in the background after startup with an 18-hour cache, detects each CLI's real install channel (Homebrew, npm, pnpm, Bun, nvm/fnm/mise, Volta, or native self-updater) for safe one-click upgrades, gracefully falls back to copyable commands and release links for Nix or custom installs, surfaces a minimalist Liquid Glass floating update island in the top-right corner, and adds per-engine update controls plus an automatic-check toggle in Settings → Agents.
+
+### Improved
+
+- **Sidebar GitHub shortcut & polished Settings → About**: Restored the GitHub icon button in the wide sidebar's bottom-right corner (keeping `⌘K` / `Ctrl+K` for the command palette), fixed Settings → About to always display pipi's official app icon, and simplified the open-source row into a clean single line with a gentle twinkling star and a friendlier GitHub button.
+
 ## v0.3.11 (2026-12-14)
 
 ### Fixed

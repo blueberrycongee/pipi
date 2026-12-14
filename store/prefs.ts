@@ -173,6 +173,10 @@ interface Prefs {
   sendMode: SendMode;
   /** Per-agent binary path / launch flag overrides. */
   agentOverrides: Record<string, AgentOverride>;
+  /** Whether pipi automatically checks installed & enabled external agent CLIs for updates. */
+  agentAutoUpdateCheck: boolean;
+  /** Per-agent skipped target CLI versions (persisted until a newer version is released). */
+  skippedAgentVersions: Record<string, string>;
   /** User-configured custom ACP / CLI coding agents. */
   customAgents: CustomAgentConfig[];
   /** Per-agent last model + thinking picks, restored onto each fresh session. */
@@ -251,6 +255,8 @@ const DEFAULTS: Prefs = {
   runInBackground: false,
   sendMode: "steer",
   agentOverrides: {},
+  agentAutoUpdateCheck: true,
+  skippedAgentVersions: {},
   customAgents: [],
   agentSessionChoices: {},
   personaSessionChoices: {},
@@ -349,6 +355,17 @@ function normalizeRanks(raw: unknown): Record<string, number> {
   if (!raw || typeof raw !== "object") return out;
   for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
     if (typeof value === "number" && Number.isFinite(value)) out[key] = value;
+  }
+  return out;
+}
+
+function normalizeSkippedAgentVersions(raw: unknown): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return out;
+  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (typeof key === "string" && key && typeof value === "string" && value.trim()) {
+      out[key] = value.trim();
+    }
   }
   return out;
 }
@@ -602,6 +619,8 @@ export async function loadPrefs() {
           code: normalizeSize("code", parsed.fontSizes?.code),
         },
         agentOverrides: parsed.agentOverrides ?? {},
+        agentAutoUpdateCheck: typeof parsed.agentAutoUpdateCheck === "boolean" ? parsed.agentAutoUpdateCheck : true,
+        skippedAgentVersions: normalizeSkippedAgentVersions(parsed.skippedAgentVersions),
         customAgents: Array.isArray(parsed.customAgents) ? parsed.customAgents : [],
         workspaces: normalizedWorkspaces,
         // A polluted active folder falls back to the first real one, as removing it would.
@@ -823,6 +842,8 @@ export const sessionTreeMax = computed(() => prefs().sessionTreeMax);
 export const runInBackground = computed(() => prefs().runInBackground);
 export const sendMode = computed(() => prefs().sendMode);
 export const storedAgentOverrides = computed(() => prefs().agentOverrides);
+export const agentAutoUpdateCheck = computed(() => prefs().agentAutoUpdateCheck);
+export const skippedAgentVersions = computed(() => prefs().skippedAgentVersions);
 export const storedCustomAgents = computed(() => prefs().customAgents);
 const storedSessionChoicesMap = computed(() => prefs().agentSessionChoices);
 export const storedSessionChoice = (agentId: string): AgentSessionChoice | undefined => storedSessionChoicesMap()[agentId];
@@ -1086,6 +1107,27 @@ export function setRunInBackground(enabled: boolean) {
   if (prefs().runInBackground === enabled) return;
   change({ runInBackground: enabled });
   notifyDaemonPrefs();
+}
+
+export function setAgentAutoUpdateCheck(enabled: boolean) {
+  const next = Boolean(enabled);
+  if (prefs().agentAutoUpdateCheck === next) return;
+  change({ agentAutoUpdateCheck: next });
+}
+
+export function skipAgentVersionPref(agentId: string, version: string) {
+  const id = agentId.trim();
+  const ver = version.trim();
+  if (!id || !ver) return;
+  if (prefs().skippedAgentVersions[id] === ver) return;
+  change({ skippedAgentVersions: { ...prefs().skippedAgentVersions, [id]: ver } });
+}
+
+export function clearSkippedAgentVersionPref(agentId: string) {
+  if (!agentId || !(agentId in prefs().skippedAgentVersions)) return;
+  const next = { ...prefs().skippedAgentVersions };
+  delete next[agentId];
+  change({ skippedAgentVersions: next });
 }
 
 export function setAgentOverride(agentId: string, override: AgentOverride) {

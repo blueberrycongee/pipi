@@ -1,7 +1,7 @@
 import * as fs from "fs/promises";
 import { Storage } from "nsh";
 import { acpDefaultModel, builtinAgentSpec, defaultAgentStatuses } from "../agents/catalog";
-import type { AcpRegistryResult, AgentHarnessStatus, CustomAgentConfig, RuntimeMode, WorktreeInfo } from "../agents/types";
+import type { AcpRegistryResult, AgentCliUpdateInfo, AgentHarnessStatus, CustomAgentConfig, RuntimeMode, WorktreeInfo } from "../agents/types";
 import { splitDocMessage, titleWords } from "../lib/doc-wire";
 import type { DiscoveredBot } from "../lib/bot-import";
 import type { EditorInfo } from "../lib/editors";
@@ -43,6 +43,11 @@ export const fakeDaemonHarness: { updateSession?: (id: string, patch: Partial<Da
 export const fakeAudioHarness: { setPlaying?: (playing: boolean) => void; probes: number } = { probes: 0 };
 /** How many times the scripted ACP registry was read: Settings must stay lazy until its panel opens. */
 export const fakeAcpRegistryHarness: { calls: number } = { calls: 0 };
+export const fakeAgentCliUpdatesHarness: { checkCalls: number; upgradeCalls: number; skipped: Record<string, string> } = {
+  checkCalls: 0,
+  upgradeCalls: 0,
+  skipped: {},
+};
 
 export interface FakeOptions {
   /** No provider is connected: no models, as a fresh install. */
@@ -83,6 +88,12 @@ export interface FakeOptions {
   discoveredBots?: DiscoveredBot[];
   /** What the official ACP registry answers, in the shape `sidecar/acp-registry.mjs` returns. */
   acpRegistry?: AcpRegistryResult;
+  /** Scripted external agent CLI update results for UI & screenshot tests. */
+  agentCliUpdates?: AgentCliUpdateInfo[];
+  /** Agent ids whose scripted CLI upgrade should fail cleanly with fallback guidance. */
+  agentCliUpgradeFailIds?: string[];
+  /** Milliseconds a scripted CLI upgrade runs before settling (simulates streaming progress). */
+  agentCliUpgradeDelay?: number;
   /** Milliseconds the bot scan takes, as a slow disk does (the guide's latch test). */
   botScanDelay?: number;
   /** Bot keys (`${source}:${sourceId}`) whose import fails, as a note that vanished mid-import does. */
@@ -328,6 +339,7 @@ export function cutHistory(): AgentMessage[] {
 export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record<string, unknown>[] } {
   fakeAcpRegistryHarness.calls = 0;
   const sent: Record<string, unknown>[] = [];
+  const upgradedVersions = new Map<string, string>();
   const opens: { editor: string; path: string }[] = [];
   let sessions = options.sessions ?? [];
   /** What each session file holds, as Pi's session files do: a session keeps its messages across opens. */
@@ -2217,20 +2229,29 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
     dataDir: () => dataDir,
     async probeAgents(probeOpts) {
       if (options.probeDelay) await new Promise<void>((resolve) => setTimeout(resolve, options.probeDelay));
-      const defaults = defaultAgentStatuses(probeOpts?.customAgents);
+      const defaults = defaultAgentStatuses(probeOpts?.customAgents, probeOpts?.overrides);
       const allowed = options.availableAgentIds;
       return defaults.map((a): AgentHarnessStatus => {
         if (allowed && !allowed.includes(a.id)) return { ...a, available: false, binaryPath: undefined, version: undefined, statusText: "Not installed" };
-        if (a.id === "pi")
+        const upgradedVer = upgradedVersions.get(a.id);
+        if (a.id === "pi") {
+          const ver = upgradedVer ? `Pi ${upgradedVer}` : "Pi 1.5.0";
           return {
             ...a,
             available: true,
             binaryPath: "/Users/pip/.nvm/versions/node/v24.13.0/bin/pi",
-            version: "Pi 1.5.0",
-            statusText: "Signed in (~/.pi/agent/auth.json) · Pi 1.5.0",
+            version: ver,
+            statusText: `Signed in (~/.pi/agent/auth.json) · ${ver}`,
           };
-        if (a.id === "claude") return { ...a, available: true, binaryPath: "/Users/pip/.nvm/versions/node/v24.13.0/bin/claude", version: "2.1.302 (Claude Code)", statusText: "CLI ready · 2.1.302 (Claude Code)" };
-        if (a.id === "codex") return { ...a, available: true, binaryPath: "/Users/pip/.nvm/versions/node/v24.13.0/bin/codex", version: "codex-cli 0.166.0", statusText: "Signed in (~/.codex/auth.json) · codex-cli 0.166.0" };
+        }
+        if (a.id === "claude") {
+          const ver = upgradedVer ? `${upgradedVer} (Claude Code)` : "2.1.302 (Claude Code)";
+          return { ...a, available: true, binaryPath: "/Users/pip/.nvm/versions/node/v24.13.0/bin/claude", version: ver, statusText: `CLI ready · ${ver}` };
+        }
+        if (a.id === "codex") {
+          const ver = upgradedVer ? `codex-cli ${upgradedVer}` : "codex-cli 0.166.0";
+          return { ...a, available: true, binaryPath: "/Users/pip/.nvm/versions/node/v24.13.0/bin/codex", version: ver, statusText: `Signed in (~/.codex/auth.json) · ${ver}` };
+        }
         if (allowed && allowed.includes(a.id)) return { ...a, available: true, binaryPath: `/usr/local/bin/${a.id}`, statusText: "CLI ready" };
         if (a.isCustom) return { ...a, available: true, statusText: `${a.binaryPath ?? "acp"} · Custom ACP` };
         return { ...a, available: false, statusText: "Not installed" };
@@ -3544,6 +3565,77 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
       fakeAcpRegistryHarness.calls += 1;
       return options.acpRegistry ?? { ok: false, error: "the scripted ACP registry is offline" };
     },
+    ...(options.agentCliUpdates === undefined
+      ? {}
+      : (() => {
+          fakeAgentCliUpdatesHarness.checkCalls = 0;
+          fakeAgentCliUpdatesHarness.upgradeCalls = 0;
+          fakeAgentCliUpdatesHarness.skipped = {};
+          const failIds = new Set(options.agentCliUpgradeFailIds ?? []);
+          return {
+            async checkAgentCliUpdates(req: { force?: boolean; agents?: AgentHarnessStatus[] } = {}) {
+              fakeAgentCliUpdatesHarness.checkCalls += 1;
+              const enabledIds = req.agents ? new Set(req.agents.map((a) => a.id)) : undefined;
+              const updates = (options.agentCliUpdates ?? [])
+                .filter((u) => !enabledIds || enabledIds.has(u.agentId))
+                .map((u) => {
+                  const upgraded = upgradedVersions.get(u.agentId);
+                  if (upgraded) {
+                    return { ...u, currentVersion: upgraded, updateAvailable: false };
+                  }
+                  return {
+                    ...u,
+                    skipped: fakeAgentCliUpdatesHarness.skipped[u.agentId] === u.latestVersion,
+                  };
+                });
+              return {
+                ok: true as const,
+                checkedAt: Date.now(),
+                cached: !req.force,
+                updates,
+                skippedVersions: { ...fakeAgentCliUpdatesHarness.skipped },
+              };
+            },
+            async skipAgentCliUpdate(agentId: string, version: string) {
+              fakeAgentCliUpdatesHarness.skipped[agentId] = version;
+              return { ok: true, skippedVersions: { ...fakeAgentCliUpdatesHarness.skipped } };
+            },
+            async upgradeAgentCli(input: { agentId: string; binaryPath: string; currentVersion?: string; latestVersion?: string }) {
+              fakeAgentCliUpdatesHarness.upgradeCalls += 1;
+              const item = (options.agentCliUpdates ?? []).find((u) => u.agentId === input.agentId);
+              if (options.agentCliUpgradeDelay) {
+                await new Promise<void>((resolve) => setTimeout(resolve, options.agentCliUpgradeDelay));
+              }
+              if (!item || !item.canAutoUpgrade || failIds.has(input.agentId)) {
+                return {
+                  ok: false,
+                  agentId: input.agentId,
+                  previousVersion: input.currentVersion ?? item?.currentVersion,
+                  channel: item?.channel ?? "unknown",
+                  channelLabel: item?.channelLabel ?? "Custom",
+                  fallbackCommand: item?.upgradeCommand ?? "",
+                  releaseUrl: item?.releaseUrl,
+                  logs: ["Error: permission denied on global prefix"],
+                  error: "permission denied on global prefix",
+                };
+              }
+              const target = input.latestVersion ?? item.latestVersion;
+              upgradedVersions.set(input.agentId, target);
+              return {
+                ok: true,
+                agentId: input.agentId,
+                previousVersion: input.currentVersion ?? item.currentVersion,
+                newVersion: target,
+                updated: true,
+                channel: item.channel,
+                channelLabel: item.channelLabel,
+                fallbackCommand: item.upgradeCommand,
+                releaseUrl: item.releaseUrl,
+                logs: [`$ ${item.upgradeCommand}`, `Successfully upgraded ${item.agentName} to v${target}`],
+              };
+            },
+          };
+        })()),
     ...(options.musicPlaying === undefined
       ? {}
       : (() => {

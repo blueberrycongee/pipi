@@ -139,3 +139,73 @@ export interface WorktreeInfo {
   dirty?: boolean;
   diffStat?: string;
 }
+
+/** Detected installation channel for an external agent CLI binary. */
+export type AgentInstallChannel =
+  | "homebrew"
+  | "npm"
+  | "pnpm"
+  | "bun"
+  | "nvm"
+  | "volta"
+  | "fnm"
+  | "mise"
+  | "native"
+  | "nix"
+  | "unknown";
+
+/** Update check status for one installed, enabled built-in agent CLI. */
+export interface AgentCliUpdateInfo {
+  agentId: string;
+  agentName: string;
+  binaryPath: string;
+  realPath: string;
+  currentVersion: string;
+  latestVersion: string;
+  updateAvailable: boolean;
+  skipped?: boolean;
+  channel: AgentInstallChannel;
+  channelLabel: string;
+  confidence: "high" | "low";
+  canAutoUpgrade: boolean;
+  /** Safe display command for preview or manual copy fallback. */
+  upgradeCommand: string;
+  releaseUrl?: string;
+  checkedAt: number;
+}
+
+/** Result returned by `agent_updates_check`. */
+export interface AgentCliUpdateCheckResult {
+  ok: true;
+  checkedAt: number;
+  cached: boolean;
+  updates: AgentCliUpdateInfo[];
+  skippedVersions: Record<string, string>;
+}
+
+/** Streaming progress frame broadcast by the daemon during `agent_update_run`. */
+export interface AgentCliUpgradeProgress {
+  agentId: string;
+  phase: "starting" | "running" | "verifying" | "done" | "failed";
+  channel?: AgentInstallChannel;
+  channelLabel?: string;
+  line?: string;
+  newVersion?: string;
+  error?: string;
+}
+
+/** Final result returned by `agent_update_run`. */
+export interface AgentCliUpgradeResult {
+  ok: boolean;
+  agentId: string;
+  previousVersion?: string;
+  newVersion?: string;
+  updated?: boolean;
+  channel: AgentInstallChannel;
+  channelLabel: string;
+  fallbackCommand: string;
+  releaseUrl?: string;
+  logs: string[];
+  error?: string;
+  agent?: AgentHarnessStatus;
+}

@@ -1,5 +1,14 @@
 import { batch } from "nsh";
-import type { AcpRegistryResult, AgentHarnessStatus, CustomAgentConfig, RuntimeMode, WorktreeInfo } from "../agents/types";
+import type {
+  AcpRegistryResult,
+  AgentCliUpdateCheckResult,
+  AgentCliUpgradeProgress,
+  AgentCliUpgradeResult,
+  AgentHarnessStatus,
+  CustomAgentConfig,
+  RuntimeMode,
+  WorktreeInfo,
+} from "../agents/types";
 import type { SessionSummary } from "./sessions";
 import type { SessionTailRead } from "./session-file";
 import type { EditorInfo } from "../lib/editors";
@@ -257,6 +266,8 @@ export interface DaemonCallbacks {
   onWechatStatus?(status: import("../lib/persona-presets").WechatStatus): void;
   /** A Super Agent memory write landed: on every control client, lightly debounced by the daemon. */
   onMemoryChanged?(event: MemoryChangedEvent): void;
+  /** Live progress/log lines while the daemon upgrades an external agent CLI. */
+  onAgentUpdateProgress?(event: AgentCliUpgradeProgress): void;
   onExit?(): void;
   /** When true, compact hello defers `hydrateCompactHello()` until the caller triggers it after first paint. */
   deferCompactHydrate?: boolean;
@@ -605,6 +616,20 @@ export class DaemonClient {
       case "memory_changed": {
         const event = memoryChangedSnapshot(msg);
         if (event) this.callbacks.onMemoryChanged?.(event);
+        return;
+      }
+      case "agent_update_progress": {
+        if (typeof msg.agentId === "string" && typeof msg.phase === "string") {
+          this.callbacks.onAgentUpdateProgress?.({
+            agentId: msg.agentId,
+            phase: msg.phase as AgentCliUpgradeProgress["phase"],
+            ...(typeof msg.channel === "string" ? { channel: msg.channel as AgentCliUpgradeProgress["channel"] } : {}),
+            ...(typeof msg.channelLabel === "string" ? { channelLabel: msg.channelLabel } : {}),
+            ...(typeof msg.line === "string" ? { line: msg.line } : {}),
+            ...(typeof msg.newVersion === "string" ? { newVersion: msg.newVersion } : {}),
+            ...(typeof msg.error === "string" ? { error: msg.error } : {}),
+          });
+        }
         return;
       }
       case "attach_start": {
@@ -972,6 +997,44 @@ export class DaemonClient {
   /** The official ACP registry, fetched and normalized by the daemon (`refresh` skips its TTL). */
   async acpRegistry(refresh = false): Promise<AcpRegistryResult> {
     return this.call<AcpRegistryResult>("acp_registry", { refresh });
+  }
+
+  /** Checks installed, enabled external agent CLIs for newer releases via the daemon. */
+  async checkAgentCliUpdates(options?: { force?: boolean; agents?: AgentHarnessStatus[] }): Promise<AgentCliUpdateCheckResult> {
+    return this.call<AgentCliUpdateCheckResult>(
+      "agent_updates_check",
+      { force: options?.force === true, ...(options?.agents ? { agents: options.agents } : {}) },
+      false,
+      25_000,
+    );
+  }
+
+  /** Persists a skipped target version for one external agent CLI. */
+  async skipAgentCliUpdate(agentId: string, version: string): Promise<{ ok: boolean; skippedVersions: Record<string, string> }> {
+    return this.call<{ ok: boolean; skippedVersions: Record<string, string> }>("agent_update_skip", { agentId, version });
+  }
+
+  /** Runs a high-confidence safe upgrade for one external agent CLI and re-probes it. */
+  async upgradeAgentCli(input: {
+    agentId: string;
+    binaryPath: string;
+    currentVersion?: string;
+    latestVersion?: string;
+    overrides?: Record<string, unknown>;
+    customAgents?: CustomAgentConfig[];
+  }): Promise<AgentCliUpgradeResult> {
+    return this.call<AgentCliUpgradeResult>(
+      "agent_update_run",
+      {
+        agentId: input.agentId,
+        binaryPath: input.binaryPath,
+        ...(input.currentVersion ? { currentVersion: input.currentVersion } : {}),
+        ...(input.latestVersion ? { latestVersion: input.latestVersion } : {}),
+        input: { overrides: input.overrides, customAgents: input.customAgents },
+      },
+      false,
+      150_000,
+    );
   }
 
   /** Editors installed on this machine, scanned by the daemon process. */

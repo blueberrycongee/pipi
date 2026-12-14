@@ -116,6 +116,7 @@ import {
 import { notifySessionPillPointerMove, notifySessionPillPointerUp } from "./SessionPill";
 import { CompactMobileChrome } from "./TopChrome";
 import { Toasts } from "./Toasts";
+import { AgentUpdateCard } from "./AgentUpdateCard";
 import { UpdateCard } from "./UpdateCard";
 import {
   isWallpaperAdjustOpen,
@@ -848,6 +849,7 @@ export function Shell() {
       <ZoomLayer />
       <ExtensionDialog />
       <UpdateCard />
+      <AgentUpdateCard />
       <If when={mobileBetaEnabled()}>
         <AccessRequestDialog />
       </If>

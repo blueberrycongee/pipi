@@ -57,7 +57,8 @@
 import * as fs from "fs/promises";
 import { mount, Storage } from "nsh";
 import wallpaperPicture from "./assets/brand/dmg-background@2x.png";
-import { fakeAcpRegistryHarness, fakeAudioHarness, fakeBackend, fakeDaemonHarness, sampleHistory } from "./dev/fake-pi";
+import { fakeAcpRegistryHarness, fakeAgentCliUpdatesHarness, fakeAudioHarness, fakeBackend, fakeDaemonHarness, sampleHistory } from "./dev/fake-pi";
+import { _resetAgentCliUpdatesForTests, setAgentCliUpdateTimingForTest } from "./store/agent-updates";
 import { setListeningTimingForTest } from "./store/music";
 import { setPrefsPersistDebounceForTest } from "./store/prefs";
 import { bootEvents, boot, newSession, openDaemonSession, openSession, send, setBootProbeEnabled, setDraft, showSettings, type SettingsSection } from "./store/app";
@@ -219,6 +220,19 @@ Storage.getItem("harness.scenario").then(async (scenario) => {
   if ((await Storage.getItem("harness.acpRegistryCalls")) === "1") {
     setInterval(() => void Storage.setItem("harness.acpRegistryCallsCount", String(fakeAcpRegistryHarness.calls)), 20);
   }
+  const harnessCliUpdatesRaw = await Storage.getItem("harness.agentCliUpdates");
+  const harnessCliUpdates = harnessCliUpdatesRaw ? JSON.parse(harnessCliUpdatesRaw) : undefined;
+  const harnessCliUpgradeFailIds = JSON.parse((await Storage.getItem("harness.agentCliUpgradeFailIds")) ?? "null") ?? undefined;
+  const harnessCliUpgradeDelay = Number((await Storage.getItem("harness.agentCliUpgradeDelay")) ?? 0) || undefined;
+  _resetAgentCliUpdatesForTests();
+  if (harnessCliUpdates !== undefined) {
+    const bootDelay = Number((await Storage.getItem("harness.agentCliUpdateDelay")) ?? 40);
+    setAgentCliUpdateTimingForTest({ bootDelayMs: bootDelay, wakeIntervalMs: 3_600_000 });
+    setInterval(
+      () => void Storage.setItem("harness.agentCliUpdatesStats", JSON.stringify(fakeAgentCliUpdatesHarness)),
+      20,
+    );
+  }
   const presetAdoptions: unknown[] = [];
   resetMemoryStoreForTest();
   const scriptedBackend = fakeBackend({
@@ -240,6 +254,9 @@ Storage.getItem("harness.scenario").then(async (scenario) => {
       editors: JSON.parse((await Storage.getItem("harness.editors")) ?? "null") ?? undefined,
       discoveredBots: JSON.parse((await Storage.getItem("harness.discoveredBots")) ?? "null") ?? undefined,
       acpRegistry: JSON.parse((await Storage.getItem("harness.acpRegistry")) ?? "null") ?? undefined,
+      agentCliUpdates: harnessCliUpdates,
+      agentCliUpgradeFailIds: harnessCliUpgradeFailIds,
+      agentCliUpgradeDelay: harnessCliUpgradeDelay,
       botScanDelay: Number((await Storage.getItem("harness.botScanDelay")) ?? 0) || undefined,
       botImportFailIds: JSON.parse((await Storage.getItem("harness.botImportFailIds")) ?? "null") ?? undefined,
       presetProbe: JSON.parse((await Storage.getItem("harness.presetProbe")) ?? "null") ?? undefined,

@@ -120,8 +120,23 @@ import { mobileBetaEnabled, mobileBetaSource, reloadMobileBeta, setMobileBetaEna
 import { chooseDocsFolder, notesDir, resetDocsFolder, revealDocsFolder } from "../store/docs";
 import { installedEditors, refreshEditors } from "../store/editors";
 import { appUpdate, checkForAppUpdate, installAppUpdate } from "../store/update";
+import {
+  allPendingCliUpdates,
+  anyCliUpgrading,
+  availableCliUpdates,
+  checkAgentCliUpdates,
+  cliUpdateFor,
+  cliUpdatesChecking,
+  cliUpdatesLastCheckedAt,
+  cliUpgradeStateFor,
+  isCliVersionSkipped,
+  skipAgentCliUpdate,
+  upgradeAgentCli,
+  upgradeAllAgentClis,
+} from "../store/agent-updates";
 import { DevicesSettings } from "./Devices";
 import {
+  agentAutoUpdateCheck,
   agentSendScope,
   agentSessionTools,
   appearance,
@@ -144,6 +159,7 @@ import {
   runInBackground,
   SEND_MODES,
   sendMode,
+  setAgentAutoUpdateCheck,
   setAgentSendScope,
   setAgentSessionTools,
   setPipListeningCompanion,
@@ -162,6 +178,7 @@ import {
 import { AgentLogo } from "../ui/AgentLogo";
 import { Button, Chip, IconButton, Kbd } from "../ui/Button";
 import { Rule, Segmented, SettingGroup, SettingRow, Switch, TextField } from "../ui/Controls";
+import { DotMatrixSpinner } from "../ui/DotMatrixSpinner";
 import { EmptyMark } from "../ui/EmptyMark";
 import { Icon } from "../ui/Icon";
 import { InkTag } from "../ui/InkTag";
@@ -458,6 +475,12 @@ const PERMISSION_MODES: readonly RuntimeMode[] = ["approval-required", "auto-acc
 type AgentFilter = "all" | "ready" | "acp";
 const ACP_DISTRIBUTIONS: readonly AcpDistribution[] = ["binary", "npx", "uvx"];
 
+function cliChannelDisplay(channel: string, label: string): string {
+  if (channel === "native") return tr("Native installer", "原生安装");
+  if (channel === "unknown") return tr("Custom path", "自定义路径");
+  return label;
+}
+
 function AgentHarnessRow(props: { agent: AgentHarnessStatus; editing: boolean; onEdit: (on: boolean) => void }) {
   const override = () => storedAgentOverrides()[props.agent.id];
   const enabled = () => props.agent.enabled !== false;
@@ -467,7 +490,24 @@ function AgentHarnessRow(props: { agent: AgentHarnessStatus; editing: boolean; o
   const extraFlags = signal((override()?.extraArgs ?? []).join(" "));
   const apiKeyInput = signal("");
   const savingKey = signal(false);
+  const manualUpdateOpen = signal(false);
+  const copiedUpgrade = signal(false);
   const meta = () => formatAgentMeta(props.agent, backend().home());
+  const cliUpdate = () => (props.agent.available && enabled() && !props.agent.isCustom ? cliUpdateFor(props.agent.id) : undefined);
+  const hasUpdate = () => Boolean(cliUpdate()?.updateAvailable);
+  const skippedUpdate = () => Boolean(hasUpdate() && cliUpdate() && isCliVersionSkipped(props.agent.id, cliUpdate()!.latestVersion));
+  const upgradeState = () => cliUpgradeStateFor(props.agent.id);
+  const upgrading = () => upgradeState()?.phase === "running";
+  const upgradeFailed = () => upgradeState()?.phase === "failed";
+  const upgradeSucceeded = () => upgradeState()?.phase === "succeeded";
+  const showUpdatePanel = () => Boolean(upgrading() || upgradeFailed() || upgradeSucceeded() || (hasUpdate() && manualUpdateOpen()));
+
+  const copyUpgradeCommand = (cmd: string) => {
+    if (!cmd) return;
+    void copyText(cmd);
+    copiedUpgrade.set(true);
+    setTimeout(() => copiedUpgrade.set(false), 1600);
+  };
 
   const saveOverride = async () => {
     const extraArgs = extraFlags()
@@ -506,6 +546,18 @@ function AgentHarnessRow(props: { agent: AgentHarnessStatus; editing: boolean; o
             <If when={meta().versionBadge}>
               {(v) => <Text class={`shrink-0 font-mono ${uiType("2xs")} text-subtle`}>{v()}</Text>}
             </If>
+            <If when={hasUpdate() ? cliUpdate() : undefined}>
+              {(u) => (
+                <Text
+                  testID={`agent-update-badge-${props.agent.id}`}
+                  class={`shrink-0 rounded-sm corner-squircle px-1.5 py-0.5 font-mono ${uiType("2xs")} ${
+                    skippedUpdate() ? "bg-muted text-muted-foreground" : "bg-brand-soft text-brand-text"
+                  }`}
+                >
+                  {`→ v${u().latestVersion}`}
+                </Text>
+              )}
+            </If>
           </View>
           <View class="min-w-0 flex-row items-center gap-1.5">
             <Text class={`shrink-0 ${uiType("xs")} ${props.agent.available ? "text-subtle" : "text-muted-foreground"}`}>{meta().statusLabel}</Text>
@@ -529,6 +581,36 @@ function AgentHarnessRow(props: { agent: AgentHarnessStatus; editing: boolean; o
           </View>
         </View>
         <Presence show={!props.editing} class="shrink-0 flex-row items-center gap-1.5">
+          <If when={upgrading()}>
+            <Button
+              testID={`agent-update-btn-${props.agent.id}`}
+              label={tr("Updating…", "更新中…")}
+              size="sm"
+              variant="secondary"
+              disabled
+              onPress={() => {}}
+            />
+          </If>
+          <If when={!upgrading() && hasUpdate() && cliUpdate()?.canAutoUpgrade}>
+            <Button
+              testID={`agent-update-btn-${props.agent.id}`}
+              label={tr("Update", "更新")}
+              size="sm"
+              variant="primary"
+              icon="download"
+              onPress={() => void upgradeAgentCli(props.agent.id)}
+            />
+          </If>
+          <If when={!upgrading() && hasUpdate() && !cliUpdate()?.canAutoUpgrade}>
+            <Button
+              testID={`agent-update-manual-${props.agent.id}`}
+              label={manualUpdateOpen() ? tr("Hide", "隐藏") : tr("How to update", "更新指引")}
+              stableLabels={[tr("How to update", "更新指引"), tr("Hide", "隐藏")]}
+              size="sm"
+              variant="secondary"
+              onPress={() => manualUpdateOpen.set(!manualUpdateOpen())}
+            />
+          </If>
           <If when={managesProviders(props.agent)}>
             <Button label={tr("Providers", "服务商")} size="sm" icon="plug" onPress={() => showAgentSettings(props.agent.id)} />
           </If>
@@ -554,6 +636,106 @@ function AgentHarnessRow(props: { agent: AgentHarnessStatus; editing: boolean; o
           </If>
         </Presence>
       </View>
+      <Reveal open={showUpdatePanel()}>
+        <View testID={`agent-update-panel-${props.agent.id}`} class="pb-1 pl-6 pt-2">
+          <View class="gap-2 rounded-lg corner-squircle border border-border bg-sunken px-3 py-2.5">
+            <View class="flex-row items-center justify-between gap-2">
+              <View class="min-w-0 flex-1 flex-row items-center gap-2">
+                <If when={upgrading()}>
+                  <DotMatrixSpinner size={12} />
+                </If>
+                <If when={upgradeSucceeded()}>
+                  <Icon name="check" size={13} tone="success" />
+                </If>
+                <If when={upgradeFailed()}>
+                  <Icon name="alert" size={13} tone="warning" />
+                </If>
+                <Text class={`min-w-0 flex-1 truncate ${uiType("xs")} font-medium text-foreground`}>
+                  {upgrading()
+                    ? tf("Updating {name} via {channel}…", "正在通过 {channel} 更新 {name}…", {
+                        name: props.agent.name,
+                        channel: cliChannelDisplay(
+                          upgradeState()?.channel ?? cliUpdate()?.channel ?? "unknown",
+                          upgradeState()?.channelLabel ?? cliUpdate()?.channelLabel ?? "Custom",
+                        ),
+                      })
+                    : upgradeSucceeded()
+                      ? tf("Updated to v{version}", "已更新至 v{version}", {
+                          version: upgradeState()?.newVersion ?? cliUpdate()?.latestVersion ?? "",
+                        })
+                      : upgradeFailed()
+                        ? tr("Automatic update did not finish", "自动更新未完成，可改为手动执行下方命令")
+                        : tf("v{current} → v{latest} · {channel}", "v{current} → v{latest} · {channel}", {
+                            current: cliUpdate()?.currentVersion ?? "",
+                            latest: cliUpdate()?.latestVersion ?? "",
+                            channel: cliChannelDisplay(cliUpdate()?.channel ?? "unknown", cliUpdate()?.channelLabel ?? "Custom"),
+                          })}
+                </Text>
+              </View>
+              <If when={!upgrading() && hasUpdate() && !skippedUpdate() && cliUpdate()}>
+                <Button
+                  testID={`agent-update-skip-${props.agent.id}`}
+                  label={tr("Skip version", "跳过此版本")}
+                  variant="ghost"
+                  size="sm"
+                  onPress={() => skipAgentCliUpdate(props.agent.id)}
+                />
+              </If>
+              <If when={upgradeFailed() && cliUpdate()?.canAutoUpgrade}>
+                <Button
+                  testID={`agent-update-retry-${props.agent.id}`}
+                  label={tr("Retry", "重试")}
+                  variant="secondary"
+                  size="sm"
+                  onPress={() => void upgradeAgentCli(props.agent.id)}
+                />
+              </If>
+            </View>
+
+            <If when={upgradeFailed() ? upgradeState()?.error : undefined}>
+              {(err) => <Text class={`${uiType("xs")} leading-normal text-muted-foreground`}>{err()}</Text>}
+            </If>
+
+            <If when={upgrading() && (upgradeState()?.logs.length ?? 0) > 0}>
+              <View class="gap-0.5 rounded-md corner-squircle bg-background/70 px-2.5 py-1.5">
+                <Each of={(upgradeState()?.logs ?? []).slice(-4)} key={(line, i) => `${i}-${line}`}>
+                  {(line) => <Text class={`truncate font-mono ${uiType("2xs")} text-muted-foreground`}>{line()}</Text>}
+                </Each>
+              </View>
+            </If>
+
+            <If when={!upgrading() && !upgradeSucceeded() ? (upgradeState()?.fallbackCommand || cliUpdate()?.upgradeCommand) : undefined}>
+              {(cmd) => (
+                <View class="flex-row items-center gap-2">
+                  <Text class={`min-w-0 flex-1 truncate rounded-md corner-squircle bg-background/70 px-2 py-1 font-mono ${uiType("xs")} text-foreground`}>
+                    {cmd()}
+                  </Text>
+                  <Button
+                    testID={`agent-update-copy-cmd-${props.agent.id}`}
+                    label={copiedUpgrade() ? tr("Copied", "已复制") : tr("Copy", "拷贝")}
+                    stableLabels={[tr("Copy", "拷贝"), tr("Copied", "已复制")]}
+                    size="sm"
+                    icon={copiedUpgrade() ? "check" : "copy"}
+                    onPress={() => copyUpgradeCommand(cmd())}
+                  />
+                  <If when={upgradeState()?.releaseUrl || cliUpdate()?.releaseUrl}>
+                    {(url) => (
+                      <BaseButton
+                        role="link"
+                        onPress={() => void openUrl(url())}
+                        class={`${uiHeight(24)} shrink-0 flex-row items-center gap-1 rounded-md corner-squircle px-1.5 ${PRESS} ${FOCUS_RING} hover:bg-accent`}
+                      >
+                        <Text class={`${uiType("xs")} text-brand-text`}>{tr("Releases", "发布页")}</Text>
+                        <Icon name="external" size={11} tone="brand-text" />
+                      </BaseButton>
+                    )}
+                  </If>
+                </View>
+              )}
+            </If>
+          </View>
+        </View>
+      </Reveal>
       <Reveal open={props.editing}>
         <View class="gap-2.5 pb-1 pl-6 pt-3">
           <If when={!props.agent.available ? props.agent.installCommand : undefined}>
@@ -964,6 +1146,28 @@ function AgentsPage(props: { focus?: string }) {
   });
 
   const readyCount = computed(() => availableAgents().filter((a) => a.available).length);
+  const autoUpgradableCount = computed(() => allPendingCliUpdates().filter((u) => u.canAutoUpgrade).length);
+  const cliUpdatesStatusText = computed(() => {
+    const checked = cliUpdatesLastCheckedAt();
+    const pending = allPendingCliUpdates().length;
+    if (cliUpdatesChecking()) return tr("Checking installed and enabled engines for updates…", "正在检查已安装且启用的引擎更新…");
+    if (pending > 0) {
+      const base =
+        pending === 1
+          ? tr("1 installed engine has a newer version", "1 个已安装的引擎有新版本可用")
+          : tf("{count} installed engines have newer versions", "{count} 个已安装的引擎有新版本可用", { count: pending });
+      return checked ? `${base} · ${tf("Checked {time}", "上次检查：{time}", { time: relativeTime(checked, Date.now(), activeLanguage()) })}` : base;
+    }
+    if (checked) {
+      return tf("Checks installed and enabled engines in the background · Checked {time}", "后台静默检查已安装且启用的引擎 · 上次检查：{time}", {
+        time: relativeTime(checked, Date.now(), activeLanguage()),
+      });
+    }
+    return tr(
+      "Quietly checks installed and enabled engines in the background. Uninstalled or disabled engines are never queried.",
+      "在后台静默检查已安装且启用的引擎更新；未安装或已禁用的引擎不会联网检查。",
+    );
+  });
 
   const probe = async () => {
     refreshing.set(true);
@@ -1030,7 +1234,34 @@ function AgentsPage(props: { focus?: string }) {
       title={tr("Agents", "智能体")}
       lead={tr("Configure the coding engines and custom ACP agents available on this computer.", "配置这台电脑上的编码引擎与自定义 ACP 智能体。")}
     >
-      <SettingGroup title={tr("Coding Agent Harnesses", "编码智能体引擎")}>
+      <SettingGroup
+        title={tr("Coding Agent Harnesses", "编码智能体引擎")}
+        headerAccessory={
+          <View class="flex-row items-center gap-1.5">
+            <If when={autoUpgradableCount() >= 2}>
+              <Button
+                testID="agents-update-all"
+                label={anyCliUpgrading() ? tr("Updating…", "更新中…") : tf("Update all ({count})", "全部更新 ({count})", { count: autoUpgradableCount() })}
+                variant="primary"
+                size="sm"
+                icon={anyCliUpgrading() ? undefined : "download"}
+                disabled={anyCliUpgrading()}
+                onPress={() => void upgradeAllAgentClis()}
+              />
+            </If>
+            <Button
+              testID="agents-check-updates"
+              label={cliUpdatesChecking() ? tr("Checking…", "检测中…") : tr("Check updates", "检查更新")}
+              stableLabels={[tr("Check updates", "检查更新"), tr("Checking…", "检测中…")]}
+              variant="ghost"
+              size="sm"
+              icon="refresh"
+              disabled={cliUpdatesChecking()}
+              onPress={() => void checkAgentCliUpdates({ manual: true })}
+            />
+          </View>
+        }
+      >
         <View class="flex-row items-center gap-2 py-2.5">
           <TextField
             value={query()}
@@ -1080,6 +1311,31 @@ function AgentsPage(props: { focus?: string }) {
             <Text class={`${uiType("sm")} text-subtle`}>{tr("No matching agent harnesses.", "没有匹配的智能体引擎。")}</Text>
           </View>
         </If>
+      </SettingGroup>
+
+      <SettingGroup title={tr("CLI Updates", "CLI 更新")}>
+        <SettingRow
+          title={tr("Check for CLI updates automatically", "自动检查引擎 CLI 更新")}
+          description={cliUpdatesStatusText()}
+        >
+          <View class="shrink-0 flex-row items-center gap-2.5">
+            <Button
+              testID="agents-check-updates-now"
+              label={cliUpdatesChecking() ? tr("Checking…", "检测中…") : tr("Check now", "立即检查")}
+              stableLabels={[tr("Check now", "立即检查"), tr("Checking…", "检测中…")]}
+              size="sm"
+              variant="secondary"
+              disabled={cliUpdatesChecking()}
+              onPress={() => void checkAgentCliUpdates({ manual: true })}
+            />
+            <Switch
+              testID="agents-auto-update-switch"
+              label={tr("Check for CLI updates automatically", "自动检查引擎 CLI 更新")}
+              checked={agentAutoUpdateCheck()}
+              onChange={(on) => setAgentAutoUpdateCheck(on)}
+            />
+          </View>
+        </SettingRow>
       </SettingGroup>
 
       <SettingGroup title={tr("Custom ACP Agents", "自定义 ACP 智能体")}>
@@ -3432,7 +3688,9 @@ function SettingsNav(props: {
                       {(item) => {
                         const active = () => props.section === item().id;
                         const warn = () => item().id === "agents" && agentsNeedsSetup();
-                        const updateReady = () => item().id === "about" && hasAppUpdate();
+                        const updateReady = () =>
+                          (item().id === "about" && hasAppUpdate()) ||
+                          (item().id === "agents" && availableCliUpdates().length > 0);
                         const subtitle = () =>
                           warn()
                             ? tr("Needs setup", "需要配置")
