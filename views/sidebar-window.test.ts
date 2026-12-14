@@ -1,10 +1,12 @@
 import { expect, test } from "nsh/test";
 import {
+  anchoredSidebarOffset,
   nextSidebarWindowStart,
   SIDEBAR_WINDOW_EDGE_MARGIN,
   SIDEBAR_WINDOW_MIN_TOP_BUFFER,
   sidebarVisibleRange,
   sidebarWindowRowsFor,
+  type SidebarAnchoredPlacement,
   type SidebarWindowPlacement,
 } from "./sidebar-window";
 
@@ -152,4 +154,41 @@ test("collapsed content clamps a parked start, and re-expanded content can retur
   expect(clamped + WINDOW_ROWS).toBe(shorter.length);
 
   expect(nextSidebarWindowStart(long, 0, clamped, WINDOW_ROWS, VIEWPORT)).toBe(0);
+});
+
+function anchoredLayout(ids: readonly string[], height = 28): SidebarAnchoredPlacement[] {
+  let y = 0;
+  return ids.map((id) => {
+    const placement = { id, outerTop: y, outerHeight: height };
+    y += height;
+    return placement;
+  });
+}
+
+test("anchoredSidebarOffset follows insertions and removals above the viewport without disturbing top rest or reorders", () => {
+  const base = anchoredLayout(Array.from({ length: 40 }, (_, i) => `r${i}`));
+
+  // Resting at y = 0 stays pinned to the top even when rows are prepended.
+  const prepended = anchoredLayout(["new-a", "new-b", ...base.map((r) => r.id)]);
+  expect(anchoredSidebarOffset(base, prepended, 0, 300)).toBe(0);
+
+  // Scrolled down to y = 560 (row r20): prepending 2 rows above shifts offset by +56pt.
+  expect(anchoredSidebarOffset(base, prepended, 560, 300)).toBe(616);
+
+  // Removing 5 rows above the viewport shifts offset up by -140pt.
+  const trimmedAbove = anchoredLayout(base.slice(5).map((r) => r.id));
+  expect(anchoredSidebarOffset(base, trimmedAbove, 560, 300)).toBe(420);
+
+  // Pure reorder (same count & total height) leaves scroll offset untouched.
+  const reorderedIds = base.map((r) => r.id);
+  [reorderedIds[20], reorderedIds[21]] = [reorderedIds[21], reorderedIds[20]];
+  expect(anchoredSidebarOffset(base, anchoredLayout(reorderedIds), 560, 300)).toBe(560);
+
+  // If the top visible row itself disappears, anchor falls back to the next surviving visible row.
+  const removedFirstVisible = anchoredLayout([
+    "extra-above",
+    ...base.filter((r) => r.id !== "r20").map((r) => r.id),
+  ]);
+  // r21 was at 21*28 = 588; after +1 above and -1 (r20) above it, r21 is still at 588 -> delta 0.
+  expect(anchoredSidebarOffset(base, removedFirstVisible, 560, 300)).toBe(560);
 });

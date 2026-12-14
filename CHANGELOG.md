@@ -11,6 +11,12 @@ Format guidelines for contributors and agents are defined in `AGENTS.md` (`## Re
 
 ### Fixed
 
+## v0.3.14 (2026-12-14)
+
+### Fixed
+
+- **Reliable sidebar scrolling with long session lists**: Fixed large blank areas when scrolling down with many pinned Super Agents or a shorter window by removing the double-virtualization conflict, while preserving scroll anchoring when folders expand or collapse and keeping startup fast.
+
 ## v0.3.13 (2026-12-14)
 
 ### New

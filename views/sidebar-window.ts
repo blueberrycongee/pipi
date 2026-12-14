@@ -3,6 +3,10 @@ export type SidebarWindowPlacement = {
   outerHeight: number;
 };
 
+export type SidebarAnchoredPlacement = SidebarWindowPlacement & {
+  id: string;
+};
+
 export type SidebarVisibleRange = {
   first: number;
   last: number;
@@ -77,4 +81,34 @@ export function nextSidebarWindowStart(
   const slack = rows - visibleRows;
   const topBuffer = Math.min(slack, Math.max(SIDEBAR_WINDOW_MIN_TOP_BUFFER, Math.floor(slack / 2)));
   return clamp(first - topBuffer, 0, maxStart);
+}
+
+/**
+ * Keeps the viewport anchored to the first surviving visible row when rows are
+ * inserted or removed above it while the reader is scrolled down. Resting at
+ * the top (`offsetY <= 0`) and pure reorders (same row count and total height)
+ * do not shift the scroll offset.
+ */
+export function anchoredSidebarOffset(
+  prevLayout: readonly SidebarAnchoredPlacement[],
+  nextLayout: readonly SidebarAnchoredPlacement[],
+  offsetY: number,
+  viewportHeight: number,
+): number {
+  if (offsetY <= 0 || prevLayout.length === 0 || nextLayout.length === 0) return Math.max(0, offsetY);
+  const prevLast = prevLayout[prevLayout.length - 1];
+  const nextLast = nextLayout[nextLayout.length - 1];
+  const prevTotal = prevLast.outerTop + prevLast.outerHeight;
+  const nextTotal = nextLast.outerTop + nextLast.outerHeight;
+  if (prevLayout.length === nextLayout.length && prevTotal === nextTotal) return offsetY;
+
+  const { first, last } = sidebarVisibleRange(prevLayout, offsetY, viewportHeight);
+  const nextTopById = new Map<string, number>();
+  for (const item of nextLayout) nextTopById.set(item.id, item.outerTop);
+  for (let i = first; i <= last; i++) {
+    const prev = prevLayout[i];
+    const nextTop = nextTopById.get(prev.id);
+    if (nextTop !== undefined) return Math.max(0, offsetY + (nextTop - prev.outerTop));
+  }
+  return offsetY;
 }

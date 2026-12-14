@@ -1680,6 +1680,7 @@ test("a worktree delegation is live under its real project at once, with protoco
 type SidebarWindowMetrics = {
   flatRows: number;
   listRows: number;
+  mountedCells: number;
   windowStart: number;
   windowRows: number;
   viewport: number;
@@ -1945,6 +1946,224 @@ test("scrolling down across the first window shift never pulls rows backward", a
     prevStart = m.windowStart;
   }
   expect(crossedAgain).toBe(true);
+});
+
+function pinnedSuperAgentsSeed(count: number) {
+  const now = Date.now();
+  const ids = ["default", ...Array.from({ length: count - 1 }, (_, i) => `persona-${i + 1}`)];
+  const records = ids.map((personaId, i) => ({
+    id: `s_${personaId}`,
+    title: personaId === "default" ? "Pip" : `Agent ${i}`,
+    titleLocked: true,
+    persona: true,
+    personaId,
+    cwd: personaId === "default" ? "/Users/pip/.pipi/persona" : `/Users/pip/.pipi/personas/${personaId}`,
+    agentId: "pi",
+    agentName: "Pi",
+    driver: "pi",
+    runtimeMode: "full-access",
+    status: "idle",
+    unread: false,
+    loaded: true,
+    depth: 0,
+    createdAt: now - (count - i) * 10_000,
+    lastActive: now - (count - i) * 10_000,
+  }));
+  return { ids, records };
+}
+
+function numberedSessionsSeed(count: number) {
+  const base = Date.now();
+  return Array.from({ length: count }, (_, i) => ({
+    path: `/sessions/scroll-${String(i).padStart(3, "0")}.jsonl`,
+    id: `scroll-${i}`,
+    name: `Scroll Item ${String(i).padStart(3, "0")}`,
+    firstMessage: "",
+    messageCount: 6,
+    created: base - (i + 1) * 60_000,
+    modified: base - (i + 1) * 55_000,
+  }));
+}
+
+test("short-viewport sidebar with 17 pinned Super Agents stays filled through downward scroll, bottom fling, and return to top", async () => {
+  const { ids, records } = pinnedSuperAgentsSeed(17);
+  const sessions = numberedSessionsSeed(100);
+  const { dir, files } = noteFiles(8);
+  const app = await open("./Harness.tsx", {
+    width: 1000,
+    height: 740,
+    platform: "macos",
+    locale: "en-US",
+    reducedMotion: true,
+    storage: {
+      "harness.scenario": "multi",
+      "harness.dataDir": dir,
+      "harness.files": JSON.stringify(files),
+      "harness.sessions": JSON.stringify(sessions),
+      "harness.daemonSessions": JSON.stringify(records),
+      "pipi.prefs.v1": JSON.stringify({
+        workspaces: ["/Users/pip/code/pipi", "/Users/pip/code/nsh", "/Users/pip/code/pi-docs"],
+        activeWorkspace: "/Users/pip/code/pipi",
+        collapsedWorkspaces: ["/Users/pip/code/pipi", "/Users/pip/code/nsh", "/Users/pip/code/pi-docs"],
+        collapsedGroups: ["archived"],
+        pinnedPersonalAgentIds: ids,
+        sidebarOpen: true,
+      }),
+    },
+  });
+  await app.waitFor("text:What are we building?");
+  const list = "label:Workspaces and sessions";
+  await app.waitUntil(() => windowMetrics(app).flatRows >= 110);
+  await app.wait(120);
+
+  const listBox = app.layout(list)!;
+  expect(listBox.height).toBeLessThan(350);
+  expect(windowMetrics(app).mountedCells).toBeLessThanOrEqual(windowMetrics(app).windowRows + 2);
+
+  const visibleRecentCoverage = () => {
+    let minTop = Number.POSITIVE_INFINITY;
+    let maxBottom = Number.NEGATIVE_INFINITY;
+    let count = 0;
+    for (let i = 0; i < 100; i++) {
+      const box = app.layout(`id:sidebar-recents >> text:Scroll Item ${String(i).padStart(3, "0")}`);
+      if (!box) continue;
+      if (box.y + box.height > listBox.y && box.y < listBox.y + listBox.height) {
+        minTop = Math.min(minTop, box.y);
+        maxBottom = Math.max(maxBottom, box.y + box.height);
+        count++;
+      }
+    }
+    return { count, minTop, maxBottom };
+  };
+
+  // Continuous downward scroll across multiple window shifts past row 34:
+  // real rows must keep covering the viewport top-to-bottom without ever revealing blank spacers.
+  let prevStart = 0;
+  let shifts = 0;
+  for (let step = 1; step <= 18; step++) {
+    await app.scroll(list, 80);
+    await app.wait(30);
+    const m = windowMetrics(app);
+    expect(m.windowStart).toBeGreaterThanOrEqual(prevStart);
+    expect(m.mountedCells).toBeLessThanOrEqual(m.windowRows + 2);
+    if (m.windowStart > prevStart) shifts++;
+    prevStart = m.windowStart;
+    if (step >= 8) {
+      const cov = visibleRecentCoverage();
+      expect(cov.count).toBeGreaterThanOrEqual(7);
+      expect(cov.minTop).toBeLessThanOrEqual(listBox.y + 32);
+      expect(cov.maxBottom).toBeGreaterThanOrEqual(listBox.y + listBox.height - 28);
+    }
+  }
+  expect(shifts).toBeGreaterThanOrEqual(2);
+
+  // Fast fling straight to the bottom: last document row must reach the foot with zero blank spacer.
+  await app.scroll(list, 100_000);
+  await app.waitUntil(() => windowMetrics(app).bottomSpacer === 0);
+  const atFoot = windowMetrics(app);
+  expect(atFoot.windowStart + atFoot.windowRows).toBe(atFoot.flatRows);
+  const lastDoc = app.layout("id:sidebar-docs >> text:Note 1");
+  expect(lastDoc).not.toBeNull();
+  expect(lastDoc!.y).toBeLessThan(listBox.y + listBox.height);
+  expect(lastDoc!.y + lastDoc!.height).toBeGreaterThan(listBox.y + listBox.height - 24);
+
+  // Fast fling straight back to the top: Workspaces heading returns to the real top.
+  await app.scroll(list, -100_000);
+  await app.waitUntil(() => windowMetrics(app).windowStart === 0);
+  expect(windowMetrics(app).topSpacer).toBe(0);
+  const topHeading = app.layout("id:sidebar-workspaces-heading-label");
+  expect(topHeading).not.toBeNull();
+  expect(topHeading!.y).toBeLessThan(listBox.y + 30);
+
+  // Scroll down again after returning to top and confirm window advancement still covers the viewport.
+  prevStart = 0;
+  let shiftsAgain = 0;
+  for (let step = 1; step <= 14; step++) {
+    await app.scroll(list, 80);
+    await app.wait(30);
+    const m = windowMetrics(app);
+    expect(m.windowStart).toBeGreaterThanOrEqual(prevStart);
+    if (m.windowStart > prevStart) shiftsAgain++;
+    prevStart = m.windowStart;
+    if (step >= 8) {
+      const cov = visibleRecentCoverage();
+      expect(cov.count).toBeGreaterThanOrEqual(7);
+      expect(cov.maxBottom).toBeGreaterThanOrEqual(listBox.y + listBox.height - 28);
+    }
+  }
+  expect(shiftsAgain).toBeGreaterThanOrEqual(1);
+});
+
+test("toggling folders in a short-viewport 17-Super-Agent sidebar keeps scrolled rows filled with zero blank spacers", async () => {
+  const { ids, records } = pinnedSuperAgentsSeed(17);
+  const sessions = numberedSessionsSeed(90);
+  const { dir, files } = noteFiles(6);
+  const app = await open("./Harness.tsx", {
+    width: 1000,
+    height: 740,
+    platform: "macos",
+    locale: "en-US",
+    reducedMotion: true,
+    storage: {
+      "harness.scenario": "multi",
+      "harness.dataDir": dir,
+      "harness.files": JSON.stringify(files),
+      "harness.sessions": JSON.stringify(sessions),
+      "harness.daemonSessions": JSON.stringify(records),
+      "pipi.prefs.v1": JSON.stringify({
+        workspaces: ["/Users/pip/code/pipi", "/Users/pip/code/nsh", "/Users/pip/code/pi-docs"],
+        activeWorkspace: "/Users/pip/code/pipi",
+        collapsedWorkspaces: ["/Users/pip/code/pipi", "/Users/pip/code/nsh", "/Users/pip/code/pi-docs"],
+        collapsedGroups: ["archived"],
+        pinnedPersonalAgentIds: ids,
+        sidebarOpen: true,
+      }),
+    },
+  });
+  await app.waitFor("text:What are we building?");
+  const list = "label:Workspaces and sessions";
+  await app.waitUntil(() => windowMetrics(app).flatRows >= 100);
+  await app.wait(120);
+  const listBox = app.layout(list)!;
+
+  // Collapse Workspaces, then scroll deep into Recent and verify real rows fill the viewport.
+  await app.press("id:sidebar-workspaces-heading");
+  await app.wait(80);
+  for (let step = 0; step < 12; step++) {
+    await app.scroll(list, 80);
+    await app.wait(25);
+  }
+  expect(windowMetrics(app).windowStart).toBeGreaterThan(10);
+  let visibleCount = 0;
+  let maxBottom = Number.NEGATIVE_INFINITY;
+  for (let i = 0; i < 90; i++) {
+    const box = app.layout(`id:sidebar-recents >> text:Scroll Item ${String(i).padStart(3, "0")}`);
+    if (box && box.y + box.height > listBox.y && box.y < listBox.y + listBox.height) {
+      visibleCount++;
+      maxBottom = Math.max(maxBottom, box.y + box.height);
+    }
+  }
+  expect(visibleCount).toBeGreaterThanOrEqual(7);
+  expect(maxBottom).toBeGreaterThanOrEqual(listBox.y + listBox.height - 28);
+
+  // Return to top, expand Workspaces, collapse then re-expand pipi folder, then scroll all the way to the bottom.
+  await app.scroll(list, -100_000);
+  await app.waitUntil(() => windowMetrics(app).windowStart === 0);
+  await app.press("id:sidebar-workspaces-heading");
+  await app.waitFor("label:Collapse pipi");
+  await app.press("label:Collapse pipi");
+  await app.waitFor("label:Expand pipi");
+  await app.press("label:Expand pipi");
+  await app.waitFor("label:Collapse pipi");
+  await app.wait(80);
+
+  await app.scroll(list, 100_000);
+  await app.waitUntil(() => windowMetrics(app).bottomSpacer === 0);
+  const atFoot = windowMetrics(app);
+  expect(atFoot.windowStart + atFoot.windowRows).toBe(atFoot.flatRows);
+  const lastNote = app.layout("id:sidebar-docs >> text:Note 1");
+  expect(lastNote).not.toBeNull();
+  expect(lastNote!.y + lastNote!.height).toBeGreaterThan(listBox.y + listBox.height - 24);
 });
 
 /** A Super Agent's registry record, as the daemon reports it. */
