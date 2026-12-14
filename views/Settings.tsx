@@ -1,9 +1,10 @@
-import { batch, cleanup, computed, createAnimatedValue, effect, keymap, List, openUrl, Overlay, platform, reduceMotion, Scroll, signal, Text, untracked, View } from "nsh";
-import type { InputRef, JSX, ViewStyle } from "nsh";
+import { Animated, batch, cleanup, computed, createAnimatedValue, effect, Image, keymap, List, openUrl, Overlay, platform, reduceMotion, Scroll, signal, Text, untracked, View } from "nsh";
+import type { AnimatedValue, InputRef, JSX, ViewStyle } from "nsh";
 import { AlertDialog, Button as BaseButton, Input, Popover } from "nsh/base";
 import { BUILTIN_AGENTS } from "../agents/catalog";
 import type { AcpDistribution, AcpRegistryEntry, AcpRegistryResult, AgentHarnessStatus, RuntimeMode } from "../agents/types";
 import manifest from "../nsh.json";
+import appIcon from "../icon.png";
 import { editorPreferenceChoices, openLabel, type EditorChoice } from "../lib/editors";
 import { basename, compactNumber, compactPath, formatInteger, money, relativeTime, tildePath } from "../lib/format";
 import { undoableAction } from "../lib/undoable";
@@ -166,7 +167,7 @@ import { Icon } from "../ui/Icon";
 import { InkTag } from "../ui/InkTag";
 import { StudioMat } from "../ui/StudioMat";
 import { SETTINGS_SECTIONS as SECTIONS } from "../lib/settings-sections";
-import { animateNextLayout, delayedFade, keepLast, LayerActive, popupHiddenStyle, popupLeavingStyle, popupStyle, Presence, Reveal, ViewDeck } from "../ui/motion";
+import { animateNextLayout, appForeground, delayedFade, keepLast, LayerActive, popupHiddenStyle, popupLeavingStyle, popupStyle, Presence, Reveal, ViewDeck } from "../ui/motion";
 import { FOCUS_RING, POPUP, PRESS, SETTING_CARD_SURFACE, settingCardSurface, WALLPAPER_FROST } from "../ui/styles";
 import { tip } from "../ui/Tip";
 import { readingType, codeType, uiHeight, uiIconSize, uiMinHeight, uiType } from "../ui/typography";
@@ -3103,6 +3104,66 @@ function MobileBetaPanel() {
   );
 }
 
+const ABOUT_STAR_CYCLE_MS = 3600;
+const ABOUT_STAR_INPUT = [0, 0.12, 0.22, 0.32, 0.42, 0.55, 0.76, 1];
+
+/** Test-only: hands the About star's phase value to Settings tests so reduced-motion, layer gating, and unmount cleanup are directly verifiable. */
+let aboutStarProbe: ((phase: AnimatedValue) => void) | null = null;
+export function _setAboutStarProbe(probe: ((phase: AnimatedValue) => void) | null) {
+  aboutStarProbe = probe;
+}
+
+/** A playful, restrained compositor-driven twinkle beside the About GitHub row copy. */
+export function AboutGitHubStar() {
+  const layerActive = LayerActive();
+  const phase = createAnimatedValue(0);
+  aboutStarProbe?.(phase);
+  const scale = phase.interpolate({
+    inputRange: ABOUT_STAR_INPUT,
+    outputRange: [1, 1, 1.12, 0.94, 1.06, 1, 1.02, 1],
+  });
+  const rotate = phase.interpolate({
+    inputRange: ABOUT_STAR_INPUT,
+    outputRange: ["0deg", "0deg", "-8deg", "6deg", "-3deg", "0deg", "0deg", "0deg"],
+  });
+  const opacity = phase.interpolate({
+    inputRange: ABOUT_STAR_INPUT,
+    outputRange: [1, 0.96, 1, 0.74, 1, 0.96, 0.9, 1],
+  });
+  const animated = () => !reduceMotion() && appForeground() && layerActive();
+
+  effect(() => {
+    if (!animated()) {
+      void phase.stop();
+      phase.set(0);
+      return;
+    }
+    phase.set(0);
+    const animation = Animated.keyframes(phase, {
+      keyframes: [0, 1],
+      duration: ABOUT_STAR_CYCLE_MS,
+      easing: "linear",
+      iterations: "infinite",
+      frameRate: 24,
+    });
+    void animation.start();
+    cleanup(() => animation.stop());
+  });
+  cleanup(() => void phase.stop());
+
+  const size = () => uiIconSize(15);
+  return (
+    <View
+      testID="about-github-star"
+      accessibilityElementsHidden
+      class="shrink-0 items-center justify-center"
+      style={animated() ? { width: size(), height: size(), opacity, transform: [{ scale }, { rotate }] } : { width: size(), height: size() }}
+    >
+      <Icon name="star" size={size()} tone="warning" />
+    </View>
+  );
+}
+
 function About() {
   const versionTaps = signal(0);
   const betaPanelOpen = signal(false);
@@ -3126,7 +3187,7 @@ function About() {
     >
       <View class={`relative items-center overflow-hidden ${cardSurface()} px-8 pb-8 pt-9`}>
         <StudioMat testID="about-studio-mat" pattern="dots" />
-        <Pip size={88} listening />
+        <Image testID="about-app-icon" src={appIcon} class="size-[88px] rounded-[22px] corner-squircle" fadeDuration={0} accessibilityElementsHidden />
         <View class="mt-4 flex-row items-center gap-2">
           <Text class={`${uiType("2xl")} font-semibold tracking-tight text-foreground`}>pipi</Text>
           <View class="items-center justify-center">
@@ -3166,11 +3227,13 @@ function About() {
           <PathValue path={backend().dataDir()} />
         </SettingRow>
         <Rule />
-        <SettingRow title={tr("pipi on GitHub", "GitHub 上的 pipi")}>
+        <SettingRow title={tr("Support our open-source project", "支持我们的开源项目")} titleAccessory={<AboutGitHubStar />}>
           <Button
-            label={tr("Open Link", "打开链接")}
+            testID="about-github"
+            icon="github"
+            label={tr("Explore on GitHub", "去 GitHub 看看")}
             size="sm"
-            variant="ghost"
+            variant="secondary"
             onPress={() => void openUrl("https://github.com/blueberrycongee/pipi")}
           />
         </SettingRow>

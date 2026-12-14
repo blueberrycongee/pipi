@@ -36,22 +36,25 @@ const DRAFT = "id:sidebar-workspaces >> text:New session";
 const RECENT_DRAFT = "id:sidebar-recents >> text:New session";
 const weight = (app: App, selector: string) => (app.count(selector) ? app.spanStyle(selector).fontWeight : 0);
 
-test("the wide sidebar footer opens the command palette without a GitHub link", async () => {
+test("the wide sidebar footer links to pipi on GitHub while keeping mod+k for the command palette", async () => {
   const app = await launch("welcome");
   await app.waitFor("text:What are we building?");
 
-  expect(app.count("label:pipi on GitHub")).toBe(0);
-  expect(app.count("label:Command palette")).toBe(1);
+  expect(app.count("label:pipi on GitHub")).toBe(1);
+  expect(app.count("label:Command palette")).toBe(0);
 
   await app.hover("id:sidebar-recents >> text:Release notes for 0.1");
-  await app.hover("label:Command palette");
+  await app.hover("label:pipi on GitHub");
   await app.wait(800);
-  await app.waitFor("text:Command palette");
-  await app.waitFor("text:⌘K");
+  await app.waitFor("text:pipi on GitHub");
 
-  await app.press("label:Command palette");
+  await app.press("label:pipi on GitHub");
+  expect(app.openedUrls()).toEqual(["https://github.com/blueberrycongee/pipi"]);
+
+  await app.keyboard.press("mod+k");
   await app.waitFor("label:Commands");
-  expect(app.openedUrls()).toEqual([]);
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => app.count("label:Commands") === 0);
 });
 
 test("Chat leads Workspaces, collapsed cap stays fixed at 6, and expanding appends hidden folders cleanly", async () => {

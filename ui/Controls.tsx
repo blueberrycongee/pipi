@@ -176,11 +176,18 @@ export function TextField(props: {
 }
 
 /** A settings row: what it is and what it does on the left, its control on the right. */
-export function SettingRow(props: { title: string; description?: string; children?: JSX.Element }) {
+export function SettingRow(props: { title: string; titleAccessory?: JSX.Element; description?: string; children?: JSX.Element }) {
   return (
     <View class={`${uiMinHeight(44)} flex-row items-center justify-between gap-4 py-2.5`}>
       <View class="min-w-0 flex-1 gap-0.5">
-        <Text class={`${uiType("base")} text-foreground`}>{props.title}</Text>
+        {props.titleAccessory ? (
+          <View class="min-w-0 flex-row items-center gap-1">
+            <Text class={`shrink truncate ${uiType("base")} text-foreground`}>{props.title}</Text>
+            {props.titleAccessory}
+          </View>
+        ) : (
+          <Text class={`${uiType("base")} text-foreground`}>{props.title}</Text>
+        )}
         {props.description ? <Text class={`${uiType("sm")} leading-relaxed text-muted-foreground`}>{props.description}</Text> : null}
       </View>
       {props.children}

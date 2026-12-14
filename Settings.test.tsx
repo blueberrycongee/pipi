@@ -4,11 +4,15 @@
 //
 //   nsh test Settings.test.tsx
 //   nsh test Settings.test.tsx --target macos
+import { signal } from "nsh";
+import type { AnimatedValue } from "nsh";
 import { afterAll, expect, open, test } from "nsh/test";
 import type { App } from "nsh/test";
 import { removeTempDirs, tempDir } from "./tests/temp-tree";
 import { decodeLumGridAsync, pixelDiff } from "./dev/frames";
 import { WALLPAPER_PRESET_META, WALLPAPER_PRESETS } from "./lib/wallpaper";
+import { LayerActive } from "./ui/motion";
+import { _setAboutStarProbe, AboutGitHubStar } from "./views/Settings";
 
 afterAll(removeTempDirs);
 
@@ -186,7 +190,7 @@ test("General appearance mounts the studio theme picker in one wide row and pers
   expect(prefs().themePreset).toBe("paper");
 });
 
-test("About offers the repository link and leaves coat selection to General", async () => {
+test("About pairs the fixed app icon with a single-line repository link", async () => {
   const app = await open("./Harness.tsx", {
     width: 1180, height: 780, platform: "macos", locale: "en-US",
     storage: { "harness.scenario": "welcome" },
@@ -196,11 +200,89 @@ test("About offers the repository link and leaves coat selection to General", as
   expect(app.texts()).not.toContain("Cats");
   await app.press("id:pip-coat-toggle");
   await app.waitFor("text:Cats");
+  await app.press("label:Calico");
   await app.press("id:pip-coat-toggle");
   await app.press("id:settings-nav-about");
-  await app.waitFor("text:pipi on GitHub");
-  expect(app.texts()).toContain("Open Link");
+  await app.waitFor("id:about-github");
+  expect(app.count("id:about-app-icon")).toBe(1);
+  const icon = app.layout("id:about-app-icon")!;
+  expect(Math.round(icon.width)).toBe(88);
+  expect(Math.round(icon.height)).toBe(88);
+  expect(app.texts()).toContain("Support our open-source project");
+  expect(app.count("id:about-github-star")).toBe(1);
+  const labelBox = app.layout("text:Support our open-source project")!;
+  const starBox = app.layout("id:about-github-star")!;
+  const buttonBox = app.layout("id:about-github")!;
+  expect(starBox.width).toBeGreaterThan(0);
+  expect(starBox.height).toBeGreaterThan(0);
+  expect(starBox.x).toBeGreaterThanOrEqual(labelBox.x + labelBox.width - 1);
+  expect(starBox.x + starBox.width).toBeLessThanOrEqual(buttonBox.x + 1);
+  expect(Math.abs((starBox.y + starBox.height / 2) - (labelBox.y + labelBox.height / 2))).toBeLessThanOrEqual(3);
+  expect(app.texts()).not.toContain("Open source");
+  expect(app.texts()).not.toContain("Source code, release notes, and feedback.");
+  expect(app.texts()).toContain("Explore on GitHub");
+  expect(app.texts()).not.toContain("Open Link");
   expect(app.texts()).not.toContain("Change its coat");
+  await app.press("id:about-github");
+  expect(app.openedUrls()).toEqual(["https://github.com/blueberrycongee/pipi"]);
+});
+
+test("About GitHub star respects reduced motion and cleans up on layer hide and unmount", async () => {
+  const app = await open("./Harness.tsx", {
+    width: 1180,
+    height: 780,
+    platform: "macos",
+    locale: "en-US",
+    reducedMotion: true,
+    storage: { "harness.scenario": "welcome" },
+  });
+  await app.waitFor("text:What are we building?");
+  await app.press("label:Settings");
+  await app.press("id:settings-nav-about");
+  await app.waitFor("id:about-github-star");
+  expect(app.count("id:about-github-star")).toBe(1);
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => app.count("id:settings-nav-about") === 0);
+
+  let probed: AnimatedValue | undefined;
+  let stops = 0;
+  const sets: number[] = [];
+  _setAboutStarProbe((phase) => {
+    probed = phase;
+    const origStop = phase.stop.bind(phase);
+    phase.stop = (() => {
+      stops++;
+      return origStop();
+    }) as typeof phase.stop;
+    const origSet = phase.set.bind(phase);
+    phase.set = ((value: number) => {
+      sets.push(value);
+      return origSet(value);
+    }) as typeof phase.set;
+  });
+  try {
+    const mounted = signal(true);
+    const active = signal(true);
+    <If when={mounted()}>
+      <LayerActive.Provider value={active}>
+        <AboutGitHubStar />
+      </LayerActive.Provider>
+    </If>;
+    expect(probed).toBeDefined();
+    expect(sets).toContain(0);
+
+    const stopsBeforeHide = stops;
+    sets.length = 0;
+    active.set(false);
+    expect(stops).toBeGreaterThan(stopsBeforeHide);
+    expect(sets).toContain(0);
+
+    const stopsBeforeUnmount = stops;
+    mounted.set(false);
+    expect(stops).toBeGreaterThan(stopsBeforeUnmount);
+  } finally {
+    _setAboutStarProbe(null);
+  }
 });
 
 test("About uses the studio mat and InkTag version while keeping the five-tap Mobile Beta unlock", async () => {

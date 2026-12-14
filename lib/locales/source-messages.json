@@ -1,7 +1,7 @@
 {
   "generatedBy": "scripts/extract-i18n.mjs",
   "description": "Statically extracted English source messages and their Simplified Chinese baseline. Keys are exact English source strings; values are the existing zh translation.",
-  "count": 2257,
+  "count": 2259,
   "messages": {
     "  in {place}": "  于 {place}",
     " · selection": " · 选中的内容",
@@ -837,6 +837,7 @@
     "Expand Sidebar": "展开侧边栏",
     "Expired": "已过期",
     "Explain how the tenant resolver caches lookups": "讲讲租户解析器怎么缓存查找结果",
+    "Explore on GitHub": "去 GitHub 看看",
     "Export as HTML": "导出为 HTML",
     "Export failed": "导出失败",
     "Export the session as HTML": "导出为 HTML",
@@ -1899,6 +1900,7 @@
     "Super Agent Panel": "Super Agent 面板",
     "Super Agents": "Super Agent",
     "Supervised": "需确认",
+    "Support our open-source project": "支持我们的开源项目",
     "Swap split sides": "交换左右分屏",
     "Switch computer": "切换电脑",
     "Switch Permission Mode": "切换权限模式",
