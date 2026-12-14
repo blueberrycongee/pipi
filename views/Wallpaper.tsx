@@ -696,6 +696,16 @@ function veilLayer(on: () => boolean) {
  * pane's content dims and lands above them, so a session change never blinks
  * the picture. Where no backdrop filter draws, a conversation gets the solid page.
  */
+/** The reading veil's backdrop style as last evaluated, exported for headless resize tests. */
+export const paneVeilReadingGlassProbe = { glassEffect: "", backdropFilter: "" };
+
+function readingVeilGlass(): ViewStyle | undefined {
+  const style = glassDuringResize(PAGE_GLASS);
+  paneVeilReadingGlassProbe.glassEffect = style?.glassEffect ?? "";
+  paneVeilReadingGlassProbe.backdropFilter = style?.backdropFilter ?? "";
+  return style;
+}
+
 export function PaneVeil(props: { docked: boolean; reading: boolean }) {
   const page = veilLayer(() => props.docked);
   const read = veilLayer(() => props.reading);
@@ -716,7 +726,7 @@ export function PaneVeil(props: { docked: boolean; reading: boolean }) {
         >
           <View
             class="pointer-events-none absolute inset-0"
-            style={{ ...glassDuringResize(PAGE_GLASS), backgroundImage: wash(READING_WASH), opacity: read.amount }}
+            style={{ ...readingVeilGlass(), backgroundImage: wash(READING_WASH), opacity: read.amount }}
           />
         </If>
       </If>

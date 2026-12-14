@@ -81,9 +81,15 @@ export function SwipeDrawer(props: {
   const visible = signal(initialOpen);
   const dragging = signal(false);
 
-  // Sync width animated value on rotation / resize without rebuilding nodes.
+  // Sync width animated value on rotation / resize without rebuilding nodes,
+  // skipping wide-desktop resizes where the swipe drawer is inactive.
+  let lastSyncedWidth = untracked(drawerWidth);
   effect(() => {
-    widthVal.set(drawerWidth());
+    if (!activeEnabled()) return;
+    const nextWidth = drawerWidth();
+    if (nextWidth === lastSyncedWidth) return;
+    lastSyncedWidth = nextWidth;
+    widthVal.set(nextWidth);
   });
 
   // UI-thread-derived transforms & scrim opacity — guaranteed zero desync at 120Hz.
@@ -167,11 +173,15 @@ export function SwipeDrawer(props: {
 
   // React to external open/close changes (menu button tap, picking a session, scrim tap, Android back).
   let prevOpen = initialOpen;
+  let prevEnabled = untracked(activeEnabled);
   effect(() => {
     const enabled = activeEnabled();
     const open = enabled && props.open();
     untracked(() => {
       if (!enabled) {
+        const wasEnabled = prevEnabled;
+        prevEnabled = false;
+        if (!wasEnabled) return;
         prevOpen = false;
         flight = null;
         liveProgress = 0;
@@ -183,6 +193,7 @@ export function SwipeDrawer(props: {
         visible.set(false);
         return;
       }
+      prevEnabled = true;
       if (dragging()) {
         prevOpen = open;
         return;

@@ -11,6 +11,16 @@ Format guidelines for contributors and agents are defined in `AGENTS.md` (`## Re
 
 ### Fixed
 
+## v0.3.11 (2026-12-14)
+
+### Fixed
+
+- **Zero ASCII wallpaper bleed-through during window resize**: Preserved macOS hardware-composited reading-veil and surface backdrop blur across live window and split-sash resizes so live ASCII and ambient wallpapers stay smoothly frosted behind chats instead of flashing through sharply.
+
+### Improved
+
+- **Lower macOS resize overhead**: Avoided keeping the hidden top hover bar's full-width Liquid Glass view mounted when invisible and skipped off-screen drawer animation updates during desktop window resizes.
+
 ## v0.3.10 (2026-12-14)
 
 ### Improved

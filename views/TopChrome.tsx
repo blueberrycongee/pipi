@@ -460,6 +460,29 @@ export function TopChrome(props: {
   });
 
   const barRevealed = computed(() => stripHovered() || Boolean(props.extraHover?.()));
+  // Keep the full-width hover bar's native glass unmounted while hidden at opacity 0
+  // so window resizes do not churn an invisible full-span NSGlassEffectView.
+  const hoverBarGlassActive = signal(false);
+  let hoverBarGlassTimer: ReturnType<typeof setTimeout> | undefined;
+  effect(() => {
+    const revealed = barRevealed();
+    untracked(() => {
+      clearTimeout(hoverBarGlassTimer);
+      hoverBarGlassTimer = undefined;
+      if (revealed) {
+        hoverBarGlassActive.set(true);
+      } else if (hoverBarGlassActive()) {
+        hoverBarGlassTimer = setTimeout(() => {
+          hoverBarGlassTimer = undefined;
+          hoverBarGlassActive.set(false);
+        }, 200);
+      }
+    });
+  });
+  cleanup(() => {
+    clearTimeout(hoverBarGlassTimer);
+    hoverBarGlassTimer = undefined;
+  });
   const framedByHeaderBand = computed(
     () => (platform.os === "windows" || platform.os === "linux") && Boolean(wallpaper()) && Boolean(props.headerBandVisible?.()),
   );
@@ -503,7 +526,7 @@ export function TopChrome(props: {
           style={{
             height: hoverBarHeight(),
             opacity: barRevealed() ? 1 : 0,
-            ...(wallpaper() && WALLPAPER_FROST ? glassDuringResize(GLASS_REGULAR) : undefined),
+            ...(hoverBarGlassActive() && wallpaper() && WALLPAPER_FROST ? glassDuringResize(GLASS_REGULAR) : undefined),
           }}
         />
       </If>

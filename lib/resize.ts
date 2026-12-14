@@ -14,14 +14,17 @@ export const resizeBurstActive = () => windowResizeBurst() || sashResizeBurst();
 
 /**
  * A backdrop-filter blur while its surface is resizing repaints a blurred copy
- * of everything behind it on every frame. On macOS, native Liquid Glass
- * (`NSGlassEffectView` via `glassEffect`) is hardware-composited and must stay
- * mounted through window and split-sash resizes so glass surfaces never flash
- * off and back on; pure `backdropFilter`-only surfaces (and non-macOS frosted
- * blurs) still drop during the burst and return after the input rests.
+ * of everything behind it on every frame on software/non-Apple compositors.
+ * On macOS, both native Liquid Glass (`NSGlassEffectView` via `glassEffect`)
+ * and native backdrop blurs (`NSVisualEffectView` / `PlainBlur` via
+ * `backdropFilter`) are hardware-composited by WindowServer and must stay
+ * mounted through window and split-sash resizes so reading veils, frosted
+ * sheets, and glass islands never flash off and expose raw wallpaper behind
+ * them. Non-macOS frosted blurs still drop during the burst and return after
+ * the input rests.
  */
 export function glassDuringResize<T extends ViewStyle | undefined>(style: T): T | undefined {
-  if (platform.os === "macos" && style?.glassEffect) return style;
+  if (platform.os === "macos" && (style?.glassEffect || style?.backdropFilter)) return style;
   return resizeBurstActive() ? undefined : style;
 }
 

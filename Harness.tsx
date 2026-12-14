@@ -72,8 +72,10 @@ import { env } from "./lib/env";
 import { _setTitleBarAreaOverrideForTest } from "./lib/layout";
 import { glassDuringResize, resizeBurstActive } from "./lib/resize";
 import { transcriptMaskMetrics } from "./lib/scroll-mask";
-import { GLASS_REGULAR, PAGE_GLASS } from "./ui/styles";
+import { GLASS_REGULAR, PAGE_GLASS, SIDEBAR_GLASS } from "./ui/styles";
+import { stageCanvasStyle } from "./ui/StageSurface";
 import { applicationMenuInstallLog, applicationMenuInstalls, Shell, sidebarGlassProbe } from "./views/Shell";
+import { paneVeilReadingGlassProbe } from "./views/Wallpaper";
 import { composerCaretProbe, composerGlassProbe } from "./views/Composer";
 import { sidebarMetrics } from "./views/Sidebar";
 import { chatResizeMetrics, chatSurfaceParking } from "./views/Chat";
@@ -312,23 +314,31 @@ Storage.getItem("harness.scenario").then(async (scenario) => {
     }, 20);
   }
   if (await Storage.getItem("harness.resizeDebug")) {
+    let burstTopGlassCount = 0;
     setInterval(() => {
       const burst = resizeBurstActive();
       const glassRegular = glassDuringResize(GLASS_REGULAR);
       const backdropOnly = glassDuringResize(PAGE_GLASS);
+      const sidebarBlur = glassDuringResize(SIDEBAR_GLASS);
+      const stageCanvas = stageCanvasStyle();
+      const glassSnapshot = {
+        burst,
+        topChrome: { ...topChromeGlassProbe },
+        personaCapsule: { ...personaCapsuleGlassProbe },
+        sidebar: { ...sidebarGlassProbe },
+        composer: { ...composerGlassProbe },
+        paneVeilReading: { ...paneVeilReadingGlassProbe },
+        glassRegular: { glassEffect: glassRegular?.glassEffect ?? "", backdropFilter: glassRegular?.backdropFilter ?? "" },
+        backdropOnly: { glassEffect: backdropOnly?.glassEffect ?? "", backdropFilter: backdropOnly?.backdropFilter ?? "" },
+        sidebarBlur: { glassEffect: sidebarBlur?.glassEffect ?? "", backdropFilter: sidebarBlur?.backdropFilter ?? "" },
+        stageCanvas: { glassEffect: stageCanvas?.glassEffect ?? "", backdropFilter: stageCanvas?.backdropFilter ?? "" },
+      };
       void Storage.setItem("harness.surfaceParking", JSON.stringify(Object.fromEntries(chatSurfaceParking)));
-      void Storage.setItem(
-        "harness.topGlass",
-        JSON.stringify({
-          burst,
-          topChrome: { ...topChromeGlassProbe },
-          personaCapsule: { ...personaCapsuleGlassProbe },
-          sidebar: { ...sidebarGlassProbe },
-          composer: { ...composerGlassProbe },
-          glassRegular: { glassEffect: glassRegular?.glassEffect ?? "", backdropFilter: glassRegular?.backdropFilter ?? "" },
-          backdropOnly: { glassEffect: backdropOnly?.glassEffect ?? "", backdropFilter: backdropOnly?.backdropFilter ?? "" },
-        }),
-      );
+      void Storage.setItem("harness.topGlass", JSON.stringify(glassSnapshot));
+      if (burst) {
+        burstTopGlassCount += 1;
+        void Storage.setItem("harness.topGlassDuringBurst", JSON.stringify({ ...glassSnapshot, count: burstTopGlassCount }));
+      }
       void Storage.setItem("harness.resizeBurst", burst ? "1" : "");
       void Storage.setItem("harness.transcriptMaskBuilds", String(transcriptMaskMetrics.builds));
       void Storage.setItem("harness.chatResizeMetrics", JSON.stringify(chatResizeMetrics));

@@ -112,16 +112,24 @@ function visibleSurfaceKey(app: App): number {
 type GlassEntry = { glassEffect?: string; backdropFilter?: string };
 type GlassSnapshot = {
   burst?: boolean;
+  count?: number;
   topChrome?: GlassEntry;
   personaCapsule?: GlassEntry;
   sidebar?: GlassEntry;
   composer?: GlassEntry;
+  paneVeilReading?: GlassEntry;
   glassRegular?: GlassEntry;
   backdropOnly?: GlassEntry;
+  sidebarBlur?: GlassEntry;
+  stageCanvas?: GlassEntry;
 };
 
 function readGlass(app: App): GlassSnapshot {
   return JSON.parse(app.storage()["harness.topGlass"] ?? "{}") as GlassSnapshot;
+}
+
+function readBurstGlass(app: App): GlassSnapshot {
+  return JSON.parse(app.storage()["harness.topGlassDuringBurst"] ?? "{}") as GlassSnapshot;
 }
 
 type ChatResizeMetrics = {
@@ -162,7 +170,8 @@ function expectTopGlassDuringBurst(app: App, hadNativeGlass: boolean) {
       expect(glass[surface]?.glassEffect).toBe("clear");
       expect(glass[surface]?.backdropFilter).toBe("blur(32px) saturate(190%)");
     } else {
-      expect(glass[surface]?.backdropFilter).toBe("");
+      // On macOS, backdropFilter-only surfaces (NSVisualEffectView) stay hardware-composited across resize bursts.
+      expect(glass[surface]?.backdropFilter).toBe("blur(28px) saturate(180%)");
     }
   }
 }
@@ -175,9 +184,6 @@ function expectMacNativeGlassActive(app: App) {
   if (glass.topChrome?.glassEffect === "clear") {
     expect(glass.composer?.glassEffect).toBe("regular");
     expect(glass.composer?.backdropFilter).toBe("blur(28px) saturate(180%)");
-  } else if (glass.burst) {
-    expect(glass.composer?.glassEffect ?? "").toBe("");
-    expect(glass.composer?.backdropFilter).toBe("");
   } else {
     expect(glass.composer?.glassEffect ?? "").toBe("");
     expect(glass.composer?.backdropFilter).toBe("blur(28px) saturate(180%)");
@@ -449,7 +455,7 @@ test("the top chrome and persona capsule respect glassDuringResize across window
   expectTopGlassAtRest(app);
 }, 30000);
 
-test("macOS native glassEffect stays active during window resize and split-sash drag while backdropFilter-only drops", async () => {
+test("macOS keeps both native glassEffect and backdropFilter-only surfaces active during window resize and split-sash drag", async () => {
   const app = await launch();
   await app.waitFor("text:What are we building?");
   await app.press(row(REFACTOR));
@@ -459,18 +465,21 @@ test("macOS native glassEffect stays active during window resize and split-sash 
 
   expectMacNativeGlassActive(app);
   expect(readGlass(app).backdropOnly?.backdropFilter).toBe("blur(22px) saturate(170%)");
+  expect(readGlass(app).sidebarBlur?.backdropFilter).toBe("blur(18px) saturate(170%)");
 
-  // Window resize burst: macOS native glassEffect stays active; backdropFilter-only drops.
+  // Window resize burst: both native glassEffect and backdropFilter-only stay mounted on macOS.
   await app.setViewport(1010, 760);
   await app.waitUntil(() => readGlass(app).burst === true, { timeout: 1000 });
   expectMacNativeGlassActive(app);
-  expect(readGlass(app).backdropOnly?.backdropFilter).toBe("");
+  expect(readGlass(app).backdropOnly?.backdropFilter).toBe("blur(22px) saturate(170%)");
+  expect(readGlass(app).sidebarBlur?.backdropFilter).toBe("blur(18px) saturate(170%)");
 
   await app.waitUntil(() => readGlass(app).burst === false, { timeout: 1000 });
   expectMacNativeGlassActive(app);
   expect(readGlass(app).backdropOnly?.backdropFilter).toBe("blur(22px) saturate(170%)");
+  expect(readGlass(app).sidebarBlur?.backdropFilter).toBe("blur(18px) saturate(170%)");
 
-  // Split-sash drag: macOS native glassEffect stays active; backdropFilter-only drops.
+  // Split-sash drag: both native glassEffect and backdropFilter-only stay mounted on macOS.
   await app.rightClick(row(NOTES));
   await app.chooseMenuItem("Split Right");
   await app.waitFor("id:split-pane");
@@ -481,16 +490,70 @@ test("macOS native glassEffect stays active during window resize and split-sash 
   await app.dragAndHold("id:split-resize-sash-hit", { x: -40 });
   await app.waitUntil(() => readGlass(app).burst === true, { timeout: 1000 });
   expectMacNativeGlassActive(app);
-  expect(readGlass(app).backdropOnly?.backdropFilter).toBe("");
+  expect(readGlass(app).backdropOnly?.backdropFilter).toBe("blur(22px) saturate(170%)");
+  expect(readGlass(app).sidebarBlur?.backdropFilter).toBe("blur(18px) saturate(170%)");
 
   await app.drop();
   await app.waitUntil(() => readGlass(app).burst === false, { timeout: 1000 });
   expectMacNativeGlassActive(app);
   expect(readGlass(app).backdropOnly?.backdropFilter).toBe("blur(22px) saturate(170%)");
+  expect(readGlass(app).sidebarBlur?.backdropFilter).toBe("blur(18px) saturate(170%)");
 }, 30000);
 
-test("non-macOS glassDuringResize still drops glass during window resize bursts", async () => {
-  const app = await launch("welcome", {}, "windows");
+test("macOS Super Agent reading veil keeps PAGE_GLASS and StageSurface blur mounted over ASCII wallpaper during resize", async () => {
+  const asciiWallpaper = {
+    path: "preset:ascii",
+    name: "ASCII",
+    width: 1920,
+    height: 1080,
+    adjustment: { focalX: 0.5, focalY: 0.5, zoom: 1 },
+    kind: "shader",
+    preset: "ascii",
+  };
+  const app = await launch("history", {
+    "harness.history": PERSONA_HISTORY,
+    "pipi.prefs.v1": JSON.stringify({ wallpaper: asciiWallpaper, sidebarOpen: true, onboardingCompleted: true }),
+  });
+  await app.waitFor("id:sidebar-pip");
+  await app.press("id:sidebar-pip");
+  await app.waitFor("id:persona-header-capsule");
+  await app.wait(260);
+  await app.waitUntil(() => readGlass(app).burst === false, { timeout: 1000 });
+
+  expect(readGlass(app).paneVeilReading?.backdropFilter).toBe("blur(22px) saturate(170%)");
+  expect(readGlass(app).stageCanvas?.backdropFilter).toBe("blur(36px) saturate(160%)");
+
+  const burstCountBefore = readBurstGlass(app).count ?? 0;
+  await app.setViewport(980, 740);
+  await app.waitUntil(() => (readBurstGlass(app).count ?? 0) > burstCountBefore, { timeout: 1000 });
+  const duringWindowResize = readBurstGlass(app);
+  expect(duringWindowResize.burst).toBe(true);
+  expect(duringWindowResize.paneVeilReading?.backdropFilter).toBe("blur(22px) saturate(170%)");
+  expect(duringWindowResize.stageCanvas?.backdropFilter).toBe("blur(36px) saturate(160%)");
+
+  await app.waitUntil(() => readGlass(app).burst === false, { timeout: 1000 });
+  expect(readGlass(app).paneVeilReading?.backdropFilter).toBe("blur(22px) saturate(170%)");
+  expect(readGlass(app).stageCanvas?.backdropFilter).toBe("blur(36px) saturate(160%)");
+
+  await app.rightClick(row(NOTES));
+  await app.chooseMenuItem("Split Right");
+  await app.waitFor("id:split-pane");
+  await app.waitFor(`id:split-pane >> text:${NOTES}`);
+  await app.wait(180);
+  await app.waitUntil(() => readGlass(app).burst === false, { timeout: 1000 });
+
+  await app.dragAndHold("id:split-resize-sash-hit", { x: -40 });
+  await app.waitUntil(() => readGlass(app).burst === true, { timeout: 1000 });
+  expect(readGlass(app).paneVeilReading?.backdropFilter).toBe("blur(22px) saturate(170%)");
+  expect(readGlass(app).stageCanvas?.backdropFilter).toBe("blur(36px) saturate(160%)");
+  await app.drop();
+  await app.waitUntil(() => readGlass(app).burst === false, { timeout: 1000 });
+  expect(readGlass(app).paneVeilReading?.backdropFilter).toBe("blur(22px) saturate(170%)");
+  expect(readGlass(app).stageCanvas?.backdropFilter).toBe("blur(36px) saturate(160%)");
+}, 30000);
+
+test("non-macOS glassDuringResize still drops glass and backdropFilter during window resize bursts", async () => {
+  const app = await launch("welcome", { "harness.wallpaper": "{}" }, "windows");
   await app.waitFor("text:What are we building?");
   await app.wait(120);
   await app.waitUntil(() => readGlass(app).burst === false, { timeout: 1000 });
@@ -498,6 +561,8 @@ test("non-macOS glassDuringResize still drops glass during window resize bursts"
   expect(readGlass(app).glassRegular?.glassEffect).toBe("regular");
   expect(readGlass(app).composer?.backdropFilter).toBe("blur(28px) saturate(180%)");
   expect(readGlass(app).backdropOnly?.backdropFilter).toBe("blur(22px) saturate(170%)");
+  expect(readGlass(app).sidebarBlur?.backdropFilter).toBe("blur(18px) saturate(170%)");
+  expect(readGlass(app).stageCanvas?.backdropFilter).toBe("blur(36px) saturate(160%)");
 
   await app.setViewport(1010, 760);
   await app.waitUntil(() => readGlass(app).burst === true, { timeout: 1000 });
@@ -506,9 +571,13 @@ test("non-macOS glassDuringResize still drops glass during window resize bursts"
   expect(readGlass(app).composer?.glassEffect).toBe("");
   expect(readGlass(app).composer?.backdropFilter).toBe("");
   expect(readGlass(app).backdropOnly?.backdropFilter).toBe("");
+  expect(readGlass(app).sidebarBlur?.backdropFilter).toBe("");
+  expect(readGlass(app).stageCanvas?.backdropFilter).toBe("");
 
   await app.waitUntil(() => readGlass(app).burst === false, { timeout: 1000 });
   expect(readGlass(app).glassRegular?.glassEffect).toBe("regular");
   expect(readGlass(app).composer?.backdropFilter).toBe("blur(28px) saturate(180%)");
   expect(readGlass(app).backdropOnly?.backdropFilter).toBe("blur(22px) saturate(170%)");
+  expect(readGlass(app).sidebarBlur?.backdropFilter).toBe("blur(18px) saturate(170%)");
+  expect(readGlass(app).stageCanvas?.backdropFilter).toBe("blur(36px) saturate(160%)");
 }, 30000);
