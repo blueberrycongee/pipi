@@ -247,6 +247,20 @@ const SMS_RECEIPT_HEIGHT = 24;
 const SMS_ROW_BOTTOM_PAD = 1.5;
 /** A cluster-leading bubble's top padding; used only for the conservative short-content estimate. */
 const SMS_ROW_LEAD_PAD = 14;
+/**
+ * Maximum vertical flight distance (pt) from composer lift-off to the bubble's
+ * resting seat for Throw + Morph. Bottom-pinned sends hop ~100–160pt cleanly;
+ * empty or sparse top-of-thread sends (350–650pt) drag on the soft vertical
+ * spring and fall back to `useSmsBubbleEntrance` pop-in instead.
+ */
+export const MAX_THROW_VERTICAL_SPAN_PT = 220;
+/**
+ * Maximum off-bottom distance (pt) allowed when launching Throw + Morph while
+ * not actively tail-following (matches `FOLLOW_THRESHOLD`).
+ */
+export const MAX_THROW_OFF_BOTTOM_PT = 48;
+/** Even while tail-following (e.g. rapid bursts growing content mid-glide), never launch Throw + Morph from far above the end. */
+const MAX_THROW_FOLLOWING_LAG_PT = 180;
 
 /** Identity token of one isolated persona surface's Throw + Morph state. */
 export interface SmsThrowSurface {
@@ -281,6 +295,13 @@ interface SmsThrowSurfaceState {
   /** The list's animated scroll offset, registered by this surface — read once per flight, at measure time. */
   scrollFeed: AnimatedValue | undefined;
   scrollMetrics: { offset: number; maxOffset: number; contentHeight: number; viewportHeight: number; lastEventAt: number };
+  /** Measured content extent before the list has ever overflowed/scrolled (does not touch `scrollRevision` or `lastEventAt`). */
+  unscrolledContentHeight: number;
+  unscrolledViewportHeight: number;
+  /** Whether the surface is currently following the tail (`tail`/`horizon` or `nearBottom`). */
+  scrollFollowing: boolean;
+  /** Latest distance-from-end reported by the pane (covers growth while released in `free` mode). */
+  reportedDistanceFromEnd: number;
   scrollRevision: number;
   scrollDirection: 1 | -1;
   composerInputMetrics: { frameHeight: number; restHeight: number };
@@ -311,6 +332,10 @@ function createSmsThrowSurfaceState(surface: SmsThrowSurface): SmsThrowSurfaceSt
     bubbleNodes: new Map<string, ViewRef>(),
     scrollFeed: undefined,
     scrollMetrics: { offset: 0, maxOffset: 0, contentHeight: 0, viewportHeight: 0, lastEventAt: 0 },
+    unscrolledContentHeight: 0,
+    unscrolledViewportHeight: 0,
+    scrollFollowing: true,
+    reportedDistanceFromEnd: 0,
     scrollRevision: 0,
     scrollDirection: 1,
     composerInputMetrics: { frameHeight: 0, restHeight: 0 },
@@ -413,6 +438,25 @@ export function noteThrowFootEnd(end: number, surface?: SmsThrowSurface) {
 
 export function noteThrowWorkingFooterHeight(height: number, surface?: SmsThrowSurface) {
   surfaceState(surface).throwWorkingFooterHeight = Math.max(0, height);
+}
+
+/** Mirrors whether the surface is tail-following and how far off the bottom it rests. */
+export function noteThrowScrollState(following: boolean, distanceFromEnd: number, surface?: SmsThrowSurface) {
+  const state = surfaceState(surface);
+  state.scrollFollowing = following;
+  state.reportedDistanceFromEnd = Number.isFinite(distanceFromEnd) ? Math.max(0, distanceFromEnd) : 0;
+}
+
+/**
+ * Mirrors measured content extent for short conversations that have not yet
+ * overflowed the viewport (so `onScroll` has never fired). Kept separate from
+ * `scrollMetrics` so it never perturbs `scrollRevision` or `scrollAtRest`.
+ */
+export function noteThrowContentExtent(contentHeight: number, viewportHeight: number, surface?: SmsThrowSurface) {
+  const state = surfaceState(surface);
+  if (state.scrollMetrics.lastEventAt > 0 && state.scrollMetrics.maxOffset > 0.5) return;
+  if (Number.isFinite(contentHeight) && contentHeight > 0) state.unscrolledContentHeight = contentHeight;
+  if (Number.isFinite(viewportHeight) && viewportHeight > 0) state.unscrolledViewportHeight = viewportHeight;
 }
 
 /** The chat pane's one listener for a synchronous composer-collapse prediction. */
@@ -1013,23 +1057,54 @@ function startMorphAnimations(flight: SmsThrowFlight, onScaleDone: () => void) {
   void flight.tailOpacity.timing(1, { duration: TAIL_IN_MS, easing: easeOutQuad });
 }
 
+export interface SmsThrowEligibilityInput {
+  reducedMotion: boolean;
+  hasText: boolean;
+  hasLayerRoot: boolean;
+  contentHeight: number;
+  distanceFromBottom: number;
+  following: boolean;
+  verticalSpan: number;
+}
+
+/**
+ * Pure Throw + Morph admission gate. Returns `true` only when the conversation
+ * has laid-out content near the bottom of the viewport and the bubble's flight
+ * from composer to seat is a crisp short hop (`<= MAX_THROW_VERTICAL_SPAN_PT`).
+ * First messages, sparse top-of-viewport threads, and sends triggered while
+ * scrolled up in history return `false` so `useSmsBubbleEntrance` pops them in
+ * cleanly without a slow cross-screen flight.
+ */
+export function evaluateSmsThrowEligibility(input: SmsThrowEligibilityInput): boolean {
+  if (input.reducedMotion || !input.hasText || !input.hasLayerRoot) return false;
+  if (!Number.isFinite(input.contentHeight) || input.contentHeight <= 0) return false;
+  const dist = Number.isFinite(input.distanceFromBottom) ? Math.max(0, input.distanceFromBottom) : Infinity;
+  if ((!input.following && dist > MAX_THROW_OFF_BOTTOM_PT) || dist > MAX_THROW_FOLLOWING_LAG_PT) return false;
+  if (!Number.isFinite(input.verticalSpan) || input.verticalSpan < 0 || input.verticalSpan > MAX_THROW_VERTICAL_SPAN_PT) return false;
+  return true;
+}
+
+function effectiveContentHeight(state: SmsThrowSurfaceState) {
+  return state.scrollMetrics.contentHeight > 0 ? state.scrollMetrics.contentHeight : state.unscrolledContentHeight;
+}
+
 function pinnedRestingBubbleBottom(state: SmsThrowSurfaceState, composerShrink: number) {
-  const viewport = state.scrollMetrics.viewportHeight || state.paneHeight;
+  const viewport = state.scrollMetrics.viewportHeight || state.unscrolledViewportHeight || state.paneHeight;
   const footAfter = Math.max(0, state.throwFootEnd - composerShrink);
   return viewport - footAfter - PIP_THROW_RESERVED_FOOTER_HEIGHT - SMS_RECEIPT_HEIGHT - SMS_ROW_BOTTOM_PAD;
 }
 
 /** The conservative resting bottom of the new bubble before its row has laid out. */
 function estimateRestingBubbleBottom(state: SmsThrowSurfaceState, estimatedHeight: number, composerShrink: number) {
-  const scrollMetrics = state.scrollMetrics;
+  const contentHeight = effectiveContentHeight(state);
   const pinnedBottom = pinnedRestingBubbleBottom(state, composerShrink);
   const footAfter = Math.max(0, state.throwFootEnd - composerShrink);
-  if (scrollMetrics.contentHeight <= 0) return Math.max(48, pinnedBottom);
+  if (contentHeight <= 0) return Math.max(48, pinnedBottom);
   // In a short, unpinned conversation the padding under the list does not push
   // the rows: estimate the slot from the footer's current content position
   // instead. When the content does fill the viewport, the pinned bottom is the
   // higher of the two and correctly wins the min.
-  const footerTop = scrollMetrics.contentHeight - Math.max(state.throwFootEnd, footAfter) - state.throwWorkingFooterHeight;
+  const footerTop = contentHeight - Math.max(state.throwFootEnd, footAfter) - state.throwWorkingFooterHeight;
   const flowingBottom = footerTop + estimatedHeight + SMS_ROW_LEAD_PAD;
   return Math.max(48, Math.min(pinnedBottom, flowingBottom));
 }
@@ -1040,7 +1115,9 @@ function estimateRestingBubbleBottom(state: SmsThrowSurfaceState, estimatedHeigh
  * first-frame stall or a parked takeoff — toward a conservative same-direction
  * estimate; the exact slot measurement then bends the in-flight springs with
  * their velocity intact. Returns `true` when the flight started (caller's real
- * bubble stays hidden until handoff); `false` under reduced motion.
+ * bubble stays hidden until handoff); `false` under reduced motion or when the
+ * send should use `useSmsBubbleEntrance` pop-in instead (empty/short thread
+ * cross-screen hop or scrolled-up history return).
  */
 export function launchSmsThrow(rowId: string, text: string, opts?: { folded?: boolean; surface?: SmsThrowSurface }): boolean {
   if (untracked(reduceMotion)) return false;
@@ -1074,11 +1151,6 @@ export function launchSmsThrow(rowId: string, text: string, opts?: { folded?: bo
   const originRight = origin.x + origin.width + BUBBLE_PAD_X;
   const originBottom = origin.y + origin.height;
 
-  // Let the list shrink its composer padding in the caller's same batch. This
-  // is what turns insertion-plus-collapse into one net scroll rather than a
-  // down-then-up double jump.
-  if (composerShrink > 0.5) state.composerShrinkListener?.(composerShrink);
-
   const folded = Boolean(opts?.folded);
   const fontScale = readingSize() / FONT_SIZES.reading.default;
   const estimate = estimateUserBubbleMetrics(text, maxWidth, fontScale, folded, bubbleLineHeight(), 2 * BUBBLE_PAD_Y);
@@ -1095,6 +1167,28 @@ export function launchSmsThrow(rowId: string, text: string, opts?: { folded?: bo
   const rightRail = colLeft + colW;
   const estTargetX = rightRail - unitWidth;
   const estTargetY = estimateRestingBubbleBottom(state, estimate.height, composerShrink);
+
+  const contentHeight = effectiveContentHeight(state);
+  const scrollGap = state.scrollMetrics.contentHeight > 0 ? Math.max(0, state.scrollMetrics.maxOffset - state.scrollMetrics.offset) : 0;
+  const distanceFromBottom = Math.max(scrollGap, state.reportedDistanceFromEnd);
+  if (
+    !evaluateSmsThrowEligibility({
+      reducedMotion: false,
+      hasText: true,
+      hasLayerRoot: true,
+      contentHeight,
+      distanceFromBottom,
+      following: state.scrollFollowing,
+      verticalSpan: startY - estTargetY,
+    })
+  ) {
+    return false;
+  }
+
+  // Let the list shrink its composer padding in the caller's same batch. This
+  // is what turns insertion-plus-collapse into one net scroll rather than a
+  // down-then-up double jump.
+  if (composerShrink > 0.5) state.composerShrinkListener?.(composerShrink);
 
   const now = Date.now();
   let scaleDone!: () => void;
@@ -1223,6 +1317,10 @@ export function resetSmsThrows(surface?: SmsThrowSurface) {
   state.scrollMetrics.contentHeight = 0;
   state.scrollMetrics.viewportHeight = 0;
   state.scrollMetrics.lastEventAt = 0;
+  state.unscrolledContentHeight = 0;
+  state.unscrolledViewportHeight = 0;
+  state.scrollFollowing = true;
+  state.reportedDistanceFromEnd = 0;
   state.scrollDirection = 1;
   state.throwWorkingFooterHeight = 0;
   refreshComposerOrigin(state);

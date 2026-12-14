@@ -4,7 +4,7 @@ import * as path from "node:path";
 
 const STICKY_WINDOW_MS = 10 * 60_000;
 const MAX_MESSAGES = 200;
-const MAX_HOPS = 2;
+const MAX_HOPS = 4;
 const MAX_GROUP_NAME_CHARS = 80;
 const MAX_GROUP_MEMBERS = 32;
 const MAX_GROUP_MESSAGE_CHARS = 16_000;
@@ -206,28 +206,44 @@ export function removePersonaFromAllGroups(store, personaId) {
   return { affected, deleted: toDelete };
 }
 
-export function resolveRouteTarget(store, groupId, mentions, availability) {
+export function resolveRouteTarget(store, groupId, mentions, availability, options = {}) {
   const group = getGroup(store, groupId);
   if (!group) throw new Error(`group ${groupId} not found`);
   const members = new Set(group.memberPersonaIds);
+  // 1. Explicit @mentions always win strictly, regardless of busy state.
   if (Array.isArray(mentions) && mentions.length > 0) {
     const first = mentions.find((m) => members.has(m));
     if (first) return { targetPersonaId: first, hop: 0 };
   }
-  let targetPersonaId;
-  if (group.lastActivePersonaId && members.has(group.lastActivePersonaId)) {
-    if (group.lastActiveAt && Date.now() - group.lastActiveAt <= STICKY_WINDOW_MS) {
-      targetPersonaId = group.lastActivePersonaId;
-    }
+  const now = typeof options?.now === "number" && Number.isFinite(options.now) ? options.now : Date.now();
+  const rng = typeof options?.rng === "function" ? options.rng : Math.random;
+  const isBusy = (id) => {
+    if (typeof availability?.isBusy === "function") return Boolean(availability.isBusy(id));
+    if (typeof availability?.isIdle === "function") return !availability.isIdle(id);
+    return false;
+  };
+  const isIdle = (id) => {
+    if (typeof availability?.isIdle === "function") return Boolean(availability.isIdle(id)) && !isBusy(id);
+    return !isBusy(id);
+  };
+  // 2. Sticky continuity: stay with the last active member within 10 minutes if it is idle.
+  if (
+    group.lastActivePersonaId &&
+    members.has(group.lastActivePersonaId) &&
+    typeof group.lastActiveAt === "number" &&
+    now - group.lastActiveAt <= STICKY_WINDOW_MS &&
+    !isBusy(group.lastActivePersonaId)
+  ) {
+    return { targetPersonaId: group.lastActivePersonaId, hop: 0 };
   }
-  targetPersonaId ||= group.defaultPersonaId || group.memberPersonaIds[0];
-  // An unaddressed group message should not wait behind one member's unrelated
-  // long-running 1:1 task when another member can answer now. Explicit @mentions
-  // already returned above and always stay strict.
-  if (targetPersonaId && availability?.isBusy?.(targetPersonaId)) {
-    const idle = group.memberPersonaIds.find((id) => id !== targetPersonaId && availability?.isIdle?.(id));
-    if (idle) targetPersonaId = idle;
-  }
+  // 3. New group, expired sticky window, or busy sticky member: randomly pick an idle member
+  // (falling back to any non-busy member, or all members when everyone is busy).
+  const idleMembers = group.memberPersonaIds.filter((id) => isIdle(id));
+  const nonBusyMembers = idleMembers.length > 0 ? idleMembers : group.memberPersonaIds.filter((id) => !isBusy(id));
+  const pool = nonBusyMembers.length > 0 ? nonBusyMembers : group.memberPersonaIds;
+  const sample = Number(rng());
+  const clamped = Number.isFinite(sample) ? Math.min(Math.max(sample, 0), 1 - Number.EPSILON) : 0;
+  const targetPersonaId = pool[Math.floor(clamped * pool.length)] ?? pool[0];
   return { targetPersonaId, hop: 0 };
 }
 

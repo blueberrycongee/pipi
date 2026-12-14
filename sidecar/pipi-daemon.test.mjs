@@ -14,6 +14,7 @@ import {
   ControlWebSocketConnection,
   conversationStarted,
   createWsFrameReader,
+  extractPersonaSpecialty,
   idleUnloadDue,
   idleUnloadMsFor,
   isUnloadableIdleSession,
@@ -7610,8 +7611,827 @@ test("session_send exchange limit resets on real human input at either end and i
     /exchange limit reached between these two sessions/,
   );
   const createdGroup = (await ctrl.call("group_create", { name: "Reset Group", memberPersonaIds: ["default", "nova"], defaultPersonaId: "default" })).group;
-  await ctrl.call("group_send", { groupId: createdGroup.id, message: "group-human-reset" });
+  await ctrl.call("group_send", { groupId: createdGroup.id, mentions: ["default"], message: "group-human-reset" });
   await ctrl.call("wait", { sessionId: pipPersona.id });
   const afterGroupHuman = await ctrl.call("send", { sessionId: receiver.id, message: "pip-after-group-reset", fromSessionId: pipPersona.id });
   assert.equal(afterGroupHuman.attributedFrom, pipPersona.id);
+});
+
+function writeGroup2MockAgent(dir) {
+  const controlDir = path.join(dir, "g2-control");
+  fs.mkdirSync(controlDir, { recursive: true });
+  const rulesPath = path.join(controlDir, "rules.json");
+  const promptsLogPath = path.join(controlDir, "prompts.jsonl");
+  const mcpResultsLogPath = path.join(controlDir, "mcp-results.jsonl");
+  fs.writeFileSync(rulesPath, "[]");
+  const scriptPath = path.join(dir, "mock-g2-pi.mjs");
+  const code = `#!/usr/bin/env node
+import fs from "node:fs";
+import path from "node:path";
+
+if (process.argv[2] === "--version") {
+  process.stdout.write("1.8.0\\n");
+  process.exit(0);
+}
+
+const CONTROL_DIR = ${JSON.stringify(controlDir)};
+const RULES_PATH = ${JSON.stringify(rulesPath)};
+const PROMPTS_LOG = ${JSON.stringify(promptsLogPath)};
+const MCP_LOG = ${JSON.stringify(mcpResultsLogPath)};
+let seq = 0;
+let messages = [];
+const sessionFile = path.join(process.cwd(), "g2-transcript-" + process.pid + ".jsonl");
+let streaming = false;
+let aborted = false;
+const queued = { steering: [], followUp: [] };
+const emit = (record) => process.stdout.write(JSON.stringify(record) + "\\n");
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function saveMessages() {
+  try {
+    fs.writeFileSync(sessionFile, messages.map((message) => JSON.stringify({ type: "message", message })).join("\\n") + (messages.length ? "\\n" : ""));
+  } catch {}
+}
+
+async function callMcp(name, args) {
+  const res = await fetch(process.env.PIPI_ORCHESTRATOR_URL, {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: "Bearer " + process.env.PIPI_ORCHESTRATOR_TOKEN },
+    body: JSON.stringify({ jsonrpc: "2.0", id: ++seq, method: "tools/call", params: { name, arguments: args } }),
+  });
+  return res.json();
+}
+
+async function waitGate(name) {
+  const file = path.join(CONTROL_DIR, "gate-" + name);
+  const deadline = Date.now() + 12000;
+  while (!aborted && Date.now() < deadline) {
+    if (fs.existsSync(file)) return;
+    await sleep(15);
+  }
+}
+
+function matchRule(prompt) {
+  let rules = [];
+  try { rules = JSON.parse(fs.readFileSync(RULES_PATH, "utf8")); } catch {}
+  const cwd = process.cwd();
+  for (const rule of rules) {
+    if (!rule || typeof rule !== "object") continue;
+    if (rule.cwdIncludes && !cwd.includes(rule.cwdIncludes)) continue;
+    if (rule.match && !prompt.includes(rule.match)) continue;
+    if (rule.notMatch && prompt.includes(rule.notMatch)) continue;
+    if (rule.regex && !new RegExp(rule.regex).test(prompt)) continue;
+    if (rule.once) {
+      const marker = path.join(CONTROL_DIR, "fired-" + rule.once);
+      try {
+        fs.writeFileSync(marker, "1", { flag: "wx" });
+      } catch {
+        continue;
+      }
+    }
+    return rule;
+  }
+  return undefined;
+}
+
+async function oneTurn(prompt, images = []) {
+  const user = { role: "user", content: images.length ? [{ type: "text", text: prompt }, ...images] : prompt, timestamp: Date.now() };
+  messages.push(user);
+  saveMessages();
+  try {
+    fs.appendFileSync(PROMPTS_LOG, JSON.stringify({ cwd: process.cwd(), pid: process.pid, prompt, imageCount: images.length, at: Date.now() }) + "\\n");
+  } catch {}
+  emit({ type: "turn_start" });
+  emit({ type: "message_start", message: user });
+  emit({ type: "message_end", message: user });
+
+  const rule = matchRule(prompt);
+  let reply = rule?.reply ?? "ack";
+  if (rule?.waitBeforeCalls) await waitGate(rule.waitBeforeCalls);
+  if (Array.isArray(rule?.calls)) {
+    for (const call of rule.calls) {
+      try {
+        const res = await callMcp(call.name, call.args || {});
+        fs.appendFileSync(MCP_LOG, JSON.stringify({ tag: call.tag || call.name, name: call.name, res, at: Date.now() }) + "\\n");
+      } catch (err) {
+        fs.appendFileSync(MCP_LOG, JSON.stringify({ tag: call.tag || call.name, name: call.name, thrown: String(err?.message || err), at: Date.now() }) + "\\n");
+      }
+    }
+  }
+  if (rule?.wait) await waitGate(rule.wait);
+
+  const asst = { role: "assistant", content: [{ type: "text", text: reply }], stopReason: aborted ? "aborted" : "stop", timestamp: Date.now() };
+  messages.push(asst);
+  saveMessages();
+  emit({ type: "message_start", message: asst });
+  emit({ type: "message_end", message: asst });
+  emit({ type: "turn_end" });
+}
+
+async function run(prompt, images = []) {
+  streaming = true;
+  aborted = false;
+  emit({ type: "agent_start" });
+  let next = { text: prompt, images };
+  while (next) {
+    await oneTurn(next.text, next.images || []);
+    if (aborted) break;
+    const text = queued.steering.shift() ?? queued.followUp.shift();
+    next = text === undefined ? undefined : { text, images: [] };
+    if (next) emit({ type: "queue_update", steering: [...queued.steering], followUp: [...queued.followUp] });
+  }
+  streaming = false;
+  emit({ type: "agent_end", willRetry: false });
+  emit({ type: "agent_settled", aborted });
+}
+
+function answer(cmd) {
+  if (cmd.type === "get_state") {
+    return { sessionId: "mock-g2", sessionFile, isStreaming: streaming, isCompacting: false, messageCount: messages.length, pendingMessageCount: queued.steering.length + queued.followUp.length, thinkingLevel: "medium", steeringMode: "one-at-a-time", followUpMode: "one-at-a-time", autoCompactionEnabled: true, model: { id: "mock-1", name: "Mock 1", api: "mock", provider: "mock", reasoning: true, input: ["text", "image"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } } };
+  }
+  if (cmd.type === "get_messages") return { messages };
+  if (cmd.type === "get_entries") return { entries: messages.map((message, i) => ({ type: "message", id: String(i), parentId: i ? String(i - 1) : null, message })), leafId: messages.length ? String(messages.length - 1) : null };
+  if (cmd.type === "abort") {
+    aborted = streaming;
+    queued.steering.length = 0;
+    queued.followUp.length = 0;
+    emit({ type: "queue_update", steering: [], followUp: [] });
+    return {};
+  }
+  if (cmd.type === "prompt" || cmd.type === "steer" || cmd.type === "follow_up") {
+    const text = String(cmd.message ?? "");
+    if (streaming) {
+      const steer = cmd.type === "steer" || cmd.streamingBehavior === "steer";
+      (steer ? queued.steering : queued.followUp).push(text);
+      emit({ type: "queue_update", steering: [...queued.steering], followUp: [...queued.followUp] });
+      return { disposition: "queued" };
+    }
+    void run(text, Array.isArray(cmd.images) ? cmd.images : []);
+    return { disposition: "started" };
+  }
+  return {};
+}
+
+let buffer = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk) => {
+  buffer += chunk;
+  for (let at = buffer.indexOf("\\n"); at !== -1; at = buffer.indexOf("\\n")) {
+    const line = buffer.slice(0, at);
+    buffer = buffer.slice(at + 1);
+    if (!line.trim()) continue;
+    let cmd;
+    try { cmd = JSON.parse(line); } catch { continue; }
+    try {
+      emit({ id: cmd.id, type: "response", command: cmd.type, success: true, data: answer(cmd) });
+    } catch (error) {
+      emit({ id: cmd.id, type: "response", command: cmd.type, success: false, error: String(error?.message || error) });
+    }
+  }
+});
+process.stdin.on("end", () => process.exit(0));
+`;
+  fs.writeFileSync(scriptPath, code, { mode: 0o755 });
+  return {
+    mockBin: scriptPath,
+    setRules: (rules) => fs.writeFileSync(rulesPath, JSON.stringify(rules, null, 2)),
+    release: (name) => fs.writeFileSync(path.join(controlDir, `gate-${name}`), "go"),
+    readPrompts: () =>
+      fs.existsSync(promptsLogPath)
+        ? fs.readFileSync(promptsLogPath, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line))
+        : [],
+    readMcpResults: () =>
+      fs.existsSync(mcpResultsLogPath)
+        ? fs.readFileSync(mcpResultsLogPath, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line))
+        : [],
+  };
+}
+
+async function setupGroup2Daemon(t, prefix) {
+  const tmp = tempDir(prefix);
+  const homeDir = path.join(tmp, "home");
+  const harness = writeGroup2MockAgent(tmp);
+  const ctrl = await openControl(homeDir, { HOME: tmp, PI_CODING_AGENT_DIR: path.join(tmp, "agent"), PIPI_DAEMON_LINGER: "0" });
+  let ctrlClosed = false;
+  const closeCtrl = async () => {
+    if (ctrlClosed) return;
+    ctrlClosed = true;
+    try {
+      await Promise.race([ctrl.call("shutdown_now"), new Promise((r) => setTimeout(r, 1500))]);
+    } catch {}
+    ctrl.client.close();
+  };
+  t.after(async () => {
+    await closeCtrl();
+    try {
+      const info = JSON.parse(fs.readFileSync(path.join(homeDir, "daemon.json"), "utf8"));
+      process.kill(info.pid, "SIGTERM");
+    } catch {}
+    await new Promise((r) => setTimeout(r, 80));
+    await removeTmp(tmp);
+  });
+  await ctrl.call("config", {
+    agents: [
+      {
+        id: "pi",
+        name: "Pi",
+        driver: "pi",
+        available: true,
+        enabled: true,
+        binaryPath: harness.mockBin,
+        models: [{ id: "mock-1", name: "Mock 1", provider: "mock", input: ["text", "image"] }],
+        supportedRuntimeModes: ["full-access"],
+        supportsWorktree: false,
+      },
+    ],
+    overrides: { pi: { binaryPath: harness.mockBin } },
+    allowAgentTools: true,
+    sendScope: "children",
+    maxDepth: 3,
+    maxRunning: 8,
+    worktreeDefault: false,
+    linger: true,
+  });
+  const startPersona = async (personaId, personaName, extra = {}) => {
+    const started = (await ctrl.call("start_session", { input: { persona: true, personaId, personaName, agentId: "pi", ...extra } })).session;
+    await ctrl.waitUntil(() => ctrl.sessions.get(started.id)?.loaded === true);
+    return started;
+  };
+  const readGroup = async (groupId) => (await ctrl.call("group_read", { groupId, limit: 200 })).group;
+  const listSessions = async () => (await ctrl.call("list")).sessions;
+  return { tmp, homeDir, ctrl, closeCtrl, harness, startPersona, readGroup, listSessions };
+}
+
+test("extractPersonaSpecialty strips Markdown noise and group roster prefers description -> persona.json -> PERSONA.md -> fallback", async (t) => {
+  // Unit checks for extractPersonaSpecialty
+  const zhDoc = `---
+role: designer
+---
+# 视觉设计师
+
+## 核心专长
+负责 **macOS 桌面应用** 视觉设计与 [Liquid Glass](https://example.com) 质感打磨。
+擅长交互细节验收与像素级组件规范。
+
+\`\`\`tsx
+const x = 1;
+\`\`\`
+
+- 不应超过两句`;
+  const zhBrief = extractPersonaSpecialty(zhDoc);
+  assert.equal(zhBrief, "负责 macOS 桌面应用 视觉设计与 Liquid Glass 质感打磨。擅长交互细节验收与像素级组件规范。");
+  assert.ok(!zhBrief.includes("#") && !zhBrief.includes("```") && !zhBrief.includes("const x"));
+
+  const longEnDoc = `# Auditor\n\n- **Security audits**: Reviews race conditions, fail-open permission checks, supply-chain scripts, memory leaks, and contract drift across native desktop and sidecar daemons in detail.\n- Writes clear reports.\n`;
+  const enBrief = extractPersonaSpecialty(longEnDoc);
+  assert.ok([...enBrief].length <= 140, `expected <= 140 chars, got ${[...enBrief].length}: ${enBrief}`);
+  assert.ok(enBrief.includes("Security audits"));
+  assert.equal(extractPersonaSpecialty("# Empty\n## Only Headings\n---\n"), "");
+
+  // End-to-end roster priority check through real daemon
+  const { homeDir, ctrl, harness, startPersona, readGroup } = await setupGroup2Daemon(t, "pipi-g2-roster-");
+  await startPersona("alpha", "Alpha");
+  await ctrl.call("tool", { name: "persona_update", args: { personaId: "alpha", description: "Session-level architecture lead" } });
+  const beta = await startPersona("beta", "Beta");
+  // beta has description only in persona.json (not on in-memory session.description)
+  const betaDir = path.join(homeDir, "personas", "beta");
+  fs.writeFileSync(
+    path.join(betaDir, "persona.json"),
+    JSON.stringify({ version: 1, personaId: "beta", sessionId: beta.id, title: "Beta", description: "Manifest QA strategist" }, null, 2),
+    { mode: 0o600 },
+  );
+  await startPersona("gamma", "Gamma");
+  // gamma has no description anywhere, only PERSONA.md
+  const gammaDir = path.join(homeDir, "personas", "gamma");
+  fs.writeFileSync(
+    path.join(gammaDir, "PERSONA.md"),
+    "# Gamma\n\n## Specialty\nOwns Rust GPU rendering and layout debugging.\n\n```rust\nfn main() {}\n```\n",
+    { mode: 0o600 },
+  );
+  await startPersona("delta", "Delta");
+  // delta has heading-only PERSONA.md -> falls back to general assistant
+  fs.writeFileSync(path.join(homeDir, "personas", "delta", "PERSONA.md"), "# Delta\n\n## Notes\n", { mode: 0o600 });
+
+  harness.setRules([{ match: "roster-probe", reply: "roster-ok" }]);
+  const group = (await ctrl.call("group_create", { name: "Command Room", memberPersonaIds: ["alpha", "beta", "gamma", "delta"] })).group;
+  await ctrl.call("group_send", { groupId: group.id, mentions: ["alpha"], message: "roster-probe" });
+  await ctrl.waitUntil(async () => (await readGroup(group.id)).messages.some((m) => m.text === "roster-ok"));
+
+  const alphaPrompt = harness.readPrompts().find((entry) => entry.prompt.includes("roster-probe"))?.prompt || "";
+  assert.match(alphaPrompt, /Alpha\(alpha: Session-level architecture lead\)/);
+  assert.match(alphaPrompt, /Beta\(beta: Manifest QA strategist\)/);
+  assert.match(alphaPrompt, /Gamma\(gamma: Owns Rust GPU rendering and layout debugging\.\)/);
+  assert.match(alphaPrompt, /Delta\(delta: general assistant\)/);
+  assert.match(alphaPrompt, /session_send\(\{ personaId, groupId:/);
+  assert.match(alphaPrompt, /<pipi-noop\/>/);
+});
+
+test("Group Chat 2.0 4-agent closed loop: visible @B bubble, child & grandchild originGroupId inheritance, present_files media, and zero 1:1 unread", async (t) => {
+  const { tmp, ctrl, harness, startPersona, readGroup, listSessions } = await setupGroup2Daemon(t, "pipi-g2-loop-");
+  const alpha = await startPersona("alpha", "Alpha");
+  const beta = await startPersona("beta", "Beta");
+  const gamma = await startPersona("gamma", "Gamma");
+  const delta = await startPersona("delta", "Delta");
+  const workDir = path.join(tmp, "repo");
+  fs.mkdirSync(workDir, { recursive: true });
+  // Create real local PNG + MP4 fixtures for present_files
+  const pngPath = path.join(workDir, "result.png");
+  fs.writeFileSync(
+    pngPath,
+    Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO7+f3sAAAAASUVORK5CYII=", "base64"),
+  );
+  const mp4Path = path.join(workDir, "demo.mp4");
+  fs.writeFileSync(mp4Path, Buffer.from("000000186674797069736f6d0000020069736f6d69736f32", "hex"));
+
+  const group = (await ctrl.call("group_create", { name: "War Room", memberPersonaIds: ["alpha", "beta", "gamma", "delta"] })).group;
+
+  harness.setRules([
+    {
+      once: "alpha-dispatch",
+      cwdIncludes: path.join("personas", "alpha"),
+      match: "big-launch-task",
+      calls: [
+        {
+          tag: "alpha-to-beta",
+          name: "session_send",
+          args: { personaId: "beta", groupId: group.id, message: "请排查渲染回归并产出验证截图" },
+        },
+      ],
+      reply: "<pipi-noop/>",
+    },
+    {
+      once: "beta-start-child",
+      cwdIncludes: path.join("personas", "beta"),
+      match: "请排查渲染回归并产出验证截图",
+      waitBeforeCalls: "beta-go",
+      calls: [
+        {
+          tag: "beta-spawn-child",
+          name: "session_start",
+          args: { title: "Fix visual.rs", agent: "pi", cwd: workDir, message: "child-fix-task" },
+        },
+      ],
+      reply: "<pipi-noop/>",
+    },
+    {
+      once: "child-spawn-grandchild",
+      cwdIncludes: "repo",
+      match: "child-fix-task",
+      calls: [
+        {
+          tag: "child-spawn-grand",
+          name: "session_start",
+          args: { title: "Run visual checks", agent: "pi", cwd: workDir, message: "grandchild-verify-task" },
+        },
+      ],
+      reply: "<no-reply/>",
+    },
+    {
+      once: "grandchild-finish",
+      cwdIncludes: "repo",
+      match: "grandchild-verify-task",
+      reply: "grandchild-all-green",
+    },
+    {
+      once: "child-summarize",
+      cwdIncludes: "repo",
+      match: "grandchild-all-green",
+      reply: "child-fix-verified-ok",
+    },
+    {
+      once: "beta-final-report",
+      cwdIncludes: path.join("personas", "beta"),
+      match: "child-fix-verified-ok",
+      calls: [
+        {
+          tag: "beta-present",
+          name: "present_files",
+          args: { files: [{ path: pngPath, title: "Visual diff" }, { path: mp4Path, title: "Demo clip" }] },
+        },
+      ],
+      reply: "排查完成：visual.rs 回归已修复并通过验证。",
+    },
+  ]);
+
+  await ctrl.call("group_send", { groupId: group.id, mentions: ["alpha"], message: "big-launch-task" });
+
+  // Alpha's visible @Beta bubble MUST land in timeline immediately BEFORE Beta is even released to reply!
+  await ctrl.waitUntil(async () => {
+    const g = await readGroup(group.id);
+    return g.messages.length === 2 && g.messages[1].senderPersonaId === "alpha";
+  });
+  const mid = await readGroup(group.id);
+  assert.equal(mid.messages[0].role, "user");
+  assert.equal(mid.messages[0].text, "big-launch-task");
+  assert.equal(mid.messages[1].role, "assistant");
+  assert.equal(mid.messages[1].senderPersonaId, "alpha");
+  assert.equal(mid.messages[1].text, "@Beta 请排查渲染回归并产出验证截图");
+  assert.deepEqual(mid.messages[1].mentions, ["beta"]);
+
+  // Release Beta to spawn child -> grandchild -> report back to Beta -> final reply + present_files!
+  harness.release("beta-go");
+  await ctrl.waitUntil(async () => {
+    const g = await readGroup(group.id);
+    return g.messages.some((m) => m.senderPersonaId === "beta" && m.text.includes("排查完成"));
+  }, 15_000);
+
+  const finalGroup = await readGroup(group.id);
+  assert.equal(finalGroup.messages.length, 3, `expected exact 3 messages [User, Alpha @Beta, Beta result], got: ${JSON.stringify(finalGroup.messages.map((m) => [m.senderPersonaId, m.text]))}`);
+  assert.equal(finalGroup.messages[0].role, "user");
+  assert.equal(finalGroup.messages[1].senderPersonaId, "alpha");
+  assert.equal(finalGroup.messages[1].text, "@Beta 请排查渲染回归并产出验证截图");
+  assert.equal(finalGroup.messages[2].senderPersonaId, "beta");
+  assert.equal(finalGroup.messages[2].senderName, "Beta");
+  assert.equal(finalGroup.messages[2].text, "排查完成：visual.rs 回归已修复并通过验证。");
+  assert.deepEqual(finalGroup.messages[2].attachments, [pngPath, mp4Path]);
+  assert.equal(finalGroup.respondingPersonaId, undefined);
+
+  // Verify Beta received <pipi-group ... hop="1" from="Alpha">
+  const betaWakePrompt = harness.readPrompts().find((p) => p.cwd.includes(path.join("personas", "beta")) && p.prompt.includes("请排查渲染回归并产出验证截图"))?.prompt || "";
+  assert.match(betaWakePrompt, new RegExp(`<pipi-group id="${group.id}" name="War Room" hop="1" from="Alpha">`));
+
+  // Verify BOTH child and grandchild inherited originGroupId === group.id
+  const allSessions = await listSessions();
+  const child = allSessions.find((s) => s.title === "Fix visual.rs");
+  const grandchild = allSessions.find((s) => s.title === "Run visual checks");
+  assert.equal(child?.originGroupId, group.id);
+  assert.equal(grandchild?.originGroupId, group.id);
+
+  // Strict 1:1 decoupling: ZERO unread across all 4 persona 1:1 sessions, and Gamma/Delta were never woken!
+  for (const persona of [alpha, beta, gamma, delta]) {
+    const row = allSessions.find((s) => s.id === persona.id);
+    assert.equal(row?.unreadCount || 0, 0, `${persona.title} must have 0 1:1 unread`);
+  }
+  const prompts = harness.readPrompts();
+  assert.equal(prompts.some((p) => p.cwd.includes(path.join("personas", "gamma"))), false, "unrelated Gamma must never wake");
+  assert.equal(prompts.some((p) => p.cwd.includes(path.join("personas", "delta"))), false, "unrelated Delta must never wake");
+});
+
+test("Group Chat 2.0 handoff compacts long prompts to short @Member bubble + 0o600 .md card while keeping short handoffs inline with rich media", async (t) => {
+  const { tmp, homeDir, ctrl, harness, startPersona, readGroup } = await setupGroup2Daemon(t, "pipi-g2-long-handoff-");
+  await startPersona("alpha", "Alpha");
+  await startPersona("beta", "Beta");
+  const mediaDir = path.join(tmp, "media");
+  fs.mkdirSync(mediaDir, { recursive: true });
+  const imgA = path.join(mediaDir, "shot.png");
+  const imgInline = path.join(mediaDir, "inline.png");
+  const vidA = path.join(mediaDir, "clip.mp4");
+  const tinyPng = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO7+f3sAAAAASUVORK5CYII=", "base64");
+  fs.writeFileSync(imgA, tinyPng);
+  fs.writeFileSync(imgInline, tinyPng);
+  fs.writeFileSync(vidA, Buffer.from("000000186674797069736f6d0000020069736f6d69736f32", "hex"));
+
+  const group = (await ctrl.call("group_create", { name: "Design Ops", memberPersonaIds: ["alpha", "beta"] })).group;
+  const shortMsg = `请核对截图 ${imgInline} 和视频`;
+  const longPrompt = [
+    "# 登录页视觉与交互重构方案",
+    "",
+    "请按以下完整清单逐项排查并给出最终结论，确保深浅色主题和分屏布局下全部一致：",
+    "1. 检查顶部标题栏胶囊与玻璃材质的圆角曲率和阴影对比度。",
+    "2. 核对输入框在不同窗口宽度下的内边距、换行高度与发送按钮对齐。",
+    "3. 验证窄栏模式下群聊和 Super Agent 的拖拽排序反馈与聚焦环。",
+    "",
+    "```ts",
+    "export const checkAlignment = (left: number, right: number) => Math.abs(left - right) <= 1;",
+    "```",
+    "",
+    "完成后把最终对比图和结论直接发回本群即可，不需要私聊通知。",
+  ].join("\n");
+
+  harness.setRules([
+    {
+      once: "short-handoff",
+      cwdIncludes: path.join("personas", "alpha"),
+      match: "trigger-short",
+      calls: [
+        {
+          tag: "short-send",
+          name: "session_send",
+          args: { personaId: "beta", groupId: group.id, message: shortMsg, attachments: [imgA, vidA] },
+        },
+      ],
+      reply: "<pipi-noop/>",
+    },
+    {
+      once: "beta-short-reply",
+      cwdIncludes: path.join("personas", "beta"),
+      match: "请核对截图",
+      reply: "short-received-ok",
+    },
+    {
+      once: "long-handoff",
+      cwdIncludes: path.join("personas", "alpha"),
+      match: "trigger-long",
+      calls: [
+        {
+          tag: "long-send",
+          name: "session_send",
+          args: { personaId: "beta", groupId: group.id, message: longPrompt, attachments: [imgA] },
+        },
+      ],
+      reply: "<pipi-noop/>",
+    },
+    {
+      once: "beta-long-reply",
+      cwdIncludes: path.join("personas", "beta"),
+      match: "checkAlignment",
+      reply: "long-received-ok",
+    },
+  ]);
+
+  // 1. Short handoff: inline @Beta text, NO .md file generated, explicit + inline media deduplicated.
+  await ctrl.call("group_send", { groupId: group.id, mentions: ["alpha"], message: "trigger-short" });
+  await ctrl.waitUntil(async () => (await readGroup(group.id)).messages.some((m) => m.text === "short-received-ok"));
+  const afterShort = await readGroup(group.id);
+  const shortBubble = afterShort.messages.find((m) => m.senderPersonaId === "alpha");
+  assert.equal(shortBubble.text, `@Beta ${shortMsg}`);
+  assert.deepEqual(shortBubble.mentions, ["beta"]);
+  assert.deepEqual(shortBubble.attachments, [imgA, vidA, imgInline]);
+  assert.equal(shortBubble.attachments.some((p) => p.endsWith(".md")), false);
+
+  // 2. Long handoff: Beta receives 100% lossless full prompt, while group timeline shows compact @Beta summary + 0o600 .md card!
+  await ctrl.call("group_send", { groupId: group.id, mentions: ["alpha"], message: "trigger-long" });
+  await ctrl.waitUntil(async () => (await readGroup(group.id)).messages.some((m) => m.text === "long-received-ok"));
+  const afterLong = await readGroup(group.id);
+  const longBubble = afterLong.messages.find((m) => m.senderPersonaId === "alpha" && m.id !== shortBubble.id);
+  assert.ok(longBubble, "expected Alpha's compacted long handoff bubble");
+  assert.ok(longBubble.text.startsWith("@Beta "), `expected @Beta prefix, got: ${longBubble.text}`);
+  assert.ok(longBubble.text.includes("登录页视觉与交互重构方案"));
+  assert.ok([...longBubble.text].length <= 100, `bubble should stay concise, got length ${[...longBubble.text].length}`);
+  assert.ok(!longBubble.text.includes("checkAlignment"), "long code block must stay inside the .md doc card, not bloat the bubble");
+  const mdPath = longBubble.attachments?.find((p) => p.endsWith(".md"));
+  assert.ok(mdPath, "long handoff must attach a generated .md file");
+  assert.ok(longBubble.attachments.includes(imgA), "existing attachments must be preserved alongside the .md card");
+  assert.ok(mdPath.startsWith(path.join(homeDir, "group-handoffs", group.id)));
+  assert.equal(path.basename(mdPath), "登录页视觉与交互重构方案.md");
+  assert.equal(fs.readFileSync(mdPath, "utf8"), longPrompt, "generated .md must preserve the exact full prompt losslessly");
+  assert.equal((fs.statSync(mdPath).mode & 0o777).toString(8), "600");
+
+  // Beta received the 100% lossless full original prompt!
+  const betaLongPrompt = harness.readPrompts().find((p) => p.cwd.includes(path.join("personas", "beta")) && p.prompt.includes("checkAlignment"))?.prompt || "";
+  assert.ok(betaLongPrompt.includes(longPrompt), "target member must receive the complete original long prompt");
+
+  // Deleting the group cleans up `<home>/group-handoffs/<groupId>`.
+  await ctrl.call("group_delete", { groupId: group.id });
+  assert.equal(fs.existsSync(path.join(homeDir, "group-handoffs", group.id)), false);
+});
+
+test("Group Chat 2.0 enforces group boundaries, collaborative multi-summon, silent handoff, MAX_HOPS=4 circuit breaker, and human hop reset", async (t) => {
+  const { ctrl, harness, startPersona, readGroup } = await setupGroup2Daemon(t, "pipi-g2-hops-");
+  await startPersona("alpha", "Alpha");
+  await startPersona("beta", "Beta");
+  await startPersona("gamma", "Gamma");
+  await startPersona("delta", "Delta");
+  await startPersona("outsider", "Outsider");
+
+  const group = (await ctrl.call("group_create", { name: "Relay Room", memberPersonaIds: ["alpha", "beta", "gamma", "delta"] })).group;
+
+  // 1. Cross-domain collaboration: Alpha replies its own part AND summons Beta + Gamma simultaneously while Delta stays silent.
+  harness.setRules([
+    {
+      once: "collab-alpha",
+      cwdIncludes: path.join("personas", "alpha"),
+      match: "collab-start",
+      calls: [
+        { tag: "summon-beta", name: "session_send", args: { personaId: "beta", groupId: group.id, message: "请负责后端接口" } },
+        { tag: "summon-gamma", name: "session_send", args: { personaId: "gamma", groupId: group.id, message: "请负责前端联调" } },
+        { tag: "reject-outsider", name: "session_send", args: { personaId: "outsider", groupId: group.id, message: "nope" } },
+        { tag: "reject-self", name: "session_send", args: { personaId: "alpha", groupId: group.id, message: "nope" } },
+        { tag: "reject-missing-group", name: "session_send", args: { personaId: "beta", groupId: "g_missing", message: "nope" } },
+      ],
+      reply: "我先对齐整体方案，细节交给两位同事。",
+    },
+    {
+      once: "collab-beta",
+      cwdIncludes: path.join("personas", "beta"),
+      match: "请负责后端接口",
+      wait: "beta-collab-release",
+      reply: "后端接口已就绪。",
+    },
+    {
+      once: "collab-gamma",
+      cwdIncludes: path.join("personas", "gamma"),
+      match: "请负责前端联调",
+      wait: "gamma-collab-release",
+      reply: "前端联调已就绪。",
+    },
+  ]);
+
+  await ctrl.call("group_send", { groupId: group.id, mentions: ["alpha"], message: "collab-start" });
+  // Wait until Alpha settled and BOTH Beta & Gamma are simultaneously responding without clearing each other!
+  await ctrl.waitUntil(async () => {
+    const g = await readGroup(group.id);
+    return (
+      g.messages.some((m) => m.senderPersonaId === "alpha" && m.text.includes("我先对齐整体方案")) &&
+      g.respondingPersonaIds?.includes("beta") &&
+      g.respondingPersonaIds?.includes("gamma") &&
+      !g.respondingPersonaIds?.includes("alpha")
+    );
+  });
+
+  // Verify boundary rejections were cleanly returned as MCP errors!
+  const boundaryLogs = harness.readMcpResults();
+  assert.match(JSON.stringify(boundaryLogs.find((r) => r.tag === "reject-outsider")), /not a member of group/);
+  assert.match(JSON.stringify(boundaryLogs.find((r) => r.tag === "reject-self")), /yourself/);
+  assert.match(JSON.stringify(boundaryLogs.find((r) => r.tag === "reject-missing-group")), /not found/);
+
+  // Release Beta first: Gamma MUST remain responding!
+  harness.release("beta-collab-release");
+  await ctrl.waitUntil(async () => {
+    const g = await readGroup(group.id);
+    return g.messages.some((m) => m.senderPersonaId === "beta" && m.text === "后端接口已就绪。") && g.respondingPersonaIds?.includes("gamma") && !g.respondingPersonaIds?.includes("beta");
+  });
+  harness.release("gamma-collab-release");
+  await ctrl.waitUntil(async () => {
+    const g = await readGroup(group.id);
+    return g.messages.some((m) => m.senderPersonaId === "gamma" && m.text === "前端联调已就绪。") && !g.respondingPersonaId;
+  });
+
+  // Outsider calling session_send with groupId must be rejected!
+  const outsiderSession = (await ctrl.call("list")).sessions.find((s) => s.personaId === "outsider");
+  harness.setRules([
+    {
+      once: "outsider-probe",
+      cwdIncludes: path.join("personas", "outsider"),
+      match: "probe-outsider",
+      calls: [{ tag: "outsider-rejected", name: "session_send", args: { personaId: "beta", groupId: group.id, message: "intrude" } }],
+      reply: "probed",
+    },
+  ]);
+  await ctrl.call("send", { sessionId: outsiderSession.id, message: "probe-outsider" });
+  await ctrl.waitUntil(() => harness.readMcpResults().some((r) => r.tag === "outsider-rejected"));
+  assert.match(JSON.stringify(harness.readMcpResults().find((r) => r.tag === "outsider-rejected")), /caller is not a member of group/);
+
+  // 2. MAX_HOPS = 4 chain: hop 1 -> 2 -> 3 -> 4 succeed, hop 5 is blocked; human message resets hop to 0!
+  harness.setRules([
+    {
+      once: "hop1",
+      cwdIncludes: path.join("personas", "alpha"),
+      match: "hop-chain-go",
+      calls: [{ tag: "hop-1", name: "session_send", args: { personaId: "beta", groupId: group.id, message: "step-1", silent: true } }],
+      reply: "<pipi-noop/>",
+    },
+    {
+      once: "hop2",
+      cwdIncludes: path.join("personas", "beta"),
+      match: "step-1",
+      calls: [{ tag: "hop-2", name: "session_send", args: { personaId: "gamma", groupId: group.id, message: "step-2", silent: true } }],
+      reply: "<pipi-noop/>",
+    },
+    {
+      once: "hop3",
+      cwdIncludes: path.join("personas", "gamma"),
+      match: "step-2",
+      calls: [{ tag: "hop-3", name: "session_send", args: { personaId: "delta", groupId: group.id, message: "step-3", silent: true } }],
+      reply: "<pipi-noop/>",
+    },
+    {
+      once: "hop4",
+      cwdIncludes: path.join("personas", "delta"),
+      match: "step-3",
+      calls: [{ tag: "hop-4", name: "session_send", args: { personaId: "alpha", groupId: group.id, message: "step-4", silent: true } }],
+      reply: "<pipi-noop/>",
+    },
+    {
+      once: "hop5-blocked",
+      cwdIncludes: path.join("personas", "alpha"),
+      match: "step-4",
+      calls: [{ tag: "hop-5", name: "session_send", args: { personaId: "beta", groupId: group.id, message: "step-5", silent: true } }],
+      reply: "hop-4-terminal-answer",
+    },
+    {
+      once: "after-reset",
+      cwdIncludes: path.join("personas", "alpha"),
+      match: "human-reset-hops",
+      calls: [{ tag: "hop-after-reset", name: "session_send", args: { personaId: "beta", groupId: group.id, message: "fresh-hop-1", silent: true } }],
+      reply: "<pipi-noop/>",
+    },
+    {
+      once: "beta-after-reset",
+      cwdIncludes: path.join("personas", "beta"),
+      match: "fresh-hop-1",
+      reply: "reset-relay-succeeded",
+    },
+  ]);
+
+  await ctrl.call("group_send", { groupId: group.id, mentions: ["alpha"], message: "hop-chain-go" });
+  await ctrl.waitUntil(async () => (await readGroup(group.id)).messages.some((m) => m.text === "hop-4-terminal-answer"), 15_000);
+  const hopLogs = harness.readMcpResults();
+  for (const tag of ["hop-1", "hop-2", "hop-3", "hop-4"]) {
+    const entry = hopLogs.find((r) => r.tag === tag);
+    assert.ok(entry && !entry.res?.result?.isError, `${tag} must succeed within MAX_HOPS=4`);
+  }
+  const hop5 = hopLogs.find((r) => r.tag === "hop-5");
+  assert.equal(hop5?.res?.result?.isError, true, "5th hop must trip MAX_HOPS=4 circuit breaker");
+  assert.match(JSON.stringify(hop5), /exceeded max hops \(4\)/);
+
+  // Silent handoffs produced no extra step-1..step-4 bubbles in the timeline!
+  const afterChain = await readGroup(group.id);
+  assert.equal(afterChain.messages.some((m) => /step-[1-4]/.test(m.text)), false);
+
+  // Human sends a fresh message -> hop count resets to 0 -> handoff succeeds again!
+  await ctrl.call("group_send", { groupId: group.id, mentions: ["alpha"], message: "human-reset-hops" });
+  await ctrl.waitUntil(async () => (await readGroup(group.id)).messages.some((m) => m.text === "reset-relay-succeeded"), 10_000);
+});
+
+test("Group Chat 2.0 multi-group isolation: shared Super Agent runs concurrent subtasks for Group A & B with zero cross-talk and persists originGroupId across restart", async (t) => {
+  const { tmp, homeDir, ctrl, closeCtrl, harness, startPersona, readGroup, listSessions } = await setupGroup2Daemon(t, "pipi-g2-multigroup-");
+  const alpha = await startPersona("alpha", "Alpha");
+  await startPersona("beta", "Beta");
+  await startPersona("gamma", "Gamma");
+  const workDir = path.join(tmp, "work");
+  fs.mkdirSync(workDir, { recursive: true });
+
+  const groupA = (await ctrl.call("group_create", { name: "Group A", memberPersonaIds: ["alpha", "beta"] })).group;
+  const groupB = (await ctrl.call("group_create", { name: "Group B", memberPersonaIds: ["alpha", "gamma"] })).group;
+
+  harness.setRules([
+    {
+      once: "spawn-A",
+      cwdIncludes: path.join("personas", "alpha"),
+      match: "dispatch-task-A",
+      calls: [{ tag: "start-A", name: "session_start", args: { title: "Subtask A", agent: "pi", cwd: workDir, message: "run-child-A" } }],
+      reply: "已派发子任务 A",
+    },
+    {
+      once: "spawn-B",
+      cwdIncludes: path.join("personas", "alpha"),
+      match: "dispatch-task-B",
+      calls: [{ tag: "start-B", name: "session_start", args: { title: "Subtask B", agent: "pi", cwd: workDir, message: "run-child-B" } }],
+      reply: "已派发子任务 B",
+    },
+    {
+      once: "child-A",
+      cwdIncludes: "work",
+      match: "run-child-A",
+      wait: "release-children",
+      reply: "RESULT_ONLY_FOR_GROUP_A",
+    },
+    {
+      once: "child-B",
+      cwdIncludes: "work",
+      match: "run-child-B",
+      wait: "release-children",
+      reply: "RESULT_ONLY_FOR_GROUP_B",
+    },
+    {
+      once: "alpha-report-A",
+      cwdIncludes: path.join("personas", "alpha"),
+      match: "RESULT_ONLY_FOR_GROUP_A",
+      reply: "群 A 结论：子任务 A 已完成。",
+    },
+    {
+      once: "alpha-report-B",
+      cwdIncludes: path.join("personas", "alpha"),
+      match: "RESULT_ONLY_FOR_GROUP_B",
+      reply: "群 B 结论：子任务 B 已完成。",
+    },
+  ]);
+
+  await ctrl.call("group_send", { groupId: groupA.id, mentions: ["alpha"], message: "dispatch-task-A" });
+  await ctrl.waitUntil(async () => (await readGroup(groupA.id)).messages.some((m) => m.text === "已派发子任务 A"));
+  await ctrl.call("group_send", { groupId: groupB.id, mentions: ["alpha"], message: "dispatch-task-B" });
+  await ctrl.waitUntil(async () => (await readGroup(groupB.id)).messages.some((m) => m.text === "已派发子任务 B"));
+
+  // Both children must be active concurrently with distinct originGroupIds
+  await ctrl.waitUntil(async () => {
+    const rows = await listSessions();
+    const a = rows.find((s) => s.title === "Subtask A");
+    const b = rows.find((s) => s.title === "Subtask B");
+    return a?.originGroupId === groupA.id && b?.originGroupId === groupB.id;
+  });
+
+  // Release BOTH children at the exact same time to stress concurrent callback queueing on shared Super Agent Alpha!
+  harness.release("release-children");
+  await ctrl.waitUntil(async () => {
+    const a = await readGroup(groupA.id);
+    const b = await readGroup(groupB.id);
+    return a.messages.some((m) => m.text === "群 A 结论：子任务 A 已完成。") && b.messages.some((m) => m.text === "群 B 结论：子任务 B 已完成。");
+  }, 15_000);
+
+  const finalA = await readGroup(groupA.id);
+  const finalB = await readGroup(groupB.id);
+  assert.equal(finalA.messages.some((m) => m.text.includes("群 B")), false, "Group B result must never leak into Group A");
+  assert.equal(finalB.messages.some((m) => m.text.includes("群 A")), false, "Group A result must never leak into Group B");
+
+  const sessionsBeforeRestart = await listSessions();
+  const alphaRow = sessionsBeforeRestart.find((s) => s.id === alpha.id);
+  assert.equal(alphaRow?.unreadCount || 0, 0, "shared Super Agent 1:1 unread must stay 0");
+  const childAId = sessionsBeforeRestart.find((s) => s.title === "Subtask A")?.id;
+  const childBId = sessionsBeforeRestart.find((s) => s.title === "Subtask B")?.id;
+  assert.ok(childAId && childBId);
+
+  // Restart daemon and verify originGroupId survived persistence!
+  await closeCtrl();
+  await ctrl.waitUntil(() => !fs.existsSync(path.join(homeDir, "daemon.json")), 5000);
+  const ctrl2 = await openControl(homeDir, { HOME: tmp, PI_CODING_AGENT_DIR: path.join(tmp, "agent"), PIPI_DAEMON_LINGER: "0" });
+  t.after(async () => {
+    try {
+      await Promise.race([ctrl2.call("shutdown_now"), new Promise((r) => setTimeout(r, 1500))]);
+    } catch {}
+    ctrl2.client.close();
+  });
+  const afterRestart = (await ctrl2.call("list")).sessions;
+  assert.equal(afterRestart.find((s) => s.id === childAId)?.originGroupId, groupA.id);
+  assert.equal(afterRestart.find((s) => s.id === childBId)?.originGroupId, groupB.id);
 });

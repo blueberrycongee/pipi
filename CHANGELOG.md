@@ -11,6 +11,23 @@ Format guidelines for contributors and agents are defined in `AGENTS.md` (`## Re
 
 ### Fixed
 
+## v0.3.15 (2026-12-15)
+
+### New
+
+- **Group Chat 2.0**: Bring multiple Super Agents into one zero-setup conversation with continuity-aware responder selection, role-aware delegation, visible `@member` handoff bubbles, automatic Markdown document cards for long handoffs, and unified inline rich media.
+- **Clickable group subtasks**: Active child sessions now appear as concise chips in their originating group, open directly in split view, and return results to the correct group even when several groups are active.
+- **Sub-sessions in Super Agent details**: The right-hand details panel now lists active and recent child sessions below Watching, with live status indicators and one-click split view.
+- **Ultra and Persistent Codex reasoning**: Codex models that advertise Ultra or Persistent reasoning now expose both levels in the thinking picker and preserve them across new sessions, delegation, and resumed threads.
+
+### Improved
+
+- **Reliable Super Agent sending**: Sending while scrolled up now returns cleanly to the latest message, while first messages and long-distance short bubbles gently emerge in place instead of crossing the screen.
+
+### Fixed
+
+- **Group Chat images and layout**: Image paste, drop, and picker attachments now follow each member's real vision support, long assistant bubbles no longer overlap neighboring messages, and growing multiline composers no longer cover the bottom of the transcript.
+
 ## v0.3.14 (2026-12-14)
 
 ### Fixed

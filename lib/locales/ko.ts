@@ -2300,4 +2300,11 @@ export const messages: Record<string, string> = {
   "Updating…": "업데이트 중…",
   "v{current} → v{latest} · {channel}": "v{current} → v{latest} · {channel}",
   "View {count} more in Settings": "설정에서 {count}개 더 보기",
+  "{count} running": "{count}개 실행 중",
+  "Show all ({count})": "전체 보기 ({count})",
+  "Sub-sessions": "하위 세션",
+  "Ultra": "울트라",
+  "Persist": "지속",
+  "Automatic task delegation": "자동 작업 위임",
+  "Keep working on long-running tasks": "장기 작업 계속 수행",
 };

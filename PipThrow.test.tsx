@@ -421,3 +421,111 @@ test("Reduced Motion skips Throw + Morph, session switch cancels in-flight clone
   await app.submit("label:Message");
   expect(app.count("id:pip-throw-clone")).toBe(0);
 }, 120000);
+
+test("first and sparse top-of-thread short bubbles use in-place bubble entrance instead of slow cross-screen Throw", async () => {
+  const SEND = 2000;
+  const app = await open("./Harness.tsx", {
+    width: 960,
+    height: 680,
+    platform: "macos",
+    locale: "en-US",
+    storage: {
+      "harness.scenario": "stream",
+      "harness.pace": "120",
+      "harness.runDelay": "2600",
+      "harness.throwTelemetryLive": "1",
+      "harness.trace": `${SEND - 200}:1400`,
+      "harness.then": `${SEND}:send:hi;${SEND + 300}:send:second top bubble`,
+    },
+  });
+  await app.press("id:sidebar-pip");
+  await app.waitFor("text:Hey, I'm Pip.");
+  await app.waitUntil(() => Boolean(app.storage()["harness.traceOut"]), { timeout: 30000 });
+
+  const samples = JSON.parse(app.storage()["harness.traceOut"]) as Sample[];
+  // Neither the 1st message nor the 2nd top-of-viewport short bubble should launch a slow cross-screen throw clone.
+  expect(samples.some((s) => s.id.startsWith("throw:"))).toBe(false);
+  const tele = JSON.parse(app.storage()["harness.throwTelemetry"] ?? "[]") as unknown[];
+  expect(tele.length).toBe(0);
+
+  // Both bubbles entered via `useSmsBubbleEntrance` (spring pop-in `es`/`ey` + monotonic `eo` -> 1) and settled visibly.
+  const enteredIds = [...new Set(samples.filter((s) => /^u\d+$/.test(s.id) && s.v.es !== undefined).map((s) => s.id))];
+  expect(enteredIds.length).toBe(2);
+  for (const id of enteredIds) {
+    const frames = samples.filter((s) => s.id === id && s.v.eo !== undefined);
+    expect(frames.length).toBeGreaterThanOrEqual(2);
+    expect(frames[frames.length - 1].v.eo).toBeGreaterThan(0.98);
+  }
+  expect(app.count("id:pip-throw-clone")).toBe(0);
+  expect(app.viewStyle("text:hi")?.effectiveOpacity ?? 1).toBe(1);
+  expect(app.viewStyle("text:second top bubble")?.effectiveOpacity ?? 1).toBe(1);
+}, 120000);
+
+const VERY_LONG_HISTORY = Array.from({ length: 40 }, (_, i) => [
+  { role: "user", content: `Deep history prompt ${i + 1}: reviewing earlier context far above the latest turn.`, timestamp: i * 10 + 1 },
+  {
+    role: "assistant",
+    content: [{ type: "text", text: `Deep history reply ${i + 1}: recording detailed notes so the transcript spans several viewports cleanly.` }],
+    provider: "test",
+    model: "test",
+    timestamp: i * 10 + 2,
+    stopReason: "stop",
+  },
+]).flat();
+
+test("sending after scrolling very far up in a long Pip thread skips Throw, returns cleanly to the very bottom, and resumes Throw on bottom sends", async () => {
+  const app = await open("./Harness.tsx", {
+    width: 960,
+    height: 680,
+    platform: "macos",
+    locale: "en-US",
+    storage: {
+      "harness.scenario": "history",
+      "harness.history": JSON.stringify(VERY_LONG_HISTORY),
+      "harness.pace": "80",
+      "harness.throwTelemetryLive": "1",
+      "harness.reply": "Arrived right at the very bottom after returning from deep history.",
+    },
+  });
+  await app.press("id:sidebar-pip");
+  await app.waitFor("text:Deep history reply 40: recording detailed notes so the transcript spans several viewports cleanly.");
+  await app.wait(250);
+  expect(app.shows("label:Scroll to bottom")).toBe(false);
+
+  // Scroll very far up into deep history (thousands of pt off-bottom, virtualizing out the bottom rows & footer).
+  for (let i = 0; i < 6; i++) {
+    await app.scroll("label:Conversation", -600);
+  }
+  await app.waitUntil(() => app.shows("label:Scroll to bottom"), { timeout: 3000 });
+  // Reading history alone never yanks back to the bottom.
+  await app.wait(350);
+  expect(app.shows("label:Scroll to bottom")).toBe(true);
+  expect(isPinnedAtBottom(app, "Deep history reply 40: recording detailed notes so the transcript spans several viewports cleanly.")).toBe(false);
+
+  // Sending while scrolled far up must skip Throw + Morph and crisply scroll all the way to the bottom.
+  await app.type("label:Message", "Far up send returns crisply");
+  await app.submit("label:Message");
+  await app.waitFor("text:Far up send returns crisply", { timeout: 10000 });
+  await app.waitFor("text:Arrived right at the very bottom after returning from deep history.", { timeout: 15000 });
+  await app.waitUntil(() => !app.shows("label:Scroll to bottom"), { timeout: 5000 });
+  await app.wait(450);
+
+  expect(app.shows("label:Scroll to bottom")).toBe(false);
+  expect(isPinnedAtBottom(app, "Far up send returns crisply")).toBe(true);
+  expect(isPinnedAtBottom(app, "Arrived right at the very bottom after returning from deep history.")).toBe(true);
+  const teleAfterHistorySend = JSON.parse(app.storage()["harness.throwTelemetry"] ?? "[]") as unknown[];
+  expect(teleAfterHistorySend.length).toBe(0);
+
+  // Now back at the bottom, a normal short-hop send resumes Throw + Morph with sub-pixel accuracy.
+  await app.type("label:Message", "Bottom hop throws again");
+  await app.submit("label:Message");
+  await app.waitUntil(() => {
+    const rows = JSON.parse(app.storage()["harness.throwTelemetry"] ?? "[]") as { errorPt: number }[];
+    return rows.length >= 1;
+  }, { timeout: 10000 });
+  const teleAfterBottomSend = JSON.parse(app.storage()["harness.throwTelemetry"] ?? "[]") as { errorPt: number; verifiedErrorPt: number }[];
+  expect(teleAfterBottomSend.length).toBe(1);
+  expect(teleAfterBottomSend[0].errorPt).toBeLessThan(0.25);
+  expect(teleAfterBottomSend[0].verifiedErrorPt).toBeLessThan(0.25);
+  expect(isPinnedAtBottom(app, "Bottom hop throws again")).toBe(true);
+}, 120000);

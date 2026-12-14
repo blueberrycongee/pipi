@@ -3,7 +3,22 @@ import { Animated, batch, effect, signal } from "nsh";
 import { _setTouchLayoutOverrideForTest } from "../lib/layout";
 import { _bubbleLagBusForProbe, pushWave, subscribeBubbleLag, useBubbleLag } from "./bubble-lag";
 import { motionTraceOn } from "./motion-trace";
-import { createSmsThrowSurface } from "./pip-throw";
+import {
+  createSmsThrowSurface,
+  evaluateSmsThrowEligibility,
+  isSmsBubbleFlying,
+  launchSmsThrow,
+  MAX_THROW_OFF_BOTTOM_PT,
+  MAX_THROW_VERTICAL_SPAN_PT,
+  noteThrowContentExtent,
+  noteThrowFootEnd,
+  noteThrowScrollMetrics,
+  noteThrowScrollState,
+  registerThrowLayerRoot,
+  resetSmsThrows,
+  setThrowPaneSize,
+  wasSmsBubbleThrown,
+} from "./pip-throw";
 import { Presence, presenceMotion, _lazyAnimatedAllocationsForProbe } from "./Reveal";
 import { RollingText } from "./RollingText";
 import { _pipCompanionEntranceAllocationsForProbe, PipBubbleView, useEditHistoryReveal } from "../views/PipPresence";
@@ -478,5 +493,71 @@ test("a recycled PipBubbleView cell allocates 0 companion channels while non-tai
     expect(isRowSeen("m4#b1#companion")).toBe(true);
   } finally {
     _setTouchLayoutOverrideForTest(undefined);
+  }
+});
+
+test("Throw + Morph eligibility admits bottom-pinned short hops and skips empty, sparse top-of-thread, and scrolled-up sends", () => {
+  const base = {
+    reducedMotion: false,
+    hasText: true,
+    hasLayerRoot: true,
+    contentHeight: 1600,
+    distanceFromBottom: 0,
+    following: true,
+    verticalSpan: 110,
+  };
+  // Bottom-pinned short hop and near-bottom sparse hop stay on Throw + Morph.
+  expect(evaluateSmsThrowEligibility(base)).toBe(true);
+  expect(evaluateSmsThrowEligibility({ ...base, contentHeight: 560, verticalSpan: MAX_THROW_VERTICAL_SPAN_PT })).toBe(true);
+  // Rapid burst mid-glide lag while tail-following remains eligible.
+  expect(evaluateSmsThrowEligibility({ ...base, distanceFromBottom: 90, following: true })).toBe(true);
+
+  // First message / unmeasured empty thread falls back to pop-in (`useSmsBubbleEntrance`).
+  expect(evaluateSmsThrowEligibility({ ...base, contentHeight: 0 })).toBe(false);
+  // Sparse top-of-thread bubble with large cross-screen vertical span falls back to pop-in.
+  expect(evaluateSmsThrowEligibility({ ...base, contentHeight: 220, verticalSpan: MAX_THROW_VERTICAL_SPAN_PT + 1 })).toBe(false);
+  expect(evaluateSmsThrowEligibility({ ...base, contentHeight: 220, verticalSpan: 480 })).toBe(false);
+  // Scrolled up past follow threshold while released in history falls back to pop-in.
+  expect(evaluateSmsThrowEligibility({ ...base, following: false, distanceFromBottom: MAX_THROW_OFF_BOTTOM_PT + 1 })).toBe(false);
+  expect(evaluateSmsThrowEligibility({ ...base, following: false, distanceFromBottom: 1200 })).toBe(false);
+  // Far off-bottom lag never throws even if following was not yet cleared.
+  expect(evaluateSmsThrowEligibility({ ...base, following: true, distanceFromBottom: 260 })).toBe(false);
+  // Reduced motion always skips Throw + Morph.
+  expect(evaluateSmsThrowEligibility({ ...base, reducedMotion: true })).toBe(false);
+});
+
+test("launchSmsThrow skips empty, sparse top-of-thread, and scrolled-up surfaces so useSmsBubbleEntrance owns them", () => {
+  const surface = createSmsThrowSurface("eligibility-probe");
+  const fakeRoot = { measure: async () => ({ pagePosition: { x: 0, y: 0 }, bounds: { origin: { x: 0, y: 0 }, size: { width: 960, height: 680 } } }) } as never;
+  try {
+    setThrowPaneSize(960, 680, surface);
+    noteThrowFootEnd(59, surface);
+    registerThrowLayerRoot(fakeRoot, surface);
+
+    // 1. Empty surface (1st message): skipped cleanly, never marked thrown/flying.
+    expect(launchSmsThrow("u-first", "hi", { surface })).toBe(false);
+    expect(wasSmsBubbleThrown("u-first", surface)).toBe(false);
+    expect(isSmsBubbleFlying("u-first", surface)).toBe(false);
+
+    // 2. Sparse top-of-thread surface (~200pt content in 680pt pane -> ~440pt vertical hop): skipped.
+    noteThrowContentExtent(200, 680, surface);
+    expect(launchSmsThrow("u-second", "still near the top", { surface })).toBe(false);
+    expect(wasSmsBubbleThrown("u-second", surface)).toBe(false);
+
+    // 3. Long thread scrolled far up (1800pt off bottom, free mode): skipped.
+    noteThrowScrollMetrics(200, 2680, 680, surface);
+    noteThrowScrollState(false, 1800, surface);
+    expect(launchSmsThrow("u-history", "returning from history", { surface })).toBe(false);
+    expect(wasSmsBubbleThrown("u-history", surface)).toBe(false);
+
+    // 4. Long thread pinned at bottom (short ~105pt hop): launches Throw + Morph.
+    noteThrowScrollMetrics(2000, 2680, 680, surface);
+    noteThrowScrollState(true, 0, surface);
+    expect(launchSmsThrow("u-bottom", "short bottom hop", { surface })).toBe(true);
+    expect(wasSmsBubbleThrown("u-bottom", surface)).toBe(true);
+    expect(isSmsBubbleFlying("u-bottom", surface)).toBe(true);
+  } finally {
+    resetSmsThrows(surface);
+    registerThrowLayerRoot(undefined, surface);
   }
 });

@@ -213,3 +213,181 @@ test("RightInspector gracefully falls back to inline overlay rendering when no S
   await app.waitFor("id:standalone-inspector-overlay");
   expect(app.count("id:standalone-inspector-body")).toBe(1);
 });
+
+const subSession = (
+  id: string,
+  title: string,
+  status: "idle" | "working" | "blocked" | "failed" | "interrupted",
+  lastActiveOffsetMs: number,
+  extra: Record<string, unknown> = {},
+) => ({
+  id,
+  title,
+  titleLocked: true,
+  parentId: "s_pip",
+  cwd: "/Users/pip/projects/pipi",
+  agentId: "pi",
+  agentName: "Pi",
+  driver: "pi",
+  runtimeMode: "full-access",
+  status,
+  unread: false,
+  loaded: true,
+  depth: 1,
+  createdAt: now - lastActiveOffsetMs - 5_000,
+  lastActive: now - lastActiveOffsetMs,
+  ...extra,
+});
+
+async function openPipInspector(app: Awaited<ReturnType<typeof open>>, docked = true) {
+  await app.waitFor("id:sidebar-pip");
+  await app.press("id:sidebar-pip");
+  await app.waitFor("id:composer-input");
+  if (app.count("id:persona-welcome-avatar")) {
+    await app.type("id:composer-input", "Hello");
+    await app.submit("id:composer-input");
+  }
+  await app.waitFor("id:persona-header", { timeout: 10_000 });
+  await app.press("id:persona-header-capsule");
+  await app.waitFor(docked ? "id:persona-inspector-docked" : "id:right-inspector-overlay-host >> id:persona-inspector-overlay");
+}
+
+test("Super Agent right inspector lists sub-sessions sorted by live work first, collapses past 6, and hides when empty", async () => {
+  const sessions = [
+    persona("default", "Pip"),
+    persona("researcher", "Researcher"),
+    // Intentionally scrambled order to verify deterministic sorting:
+    subSession("sub_idle_newest", "Refactor transcript fold", "idle", 1_000),
+    subSession("sub_working_older", "Verify mobile gesture", "working", 5_000, { agentId: "codex", agentName: "Codex" }),
+    subSession("sub_blocked_mid", "Approve migration plan", "blocked", 2_000, { agentId: "claude", agentName: "Claude Code" }),
+    subSession("sub_working_newest", "Fix group chat paste", "working", 1_500, { agentId: "antigravity", agentName: "Antigravity" }),
+    subSession("sub_failed", "Build release archive", "failed", 3_000),
+    subSession("sub_interrupted", "Sync docs index", "interrupted", 4_000),
+    subSession("sub_idle_old_1", "Audit i18n keys", "idle", 20_000),
+    subSession("sub_idle_old_2", "Polish light theme", "idle", 30_000),
+    // Child of another persona: must not appear under Pip.
+    subSession("sub_other_persona", "Researcher task", "working", 500, { parentId: "s_researcher" }),
+  ];
+
+  const app = await open("./Harness.tsx", {
+    width: 1180,
+    height: 860,
+    platform: "macos",
+    locale: "en-US",
+    storage: {
+      "harness.scenario": "welcome",
+      "pipi.prefs.v1": "{}",
+      "harness.daemonSessions": JSON.stringify(sessions),
+    },
+  });
+
+  await openPipInspector(app, true);
+  await app.waitFor("id:agent-settings-sessions");
+
+  expect(app.count("id:agent-settings-sessions >> text:3 running")).toBe(1);
+  // Only the top 6 are shown initially.
+  const expectedTop6 = [
+    "sub_working_newest",
+    "sub_blocked_mid",
+    "sub_working_older",
+    "sub_idle_newest",
+    "sub_failed",
+    "sub_interrupted",
+  ];
+  for (const id of expectedTop6) {
+    expect(app.count(`id:agent-settings-session-row-${id}`)).toBe(1);
+  }
+  expect(app.count("id:agent-settings-session-row-sub_idle_old_1")).toBe(0);
+  expect(app.count("id:agent-settings-session-row-sub_idle_old_2")).toBe(0);
+  expect(app.count("id:agent-settings-session-row-sub_other_persona")).toBe(0);
+
+  // Active (working/blocked) sort strictly above finished (idle/failed/interrupted), each group newest-first.
+  const ys = expectedTop6.map((id) => app.layout(`id:agent-settings-session-row-${id}`)!.y);
+  for (let i = 1; i < ys.length; i++) {
+    expect(ys[i]).toBeGreaterThan(ys[i - 1]);
+  }
+
+  // Expand all 8, then collapse back to 6.
+  expect(app.count("id:agent-settings-sessions-toggle >> text:Show all (8)")).toBe(1);
+  await app.press("id:agent-settings-sessions-toggle");
+  await app.waitFor("id:agent-settings-session-row-sub_idle_old_2");
+  expect(app.count("id:agent-settings-session-row-sub_idle_old_1")).toBe(1);
+  expect(app.count("id:agent-settings-sessions-toggle >> text:Show less")).toBe(1);
+
+  await app.press("id:agent-settings-sessions-toggle");
+  await app.waitUntil(() => app.count("id:agent-settings-session-row-sub_idle_old_2") === 0);
+  expect(app.count("id:agent-settings-sessions-toggle >> text:Show all (8)")).toBe(1);
+
+  // Switching to a persona with no sub-sessions hides the card cleanly.
+  // First seed Researcher has 1 child ("sub_other_persona"), so verify Pip -> Researcher shows only Researcher's child.
+  await app.press("id:sidebar-persona-researcher");
+  await app.waitFor("id:agent-settings-name-button >> text:Researcher");
+  expect(app.count("id:agent-settings-session-row-sub_other_persona")).toBe(1);
+  expect(app.count("id:agent-settings-session-row-sub_working_newest")).toBe(0);
+});
+
+test("Super Agent right inspector omits the sub-sessions card when the persona has no sub-sessions", async () => {
+  const app = await open("./Harness.tsx", {
+    width: 1180,
+    height: 860,
+    platform: "macos",
+    locale: "en-US",
+    storage: {
+      "harness.scenario": "welcome",
+      "pipi.prefs.v1": "{}",
+      "harness.daemonSessions": JSON.stringify([persona("default", "Pip")]),
+    },
+  });
+
+  await openPipInspector(app, true);
+  await app.waitFor("id:agent-settings-tab");
+  expect(app.count("id:agent-settings-sessions")).toBe(0);
+});
+
+test("clicking a sub-session row in overlay inspector jumps to that sub-session and dismisses the drawer", async () => {
+  const child = subSession("sub_jump_target", "Inspect daemon protocol", "working", 1_000);
+  const app = await open("./Harness.tsx", {
+    width: 920,
+    height: 780,
+    platform: "macos",
+    locale: "en-US",
+    storage: {
+      "harness.scenario": "welcome",
+      "pipi.prefs.v1": "{}",
+      "harness.daemonSessions": JSON.stringify([persona("default", "Pip"), child]),
+    },
+  });
+
+  await openPipInspector(app, false);
+  await app.waitFor("id:agent-settings-session-open-sub_jump_target");
+  await app.press("id:agent-settings-session-open-sub_jump_target");
+
+  await app.waitUntil(() => app.count("id:persona-inspector-overlay") === 0);
+  await app.waitFor("id:session-pill >> text:Inspect daemon protocol");
+});
+
+test("clicking the split button on a sub-session opens it in the right split pane while keeping the Super Agent active", async () => {
+  const child = subSession("sub_split_target", "Watch CI release pipeline", "working", 1_000);
+  const app = await open("./Harness.tsx", {
+    width: 1180,
+    height: 860,
+    platform: "macos",
+    locale: "en-US",
+    storage: {
+      "harness.scenario": "welcome",
+      "pipi.prefs.v1": "{}",
+      "harness.daemonSessions": JSON.stringify([persona("default", "Pip"), child]),
+    },
+  });
+
+  await openPipInspector(app, true);
+  await app.waitFor("id:agent-settings-session-split-sub_split_target");
+  await app.press("id:agent-settings-session-split-sub_split_target");
+
+  await app.waitFor("id:split-pane");
+  await app.waitFor("id:split-pane >> text:Watch CI release pipeline");
+  await app.waitUntil(() => app.count("id:persona-inspector") === 0);
+  // Primary pane remains on Pip.
+  expect(app.count("id:persona-header")).toBe(1);
+  expect(app.accessibility("id:sidebar-pip")?.selected).toBe(true);
+});

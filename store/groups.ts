@@ -1,6 +1,7 @@
 import { computed, signal } from "nsh";
 import type { FileAttachment } from "../lib/media";
 import type { GroupMessage, GroupRecord } from "../pi/daemon";
+import type { Attachment } from "./app";
 
 const groupList = signal<GroupRecord[]>([]);
 
@@ -31,10 +32,11 @@ export function removeGroup(id: string): void {
   groupComposerDrafts.delete(id);
 }
 
-/** An unsent group composer draft — the text and its file attachments. */
+/** An unsent group composer draft — the text, its image attachments, and its file attachments. */
 export interface GroupComposerDraft {
   text: string;
   files: FileAttachment[];
+  attachments?: Attachment[];
 }
 
 const GROUP_DRAFT_LIMIT = 24;
@@ -46,8 +48,9 @@ const groupComposerDrafts = new Map<string, GroupComposerDraft>();
  */
 export function saveGroupComposerDraft(groupId: string, draft: GroupComposerDraft): void {
   groupComposerDrafts.delete(groupId);
-  if (!draft.text && draft.files.length === 0) return;
-  groupComposerDrafts.set(groupId, { text: draft.text, files: [...draft.files] });
+  const attachments = draft.attachments ?? [];
+  if (!draft.text && draft.files.length === 0 && attachments.length === 0) return;
+  groupComposerDrafts.set(groupId, { text: draft.text, files: [...draft.files], attachments: [...attachments] });
   while (groupComposerDrafts.size > GROUP_DRAFT_LIMIT) {
     const oldest = groupComposerDrafts.keys().next().value;
     if (oldest === undefined) break;
@@ -57,7 +60,7 @@ export function saveGroupComposerDraft(groupId: string, draft: GroupComposerDraf
 
 export function loadGroupComposerDraft(groupId: string): GroupComposerDraft | undefined {
   const held = groupComposerDrafts.get(groupId);
-  return held ? { text: held.text, files: [...held.files] } : undefined;
+  return held ? { text: held.text, files: [...held.files], attachments: [...(held.attachments ?? [])] } : undefined;
 }
 
 export function clearGroupUnread(groupId: string): void {
@@ -99,6 +102,8 @@ export function updateGroupActivity(record: GroupRecord): void {
     updatedAt: record.updatedAt,
     respondingPersonaId: record.respondingPersonaId,
     respondingState: record.respondingState,
+    respondingPersonaIds: record.respondingPersonaIds,
+    respondingStates: record.respondingStates,
     messages,
   };
   groupList.set(next);

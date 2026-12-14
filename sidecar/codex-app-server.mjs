@@ -5,8 +5,17 @@
 // as well as legacy v1 approval requests (`execCommandApproval`, `applyPatchApproval`).
 import { detachRemainder, detachSlice, detachString, killProcessTree, spawnBinary } from "./env-paths.mjs";
 
-export const CODEX_EFFORT_ORDER = ["minimal", "low", "medium", "high", "xhigh", "max"];
-const CODEX_EFFORT_SET = new Set(["off", "none", ...CODEX_EFFORT_ORDER]);
+// Codex's `ReasoningEffort` is an open string advertised per model; this order
+// only ranks known rungs for clamping when a model supports a shorter ladder.
+export const CODEX_EFFORT_ORDER = ["minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"];
+const CODEX_EFFORT_KEY_RE = /^[a-z0-9][a-z0-9_-]*$/;
+
+/** Canonical pipi level for an advertised Codex effort; `none` folds to `off`. */
+function canonicalCodexEffort(value) {
+  const norm = String(value ?? "").trim().toLowerCase();
+  if (!norm || norm.length > 40 || !CODEX_EFFORT_KEY_RE.test(norm)) return undefined;
+  return norm === "none" ? "off" : norm;
+}
 export const CODEX_SERVICE_TIER_STANDARD = "default";
 export const CODEX_SERVICE_TIER_CONFIG_ID = "serviceTier";
 const ZERO_COST = Object.freeze({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0 });
@@ -145,17 +154,18 @@ export function codexRuntimePolicy(runtimeMode) {
 
 /**
  * Maps a pipi thinking level onto a Codex reasoning effort value.
- * Preserves `"xhigh"` (never silently downgrades it to `"high"`).
+ * Preserves advertised rungs (`xhigh`, `max`, `ultra`, `persistent`, or any
+ * future open-string effort) and only clamps to the nearest known rung when the
+ * selected model does not advertise the requested value.
  */
 export function normalizeCodexEffort(level, supportedEfforts) {
-  const raw = typeof level === "string" ? level.trim().toLowerCase() : "";
-  if (!raw || !CODEX_EFFORT_SET.has(raw)) return undefined;
+  const raw = canonicalCodexEffort(level);
+  if (!raw) return undefined;
   const supported = Array.isArray(supportedEfforts)
-    ? supportedEfforts.map((e) => String(e || "").trim().toLowerCase()).filter(Boolean)
+    ? [...new Set(supportedEfforts.map(canonicalCodexEffort).filter(Boolean))]
     : [];
-  if (raw === "off" || raw === "none") {
-    if (supported.includes("none") || supported.includes("off")) return "none";
-    return undefined;
+  if (raw === "off") {
+    return supported.includes("off") ? "none" : undefined;
   }
   if (!supported.length) {
     return raw === "max" ? "xhigh" : raw;
@@ -165,7 +175,7 @@ export function normalizeCodexEffort(level, supportedEfforts) {
   if (wantedRank < 0) return undefined;
   let best;
   for (const candidate of supported) {
-    if (candidate === "off" || candidate === "none") continue;
+    if (candidate === "off") continue;
     const rank = CODEX_EFFORT_ORDER.indexOf(candidate);
     if (rank < 0) continue;
     const distance = Math.abs(rank - wantedRank);
@@ -213,13 +223,12 @@ export function normalizeCodexModels(response, { agentId = "codex", zeroCost = Z
               : typeof item?.effort === "string"
                 ? item.effort
                 : "";
-      const norm = value.trim().toLowerCase();
-      if (!norm || !CODEX_EFFORT_SET.has(norm)) continue;
-      const canonical = norm === "none" ? "off" : norm;
+      const canonical = canonicalCodexEffort(value);
+      if (!canonical) continue;
       if (!effortLevels.includes(canonical)) effortLevels.push(canonical);
     }
     const rawDefaultEffort = String(entry.defaultReasoningEffort || entry.default_reasoning_effort || "").trim().toLowerCase();
-    const defaultEffort = rawDefaultEffort === "none" ? "off" : CODEX_EFFORT_SET.has(rawDefaultEffort) ? rawDefaultEffort : undefined;
+    const defaultEffort = canonicalCodexEffort(rawDefaultEffort);
     const modalities = Array.isArray(entry.inputModalities)
       ? entry.inputModalities
       : Array.isArray(entry.input_modalities)

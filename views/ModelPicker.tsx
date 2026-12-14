@@ -106,6 +106,8 @@ const THINKING_LEVEL_ORDER: Record<string, number> = {
   high: 4,
   xhigh: 5,
   max: 6,
+  ultra: 7,
+  persistent: 8,
 };
 
 /** Effective thinking levels for the composer: trusts live engine levels, falling back to model-advertised `effortLevels`. */

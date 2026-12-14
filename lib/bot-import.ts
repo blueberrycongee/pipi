@@ -403,7 +403,7 @@ function mapThinkingHint(hint?: string): string | undefined {
   if (!value) return undefined;
   if (value === "on" || value === "true" || value === "enabled") return "medium";
   if (value === "off" || value === "false" || value === "disabled") return "off";
-  const known = ["minimal", "low", "medium", "high", "xhigh", "max"];
+  const known = ["minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"];
   if (known.includes(value)) return value;
   if (value === "extra-high" || value === "extra_high") return "xhigh";
   return undefined;

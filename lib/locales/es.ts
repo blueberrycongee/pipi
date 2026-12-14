@@ -2300,4 +2300,11 @@ export const messages: Record<string, string> = {
   "Updating…": "Actualizando…",
   "v{current} → v{latest} · {channel}": "v{current} → v{latest} · {channel}",
   "View {count} more in Settings": "Ver {count} más en Ajustes",
+  "{count} running": "{count} en curso",
+  "Show all ({count})": "Mostrar todo ({count})",
+  "Sub-sessions": "Subsesiones",
+  "Ultra": "Ultra",
+  "Persist": "Persist",
+  "Automatic task delegation": "Delegación automática de tareas",
+  "Keep working on long-running tasks": "Sigue trabajando en tareas de larga duración",
 };

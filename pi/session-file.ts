@@ -75,7 +75,7 @@ export interface SessionMessageEdit {
   userAt?: number;
 }
 
-const THINKING_LEVELS = new Set<string>(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
+const THINKING_LEVELS = new Set<string>(["off", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"]);
 
 function asThinkingLevel(value: unknown): ThinkingLevel | undefined {
   return typeof value === "string" && THINKING_LEVELS.has(value) ? (value as ThinkingLevel) : undefined;

@@ -121,8 +121,10 @@ import { pushWave } from "../ui/bubble-lag";
 import {
   activeThrowFlights,
   invalidateSmsThrowTarget,
+  noteThrowContentExtent,
   noteThrowFootEnd,
   noteThrowScrollMetrics,
+  noteThrowScrollState,
   notifyThrowComposerLayout,
   registerSmsThrowComposerShrinkListener,
   registerThrowScrollValue,
@@ -2070,6 +2072,7 @@ export function Chat(props?: { onAttachImage?: () => void; onAttachFile?: () => 
   const disengageFollow = (upward = false) => {
     endSettleEpoch++;
     endSettlePasses = 0;
+    cancelReturnToBottom();
     releasedAt = Date.now();
     if (upward) lastUpwardInputAt = releasedAt;
     if (untracked(scrollMode) !== "free") scrollMode.set("free");
@@ -2330,6 +2333,9 @@ export function Chat(props?: { onAttachImage?: () => void; onAttachFile?: () => 
   const transcriptMaskImage = computed(() => transcriptMask(settledViewHeight(), maskTop(), visualFoot().edge, maskFloatingTop(), props?.topInset));
   effect(() => {
     noteThrowFootEnd(foot().end);
+  });
+  effect(() => {
+    noteThrowScrollState(bottomFollowing(), distanceFromEnd());
   });
   const activityMaxHeight = computed(() => Math.min(320, Math.max(0, (settledViewHeight() - topBarHeight() - foot().end) / 2)));
 
@@ -2597,10 +2603,113 @@ export function Chat(props?: { onAttachImage?: () => void; onAttachFile?: () => 
     endGlideFrame = requestAnimationFrame(stepEndGlide);
   };
 
+  let returnToBottomEpoch = 0;
+  let returningToBottom = false;
+  let returnToBottomFrame: number | undefined;
+  let returnToBottomTimer: ReturnType<typeof setTimeout> | undefined;
+
+  const cancelReturnToBottom = () => {
+    returnToBottomEpoch++;
+    returningToBottom = false;
+    if (returnToBottomFrame !== undefined) cancelAnimationFrame(returnToBottomFrame);
+    returnToBottomFrame = undefined;
+    clearTimeout(returnToBottomTimer);
+    returnToBottomTimer = undefined;
+  };
+  cleanup(cancelReturnToBottom);
+
+  /**
+   * Reliable return-to-bottom for explicit user sends triggered while away in
+   * history. Keeps native `maintainVisibleContentPosition` enabled, kicks off
+   * `scrollToEnd` immediately, and verifies after the new row + virtualized
+   * cells materialize so unmeasured row heights or an unmounted footer can
+   * never strand the viewport partway down a long transcript.
+   */
+  const returnToBottomOnSend = (targetList: ListRef, key: number, animated: boolean) => {
+    endSettleEpoch++;
+    endSettlePasses = 0;
+    cancelEndGlide();
+    releaseFollowSuppression();
+    const epoch = ++returnToBottomEpoch;
+    returningToBottom = true;
+    clearTimeout(returnToBottomTimer);
+    returnToBottomTimer = undefined;
+    if (returnToBottomFrame !== undefined) cancelAnimationFrame(returnToBottomFrame);
+    returnToBottomFrame = undefined;
+
+    targetList.scrollToEnd({ animated });
+
+    const isStillOwned = () =>
+      epoch === returnToBottomEpoch &&
+      list === targetList &&
+      listKey === key &&
+      listReady &&
+      untracked(bottomFollowing) &&
+      !isDragging &&
+      Date.now() - inputAt > INPUT_WINDOW_MS;
+
+    const finishReturn = () => {
+      if (epoch !== returnToBottomEpoch) return;
+      returningToBottom = false;
+      clearTimeout(returnToBottomTimer);
+      returnToBottomTimer = undefined;
+    };
+
+    const settlePass = (attempt: number) => {
+      if (!isStillOwned()) {
+        finishReturn();
+        return;
+      }
+      void Promise.all([targetList.measure(), ending?.measure()]).then(([frame, end]) => {
+        if (!isStillOwned()) {
+          finishReturn();
+          return;
+        }
+        const pad = untracked(foot).end;
+        if (frame && end && frame.bounds.size.height > 0) {
+          const endBottom = end.pagePosition.y - frame.pagePosition.y + end.bounds.size.height;
+          if (lastY === undefined || lastY <= 0.5) {
+            noteThrowContentExtent(endBottom + pad, frame.bounds.size.height);
+          }
+          const gap = endBottom + pad - frame.bounds.size.height;
+          if (gap <= 2) {
+            lastDistance = 0;
+            distanceFromEnd.set(0);
+            finishReturn();
+            return;
+          }
+          const useAnimated = animated && attempt === 0 && gap > FOLLOW_THRESHOLD;
+          if (!useAnimated && lastY !== undefined && gap <= FOLLOW_THRESHOLD) {
+            targetList.scrollTo({ y: Math.max(0, lastY + gap), animated: false });
+          } else {
+            targetList.scrollToEnd({ animated: useAnimated });
+          }
+        } else {
+          // Footer is still outside the virtualized window: drive straight to the real end.
+          targetList.scrollToEnd({ animated: animated && attempt === 0 });
+        }
+        if (attempt >= 4) {
+          finishReturn();
+          return;
+        }
+        const delay = attempt === 0 ? (animated ? 220 : 48) : 140;
+        returnToBottomTimer = setTimeout(() => {
+          returnToBottomTimer = undefined;
+          settlePass(attempt + 1);
+        }, delay);
+      });
+    };
+
+    returnToBottomFrame = requestAnimationFrame(() => {
+      returnToBottomFrame = undefined;
+      settlePass(0);
+    });
+  };
+
   const glideEndIntoPlace = () => {
     const targetList = list;
     const key = untracked(conversationKey);
-    if (!targetList || listKey !== key || !listReady || reduceMotion()) return;
+    if (!targetList || listKey !== key || !listReady || reduceMotion() || returningToBottom) return;
     suppressFollowForGlide();
     if (glideInTurn) return;
     glideInTurn = true;
@@ -2616,11 +2725,20 @@ export function Chat(props?: { onAttachImage?: () => void; onAttachFile?: () => 
       glideMeasureFrame = undefined;
       void Promise.all([targetList.measure(), ending?.measure()]).then(([frame, end]) => {
         if (epoch !== glideMeasureEpoch) return;
-        if (list !== targetList || listKey !== key || !listReady) return;
+        if (list !== targetList || listKey !== key || !listReady || returningToBottom) return;
         if (!untracked(bottomFollowing) || isDragging || Date.now() - inputAt <= INPUT_WINDOW_MS) return;
-        if (!frame || !end || frame.bounds.size.height <= 0) return;
+        if (!frame || frame.bounds.size.height <= 0) return;
+        if (!end) {
+          // Footer is virtualized out of view: hand off to the native return-to-bottom.
+          returnToBottomOnSend(targetList, key, !untracked(reduceMotion));
+          return;
+        }
         const pad = untracked(foot).end;
-        const visualGap = end.pagePosition.y + end.bounds.size.height + pad - (frame.pagePosition.y + frame.bounds.size.height);
+        const endBottom = end.pagePosition.y - frame.pagePosition.y + end.bounds.size.height;
+        if (lastY === undefined || lastY <= 0.5) {
+          noteThrowContentExtent(endBottom + pad, frame.bounds.size.height);
+        }
+        const visualGap = endBottom + pad - frame.bounds.size.height;
         beginEndGlide(targetList, key, visualGap);
       });
     });
@@ -2736,7 +2854,7 @@ export function Chat(props?: { onAttachImage?: () => void; onAttachFile?: () => 
     untracked(() => {
       if (!cue) return;
       const wasFollowing = scrollMode() === "tail" || scrollMode() === "horizon";
-      const wasAway = distanceFromEnd() > FOLLOW_THRESHOLD;
+      const wasAway = distanceFromEnd() > FOLLOW_THRESHOLD || lastDistance > FOLLOW_THRESHOLD;
       const rows = transcriptRows();
       const promptPos = rows.findIndex((row) => row.id === cue.rowId);
       // A persona conversation follows its end as Messages does: its replies are
@@ -2746,18 +2864,22 @@ export function Chat(props?: { onAttachImage?: () => void; onAttachFile?: () => 
       // Explicit user send supersedes any recent scroll gesture (`INPUT_WINDOW_MS`).
       inputAt = 0;
       lastUpwardInputAt = 0;
+      releasedAt = 0;
       isDragging = false;
+      touchScrollActive = false;
       wheelDirection = 0;
       if (hasHistoryAbove) scrollMode.set("horizon");
       else if (isPersonaSession() || !wasFollowing || scrollMode() !== "horizon") scrollMode.set("tail");
-      // A persona send is Messages' one motion: the tail-insertion glide below.
-      // Other conversations only need an imperative return when the reader was away.
+      // A persona send already at the tail glides as one short Messages motion;
+      // returning from history uses the native end-scroll with post-layout and
+      // virtualization settle so a far-up viewport never stalls partway down.
       if (list && listKey === conversationKey() && listReady) {
         if (isPersonaSession()) {
-          if (reduceMotion()) list.scrollToEnd({ animated: false });
+          if (reduceMotion()) returnToBottomOnSend(list, conversationKey(), false);
+          else if (wasAway || (!wasFollowing && lastY === undefined)) returnToBottomOnSend(list, conversationKey(), true);
           else glideEndIntoPlace();
         } else if (!wasFollowing || wasAway) {
-          list.scrollToEnd({ animated: !reduceMotion() });
+          returnToBottomOnSend(list, conversationKey(), !reduceMotion());
         }
       }
     });
@@ -2909,9 +3031,13 @@ export function Chat(props?: { onAttachImage?: () => void; onAttachFile?: () => 
         void Promise.all([targetList.measure(), surface.ending?.measure()]).then(([frame, end]) => {
           if (surface.settleDone) return;
           if (frame && end && frame.bounds.size.height > 0 && surface.key === activeSurfaceKey) {
+            const pad = untracked(foot).end;
+            const endBottom = end.pagePosition.y - frame.pagePosition.y + end.bounds.size.height;
+            if (lastY === undefined || lastY <= 0.5) {
+              noteThrowContentExtent(endBottom + pad, frame.bounds.size.height);
+            }
             if (untracked(bottomFollowing)) {
-              const pad = untracked(foot).end;
-              const gap = end.pagePosition.y + end.bounds.size.height + pad - (frame.pagePosition.y + frame.bounds.size.height);
+              const gap = endBottom + pad - frame.bounds.size.height;
               if (gap > 1) {
                 if (lastY !== undefined) targetList.scrollTo({ y: Math.max(0, lastY + gap), animated: false });
                 else targetList.scrollToEnd({ animated: false });
@@ -3166,6 +3292,7 @@ export function Chat(props?: { onAttachImage?: () => void; onAttachFile?: () => 
       selected = "";
       endSettleEpoch++;
       endSettlePasses = 0;
+      cancelReturnToBottom();
       endSelecting();
       activePromptId.set(undefined);
       horizonNode = undefined;

@@ -1,9 +1,12 @@
 import { batch, cleanup, computed, effect, Overlay, platform, Scroll, signal, Text, untracked, View, windowSize } from "nsh";
+import type { MouseEvent, PressEvent } from "nsh";
 import { Button as BaseButton, Popover } from "nsh/base";
 import { runsSummary, standing, triggersForPersona } from "../lib/automation";
+import { basename } from "../lib/format";
 import { thinkingText, tr, tf } from "../lib/i18n";
 import { paneTopInset } from "../lib/layout";
 import type { CoatId } from "../mascot/geometry";
+import { daemonSessionHasLiveWork, type DaemonSession } from "../pi/daemon";
 import type { ThinkingLevel } from "../pi/protocol";
 import {
   activePersonaSession,
@@ -12,9 +15,12 @@ import {
   cachedModelsForAgent,
   cachedThinkingLevelsForAgent,
   closePersonaInspector,
+  daemonSessionTitle,
+  descendantSessionsOf,
   openAutomationsStage,
   personalAgents,
   personaCoatOf,
+  projectCwdOf,
   renamePersonalAgent,
   resetPersonalAgentAvatar,
   setPersonalAgentAvatar,
@@ -23,6 +29,8 @@ import {
 } from "../store/app";
 import { backend } from "../store/backend";
 import { storedPersonaAgentChoice } from "../store/prefs";
+import { openSplit } from "../store/split";
+import { openDaemonSessionTab } from "../store/tabs";
 import {
   automations,
   automationsPaused,
@@ -32,7 +40,9 @@ import {
   setAutomationEnabled,
 } from "../store/triggers";
 import { AgentLogo } from "../ui/AgentLogo";
+import { IconButton } from "../ui/Button";
 import { Segmented, Switch, TextField } from "../ui/Controls";
+import { DotMatrixSpinner } from "../ui/DotMatrixSpinner";
 import { EffortFader } from "../ui/EffortFader";
 import { Icon } from "../ui/Icon";
 import { tip } from "../ui/Tip";
@@ -57,6 +67,26 @@ import {
 } from "./PersonaEnginePanel";
 
 const editingInspectorCount = signal(0);
+const SUB_SESSIONS_COLLAPSED_LIMIT = 6;
+
+const isModPress = (e?: { modifiers?: { platform?: boolean; control?: boolean } }) =>
+  Boolean(platform.os === "macos" ? e?.modifiers?.platform : e?.modifiers?.control);
+
+/** Orders a Super Agent's sub-sessions with live work first, then most recently active. */
+export function sortPersonaSubSessions(sessions: readonly DaemonSession[]): DaemonSession[] {
+  return [...sessions].sort((a, b) => {
+    const aLive = daemonSessionHasLiveWork(a) ? 0 : 1;
+    const bLive = daemonSessionHasLiveWork(b) ? 0 : 1;
+    if (aLive !== bLive) return aLive - bLive;
+    const aTime = a.lastActive || a.createdAt || 0;
+    const bTime = b.lastActive || b.createdAt || 0;
+    if (aTime !== bTime) return bTime - aTime;
+    const aCreated = a.createdAt || 0;
+    const bCreated = b.createdAt || 0;
+    if (aCreated !== bCreated) return bCreated - aCreated;
+    return a.id.localeCompare(b.id);
+  });
+}
 
 /** True while any active Super Agent right inspector is inline-renaming its name. */
 export const isAgentInspectorEditing = () => editingInspectorCount() > 0;
@@ -156,6 +186,7 @@ export function AgentSettingsTab(props: {
   const avatarHovered = signal(false);
   const avatarPopoverOpen = signal(false);
   const enginePopoverOpen = signal(false);
+  const sessionsExpanded = signal(false);
   const resetTick = signal(0);
 
   const isActive = () => props.active?.() ?? true;
@@ -176,6 +207,51 @@ export function AgentSettingsTab(props: {
   const title = () => session()?.title || info().name;
   const coat = () => personaCoatOf(session() ?? { personaId: props.personaId() });
   const deletable = () => (props.personaId() || "default") !== "default" && Boolean(session()?.id);
+
+  const personaSessions = computed(() => {
+    const rootId = session()?.id;
+    if (!rootId) return [];
+    const children = descendantSessionsOf(rootId, true).filter((item) => !item.persona);
+    return sortPersonaSubSessions(children);
+  });
+  const liveSessionCount = computed(() => personaSessions().filter((item) => daemonSessionHasLiveWork(item)).length);
+  const hasWorkingSession = computed(() => personaSessions().some((item) => item.status === "working" || item.stopping === true));
+  const visibleSessions = computed(() => {
+    const all = personaSessions();
+    return sessionsExpanded() || all.length <= SUB_SESSIONS_COLLAPSED_LIMIT
+      ? all
+      : all.slice(0, SUB_SESSIONS_COLLAPSED_LIMIT);
+  });
+
+  const dismissInspector = () => {
+    if (props.onClose) props.onClose();
+    else closePersonaInspector();
+  };
+
+  const openSubSession = (child: DaemonSession, newTab: boolean) => {
+    batch(() => {
+      dismissInspector();
+      openDaemonSessionTab(child.id, { newTab });
+    });
+  };
+
+  const openSubSessionInSplit = (child: DaemonSession) => {
+    batch(() => {
+      dismissInspector();
+      openSplit(
+        {
+          kind: "chat",
+          ref: child.file ?? `daemon:${child.id}`,
+          daemonId: child.id,
+          file: child.file,
+          cwd: child.cwd,
+          agentId: child.agentId,
+          title: daemonSessionTitle(child),
+        },
+        "right",
+      );
+    });
+  };
 
   const adapter = props.engineAdapter ?? defaultPersonaEngineAdapter();
   const run = createPersonaRun({
@@ -280,6 +356,7 @@ export function AgentSettingsTab(props: {
         editing.set(false);
         avatarPopoverOpen.set(false);
         enginePopoverOpen.set(false);
+        sessionsExpanded.set(false);
         thinkingPreview.set(undefined);
         resetTick.update((n) => n + 1);
         wasActive = false;
@@ -292,6 +369,7 @@ export function AgentSettingsTab(props: {
         editing.set(false);
         avatarPopoverOpen.set(false);
         enginePopoverOpen.set(false);
+        sessionsExpanded.set(false);
         thinkingPreview.set(undefined);
         resetTick.update((n) => n + 1);
         seededFor = key;
@@ -688,6 +766,147 @@ export function AgentSettingsTab(props: {
                     );
                   }}
                 </Each>
+              </View>
+            </View>
+          </If>
+
+          {/* Card 3.5 · Sub-sessions (only when this persona owns non-persona coding sessions) */}
+          <If when={personaSessions().length > 0}>
+            <View testID="agent-settings-sessions" class="gap-1.5">
+              <View class="flex-row items-center justify-between gap-2 px-1.5">
+                <Text class="text-[12px] font-medium text-muted-foreground" role="header">
+                  {tr("Sub-sessions", "子会话")}
+                </Text>
+                <Text
+                  testID="agent-settings-sessions-count"
+                  class={`text-[11px] ${
+                    liveSessionCount() > 0
+                      ? hasWorkingSession()
+                        ? "font-medium text-brand-text"
+                        : "font-medium text-warning"
+                      : "text-subtle"
+                  }`}
+                >
+                  {liveSessionCount() > 0
+                    ? tf("{count} running", "{count} 个运行中", { count: liveSessionCount() })
+                    : String(personaSessions().length)}
+                </Text>
+              </View>
+              <View class={`px-3.5 ${SETTING_CARD_SURFACE}`}>
+                <Each of={visibleSessions()} key={(item) => item.id}>
+                  {(item, index) => {
+                    const s = () => item();
+                    const working = () => s().status === "working" || s().stopping === true;
+                    const blocked = () => s().status === "blocked" && !s().stopping;
+                    const failed = () => s().status === "failed";
+                    const interrupted = () => s().status === "interrupted";
+                    const sessionTitle = () => daemonSessionTitle(s());
+                    const statusText = () => {
+                      if (working()) return tr("Running", "运行中");
+                      if (blocked()) return tr("Waiting for confirmation", "等待确认");
+                      if (failed()) return tr("Failed", "失败");
+                      if (interrupted()) return tr("Interrupted", "已中断");
+                      return tr("Completed", "已完成");
+                    };
+                    const workspaceName = () => {
+                      const cwd = projectCwdOf(s().cwd, s());
+                      if (!cwd) return "";
+                      const folder = basename(cwd);
+                      return folder && folder !== "/" ? folder : "";
+                    };
+                    const subtitle = () => {
+                      const folder = workspaceName();
+                      return folder ? `${statusText()} · ${folder}` : statusText();
+                    };
+                    const dotClass = () => {
+                      if (working()) return "bg-brand";
+                      if (blocked()) return "bg-warning";
+                      if (failed()) return "bg-destructive";
+                      return "bg-subtle/60";
+                    };
+                    const subtitleToneClass = () => {
+                      if (blocked()) return "text-warning";
+                      if (failed()) return "text-destructive";
+                      return "text-muted-foreground";
+                    };
+                    return (
+                      <View>
+                        <If when={index() > 0}>
+                          <View class="h-[0.5px] bg-border/80" />
+                        </If>
+                        <View testID={`agent-settings-session-row-${s().id}`} class="group flex-row items-center gap-1.5 py-2.5">
+                          <View
+                            role="button"
+                            focusable
+                            testID={`agent-settings-session-open-${s().id}`}
+                            accessibilityLabel={`${sessionTitle()} · ${subtitle()}`}
+                            onPress={(e: PressEvent) => openSubSession(s(), isModPress(e))}
+                            onMouseUp={(e: MouseEvent) => {
+                              if (e.button === "middle") openSubSession(s(), true);
+                            }}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter" || e.key === " ") openSubSession(s(), false);
+                            }}
+                            class={`-ml-1.5 min-w-0 flex-1 flex-row items-center gap-2.5 rounded-lg corner-squircle px-1.5 py-0.5 ${PRESS} ${FOCUS_RING} hover:bg-accent/60 active:bg-accent/80`}
+                          >
+                            <View class="relative size-[22px] shrink-0 items-center justify-center">
+                              <AgentLogo id={s().agentId} size={16} />
+                              <View
+                                testID={`agent-settings-session-dot-${s().id}`}
+                                class={`pointer-events-none absolute -bottom-0.5 -right-0.5 size-[7px] rounded-full border-[1.5px] border-card ${dotClass()}`}
+                              />
+                            </View>
+                            <View class="min-w-0 flex-1 gap-0.5">
+                              <Text class="truncate text-[13px] font-medium text-foreground">
+                                {sessionTitle()}
+                              </Text>
+                              <View class="min-w-0 flex-row items-center gap-1.5">
+                                <If when={working()}>
+                                  <DotMatrixSpinner size={10} class="shrink-0" />
+                                </If>
+                                <Text class={`min-w-0 flex-1 truncate text-[11px] ${subtitleToneClass()}`}>
+                                  {subtitle()}
+                                </Text>
+                              </View>
+                            </View>
+                          </View>
+                          <If when={platform.desktop}>
+                            <IconButton
+                              testID={`agent-settings-session-split-${s().id}`}
+                              icon="split"
+                              size="sm"
+                              tone="subtle"
+                              label={tr("Open in Split", "在分屏中打开")}
+                              tipPlacement="left"
+                              onPress={() => openSubSessionInSplit(s())}
+                              class="-mr-1 opacity-70 group-hover:opacity-100 hover:opacity-100"
+                            />
+                          </If>
+                        </View>
+                      </View>
+                    );
+                  }}
+                </Each>
+                <If when={personaSessions().length > SUB_SESSIONS_COLLAPSED_LIMIT}>
+                  <View class="h-[0.5px] bg-border/80" />
+                  <BaseButton
+                    testID="agent-settings-sessions-toggle"
+                    accessibilityLabel={
+                      sessionsExpanded()
+                        ? tr("Show less", "收起")
+                        : tf("Show all ({count})", "展开全部 ({count})", { count: personaSessions().length })
+                    }
+                    onPress={() => sessionsExpanded.update((v) => !v)}
+                    class={`-mx-1.5 my-1 flex-row items-center justify-center gap-1 rounded-lg corner-squircle px-1.5 py-1.5 ${PRESS} ${FOCUS_RING} hover:bg-accent/60`}
+                  >
+                    <Text class="text-[12px] font-medium text-muted-foreground">
+                      {sessionsExpanded()
+                        ? tr("Show less", "收起")
+                        : tf("Show all ({count})", "展开全部 ({count})", { count: personaSessions().length })}
+                    </Text>
+                    <Icon name={sessionsExpanded() ? "chevronUp" : "chevronDown"} size={11} tone="muted-foreground" />
+                  </BaseButton>
+                </If>
               </View>
             </View>
           </If>

@@ -135,6 +135,7 @@ const PERSONAS_ROOT = path.join(home, "personas");
 const DEFAULT_PERSONA_ID = "default";
 const groupStore = loadGroups(home);
 const sessionToGroup = new Map();
+const groupHopCounts = new Map();
 // The app's workspace-free Chat folder: `<dataDir>/chat` in an installed or
 // development app, and `<home>/chat` for a standalone daemon home that is its
 // own data root. Super Agent children without a project land here, never in
@@ -1318,6 +1319,7 @@ function sessionInfo(session) {
     runtimeMode: session.runtimeMode,
     worktree: session.worktree,
     ...(session.triggerId ? { triggerId: session.triggerId } : {}),
+    ...(typeof session.originGroupId === "string" && session.originGroupId ? { originGroupId: session.originGroupId } : {}),
     ...(session.persona
       ? {
           persona: true,
@@ -1950,11 +1952,295 @@ function broadcastGroupFrame(type, data) {
   for (const conn of controlClients) sendRaw(conn, text);
 }
 
-function buildGroupRosterContext(group, hopCount, body, label = "User message") {
+const GROUP_ROSTER_BRIEF_MAX_CHARS = 140;
+
+function clipRosterBrief(text, maxChars = GROUP_ROSTER_BRIEF_MAX_CHARS) {
+  const cleaned = String(text ?? "").replace(/\s+/g, " ").trim();
+  if (!cleaned) return "";
+  const chars = [...cleaned];
+  if (chars.length <= maxChars) return cleaned;
+  let sliced = chars.slice(0, Math.max(1, maxChars - 1)).join("");
+  const nextChar = chars[maxChars - 1] || "";
+  if (/[A-Za-z0-9]/.test(sliced.slice(-1)) && /[A-Za-z0-9]/.test(nextChar)) {
+    const lastSpace = sliced.lastIndexOf(" ");
+    if (lastSpace > sliced.length - 24 && lastSpace > 20) {
+      sliced = sliced.slice(0, lastSpace);
+    }
+  }
+  return `${sliced.replace(/[,;:\-\s]+$/, "").trim()}…`;
+}
+
+function stripInlineMarkdown(line) {
+  return String(line ?? "")
+    .replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1")
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
+    .replace(/`([^`]+)`/g, "$1")
+    .replace(/(\*\*|__|~~)(.*?)\1/g, "$2")
+    .replace(/(^|[\s(（【「『“'".,;:!?，。；：！？])\*([^*\n]+)\*(?=$|[\s)）】」』”'".,;:!?，。；：！？])/g, "$1$2")
+    .replace(/(^|[\s(（【「『“'".,;:!?，。；：！？])_([^_\n]+)_(?=$|[\s)）】」』”'".,;:!?，。；：！？])/g, "$1$2")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function splitSentences(block) {
+  const text = String(block ?? "").trim();
+  if (!text) return [];
+  const out = [];
+  const re = /[^.!?。！？]+(?:[.!?。！？]+(?:\s+|$)|$)/g;
+  let match;
+  while ((match = re.exec(text))) {
+    const piece = match[0].trim();
+    if (piece) out.push(piece);
+  }
+  return out.length ? out : [text];
+}
+
+/** Extracts 1–2 concise plain-text specialty sentences from a persona's PERSONA.md. */
+export function extractPersonaSpecialty(markdown, maxChars = GROUP_ROSTER_BRIEF_MAX_CHARS) {
+  if (typeof markdown !== "string" || !markdown.trim()) return "";
+  const normalized = markdown
+    .replace(/\r\n/g, "\n")
+    .replace(/^---\n[\s\S]*?\n---(?:\n|$)/, "")
+    .replace(/<!--[\s\S]*?-->/g, "")
+    .replace(/(^|\n) {0,3}(`{3,}|~{3,})[^\n]*\n[\s\S]*?(?:\n {0,3}\2[ \t]*(?=\n|$)|$)/g, "\n");
+  const blocks = [];
+  let paragraph = [];
+  const flushParagraph = () => {
+    if (!paragraph.length) return;
+    const joined = paragraph.join(" ").replace(/\s+/g, " ").trim();
+    if (joined) blocks.push(joined);
+    paragraph = [];
+  };
+  for (const rawLine of normalized.split("\n")) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) {
+      flushParagraph();
+      continue;
+    }
+    if (/^#{1,6}\s+/.test(trimmed) || /^[-*_]{3,}$/.test(trimmed) || /^\|?[\s:-]+\|[\s|:-]*$/.test(trimmed)) {
+      flushParagraph();
+      continue;
+    }
+    const unquoted = trimmed.replace(/^(?:>\s*)+/, "").trim();
+    if (!unquoted || /^#{1,6}\s+/.test(unquoted)) {
+      flushParagraph();
+      continue;
+    }
+    const listMatch = /^(?:[-*+]|\d+[.)])\s+(.*)$/.exec(unquoted);
+    if (listMatch) {
+      flushParagraph();
+      const item = stripInlineMarkdown(listMatch[1]);
+      if (item) blocks.push(item);
+      continue;
+    }
+    const clean = stripInlineMarkdown(unquoted);
+    if (clean) paragraph.push(clean);
+  }
+  flushParagraph();
+  if (!blocks.length) return "";
+  const sentences = [];
+  for (const block of blocks) {
+    for (const sentence of splitSentences(block)) {
+      sentences.push(sentence);
+      if (sentences.length >= 2) break;
+    }
+    if (sentences.length >= 2) break;
+  }
+  if (!sentences.length) return "";
+  const first = sentences[0];
+  if (sentences.length === 1 || [...first].length >= maxChars) {
+    return clipRosterBrief(first, maxChars);
+  }
+  const second = sentences[1];
+  const sep = /[。！？；：]$/.test(first) ? "" : /[.!?;:]$/.test(first) ? " " : "; ";
+  const combined = `${first}${sep}${second}`;
+  if ([...combined].length <= maxChars) return combined;
+  if ([...first].length < Math.floor(maxChars * 0.5)) {
+    return clipRosterBrief(combined, maxChars);
+  }
+  return clipRosterBrief(first, maxChars);
+}
+
+function resolvePersonaRosterBrief(personaId, session) {
+  const fromSession = typeof session?.description === "string" ? clipRosterBrief(session.description) : "";
+  if (fromSession) return fromSession;
+  const dir = session?.cwd || personaDirFor(personaId);
+  const manifest = readPersonaManifest(dir);
+  const fromManifest = typeof manifest?.description === "string" ? clipRosterBrief(manifest.description) : "";
+  if (fromManifest) return fromManifest;
+  const fromPersonaMd = extractPersonaSpecialty(readPersonaFile("PERSONA.md", dir), GROUP_ROSTER_BRIEF_MAX_CHARS);
+  if (fromPersonaMd) return fromPersonaMd;
+  const fallbackCap =
+    (typeof session?.rosterCapability === "string" && clipRosterBrief(session.rosterCapability)) ||
+    (typeof manifest?.rosterCapability === "string" && clipRosterBrief(manifest.rosterCapability)) ||
+    "";
+  return fallbackCap || "general assistant";
+}
+
+const GROUP_HANDOFF_MAX_CHARS = 280;
+const GROUP_HANDOFF_MAX_LINES = 5;
+const GROUP_HANDOFF_SUMMARY_MAX_CHARS = 80;
+const GROUP_HANDOFF_TITLE_MAX_CHARS = 40;
+const GROUP_HANDOFF_ATTACHMENTS_LIMIT = 16;
+const GROUP_HANDOFF_DIR = path.join(home, "group-handoffs");
+const GROUP_INLINE_MEDIA_PATH_RE =
+  /(?:file:\/\/\/|~\/|\/)[^\s"'`<>()[\]{}]+?\.(?:png|jpe?g|webp|gif|avif|mp4|mov|webm|m4v|mp3|wav|m4a|ogg|flac)(?=$|[\s"'`<>()[\]{},;:!?，。；：！？])/gi;
+
+function stripLeadingGroupMention(body, targetTitle, targetPersonaId) {
+  const text = String(body || "").trim();
+  if (!text) return "";
+  const candidates = [targetTitle, targetPersonaId].filter((value) => typeof value === "string" && value.trim());
+  const lower = text.toLowerCase();
+  for (const candidate of candidates) {
+    const tag = `@${candidate.trim().toLowerCase()}`;
+    if (lower === tag) return "";
+    if (lower.startsWith(tag) && /^[\s,:;，：；.!?！？\-—]/.test(text.slice(tag.length))) {
+      return text.slice(tag.length).replace(/^[\s,:;，：；\-—]+/, "").trim();
+    }
+  }
+  return text;
+}
+
+function isLongGroupHandoffMessage(text) {
+  const trimmed = String(text || "").trim();
+  if (!trimmed) return false;
+  if ([...trimmed].length > GROUP_HANDOFF_MAX_CHARS) return true;
+  if (trimmed.split(/\r?\n/).length > GROUP_HANDOFF_MAX_LINES) return true;
+  return /^ {0,3}(?:`{3,}|~{3,})/m.test(trimmed);
+}
+
+function firstReadableHandoffTopic(text) {
+  const normalized = String(text || "")
+    .replace(/\r\n/g, "\n")
+    .replace(/^---\n[\s\S]*?\n---(?:\n|$)/, "")
+    .replace(/<!--[\s\S]*?-->/g, "")
+    .replace(/(^|\n) {0,3}(`{3,}|~{3,})[^\n]*\n[\s\S]*?(?:\n {0,3}\2[ \t]*(?=\n|$)|$)/g, "\n");
+  for (const rawLine of normalized.split("\n")) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || /^[-*_]{3,}$/.test(trimmed) || /^\|?[\s:-]+\|[\s|:-]*$/.test(trimmed)) continue;
+    const unquoted = trimmed.replace(/^(?:>\s*)+/, "").trim();
+    if (!unquoted) continue;
+    const heading = /^#{1,6}\s+(.+)$/.exec(unquoted);
+    if (heading) {
+      const cleanHeading = stripInlineMarkdown(heading[1]);
+      if (cleanHeading) return cleanHeading;
+      continue;
+    }
+    const listMatch = /^(?:[-*+]|\d+[.)])\s+(.*)$/.exec(unquoted);
+    const clean = stripInlineMarkdown(listMatch ? listMatch[1] : unquoted);
+    if (clean) return splitSentences(clean)[0] || clean;
+  }
+  return "";
+}
+
+function sanitizeGroupHandoffTitle(text) {
+  const raw = firstReadableHandoffTopic(text);
+  const cleaned = raw
+    .replace(/[<>:"/\\|?*\x00-\x1f]/g, " ")
+    .replace(/\s+/g, " ")
+    .replace(/^[.\s-]+|[.\s-]+$/g, "")
+    .trim();
+  const clipped = [...cleaned].slice(0, GROUP_HANDOFF_TITLE_MAX_CHARS).join("").replace(/[.\s-]+$/, "").trim();
+  if (!clipped || /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$/i.test(clipped)) return "handoff";
+  return clipped;
+}
+
+function summarizeGroupHandoffBubble(body, targetTitle, targetPersonaId) {
+  const stripped = stripLeadingGroupMention(body, targetTitle, targetPersonaId);
+  const topic = firstReadableHandoffTopic(stripped) || extractPersonaSpecialty(stripped, GROUP_HANDOFF_SUMMARY_MAX_CHARS);
+  const summary = clipRosterBrief(topic, GROUP_HANDOFF_SUMMARY_MAX_CHARS);
+  return ensureLeadingGroupMention(summary, targetTitle, targetPersonaId);
+}
+
+function safeGroupPathSegment(raw, fallback) {
+  const clean = String(raw || "").replace(/[^a-zA-Z0-9._-]+/g, "_").replace(/^\.+|\.+$/g, "");
+  return clean || fallback;
+}
+
+function writeGroupHandoffMarkdown(groupId, msgId, body, targetTitle, targetPersonaId) {
+  const safeGroup = safeGroupPathSegment(groupId, "group");
+  const safeMsg = safeGroupPathSegment(msgId, crypto.randomUUID().replace(/-/g, "").slice(0, 12));
+  const stripped = stripLeadingGroupMention(body, targetTitle, targetPersonaId);
+  const title = sanitizeGroupHandoffTitle(stripped || body);
+  const dir = path.join(GROUP_HANDOFF_DIR, safeGroup, safeMsg);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  try { fs.chmodSync(dir, 0o700); } catch {}
+  const targetPath = path.join(dir, `${title}.md`);
+  const staging = path.join(dir, `.handoff-${process.pid}-${crypto.randomBytes(4).toString("hex")}.tmp`);
+  try {
+    fs.writeFileSync(staging, String(body ?? ""), { mode: 0o600 });
+    try { fs.chmodSync(staging, 0o600); } catch {}
+    fs.renameSync(staging, targetPath);
+    try { fs.chmodSync(targetPath, 0o600); } catch {}
+  } catch (error) {
+    try { fs.unlinkSync(staging); } catch {}
+    throw error;
+  }
+  return targetPath;
+}
+
+function cleanupGroupHandoffs(groupId) {
+  const safeGroup = safeGroupPathSegment(groupId, "");
+  if (!safeGroup) return;
+  try {
+    fs.rmSync(path.join(GROUP_HANDOFF_DIR, safeGroup), { recursive: true, force: true });
+  } catch {}
+}
+
+function extractExistingLocalMediaPaths(text, baseCwd) {
+  const source = String(text || "");
+  if (!source) return [];
+  const found = [];
+  const seen = new Set();
+  for (const match of source.matchAll(GROUP_INLINE_MEDIA_PATH_RE)) {
+    const raw = match[0];
+    const start = match.index ?? 0;
+    if (start > 0 && /[:\w]/.test(source[start - 1])) continue;
+    try {
+      const resolved = normalizeInputPath(raw, baseCwd);
+      if (seen.has(resolved)) continue;
+      if (!fs.statSync(resolved).isFile()) continue;
+      seen.add(resolved);
+      found.push(resolved);
+    } catch {}
+  }
+  return found;
+}
+
+function dedupeGroupAttachmentPaths(paths) {
+  const out = [];
+  const seen = new Set();
+  for (const raw of paths) {
+    const clean = typeof raw === "string" ? raw.trim() : "";
+    if (!clean || seen.has(clean)) continue;
+    seen.add(clean);
+    out.push(clean);
+    if (out.length >= GROUP_HANDOFF_ATTACHMENTS_LIMIT) break;
+  }
+  return out;
+}
+
+function ensureLeadingGroupMention(body, targetTitle, targetPersonaId) {
+  const text = String(body || "").trim();
+  const display = String(targetTitle || targetPersonaId || "").trim();
+  const prefix = display ? `@${display}` : "";
+  if (!text) return prefix;
+  const candidates = [targetTitle, targetPersonaId].filter((value) => typeof value === "string" && value.trim());
+  const lower = text.toLowerCase();
+  for (const candidate of candidates) {
+    const tag = `@${candidate.trim().toLowerCase()}`;
+    if (lower === tag || (lower.startsWith(tag) && /^[\s,:;，：；.!?！？\-—]/.test(text.slice(tag.length)))) {
+      return text;
+    }
+  }
+  return prefix ? `${prefix} ${text}` : text;
+}
+
+function buildGroupRosterContext(group, hopCount, body, label = "User message", fromLabel) {
   const members = group.memberPersonaIds.map((pid) => {
     const s = [...sessions.values()].find((sess) => sess.persona && (sess.personaId || DEFAULT_PERSONA_ID) === pid);
     const name = s?.title || pid;
-    const cap = s?.rosterCapability || "general assistant";
+    const cap = resolvePersonaRosterBrief(pid, s);
     return `${name}(${pid}: ${cap})`;
   }).join(", ");
   const recent = recentMessages(groupStore, group.id, 8);
@@ -1964,9 +2250,16 @@ function buildGroupRosterContext(group, hopCount, body, label = "User message") 
         return `  ${sender}: ${m.text.slice(0, 200)}`;
       }).join("\n")
     : "";
-  const instructions = `Reply naturally if this belongs to your role. If another member is clearly better suited and Hop < ${MAX_HOPS}, hand off silently via session_send to that member with the group context and Hop + 1, then reply <pipi-noop/> so the group timeline stays clean.`;
+  const instructions = [
+    `You are replying inside group "${group.name}" (groupId: "${group.id}").`,
+    `If this belongs to your specialty, handle it directly (or start background child work via session_start — its report will route back to this group) and reply concisely here.`,
+    hopCount < MAX_HOPS
+      ? `To delegate or collaborate with a colleague in this group, call session_send({ personaId, groupId: "${group.id}", message }) to wake only the 1–2 relevant colleagues directly into this group (never wake unrelated members). That call automatically posts your @Member message bubble into the group timeline; if you have no extra summary of your own to add, finish with <pipi-noop/> to avoid duplicate bubbles (or pass silent: true with <pipi-noop/> for a pure silent misroute handoff).`
+      : `Hop limit (${MAX_HOPS}/${MAX_HOPS}) reached — handle and reply directly without further group handoffs.`,
+  ].join(" ");
+  const fromAttr = typeof fromLabel === "string" && fromLabel.trim() ? ` from="${xml(fromLabel.trim())}"` : "";
   const message = typeof body === "string" ? `\n\n${label}:\n${body}` : "";
-  return `<pipi-group id="${xml(group.id)}" name="${xml(group.name)}" hop="${hopCount}">\nMembers: ${members} | Hop: ${hopCount}/${MAX_HOPS}${timeline}\n\n${instructions}${message}\n</pipi-group>`;
+  return `<pipi-group id="${xml(group.id)}" name="${xml(group.name)}" hop="${hopCount}"${fromAttr}>\nMembers: ${members} | Hop: ${hopCount}/${MAX_HOPS}${timeline}\n\n${instructions}${message}\n</pipi-group>`;
 }
 
 function stripOuterGroupContext(text) {
@@ -2010,6 +2303,7 @@ function groupActivityRecord(group) {
     respondingPersonaId: best.personaId,
     respondingState: best.state,
     respondingPersonaIds: responders.map((entry) => entry.personaId),
+    respondingStates: Object.fromEntries(responders.map((entry) => [entry.personaId, entry.state])),
   };
 }
 
@@ -2139,6 +2433,35 @@ function publishGroupMessage(groupId, input) {
   return { message, group };
 }
 
+function groupCallbackContext(from, target) {
+  const groupId = typeof from?.originGroupId === "string" && from.originGroupId ? from.originGroupId : undefined;
+  if (!groupId || !target?.persona) return undefined;
+  const group = getGroup(groupStore, groupId);
+  if (!group) return undefined;
+  const personaId = target.personaId || DEFAULT_PERSONA_ID;
+  if (!group.memberPersonaIds.includes(personaId)) return undefined;
+  return { group, groupId, personaId };
+}
+
+function presentedGroupAttachments(session) {
+  const alreadyPublished = session?.turnGroupPublishedAttachments;
+  const paths = [];
+  const seen = new Set();
+  const add = (raw) => {
+    const clean = typeof raw === "string" ? raw.trim() : "";
+    if (!clean || seen.has(clean) || alreadyPublished?.has(clean)) return;
+    seen.add(clean);
+    paths.push(clean);
+  };
+  for (const entry of Array.isArray(session?.turnPresentedMedia) ? session.turnPresentedMedia : []) {
+    add(typeof entry === "string" ? entry : entry?.path);
+  }
+  for (const url of Array.isArray(session?.turnPresentedGroupUrls) ? session.turnPresentedGroupUrls : []) {
+    add(url);
+  }
+  return dedupeGroupAttachmentPaths(paths);
+}
+
 /** Ends the group turn owning this session's active prompt. Returns true when ordinary 1:1 delivery must stay silent. */
 function settleGroupTurn(session, answer, outcome = {}) {
   const ctx = activeGroupTurn(session);
@@ -2147,12 +2470,15 @@ function settleGroupTurn(session, answer, outcome = {}) {
   clearGroupResponding(ctx.groupId, ctx.personaId, { broadcast: false });
   if (!outcome.failed && !outcome.aborted) {
     const text = String(answer || "").trim();
-    if (text && !isNoopReply(text) && !silentEditReply(text)) {
+    const silent = !text || isNoopReply(text) || silentEditReply(text);
+    const media = presentedGroupAttachments(session);
+    if (!silent || media.length > 0) {
       publishGroupMessage(ctx.groupId, {
         role: "assistant",
         senderPersonaId: ctx.personaId,
         senderName: session.title || ctx.personaId,
-        text,
+        text: silent ? "" : text,
+        ...(media.length > 0 ? { attachments: media } : {}),
         at: Date.now(),
       });
       updateLastActive(groupStore, ctx.groupId, ctx.personaId);
@@ -2297,6 +2623,7 @@ function buildSession(spec) {
     rosterCapability: spec.persona === true ? spec.rosterCapability : undefined,
     importedFrom: spec.persona === true ? spec.importedFrom : undefined,
     triggerId: spec.triggerId,
+    originGroupId: typeof spec.originGroupId === "string" && spec.originGroupId ? spec.originGroupId : undefined,
     triggerOrigins: new Set(spec.triggerOrigins ?? []),
     turnTriggers: new Set(),
     turnEvents: [],
@@ -3463,6 +3790,8 @@ function writePrompt(session, text, initiator, images = [], causes, options = {}
   session.turnRelaySeen = false;
   session.turnPresentedFiles = false;
   session.turnPresentedMedia = undefined;
+  session.turnPresentedGroupUrls = undefined;
+  session.turnGroupPublishedAttachments = undefined;
   const promptId = `${INTERNAL_PREFIX}p${++internalSeq}`;
   const sent = writeLine(
     session,
@@ -4297,6 +4626,8 @@ function clearIdleSessionTurnBuffers(session) {
   session.l2SuppressingUserEchoEnd = false;
   session.turnEvents = [];
   session.turnPresentedMedia = undefined;
+  session.turnPresentedGroupUrls = undefined;
+  session.turnGroupPublishedAttachments = undefined;
   session.toolCallArgs?.clear();
 }
 
@@ -5214,6 +5545,8 @@ function observeRecord(session, record) {
       session.turnRelaySeen = false;
       session.turnPresentedFiles = false;
       session.turnPresentedMedia = undefined;
+      session.turnPresentedGroupUrls = undefined;
+      session.turnGroupPublishedAttachments = undefined;
       if (!session.turnCountingActive) {
         session.unseenTurns = 0;
         session.turnsCompleted = 0;
@@ -6375,6 +6708,16 @@ function deliverToInitiator(from, text, status, explicitTarget) {
     pushSession(root);
     return;
   }
+  const callbackGroup = groupCallbackContext(from, target);
+  if (callbackGroup) {
+    const { group, groupId, personaId } = callbackGroup;
+    const currentHop = groupHopCounts.get(groupId) ?? 0;
+    const prefix = buildGroupRosterContext(group, currentHop, undefined, "Subtask report");
+    trackGroupTurn(target, groupId, personaId, currentHop);
+    const delivery = deliverMessage(target, envelope(from, text, status, { prefix }), groupInitiator(groupId));
+    setGroupResponding(groupId, personaId, delivery === false ? "working" : "queued");
+    return;
+  }
   deliverMessage(target, envelope(from, text, status), returnInitiatorFor(target, from.id));
 }
 
@@ -6517,11 +6860,22 @@ function notifyBlocked(session, method) {
   const target = sessions.get(initiator);
   if (target) {
     const needs = method === "form" ? "an answer" : "approval";
-    deliverMessage(
-      target,
-      envelope(session, `${session.title} (${session.agentName}) is waiting for ${needs} — open the session in pipi to continue.`, "blocked"),
-      returnInitiatorFor(target, session.id),
-    );
+    const reportText = `${session.title} (${session.agentName}) is waiting for ${needs} — open the session in pipi to continue.`;
+    const callbackGroup = groupCallbackContext(session, target);
+    if (callbackGroup) {
+      const { group, groupId, personaId } = callbackGroup;
+      const currentHop = groupHopCounts.get(groupId) ?? 0;
+      const prefix = buildGroupRosterContext(group, currentHop, undefined, "Subtask update");
+      trackGroupTurn(target, groupId, personaId, currentHop);
+      const delivery = deliverMessage(target, envelope(session, reportText, "blocked", { prefix }), groupInitiator(groupId));
+      setGroupResponding(groupId, personaId, delivery === false ? "working" : "queued");
+    } else {
+      deliverMessage(
+        target,
+        envelope(session, reportText, "blocked"),
+        returnInitiatorFor(target, session.id),
+      );
+    }
   }
 }
 
@@ -7099,12 +7453,14 @@ const SESSION_TOOLS = [
   },
   {
     name: "session_send",
-    description: "Send a message to a session (by `session` id or Super Agent `personaId`). A working session queues it; an idle one takes it as follow-up; a finished, interrupted, or not-yet-started Super Agent is revived/awakened and continues. `attachments` forwards original local screenshots/files without re-describing them; the result warns when a text-only target receives images as paths only. When `dialogId` is supplied, the call instead answers that pending dialog on one of your descendant sessions.",
+    description: "Send a message to a session (by `session` id or Super Agent `personaId`). A working session queues it; an idle one takes it as follow-up; a finished, interrupted, or not-yet-started Super Agent is revived/awakened and continues. Pass `groupId` to hand off or summon a teammate inside that group so a visible `@Member` bubble posts to the group timeline and their reply routes directly back to the group. `attachments` forwards original local screenshots/files without re-describing them; the result warns when a text-only target receives images as paths only. When `dialogId` is supplied, the call instead answers that pending dialog on one of your descendant sessions.",
     inputSchema: {
       type: "object",
       properties: {
         session: { type: "string", description: "Session id (optional when `personaId` is supplied)." },
         personaId: { type: "string", description: "Optional Super Agent id (e.g. 'default' or 'nova') to message directly; wakes the Super Agent automatically if it has not started yet." },
+        groupId: { type: "string", description: "Optional group id when handing off or summoning another member of that group so their reply posts back to the group timeline. Both caller and target Super Agent must belong to the group." },
+        silent: { type: "boolean", description: "Group handoff only: set true to skip posting the caller's visible @Member bubble in the group timeline (e.g. pure silent misroute handoff). Default false." },
         message: { type: "string", description: "The follow-up to send; may be empty only when attachments are supplied. Optional when dialogId is supplied; without answer/cancelled it is used as the dialog answer." },
         dialogId: { type: "string", description: "Pending dialog id to answer instead of sending a message. Only ancestor sessions or the full control plane may answer it." },
         answer: {
@@ -7133,7 +7489,7 @@ const SESSION_TOOLS = [
         agent: { type: "string", description: "Agent id from agents_list." },
         cwd: { type: "string", description: "Working directory (defaults to yours; a Super Agent omitting it uses pipi's workspace-free Chat folder)." },
         model: { type: "string", description: "Model as provider/modelId, or a bare model id/display name when unambiguous (defaults to the agent's current)." },
-        thinking: { type: "string", description: "Thinking level advertised by the engine: off, minimal, low, medium, high, xhigh, max." },
+        thinking: { type: "string", description: "Thinking level advertised by the engine: off, minimal, low, medium, high, xhigh, max, ultra, persistent." },
         modelConfigs: { type: "object", additionalProperties: { type: ["string", "boolean"] }, description: "Engine model settings by config id, e.g. Devin speed: standard or fast." },
         message: { type: "string", description: "The first task, self-contained; may be empty only when attachments are supplied." },
         attachments: {
@@ -7145,6 +7501,7 @@ const SESSION_TOOLS = [
         worktree: { type: "boolean", description: "Give it an isolated git worktree." },
         runtimeMode: { type: "string", enum: ["inherit", "approval-required", "auto-accept-edits", "full-access"] },
         detached: { type: "boolean", description: "Start it without a parent: it answers to the user, not to you." },
+        groupId: { type: "string", description: "Optional originating group id so the child's completion callback routes back to that group. Automatically inherited during an active group turn or from a parent session with originGroupId." },
       },
       required: ["title", "agent", "message"],
     },
@@ -7183,7 +7540,7 @@ const SESSION_TOOLS = [
         },
         agent: { type: "string", description: "Optional engine id from agents_list. Defaults to the calling Super Agent's engine." },
         model: { type: "string", description: "Optional model as 'provider/modelId' or a bare modelId present in the engine catalog." },
-        thinking: { type: "string", enum: ["off", "minimal", "low", "medium", "high", "xhigh", "max"], description: "Optional thinking / reasoning effort level." },
+        thinking: { type: "string", enum: ["off", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"], description: "Optional thinking / reasoning effort level." },
         modelConfigs: {
           type: "object",
           additionalProperties: { type: ["string", "boolean"] },
@@ -7821,13 +8178,18 @@ function findSession(ref) {
   return byFile ? sessions.get(byFile) : undefined;
 }
 
-function checkScope(caller, target) {
+function checkScope(caller, target, validatedGroup) {
   if (!target) return "no such session";
   if (!caller) return undefined; // user/external authority sees everything
   if (caller.id === target.id) return undefined;
-  // A member answering inside a group may hand off to another member persona.
-  // The exemption is deliberately narrower than `sendScope: all`: it never
-  // reaches ordinary user sessions or personas outside that one roster.
+  // A member answering inside a group (or explicitly handing off within a verified
+  // shared group) may hand off to another member persona. The exemption is
+  // deliberately narrower than `sendScope: all`: it never reaches ordinary user
+  // sessions or personas outside that one roster.
+  if (validatedGroup && target.persona === true) {
+    const targetPersonaId = target.personaId || DEFAULT_PERSONA_ID;
+    if (validatedGroup.memberPersonaIds.includes(targetPersonaId)) return undefined;
+  }
   const groupCtx = activeGroupTurn(caller);
   if (groupCtx && target.persona === true) {
     const group = getGroup(groupStore, groupCtx.groupId);
@@ -7907,7 +8269,7 @@ function knownWorkspaces() {
 
 const PERSONA_COATS = ["ghost", "cow", "calico", "ginger", "black", "blue", "siamese", "shiba", "husky", "border", "shepherd", "golden", "rottweiler", "dalmatian"];
 const ASSIGNABLE_PERSONA_COATS = ["ginger", "shiba", "siamese", "husky", "blue", "golden", "cow", "border", "black", "shepherd", "calico", "dalmatian", "rottweiler"];
-const PERSONA_THINKING_LEVELS = new Set(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
+const PERSONA_THINKING_LEVELS = new Set(["off", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"]);
 
 function personaHash(text) {
   let hash = 0x811c9dc5;
@@ -8121,6 +8483,7 @@ function compactSessionInfo(session) {
     depth: info.depth,
     runtimeMode: info.runtimeMode,
     ...(info.triggerId ? { triggerId: info.triggerId } : {}),
+    ...(info.originGroupId ? { originGroupId: info.originGroupId } : {}),
     createdAt: info.createdAt,
     lastActive: info.lastActive,
     ...(personaExtra ?? {}),
@@ -8470,6 +8833,7 @@ async function callSessionTool(caller, name, args = {}, options = {}) {
     case "session_send": {
       const rawSession = typeof args.session === "string" ? args.session.trim() : "";
       const rawPersona = typeof args.personaId === "string" ? args.personaId.trim() : "";
+      const rawGroupId = typeof args.groupId === "string" ? args.groupId.trim() : "";
       if (!rawSession && !rawPersona) throw new Error("either session or personaId is required");
       let target;
       let awakened = false;
@@ -8482,7 +8846,31 @@ async function callSessionTool(caller, name, args = {}, options = {}) {
         target = resolved.session;
         awakened = resolved.awakened;
       }
-      const scoped = checkScope(caller, target);
+      if (!target) throw new Error("no such session");
+      const callerPersonaId = caller?.persona === true ? caller.personaId || DEFAULT_PERSONA_ID : undefined;
+      const targetPersonaId = target.persona === true ? target.personaId || DEFAULT_PERSONA_ID : undefined;
+      const callerGroupCtx = caller ? activeGroupTurn(caller) : undefined;
+      let groupHandoff;
+      if (rawGroupId) {
+        const group = getGroup(groupStore, rawGroupId);
+        if (!group) throw new Error(`group "${rawGroupId}" not found`);
+        if (caller && (!callerPersonaId || !group.memberPersonaIds.includes(callerPersonaId))) {
+          throw new Error(`caller is not a member of group "${rawGroupId}"`);
+        }
+        if (!targetPersonaId || !group.memberPersonaIds.includes(targetPersonaId)) {
+          throw new Error(`target is not a member of group "${rawGroupId}"`);
+        }
+        if (callerPersonaId && callerPersonaId === targetPersonaId) {
+          throw new Error("cannot send a group handoff to yourself");
+        }
+        groupHandoff = group;
+      } else if (callerGroupCtx && targetPersonaId) {
+        const group = getGroup(groupStore, callerGroupCtx.groupId);
+        if (group && group.memberPersonaIds.includes(targetPersonaId) && callerPersonaId !== targetPersonaId) {
+          groupHandoff = group;
+        }
+      }
+      const scoped = checkScope(caller, target, groupHandoff);
       if (scoped) throw new Error(scoped);
       const dialogId = typeof args.dialogId === "string" ? args.dialogId.trim() : "";
       if (dialogId) return answerPendingDialogFromTool(caller, target, args, dialogId);
@@ -8496,25 +8884,73 @@ async function callSessionTool(caller, name, args = {}, options = {}) {
         const pairError = pairExchangeError(caller, target);
         if (pairError) throw new Error(pairError);
       }
-      const callerGroupCtx = caller ? activeGroupTurn(caller) : undefined;
-      const targetPersonaId = target.persona === true ? target.personaId || DEFAULT_PERSONA_ID : undefined;
-      let groupHandoff;
-      if (callerGroupCtx && targetPersonaId) {
-        const group = getGroup(groupStore, callerGroupCtx.groupId);
-        if (group && group.memberPersonaIds.includes(targetPersonaId)) {
-          const nextHop = callerGroupCtx.hop + 1;
-          if (nextHop > MAX_HOPS) throw new Error(`group handoff exceeded max hops (${MAX_HOPS})`);
-          args.message = buildGroupRosterContext(group, nextHop, stripOuterGroupContext(args.message || ""), "Handoff message");
-          trackGroupTurn(target, group.id, targetPersonaId, nextHop);
-          groupHandoff = group;
-        }
+      let nextHop = 0;
+      let outgoingBody = args.message || "";
+      let cleanGroupBody = "";
+      if (groupHandoff) {
+        const baseHop = Math.max(
+          callerGroupCtx?.groupId === groupHandoff.id ? callerGroupCtx.hop : 0,
+          groupHopCounts.get(groupHandoff.id) ?? 0,
+        );
+        nextHop = baseHop + 1;
+        if (nextHop > MAX_HOPS) throw new Error(`group handoff exceeded max hops (${MAX_HOPS})`);
+        cleanGroupBody = stripOuterGroupContext(args.message || "");
+        const fromLabel = caller?.title || callerPersonaId;
+        outgoingBody = buildGroupRosterContext(
+          groupHandoff,
+          nextHop,
+          cleanGroupBody,
+          fromLabel ? `Message from ${fromLabel}` : "Handoff message",
+          fromLabel,
+        );
       }
+      const publishVisibleGroupHandoff = () => {
+        if (!groupHandoff) return undefined;
+        groupHopCounts.set(groupHandoff.id, nextHop);
+        if (args.silent === true || !callerPersonaId) return undefined;
+        const msgId = crypto.randomUUID().replace(/-/g, "").slice(0, 12);
+        const targetTitle = target.title || targetPersonaId;
+        const explicitPaths = attachments
+          ? [...attachments.images.map((item) => item.path), ...attachments.files.map((item) => item.path)]
+          : [];
+        const inlineMediaPaths = extractExistingLocalMediaPaths(cleanGroupBody, caller?.cwd || target.cwd);
+        let bubbleText;
+        let handoffMdPath;
+        if (isLongGroupHandoffMessage(cleanGroupBody)) {
+          handoffMdPath = writeGroupHandoffMarkdown(groupHandoff.id, msgId, cleanGroupBody, targetTitle, targetPersonaId);
+          bubbleText = summarizeGroupHandoffBubble(cleanGroupBody, targetTitle, targetPersonaId);
+        } else {
+          bubbleText = ensureLeadingGroupMention(cleanGroupBody, targetTitle, targetPersonaId);
+        }
+        const bubbleAttachments = dedupeGroupAttachmentPaths([
+          ...explicitPaths,
+          ...inlineMediaPaths,
+          ...(handoffMdPath ? [handoffMdPath] : []),
+        ]);
+        const published = publishGroupMessage(groupHandoff.id, {
+          id: msgId,
+          role: "assistant",
+          senderPersonaId: callerPersonaId,
+          senderName: caller?.title || callerPersonaId,
+          text: bubbleText,
+          ...(bubbleAttachments.length ? { attachments: bubbleAttachments } : {}),
+          mentions: [targetPersonaId],
+          at: Date.now(),
+        });
+        updateLastActive(groupStore, groupHandoff.id, callerPersonaId);
+        incrementGroupUnread(groupStore, groupHandoff.id);
+        if (caller && bubbleAttachments.length) {
+          caller.turnGroupPublishedAttachments ??= new Set();
+          for (const p of bubbleAttachments) caller.turnGroupPublishedAttachments.add(p);
+        }
+        return { message: published.message, handoffMdPath };
+      };
       const sender = caller?.id ?? "user";
       const upwardReport = caller ? isDescendant(caller, target.id) : false;
       const deliveryInitiator = groupHandoff ? groupInitiator(groupHandoff.id) : upwardReport ? returnInitiatorFor(target, caller.id) : sender;
       if (groupHandoff) target.upstreamInitiator = "user";
       else if (isRootPersonaSession(target)) target.upstreamInitiator = "user";
-      const text = envelope(caller ?? { id: "user", title: "you", agentName: "you" }, args.message || "", caller?.status ?? "idle");
+      const text = envelope(caller ?? { id: "user", title: "you", agentName: "you" }, outgoingBody, caller?.status ?? "idle");
       const receipt = attachmentReceipt(attachments, imageSupport);
       const targetMeta = {
         id: target.id,
@@ -8522,6 +8958,7 @@ async function callSessionTool(caller, name, args = {}, options = {}) {
         title: target.title,
         ...(target.persona ? { persona: true, personaId: target.personaId || DEFAULT_PERSONA_ID } : {}),
         ...(awakened ? { awakened: true } : {}),
+        ...(groupHandoff ? { groupId: groupHandoff.id, hop: nextHop } : {}),
       };
       if (args.steer && (target.status === "working" || target.status === "blocked") && steeringContextMatches(target, deliveryInitiator)) {
         const outgoing = composeMessageWithAttachments(text, attachments, imageSupport);
@@ -8539,21 +8976,49 @@ async function callSessionTool(caller, name, args = {}, options = {}) {
           }),
         );
         if (!sent) throw new Error(`${target.title} is not loaded`);
+        const posted = publishVisibleGroupHandoff();
         target.pendingPrompts?.add(promptId);
         // The steered turn answers to whoever steered it (or to its group timeline).
         target.initiator = deliveryInitiator;
-        if (groupHandoff) setGroupResponding(groupHandoff.id, targetPersonaId, "working");
-        return { ...targetMeta, steered: true, ...receipt };
+        if (groupHandoff) {
+          trackGroupTurn(target, groupHandoff.id, targetPersonaId, nextHop);
+          setGroupResponding(groupHandoff.id, targetPersonaId, "working");
+        }
+        return { ...targetMeta, ...(posted?.message ? { postedToGroup: true } : {}), steered: true, ...receipt };
       }
+      const posted = publishVisibleGroupHandoff();
+      if (groupHandoff) trackGroupTurn(target, groupHandoff.id, targetPersonaId, nextHop);
       const delivery = deliverMessage(target, text, deliveryInitiator, attachments, imageSupport);
       if (groupHandoff) setGroupResponding(groupHandoff.id, targetPersonaId, delivery === false ? "working" : "queued");
-      return { ...targetMeta, queued: delivery !== false, delivery: delivery || "delivered", ...receipt };
+      return { ...targetMeta, ...(posted?.message ? { postedToGroup: true } : {}), queued: delivery !== false, delivery: delivery || "delivered", ...receipt };
     }
     case "session_start": {
       const agent = config.agents.find((a) => a.id === args.agent) ?? config.agents.find((a) => a.name === args.agent);
       if (!agent) throw new Error(`unknown agent "${args.agent}" — call agents_list`);
       if (agent.available === false || agent.enabled === false) throw new Error(`${agent.name} is not available`);
       const detached = args.detached === true || !caller;
+      const explicitGroupId = typeof args.groupId === "string" && args.groupId.trim() ? args.groupId.trim() : undefined;
+      let originGroupId;
+      if (explicitGroupId) {
+        const group = getGroup(groupStore, explicitGroupId);
+        if (!group) throw new Error(`group "${explicitGroupId}" not found`);
+        if (caller?.persona === true) {
+          const callerPid = caller.personaId || DEFAULT_PERSONA_ID;
+          if (!group.memberPersonaIds.includes(callerPid)) {
+            throw new Error(`caller "${callerPid}" is not a member of group "${explicitGroupId}"`);
+          }
+        } else if (caller && caller.originGroupId !== explicitGroupId) {
+          throw new Error(`caller is not associated with group "${explicitGroupId}"`);
+        }
+        originGroupId = group.id;
+      } else if (caller && !detached) {
+        const callerGroupCtx = activeGroupTurn(caller);
+        if (callerGroupCtx && getGroup(groupStore, callerGroupCtx.groupId)) {
+          originGroupId = callerGroupCtx.groupId;
+        } else if (typeof caller.originGroupId === "string" && caller.originGroupId && getGroup(groupStore, caller.originGroupId)) {
+          originGroupId = caller.originGroupId;
+        }
+      }
       if (caller && !detached && caller.depth + 1 > config.maxDepth) {
         throw new Error(`child session depth ${caller.depth + 1} exceeds the limit (${config.maxDepth})`);
       }
@@ -8586,6 +9051,7 @@ async function callSessionTool(caller, name, args = {}, options = {}) {
         cwd,
         parentId: detached ? undefined : caller?.id,
         initiator: options.external ? "external" : detached ? "user" : caller?.id ?? "user",
+        ...(originGroupId ? { originGroupId } : {}),
         runtimeMode: mode,
         triggerOrigins: [...triggerCauses(caller)],
         binaryPath: agent.binaryPath ?? config.overrides?.[agent.id]?.binaryPath,
@@ -8672,10 +9138,10 @@ async function callSessionTool(caller, name, args = {}, options = {}) {
       })();
       if (hasAttachments) {
         launchFlow.catch((error) => finishDelivery({ supported: false, reason: error?.message || String(error) }));
-        return { id: session.id, ...(await deliveryReady) };
+        return { id: session.id, ...(originGroupId ? { originGroupId } : {}), ...(await deliveryReady) };
       }
       void launchFlow;
-      return { id: session.id };
+      return { id: session.id, ...(originGroupId ? { originGroupId } : {}) };
     }
     case "session_stop": {
       const target = findSession(args.session);
@@ -8816,6 +9282,8 @@ async function callSessionTool(caller, name, args = {}, options = {}) {
           .filter((item) => item.path && item.exists !== false)
           .map((item) => ({ path: item.path, ...(item.mimeType ? { mimeType: item.mimeType } : {}), name: path.basename(item.path) }));
         if (local.length) caller.turnPresentedMedia = [...(caller.turnPresentedMedia || []), ...local].slice(0, 10);
+        const urls = items.map((item) => item.remoteUrl).filter((url) => typeof url === "string" && url.trim());
+        if (urls.length) caller.turnPresentedGroupUrls = [...(caller.turnPresentedGroupUrls || []), ...urls].slice(0, 10);
       }
       // First-party side-channel: push the resolved media straight into external-agent sessions
       // before returning the MCP response so presentation never depends on how an engine renames
@@ -10924,8 +11392,10 @@ async function controlOp(conn, msg) {
           if (g) broadcastGroupFrame("group_update", { group: groupActivityRecord(g) });
         }
         for (const gid of deleted) {
+          groupHopCounts.delete(gid);
           clearGroupResponding(gid, undefined, { broadcast: false });
           dropGroupDeliveries(gid);
+          cleanupGroupHandoffs(gid);
           broadcastGroupFrame("group_deleted", { id: gid, groupId: gid });
         }
         respond(conn, id, "ok", {});
@@ -11794,9 +12264,11 @@ async function controlOp(conn, msg) {
       try {
         const groupId = typeof msg.groupId === "string" ? msg.groupId : msg.id;
         deleteGroup(groupStore, groupId);
+        groupHopCounts.delete(groupId);
         clearGroupTurnsForGroup(groupId);
         clearGroupResponding(groupId, undefined, { broadcast: false });
         dropGroupDeliveries(groupId);
+        cleanupGroupHandoffs(groupId);
         broadcastGroupFrame("group_deleted", { id: groupId, groupId });
         respond(conn, id, "ok", {});
       } catch (error) {
@@ -11810,8 +12282,9 @@ async function controlOp(conn, msg) {
         const group = getGroup(groupStore, groupId);
         if (!group) { respondError(conn, id, "group not found"); return; }
         const body = typeof msg.message === "string" ? msg.message : "";
-        const hasRawAttachments = Array.isArray(msg.attachments) && msg.attachments.length > 0;
-        if (!body.trim() && !hasRawAttachments) throw new Error("message is empty");
+        const rawAttachments = Array.isArray(msg.attachments) ? msg.attachments : [];
+        const validImages = sanitizeWireImages(msg.images);
+        if (!body.trim() && !rawAttachments.length && !validImages.length) throw new Error("message is empty");
         const mentions = Array.isArray(msg.mentions) ? normalizeGroupPersonaIds(msg.mentions) : undefined;
         const personaStatus = (personaId) => personaSessionFor(personaId)?.status;
         const { targetPersonaId } = resolveRouteTarget(groupStore, group.id, mentions, {
@@ -11820,19 +12293,36 @@ async function controlOp(conn, msg) {
         });
         const resolved = ensurePersonaSession(targetPersonaId, { runtimeMode: "full-access" });
         const target = resolved.session;
-        const attachments = await prepareAttachments(msg.attachments, target.cwd || home);
+        const materializedImagePaths = [];
+        for (const img of validImages) {
+          if (Buffer.byteLength(img.data, "base64") > MAX_IMAGE_ATTACHMENT_BYTES) {
+            throw attachmentError(`image is too large (limit ${MAX_IMAGE_ATTACHMENT_BYTES} bytes)`);
+          }
+          const cached = await materializeMediaCache(img.data, img.mimeType);
+          if (cached?.path) materializedImagePaths.push(cached.path);
+        }
+        const combinedAttachments = [...rawAttachments, ...materializedImagePaths];
+        const attachments = combinedAttachments.length
+          ? await prepareAttachments(combinedAttachments, target.cwd || home)
+          : undefined;
         if (!validatePromptPayload({ text: body, attachments }).ok) throw new Error("message is empty");
+        const imageSupport = attachments?.images?.length ? await resolveImageSupport(target) : undefined;
+        groupHopCounts.set(group.id, 0);
         const enrichedText = buildGroupRosterContext(group, 0, body);
         trackGroupTurn(target, group.id, targetPersonaId, 0);
         publishGroupMessage(group.id, {
           role: "user",
           text: body,
-          attachments: msg.attachments,
+          attachments: combinedAttachments.length ? combinedAttachments : undefined,
           mentions,
           at: Date.now(),
         });
         noteHumanIntervention(target.id, body);
-        const delivery = deliverMessage(target, enrichedText, groupInitiator(group.id), attachments, undefined);
+        for (const memberPid of group.memberPersonaIds) {
+          const memberSession = personaSessionFor(memberPid);
+          if (memberSession && memberSession.id !== target.id) noteHumanIntervention(memberSession.id, body);
+        }
+        const delivery = deliverMessage(target, enrichedText, groupInitiator(group.id), attachments, imageSupport);
         setGroupResponding(group.id, targetPersonaId, delivery === false ? "working" : "queued");
         respond(conn, id, "group_send", { delivered: delivery === false, delivery: delivery || "delivered", targetPersonaId });
       } catch (error) {
@@ -12510,6 +13000,7 @@ async function loadRegistry() {
       if (!sessions.has(info.id)) {
         const session = {
           ...info,
+          originGroupId: typeof info.originGroupId === "string" && info.originGroupId ? info.originGroupId : undefined,
           file: info.file || undefined,
           lineage: (() => {
             const cleaned = sanitizeSessionLineage(info.lineage, info.file || undefined);
@@ -12645,10 +13136,22 @@ async function loadRegistry() {
       if (isSessionInitiator(initiator, session.id)) {
         const target = sessions.get(initiator);
         if (target) {
-          target.deliverQueue.push({
-            text: envelope(session, `${session.title} (${session.agentName}) was interrupted when the session daemon restarted.`, "failed"),
-            initiator: returnInitiatorFor(target, session.id),
-          });
+          const reportText = `${session.title} (${session.agentName}) was interrupted when the session daemon restarted.`;
+          const callbackGroup = groupCallbackContext(session, target);
+          if (callbackGroup) {
+            const { group, groupId, personaId } = callbackGroup;
+            const prefix = buildGroupRosterContext(group, 0, undefined, "Subtask report");
+            trackGroupTurn(target, groupId, personaId, 0);
+            target.deliverQueue.push({
+              text: envelope(session, reportText, "failed", { prefix }),
+              initiator: groupInitiator(groupId),
+            });
+          } else {
+            target.deliverQueue.push({
+              text: envelope(session, reportText, "failed"),
+              initiator: returnInitiatorFor(target, session.id),
+            });
+          }
         }
       } else if (wasRunning) {
         // A registry still saying working/blocked means the daemon itself died

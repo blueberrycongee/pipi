@@ -3472,19 +3472,35 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
           fakeGroups.splice(index, 1);
           daemonCallbacks?.onGroupDeleted?.(id);
         },
-        async sendGroupMessage(id: string, text: string, opts?: { mentions?: string[]; attachments?: string[] }) {
+        async sendGroupMessage(id: string, text: string, opts?: { mentions?: string[]; attachments?: string[]; images?: Array<{ type: "image"; data: string; mimeType: string }> }) {
           const group = requireFakeGroup(id);
           const body = String(text || "");
-          if (!body.trim()) throw new Error("message is empty");
+          const rawAttachments = Array.isArray(opts?.attachments) ? opts.attachments.filter((item): item is string => typeof item === "string" && item.trim().length > 0) : [];
+          const validImages = Array.isArray(opts?.images)
+            ? opts.images.filter((img) => Boolean(img && img.type === "image" && typeof img.data === "string" && img.data.length > 0))
+            : [];
+          if (!body.trim() && rawAttachments.length === 0 && validImages.length === 0) throw new Error("message is empty");
           const targetPersonaId = routeFakeGroup(group, opts?.mentions);
           const target = fakePersonaOf(targetPersonaId);
           if (!target) throw new Error(`no such Super Agent "${targetPersonaId}"`);
-          const userMessage = appendFakeGroupMessage(group, { role: "user", text: body, mentions: opts?.mentions, attachments: opts?.attachments });
+          const combinedAttachments = [
+            ...rawAttachments,
+            ...validImages.map((img) => `data:${img.mimeType || "image/png"};base64,${img.data}`),
+          ];
+          const userMessage = appendFakeGroupMessage(group, {
+            role: "user",
+            text: body,
+            mentions: opts?.mentions,
+            ...(combinedAttachments.length ? { attachments: combinedAttachments } : {}),
+          });
           pushGroupMessage(group, userMessage);
           group.respondingPersonaId = targetPersonaId;
           group.respondingState = "working";
           pushGroupActivity(group);
-          const replyText = `${target.title} here — I received “${body.length > 140 ? `${body.slice(0, 140)}…` : body}”.`;
+          const summary = body.trim()
+            ? (body.length > 140 ? `${body.slice(0, 140)}…` : body)
+            : `${validImages.length || combinedAttachments.length} attachment(s)`;
+          const replyText = `${target.title} here — I received “${summary}”.`;
           const replyTimer = setTimeout(() => {
             pendingGroupReplies.delete(target.id);
             if (!fakeGroupById(group.id)) return;

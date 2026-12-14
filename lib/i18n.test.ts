@@ -167,6 +167,8 @@ test("formats Codex and Pi thinking effort levels cleanly in English and Chinese
   expect(thinkingText("high")).toEqual({ label: "High", hint: "Careful reasoning" });
   expect(thinkingText("xhigh")).toEqual({ label: "Extra high", hint: "Long reasoning" });
   expect(thinkingText("max")).toEqual({ label: "Max", hint: "As much as the model allows" });
+  expect(thinkingText("ultra")).toEqual({ label: "Ultra", hint: "Automatic task delegation" });
+  expect(thinkingText("persistent")).toEqual({ label: "Persistent", hint: "Keep working on long-running tasks" });
 
   setLanguage("zh");
   expect(thinkingText("none")).toEqual({ label: "None", hint: "直接回答" });
@@ -175,6 +177,8 @@ test("formats Codex and Pi thinking effort levels cleanly in English and Chinese
   expect(thinkingText("medium")).toEqual({ label: "Medium", hint: "均衡推理" });
   expect(thinkingText("high")).toEqual({ label: "High", hint: "深度推理" });
   expect(thinkingText("xhigh")).toEqual({ label: "Extra high", hint: "长考推理" });
+  expect(thinkingText("ultra")).toEqual({ label: "Ultra", hint: "自动任务委派" });
+  expect(thinkingText("persistent")).toEqual({ label: "Persistent", hint: "持续处理长周期任务" });
   setLanguage("system");
 });
 

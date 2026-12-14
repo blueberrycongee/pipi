@@ -1,32 +1,44 @@
 import { cleanup, computed, effect, keymap, Overlay, platform, Scroll, signal, Text, untracked, View, type Signal } from "nsh";
 import type { InputRef, ScrollEvent, ScrollRef } from "nsh";
+import * as fs from "fs/promises";
 import { Button as BaseButton, Input } from "nsh/base";
 import { Menu, type MenuItem } from "nsh/desktop";
 import { activeLanguage, tf, tr } from "../lib/i18n";
 import { chatStage, compactLayout, paneTopInset, pipBubbleCaps, SMS_USER_BUBBLE_CAPS, TITLE_BAR_HEIGHT, titleBarArea, titleBarRightPadding, topVeilHeight } from "../lib/layout";
 import { basename, conversationTime, isSameLocalDay, validTimestamp } from "../lib/format";
-import { resolveMediaTarget, type FileAttachment, type MediaItem } from "../lib/media";
+import { classifyMediaKind, fileUriToPath, mimeTypeForPath, resolveMediaTarget, type FileAttachment, type MediaItem } from "../lib/media";
 import { glassDuringResize, resizeBurstActive } from "../lib/resize";
 import { transcriptMask } from "../lib/scroll-mask";
 import type { DaemonSession, GroupMessage, GroupRecord } from "../pi/daemon";
+import type { ImageContent } from "../pi/protocol";
 import {
+  cachedModelsForAgent,
+  currentDaemonSession,
   currentView,
   daemonSessionOfId,
+  daemonSessions,
   ensurePersonalAgent,
+  isChatFolder,
+  isPersonaFolder,
   isStageView,
   markGroupReadAction,
   personalAgents,
   sendGroupMessageAction,
+  sessionState,
   stopDaemonSession,
+  toast,
   updateGroupAction,
   wallpaper,
+  type Attachment,
 } from "../store/app";
 import { backend } from "../store/backend";
 import { groupById, loadGroupComposerDraft, saveGroupComposerDraft } from "../store/groups";
-import { closeSplit, focusedPane, isSplitOpen, splitSide, toggleSplitView } from "../store/split";
-import { setSidebarOpen, setSidebarRail, sidebarOpen, sidebarRail } from "../store/prefs";
+import { closeSplit, focusedPane, isSplitOpen, openSplit, splitSide, toggleSplitView } from "../store/split";
+import { setSidebarOpen, setSidebarRail, sidebarOpen, sidebarRail, storedPersonaAgentChoice, storedSessionChoice } from "../store/prefs";
 import { appForeground, enableLiveRowEntrance, LayerActive, seedRowsSeen } from "../ui/motion";
+import { AgentLogo } from "../ui/AgentLogo";
 import { IconButton } from "../ui/Button";
+import { DotMatrixSpinner } from "../ui/DotMatrixSpinner";
 import { Icon, type IconName } from "../ui/Icon";
 import { POPUP, PLATFORM_GLASS_REGULAR, GLASS_ISLAND_SURFACE, GLASS_ISLAND_STYLE, GLASS_ISLAND_INTERACTIVE, GLASS_REGULAR, WALLPAPER_FROST, PRESS, PRESS_SCALE, FOCUS_RING, SETTING_CARD_SURFACE } from "../ui/styles";
 import { uiHeight, uiType, bubbleType, bubbleLeading } from "../ui/typography";
@@ -36,6 +48,7 @@ import { footOf, ScrollToBottomPill } from "./chat-scroll";
 import { Composer, type ComposerStore } from "./Composer";
 import { GroupAvatar, type GroupMemberRef } from "./GroupAvatar";
 import { PersonaAvatar } from "./PersonaAvatar";
+import { pickInitialModel } from "./PersonaEnginePanel";
 import { RightInspector } from "./RightInspector";
 import { MediaGallery } from "./Media";
 import { confirmDeleteGroup } from "./GroupDelete";
@@ -45,10 +58,14 @@ import { PipAvatarBadge, PipBubbleView, PipTypingBubbleHandoff, SmsOutgoingBubbl
 import { PipThrowLayer } from "./PipThrowLayer";
 import { allocateProseConversation, evictProseConversation, pipBubbleRows } from "./Prose";
 import { pushWave, useBubbleLag } from "../ui/bubble-lag";
-import { createSmsThrowSurface, launchSmsThrow, noteThrowFootEnd, noteThrowScrollMetrics, resetSmsThrows, setThrowPaneSize, smsThrowNetDisplacement } from "../ui/pip-throw";
+import { createSmsThrowSurface, launchSmsThrow, noteThrowFootEnd, noteThrowScrollMetrics, noteThrowScrollState, resetSmsThrows, setThrowPaneSize, smsThrowNetDisplacement } from "../ui/pip-throw";
 
 const MENTION_RE = /@([^\s@]{1,48})/g;
 const GROUP_CLUSTER_MS = 5 * 60_000;
+const GROUP_STICKY_WINDOW_MS = 10 * 60_000;
+const IMAGE_WIRE_MIMES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
+const MAX_WIRE_IMAGE_BYTES = 20 * 1024 * 1024;
+const IMAGE_TRANSPORT_DRIVERS = new Set(["pi", "claude", "acp", "codex"]);
 
 export const groupDrawerOpen = signal(false);
 
@@ -63,18 +80,59 @@ type GroupMemberLike = Pick<DaemonSession, "title" | "avatar" | "coat"> & { pers
 function personaList(): PersonaLike[] {
   return personalAgents().map((agent) => ({ ...agent, personaId: agent.personaId ?? "default" }));
 }
-function groupMembers(group: GroupRecord | undefined): GroupMemberLike[] {
+function groupMembers(group: GroupRecord | undefined): PersonaLike[] {
   if (!group) return [];
   const byId = new Map(personaList().map((agent) => [agent.personaId, agent] as const));
   return group.memberPersonaIds.map((id) => byId.get(id)).filter((agent): agent is PersonaLike => Boolean(agent));
 }
-function groupAddableMembers(group: GroupRecord | undefined): GroupMemberLike[] {
+function groupAddableMembers(group: GroupRecord | undefined): PersonaLike[] {
   const current = new Set(group?.memberPersonaIds ?? []);
   return personaList().filter((agent) => !current.has(agent.personaId));
 }
-function personaProfile(personaId: string | undefined): GroupMemberLike | undefined {
+function personaProfile(personaId: string | undefined): PersonaLike | undefined {
   if (!personaId) return undefined;
   return personaList().find((agent) => agent.personaId === personaId);
+}
+
+/**
+ * Resolves whether a group member's configured/live model accepts image input,
+ * aligning with the daemon's `resolveImageSupport` metadata precedence.
+ */
+function personaVisionSupported(member: PersonaLike | undefined): boolean | undefined {
+  if (!member) return undefined;
+  const driver = String(member.driver || "");
+  if (driver && !IMAGE_TRANSPORT_DRIVERS.has(driver)) return false;
+
+  const active = currentDaemonSession();
+  if (active?.id === member.id) {
+    const liveModel = sessionState()?.model;
+    if (Array.isArray(liveModel?.input)) return liveModel.input.includes("image");
+  }
+
+  const models = cachedModelsForAgent(member.agentId);
+  const preferredModel =
+    member.choice?.model ??
+    storedPersonaAgentChoice(member.personaId, member.agentId)?.model ??
+    storedSessionChoice(member.agentId)?.model;
+  if (preferredModel && models.length > 0) {
+    const matched =
+      models.find((m) => m.id === preferredModel.id && (!preferredModel.provider || m.provider === preferredModel.provider)) ??
+      models.find((m) => m.id === preferredModel.id);
+    if (matched && Array.isArray(matched.input)) return matched.input.includes("image");
+  }
+
+  if (!preferredModel && active?.agentId === member.agentId) {
+    const liveModel = sessionState()?.model;
+    if (Array.isArray(liveModel?.input)) return liveModel.input.includes("image");
+  }
+
+  if (models.length > 0) {
+    const picked = pickInitialModel(models, preferredModel);
+    if (picked && Array.isArray(picked.input)) return picked.input.includes("image");
+    return models.some((m) => Array.isArray(m.input) && m.input.includes("image"));
+  }
+
+  return driver === "acp" ? false : true;
 }
 
 function parseMentions(text: string, members: GroupMemberLike[]): string[] {
@@ -168,13 +226,62 @@ function GroupHeaderIdentity(props: { groupId: string; isSplit?: boolean; onPres
   );
 }
 
+function knownMentionNames(members: readonly GroupMemberLike[], mentions?: readonly string[]): Set<string> {
+  const names = new Set<string>();
+  for (const member of members) {
+    if (member.title.trim()) names.add(member.title.trim().toLowerCase());
+    if (member.personaId.trim()) names.add(member.personaId.trim().toLowerCase());
+  }
+  for (const id of mentions ?? []) {
+    if (typeof id === "string" && id.trim()) names.add(id.trim().toLowerCase());
+  }
+  return names;
+}
+
+function splitMentionSegments(text: string, members: readonly GroupMemberLike[], mentions?: readonly string[]): Array<{ text: string; mention: boolean }> {
+  if (!text.includes("@")) return [{ text, mention: false }];
+  const names = knownMentionNames(members, mentions);
+  if (names.size === 0) return [{ text, mention: false }];
+  const segments: Array<{ text: string; mention: boolean }> = [];
+  let cursor = 0;
+  for (const match of text.matchAll(MENTION_RE)) {
+    const start = match.index ?? 0;
+    const raw = match[0];
+    const token = (match[1] ?? "").replace(/[,:;，：；.!?！？]+$/, "");
+    const prev = start > 0 ? text[start - 1] : "";
+    if ((prev && /[\w]/.test(prev)) || !names.has(token.toLowerCase())) continue;
+    const mentionText = `@${token}`;
+    if (start > cursor) segments.push({ text: text.slice(cursor, start), mention: false });
+    segments.push({ text: mentionText, mention: true });
+    cursor = start + mentionText.length;
+    if (raw.length > mentionText.length) {
+      segments.push({ text: raw.slice(mentionText.length), mention: false });
+      cursor = start + raw.length;
+    }
+  }
+  if (cursor < text.length) segments.push({ text: text.slice(cursor), mention: false });
+  return segments.length ? segments : [{ text, mention: false }];
+}
+
+function formatIncomingGroupBubbleText(message: GroupMessage, members: readonly GroupMemberLike[]): string {
+  const text = message.text;
+  if (!text || !text.startsWith("@")) return text;
+  const match = /^@([^\s@,:;，：；.!?！？]{1,48})(?=$|[\s,:;，：；.!?！？\-—])/.exec(text);
+  if (!match) return text;
+  const names = knownMentionNames(members, message.mentions);
+  if (!names.has((match[1] ?? "").toLowerCase())) return text;
+  return `**@${match[1]}**${text.slice(match[0].length)}`;
+}
+
 function GroupUserBubble(props: {
   message: GroupMessage;
+  members: () => readonly GroupMemberLike[];
   first: () => boolean;
   last: () => boolean;
   throwSurface: ReturnType<typeof createSmsThrowSurface>;
 }) {
   const [outer, inner] = SMS_USER_BUBBLE_CAPS;
+  const segments = computed(() => splitMentionSegments(props.message.text, props.members(), props.message.mentions));
   return (
     <View class={`${outer} justify-end`}>
       <View class={`${inner} items-end`}>
@@ -187,7 +294,14 @@ function GroupUserBubble(props: {
           selectable
         >
           <View>
-            <Text class={`${bubbleType()} text-brand-foreground`}>{props.message.text}</Text>
+            <If
+              when={segments().some((part) => part.mention)}
+              else={<Text class={`${bubbleType()} text-brand-foreground`}>{props.message.text}</Text>}
+            >
+              <Text class={`${bubbleType()} text-brand-foreground`}>
+                {segments().map((part) => (part.mention ? <Text class="font-semibold">{part.text}</Text> : part.text))}
+              </Text>
+            </If>
           </View>
         </SmsOutgoingBubble>
       </View>
@@ -198,6 +312,7 @@ function GroupUserBubble(props: {
 function GroupTimelineMessage(props: {
   message: GroupMessage;
   messages: () => readonly GroupMessage[];
+  members: () => readonly GroupMemberLike[];
   prose: number;
   throwSurface: ReturnType<typeof createSmsThrowSurface>;
   surfaceActive: () => boolean;
@@ -242,8 +357,9 @@ function GroupTimelineMessage(props: {
     avatarAccessibilityLabel: () => tf("Open {name}", "打开{name}", { name: sender() }),
   };
 
-  const bubbleRows = computed(() =>
-    pipBubbleRows({ id: msg.id, text: msg.text, at: msg.at }, props.prose).map((row) => ({
+  const bubbleRows = computed(() => {
+    const formatted = incoming ? formatIncomingGroupBubbleText(msg, props.members()) : msg.text;
+    return pipBubbleRows({ id: msg.id, text: formatted, at: msg.at }, props.prose).map((row) => ({
       ...row,
       first: row.first && first(),
       last: row.last && last(),
@@ -252,8 +368,8 @@ function GroupTimelineMessage(props: {
         lead: row.pip.lead && first(),
         tail: row.pip.tail && last(),
       },
-    })),
-  );
+    }));
+  });
 
   return (
     <View
@@ -261,45 +377,52 @@ function GroupTimelineMessage(props: {
       class={`${first() ? "pt-3.5" : "pt-[3px]"} ${incoming ? "" : "items-end"}`}
       style={{ transform: [{ translateY: lag }] }}
     >
-      <If when={media.length > 0}>
-        <View class={`${incoming ? "pl-10" : ""} pb-1.5`}>
-          <MediaGallery items={media} compact align={incoming ? "start" : "end"} />
+      <If when={!incoming && media.length > 0}>
+        <View class="w-full pb-1.5">
+          <MediaGallery items={media} compact={media.length > 1} align="end" />
         </View>
       </If>
       <If
         when={incoming}
-        else={<GroupUserBubble message={msg} first={first} last={last} throwSurface={props.throwSurface} />}
+        else={
+          <If when={Boolean(msg.text.trim()) || media.length === 0}>
+            <GroupUserBubble message={msg} members={props.members} first={first} last={last} throwSurface={props.throwSurface} />
+          </If>
+        }
       >
-        <View class="min-w-0 flex-1 items-start">
+        <View class="w-full">
           <If when={first()}>
             <Text class={`pb-[3px] pl-11 ${uiType("xs")} text-muted-foreground`}>{sender()}</Text>
           </If>
           <Each of={bubbleRows()} key={(row) => row.id}>
             {(rowRef) => (
-              <View class="py-[1.5px]">
+              <View class="w-full py-[1.5px]">
                 <PipBubbleView row={rowRef()} presence={presence} />
               </View>
             )}
           </Each>
+          <If when={media.length > 0}>
+            <View class={`pl-10 ${bubbleRows().length > 0 ? "pt-1.5" : "pt-0.5"}`}>
+              <MediaGallery items={media} compact={media.length > 1} align="start" />
+            </View>
+          </If>
         </View>
       </If>
     </View>
   );
 }
 
-function GroupTypingRow(props: { groupId: string; surfaceActive: () => boolean }) {
-  const group = () => groupById(props.groupId);
-  const responder = computed(() => personaProfile(group()?.respondingPersonaId));
-  const name = () => responder()?.title ?? group()?.respondingPersonaId ?? tr("Member", "成员");
+function GroupTypingRow(props: { groupId: string; personaId: string; state: "working" | "queued"; primary?: boolean; surfaceActive: () => boolean }) {
+  const responder = computed(() => personaProfile(props.personaId));
+  const name = () => responder()?.title ?? props.personaId ?? tr("Member", "成员");
   const openResponder = () => {
-    const personaId = group()?.respondingPersonaId;
-    if (!personaId) return;
-    void ensurePersonalAgent(personaId).then((daemonId) => {
+    if (!props.personaId) return;
+    void ensurePersonalAgent(props.personaId).then((daemonId) => {
       if (daemonId) openDaemonSessionTab(daemonId, { newTab: false });
     });
   };
   const presence: PipPresenceScope = {
-    personaId: () => group()?.respondingPersonaId,
+    personaId: () => props.personaId,
     isPersona: () => true,
     personaName: name,
     avatar: () => responder()?.avatar,
@@ -312,14 +435,65 @@ function GroupTypingRow(props: { groupId: string; surfaceActive: () => boolean }
     avatarAccessibilityLabel: () => tf("Open {name}", "打开{name}", { name: name() }),
   };
   return (
-    <View testID="group-typing" class={`flex-row items-end gap-3 pt-[3px] ${group()?.respondingState === "queued" ? "opacity-70" : ""}`} accessibilityLabel={`${name()}: ${tr("Typing", "正在输入")}`}>
+    <View
+      testID={props.primary ? "group-typing" : `group-typing-${props.personaId}`}
+      class={`flex-row items-end gap-3 pt-[3px] ${props.state === "queued" ? "opacity-70" : ""}`}
+      accessibilityLabel={`${name()}: ${tr("Typing", "正在输入")}`}
+    >
       <View class="w-7 shrink-0 pb-0.5">
-        <PipAvatarBadge presence={presence} rowId={() => `group-typing:${props.groupId}`} />
+        <PipAvatarBadge presence={presence} rowId={() => `group-typing:${props.groupId}:${props.personaId}`} />
       </View>
       <View class="min-w-0 flex-1 items-start">
         <Text class={`pb-[3px] pl-1 ${uiType("xs")} text-muted-foreground`}>{name()}</Text>
         <PipTypingBubbleHandoff show={() => true} />
       </View>
+    </View>
+  );
+}
+
+function GroupSubtaskStrip(props: { subtasks: () => readonly DaemonSession[] }) {
+  const openSubtask = (session: DaemonSession) => {
+    openSplit(
+      {
+        kind: "chat",
+        ref: session.file ?? `daemon:${session.id}`,
+        file: session.file,
+        daemonId: session.id,
+        cwd: session.cwd,
+        agentId: session.agentId,
+        title: session.title,
+      },
+      "right",
+    );
+  };
+  return (
+    <View testID="group-subtask-strip" class="flex-row flex-wrap items-center gap-1.5 pl-10 pt-2">
+      <Each of={props.subtasks()} key={(session) => session.id}>
+        {(sessionRef) => {
+          const session = sessionRef();
+          const folder = session.cwd && !isChatFolder(session.cwd) && !isPersonaFolder(session.cwd) ? basename(session.cwd) : "";
+          const label = [folder, session.title].filter(Boolean).join(" · ") || session.agentName || session.agentId;
+          const blocked = session.status === "blocked";
+          const statusText = blocked ? tr("waiting", "等待确认") : tr("running", "运行中");
+          return (
+            <View
+              testID={`group-subtask-chip-${session.id}`}
+              role="button"
+              accessibilityLabel={`${label} · ${statusText}`}
+              tooltip={tip(tr("Open in Split", "在分屏中打开"))}
+              onPress={() => openSubtask(session)}
+              class={`max-w-full flex-row items-center gap-1.5 rounded-full border-[0.5px] border-hairline bg-card/85 px-2.5 py-1 dark:bg-card/75 ${PRESS} ${PRESS_SCALE} ${FOCUS_RING} hover:bg-accent/70`}
+            >
+              <AgentLogo id={session.agentId} size={12} tone="muted-foreground" />
+              <Text class={`max-w-64 truncate ${uiType("xs")} text-foreground`}>{label}</Text>
+              <Text class={`shrink-0 ${uiType("xs")} ${blocked ? "text-warning" : "text-muted-foreground"}`}>{statusText}</Text>
+              <If when={!blocked}>
+                <DotMatrixSpinner size={10} />
+              </If>
+            </View>
+          );
+        }}
+      </Each>
     </View>
   );
 }
@@ -627,6 +801,18 @@ function GroupChatInner(props: { groupId: string; pane?: "primary" | "split"; is
   ));
   let scroller: ScrollRef | undefined;
   let followAfterSend = false;
+  let lastComposerHeight = 0;
+  let composerGrowthFollowing = false;
+  let initialScrollPending = true;
+  let followRaf: number | undefined;
+  const cancelFollowRaf = () => {
+    if (followRaf !== undefined) {
+      cancelAnimationFrame(followRaf);
+      followRaf = undefined;
+    }
+    composerGrowthFollowing = false;
+  };
+  cleanup(cancelFollowRaf);
 
   effect(() => {
     const current = group();
@@ -642,19 +828,41 @@ function GroupChatInner(props: { groupId: string; pane?: "primary" | "split"; is
     void renderedMessages();
     return error();
   });
-  const responding = computed(() => Boolean(group()?.respondingPersonaId));
-  // The member whose turn is running — its 1:1 daemon session owns the actual
-  // stop button. A persona with no session yet can't be stopped.
-  const respondingMember = computed(() => {
-    const personaId = group()?.respondingPersonaId;
-    if (!personaId) return undefined;
-    return personalAgents().find((agent) => (agent.personaId ?? "default") === personaId);
+  const currentMembers = computed(() => groupMembers(group()));
+  const respondingEntries = computed<Array<{ personaId: string; state: "working" | "queued" }>>(() => {
+    const current = group();
+    if (!current) return [];
+    const ids =
+      Array.isArray(current.respondingPersonaIds) && current.respondingPersonaIds.length > 0
+        ? current.respondingPersonaIds
+        : current.respondingPersonaId
+          ? [current.respondingPersonaId]
+          : [];
+    return ids.map((personaId) => ({
+      personaId,
+      state:
+        current.respondingStates?.[personaId] ??
+        (personaId === current.respondingPersonaId ? current.respondingState : undefined) ??
+        "working",
+    }));
   });
-  const respondingMemberStopping = computed(() => {
-    const id = respondingMember()?.id;
-    return Boolean(id && daemonSessionOfId(id)?.stopping);
+  const activeGroupSubtasks = computed(() =>
+    daemonSessions()
+      .filter((session) => !session.persona && session.originGroupId === props.groupId && (session.status === "working" || session.status === "blocked"))
+      .sort((a, b) => a.createdAt - b.createdAt),
+  );
+  // The members whose turns are running — their 1:1 daemon sessions own the actual
+  // stop button. Personas with no session yet can't be stopped.
+  const respondingMembers = computed(() => {
+    const ids = new Set(respondingEntries().map((entry) => entry.personaId));
+    if (ids.size === 0) return [];
+    return personalAgents().filter((agent) => ids.has(agent.personaId ?? "default"));
   });
+  const respondingMemberStopping = computed(() =>
+    respondingMembers().some((member) => Boolean(daemonSessionOfId(member.id)?.stopping)),
+  );
   const foot = computed(() => footOf(composerHeight(), true), { equals: (a, b) => a.end === b.end && a.edge === b.edge });
+  const bottomClearance = computed(() => Math.max(96, foot().end + 28, composerHeight() + 28));
   let settledHeight = 0;
   const settledPaneHeight = computed(
     () => {
@@ -673,14 +881,25 @@ function GroupChatInner(props: { groupId: string; pane?: "primary" | "split"; is
   effect(() => {
     noteThrowFootEnd(composerHeight() + 12, throwSurface);
   });
+  effect(() => {
+    noteThrowScrollState(nearBottom(), distanceFromEnd(), throwSurface);
+  });
 
   const scrollEnd = (animated = true) => {
     queueMicrotask(() => scroller?.scrollToEnd({ animated }));
+    if (followRaf !== undefined) cancelAnimationFrame(followRaf);
+    followRaf = requestAnimationFrame(() => {
+      followRaf = undefined;
+      const shouldPin = untracked(nearBottom) || followAfterSend || composerGrowthFollowing;
+      composerGrowthFollowing = false;
+      if (shouldPin) scroller?.scrollToEnd({ animated });
+    });
   };
   let waveRows = untracked(visibleMessages);
   effect(() => {
     const rows = renderedMessages();
-    void responding();
+    void respondingEntries();
+    void activeGroupSubtasks();
     void composerHeight();
     untracked(() => {
       if (surfaceVisible()) {
@@ -695,23 +914,98 @@ function GroupChatInner(props: { groupId: string; pane?: "primary" | "split"; is
       }
       waveRows = rows;
     });
-    const shouldFollow = untracked(nearBottom) || followAfterSend;
+    const shouldFollow = untracked(nearBottom) || followAfterSend || composerGrowthFollowing;
+    const initial = initialScrollPending;
+    initialScrollPending = false;
     followAfterSend = false;
-    if (shouldFollow) scrollEnd(true);
+    if (shouldFollow) scrollEnd(!initial && !composerGrowthFollowing);
   });
 
   const savedDraft = loadGroupComposerDraft(props.groupId);
   const composerText = signal(savedDraft?.text ?? "");
+  const composerAttachments = signal<Attachment[]>(savedDraft?.attachments ?? []);
   const composerFiles = signal<FileAttachment[]>(savedDraft?.files ?? []);
   const focusTick = signal(0);
   const sending = signal(false);
+  const attachmentReads = new Set<Promise<unknown>>();
+  const trackAttachmentReadLocal = (read: Promise<unknown>) => {
+    attachmentReads.add(read);
+    void read.then(
+      () => attachmentReads.delete(read),
+      () => attachmentReads.delete(read),
+    );
+  };
+  const addAttachmentLocal = (att: Attachment) => composerAttachments.update((list) => [...list, att]);
+  const removeAttachmentLocal = (index: number) => composerAttachments.update((list) => list.filter((_, i) => i !== index));
   const removeFileAttachmentLocal = (path: string) => composerFiles.update((list) => list.filter((file) => file.path !== path));
+
+  const routeTargetMember = computed((): PersonaLike | undefined => {
+    const current = group();
+    if (!current) return undefined;
+    const members = groupMembers(current);
+    if (members.length === 0) return undefined;
+    const byId = new Map(members.map((member) => [member.personaId, member] as const));
+    const mentioned = parseMentions(composerText(), members);
+    for (const personaId of mentioned) {
+      const hit = byId.get(personaId);
+      if (hit) return hit;
+    }
+    if (current.lastActivePersonaId && current.lastActiveAt && Date.now() - current.lastActiveAt <= GROUP_STICKY_WINDOW_MS) {
+      const sticky = byId.get(current.lastActivePersonaId);
+      if (sticky) return sticky;
+    }
+    return byId.get(current.defaultPersonaId) ?? members[0];
+  });
+
+  const groupVisionSupported = computed(() => {
+    const current = group();
+    const members = groupMembers(current);
+    const target = routeTargetMember();
+    const targetSupport = personaVisionSupported(target);
+    if (targetSupport === true) return true;
+    const explicitMentions = parseMentions(composerText(), members);
+    if (explicitMentions.length > 0) return false;
+    return members.some((member) => personaVisionSupported(member) === true);
+  });
+
   const attachLocalPathLocal = async (filePath: string): Promise<boolean> => {
     const clean = filePath.trim();
     if (!clean) return false;
-    const name = clean.split(/[\\/]/).pop() || clean;
-    composerFiles.update((list) => (list.some((file) => file.path === clean) ? list : [...list, { path: clean, name, kind: "file" }]));
+    const st = await fs.stat(clean).catch(() => undefined);
+    if (!st) {
+      toast("warning", tr("That file could not be read.", "无法读取该文件。"));
+      return false;
+    }
+    if (st.isDirectory()) {
+      toast("warning", tr("Folders cannot be attached directly.", "无法直接将文件夹作为附件。"));
+      return false;
+    }
+    const kind = classifyMediaKind(clean);
+    const name = basename(clean) || clean;
+    const mimeType = mimeTypeForPath(clean);
+    const vision = untracked(groupVisionSupported);
+    if (kind === "image" && mimeType && IMAGE_WIRE_MIMES.has(mimeType) && vision && st.size <= MAX_WIRE_IMAGE_BYTES) {
+      try {
+        const bytes = await fs.readFile(clean);
+        addAttachmentLocal({ type: "image", data: Buffer.from(bytes).toString("base64"), mimeType, name });
+        return true;
+      } catch {
+        // Fall through to path attachment when raw byte read is unavailable.
+      }
+    }
+    composerFiles.update((list) =>
+      list.some((file) => file.path === clean)
+        ? list
+        : [...list, { path: clean, name, kind, ...(mimeType ? { mimeType } : {}), size: st.size }],
+    );
     return true;
+  };
+  const onDroppedFiles = (uris: readonly string[]) => {
+    for (const raw of uris) {
+      const clean = raw.trim();
+      const decoded = fileUriToPath(clean) ?? (/^file:/i.test(clean) ? undefined : clean);
+      if (decoded) void attachLocalPathLocal(decoded);
+    }
   };
   const pickFile = async () => {
     const picked = await backend().pickFile?.(tr("Attach file", "添加文件")).catch(() => undefined);
@@ -719,30 +1013,41 @@ function GroupChatInner(props: { groupId: string; pane?: "primary" | "split"; is
   };
   const clearComposer = () => {
     composerText.set("");
+    composerAttachments.set([]);
     composerFiles.set([]);
   };
 
   const doSend = async (text: string) => {
-    const body = text.trim();
-    const files = composerFiles();
-    const attachments = files.map((file) => file.path);
-    if (!body && !attachments.length) return;
     if (sending()) return;
+    while (attachmentReads.size > 0) await Promise.all([...attachmentReads]);
+    const body = text.trim();
+    const files = untracked(composerFiles);
+    const pastedImages = untracked(composerAttachments);
+    const attachments = files.map((file) => file.path);
+    const images: ImageContent[] = pastedImages.map(({ type, data, mimeType }) => ({ type, data, mimeType }));
+    if (!body && !attachments.length && !images.length) return;
     error.set("");
     sending.set(true);
     followAfterSend = true;
     const mentions = parseMentions(body, groupMembers(untracked(group)));
     const before = new Set(untracked(visibleMessages).map((message) => message.id));
     try {
-      await sendGroupMessageAction(props.groupId, body, mentions.length ? mentions : undefined, attachments.length ? attachments : undefined);
+      await sendGroupMessageAction(
+        props.groupId,
+        body,
+        mentions.length ? mentions : undefined,
+        attachments.length ? attachments : undefined,
+        images.length ? images : undefined,
+      );
       const after = untracked(visibleMessages);
       const landed =
         [...after].reverse().find((message) => !before.has(message.id) && message.role === "user" && message.text === body) ??
         [...after].reverse().find((message) => message.role === "user" && message.text === body);
-      if (landed && body && attachments.length === 0) {
+      if (landed && body && attachments.length === 0 && images.length === 0) {
         enableLiveRowEntrance();
         launchSmsThrow(landed.id, body, { surface: throwSurface });
       }
+      nearBottom.set(true);
       clearComposer();
       scrollEnd(true);
     } catch (cause) {
@@ -768,9 +1073,9 @@ function GroupChatInner(props: { groupId: string; pane?: "primary" | "split"; is
     isFocused: surfaceVisible,
     draft: composerText,
     setDraft: (value) => composerText.set(value),
-    attachments: () => [],
-    addAttachment: () => undefined,
-    removeAttachment: () => undefined,
+    attachments: composerAttachments,
+    addAttachment: addAttachmentLocal,
+    removeAttachment: removeAttachmentLocal,
     files: composerFiles,
     attachLocalPath: attachLocalPathLocal,
     removeFileAttachment: removeFileAttachmentLocal,
@@ -778,15 +1083,16 @@ function GroupChatInner(props: { groupId: string; pane?: "primary" | "split"; is
     docs: () => [],
     attachDocPath: async () => undefined,
     detachDoc: () => undefined,
+    trackAttachmentRead: trackAttachmentReadLocal,
     focusTick,
     requestFocus: () => focusTick.update((n) => n + 1),
     ready: () => true,
     canSend: () => !sending(),
     failed: () => false,
     hasModel: () => true,
-    visionSupported: () => false,
+    visionSupported: groupVisionSupported,
     running: sending,
-    working: () => Boolean(respondingMember()),
+    working: () => respondingMembers().length > 0,
     stopping: respondingMemberStopping,
     agentName: () => group()?.name ?? "",
     personaName: () => group()?.name,
@@ -798,8 +1104,9 @@ function GroupChatInner(props: { groupId: string; pane?: "primary" | "split"; is
     renderPermissionPicker: () => null,
     send: handleSend,
     stop: async () => {
-      const member = untracked(respondingMember);
-      if (member?.id) await stopDaemonSession(member.id);
+      for (const member of untracked(respondingMembers)) {
+        if (member.id) await stopDaemonSession(member.id);
+      }
     },
     inputTestID: "group-composer-input",
     inputLabel: tr("Message group", "给群聊发消息"),
@@ -862,9 +1169,9 @@ function GroupChatInner(props: { groupId: string; pane?: "primary" | "split"; is
     cleanup(keymap.bind("mod+shift+i", toggleDrawer));
   });
 
-  // Escape stops the member's turn, like the composer's stop button advertises.
+  // Escape stops the active member turns, like the composer's stop button advertises.
   effect(() => {
-    if (!respondingMember() || !surfaceVisible()) return;
+    if (respondingMembers().length === 0 || !surfaceVisible()) return;
     cleanup(keymap.bind("escape", () => void composerStore.stop(), { when: "always" }));
   });
 
@@ -879,7 +1186,11 @@ function GroupChatInner(props: { groupId: string; pane?: "primary" | "split"; is
   };
   cleanup(() => {
     // Stash, don't clear: switching groups or leaving the view keeps the draft.
-    saveGroupComposerDraft(props.groupId, { text: untracked(composerText), files: untracked(composerFiles) });
+    saveGroupComposerDraft(props.groupId, {
+      text: untracked(composerText),
+      files: untracked(composerFiles),
+      attachments: untracked(composerAttachments),
+    });
     if (!splitPane) groupDrawerOpen.set(false);
   });
 
@@ -936,52 +1247,69 @@ function GroupChatInner(props: { groupId: string; pane?: "primary" | "split"; is
   };
 
   const transcript = (
-    <Scroll
-      ref={(node: ScrollRef | undefined) => {
-        scroller = node;
-      }}
-      testID="group-transcript"
-      class="min-h-0 flex-1"
-      style={{ maskImage: transcriptMaskImage() }}
-      scrollEventThrottle={16}
-      onScroll={(e: ScrollEvent) => {
-        noteThrowScrollMetrics(e.offset.y, e.contentSize.height, e.size.height, throwSurface);
-        const distance = Math.max(0, e.contentSize.height - (e.offset.y + e.size.height));
-        distanceFromEnd.set(distance);
-        nearBottom.set(distance <= 80);
-      }}
-      contentClass="grow"
-      contentStyle={{
-        paddingTop: topVeilHeight(true) + paneTopInset(),
-        paddingBottom: Math.max(96, composerHeight() + 28),
-        paddingHorizontal: splitPane ? 20 : 24,
-      }}
-    >
-      <View class={chatStage(true)}>
-        <Each of={messageRows()} key={(row) => row.id}>
-          {(rowRef) => {
-            const row = rowRef();
-            if (row.type === "time") {
-              const now = Date.now();
-              const lang = activeLanguage();
-              const idx = messageRows().findIndex((candidate) => candidate.id === row.id);
-              const priorTime = idx > 0 ? messageRows().slice(0, idx).reverse().find((candidate) => candidate.type === "time") : undefined;
-              const sameDayOmit = priorTime?.type === "time" && isSameLocalDay(priorTime.at, row.at);
-              return (
-                <View class="items-center pb-2 pt-4">
-                  <Text class={`text-center ${uiType("xs")} font-medium text-subtle`}>{conversationTime(row.at, now, lang, sameDayOmit)}</Text>
-                </View>
-              );
-            }
-            return <GroupTimelineMessage message={row.message} messages={renderedMessages} prose={prose} throwSurface={throwSurface} surfaceActive={surfaceVisible} />;
-          }}
-        </Each>
-        <If when={responding() && surfaceVisible()}>
-          <GroupTypingRow groupId={props.groupId} surfaceActive={surfaceVisible} />
-        </If>
-      </View>
-      <View class="h-2" />
-    </Scroll>
+    <View class="min-h-0 flex-1" style={{ maskImage: transcriptMaskImage() }}>
+      <Scroll
+        ref={(node: ScrollRef | undefined) => {
+          scroller = node;
+        }}
+        testID="group-transcript"
+        class="min-h-0 flex-1"
+        scrollEventThrottle={16}
+        onScroll={(e: ScrollEvent) => {
+          noteThrowScrollMetrics(e.offset.y, e.contentSize.height, e.size.height, throwSurface);
+          const distance = Math.max(0, e.contentSize.height - (e.offset.y + e.size.height));
+          distanceFromEnd.set(distance);
+          if (composerGrowthFollowing) return;
+          const atEnd = distance <= 80;
+          nearBottom.set(atEnd);
+          if (!atEnd && followRaf !== undefined && !followAfterSend) cancelFollowRaf();
+        }}
+        contentClass="grow"
+        contentStyle={{
+          paddingTop: topVeilHeight(true),
+          paddingBottom: bottomClearance(),
+          paddingHorizontal: splitPane ? 20 : 24,
+        }}
+      >
+        <View class={chatStage(true)}>
+          <Each of={messageRows()} key={(row) => row.id}>
+            {(rowRef) => {
+              const row = rowRef();
+              if (row.type === "time") {
+                const now = Date.now();
+                const lang = activeLanguage();
+                const idx = messageRows().findIndex((candidate) => candidate.id === row.id);
+                const priorTime = idx > 0 ? messageRows().slice(0, idx).reverse().find((candidate) => candidate.type === "time") : undefined;
+                const sameDayOmit = priorTime?.type === "time" && isSameLocalDay(priorTime.at, row.at);
+                return (
+                  <View class="items-center pb-2 pt-4">
+                    <Text class={`text-center ${uiType("xs")} font-medium text-subtle`}>{conversationTime(row.at, now, lang, sameDayOmit)}</Text>
+                  </View>
+                );
+              }
+              return <GroupTimelineMessage message={row.message} messages={renderedMessages} members={currentMembers} prose={prose} throwSurface={throwSurface} surfaceActive={surfaceVisible} />;
+            }}
+          </Each>
+          <If when={respondingEntries().length > 0 && surfaceVisible()}>
+            <Each of={respondingEntries()} key={(entry) => entry.personaId}>
+              {(entryRef, index) => (
+                <GroupTypingRow
+                  groupId={props.groupId}
+                  personaId={entryRef().personaId}
+                  state={entryRef().state}
+                  primary={index() === 0}
+                  surfaceActive={surfaceVisible}
+                />
+              )}
+            </Each>
+          </If>
+          <If when={activeGroupSubtasks().length > 0 && surfaceVisible()}>
+            <GroupSubtaskStrip subtasks={activeGroupSubtasks} />
+          </If>
+        </View>
+        <View class="h-2" />
+      </Scroll>
+    </View>
   );
 
   const isLeftmostPane = computed(() => {
@@ -1011,7 +1339,7 @@ function GroupChatInner(props: { groupId: string; pane?: "primary" | "split"; is
   });
 
   const header = (
-    <View testID="group-top-chrome" desktop={{ windowDrag: true }} class="pointer-events-none absolute inset-x-0 top-0 z-40" style={{ height: topVeilHeight(true) + paneTopInset() }}>
+    <View testID="group-top-chrome" desktop={{ windowDrag: true }} class="pointer-events-none absolute inset-x-0 top-0 z-40" style={{ height: topVeilHeight(true) }}>
       <If when={!framedByHeaderBand()}>
         <View
           testID={chromeHovered() ? "group-top-chrome-hover-bar-active" : "group-top-chrome-hover-bar"}
@@ -1023,7 +1351,7 @@ function GroupChatInner(props: { groupId: string; pane?: "primary" | "split"; is
           }}
         />
       </If>
-      <HeaderBand show={Boolean(wallpaper())} height={topVeilHeight(true) + paneTopInset()} />
+      <HeaderBand show={Boolean(wallpaper())} height={topVeilHeight(true)} />
       <View
         testID="group-top-chrome-strip"
         desktop={{ windowDrag: true }}
@@ -1101,7 +1429,14 @@ function GroupChatInner(props: { groupId: string; pane?: "primary" | "split"; is
         {mentionPopup}
         <View
           class="pointer-events-auto relative"
-          onLayout={(e) => composerHeight.set(e.bounds.size.height)}
+          onLayout={(e) => {
+            const next = Math.round(e.bounds.size.height);
+            if (next <= 0 || next === untracked(composerHeight)) return;
+            const grew = next > lastComposerHeight;
+            lastComposerHeight = next;
+            if (grew && untracked(nearBottom)) composerGrowthFollowing = true;
+            composerHeight.set(next);
+          }}
         >
           <Composer store={composerStore} edgePadding={splitPane ? "px-5" : undefined} />
           <If when={sendError()}>
@@ -1124,6 +1459,7 @@ function GroupChatInner(props: { groupId: string; pane?: "primary" | "split"; is
         <View
           testID="group-chat"
           class={`flex-1 flex-row ${wallpaper() && WALLPAPER_FROST ? "bg-background/88 dark:bg-background/82" : "bg-background"}`}
+          onFileDrop={(e) => onDroppedFiles(e.uris)}
           onLayout={(e) => {
             layoutWidth = e.bounds.size.width;
             layoutHeight = e.bounds.size.height;

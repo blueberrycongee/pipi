@@ -3822,6 +3822,7 @@ function sameDaemonStructure(a: DaemonSession, b: DaemonSession): boolean {
     a.description === b.description &&
     a.createdBy === b.createdBy &&
     a.triggerId === b.triggerId &&
+    a.originGroupId === b.originGroupId &&
     a.runtimeMode === b.runtimeMode &&
     a.depth === b.depth &&
     a.createdAt === b.createdAt &&
@@ -9212,12 +9213,19 @@ export async function deleteGroupAction(groupId: string): Promise<boolean> {
   return true;
 }
 
-export async function sendGroupMessageAction(groupId: string, message: string, mentions?: string[], attachments?: string[]): Promise<void> {
+export async function sendGroupMessageAction(
+  groupId: string,
+  message: string,
+  mentions?: string[],
+  attachments?: string[],
+  images?: ImageContent[],
+): Promise<void> {
   const daemon = await ensureDaemon();
   if (!daemon) throw new Error(tr("The session daemon is not available", "会话守护进程不可用"));
   await daemon.sendGroupMessage(groupId, message, {
     ...(mentions?.length ? { mentions } : {}),
     ...(attachments?.length ? { attachments } : {}),
+    ...(images?.length ? { images } : {}),
   });
 }
 

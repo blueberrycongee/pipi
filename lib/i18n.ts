@@ -107,6 +107,10 @@ export function thinkingText(level: ThinkingLevel | (string & {})): { label: str
       return { label: "Extra high", hint: tr("Long reasoning", "长考推理") };
     case "max":
       return { label: "Max", hint: tr("As much as the model allows", "尽模型所能") };
+    case "ultra":
+      return { label: "Ultra", hint: tr("Automatic task delegation", "自动任务委派") };
+    case "persistent":
+      return { label: "Persistent", hint: tr("Keep working on long-running tasks", "持续处理长周期任务") };
     default:
       // ACP harnesses advertise effort values outside pipi's union; show their own name.
       return { label: String(level), hint: "" };
@@ -144,6 +148,10 @@ export function thinkingShortLabel(level: ThinkingLevel | (string & {})): string
       return tr("X-High", "超高");
     case "max":
       return tr("Max", "极高");
+    case "ultra":
+      return tr("Ultra", "极致");
+    case "persistent":
+      return tr("Persist", "持久");
     default:
       return String(level);
   }

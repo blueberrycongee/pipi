@@ -224,6 +224,9 @@ process.stdin.on("data", (chunk) => {
                 { reasoningEffort: "medium" },
                 { reasoningEffort: "high" },
                 { reasoningEffort: "xhigh" },
+                { reasoningEffort: "max" },
+                { reasoningEffort: "ultra" },
+                { reasoningEffort: "persistent" },
               ],
               inputModalities: ["text", "image"],
               contextWindow: 400000,
@@ -487,7 +490,14 @@ test("codex protocol helpers: models, efforts (preserving xhigh), runtime policy
         displayName: "GPT-5.4",
         isDefault: true,
         defaultReasoningEffort: "high",
-        supportedReasoningEfforts: [{ reasoningEffort: "low" }, { reasoningEffort: "medium" }, { reasoningEffort: "high" }, { reasoningEffort: "xhigh" }],
+        supportedReasoningEfforts: [
+          { reasoningEffort: "low" },
+          { reasoningEffort: "medium" },
+          { reasoningEffort: "high" },
+          { reasoningEffort: "xhigh" },
+          { reasoningEffort: "ultra" },
+          { reasoningEffort: "persistent" },
+        ],
         inputModalities: ["text", "image"],
         contextWindow: 400_000,
       },
@@ -497,7 +507,7 @@ test("codex protocol helpers: models, efforts (preserving xhigh), runtime policy
   });
   assert.equal(defaultModelId, "gpt-5.4");
   assert.equal(models.length, 2);
-  assert.deepEqual(models[0].effortLevels, ["low", "medium", "high", "xhigh"]);
+  assert.deepEqual(models[0].effortLevels, ["low", "medium", "high", "xhigh", "ultra", "persistent"]);
   assert.equal(models[0].reasoning, true);
   assert.deepEqual(models[0].input, ["text", "image"]);
   assert.equal(models[0].contextWindow, 400_000);
@@ -512,6 +522,13 @@ test("codex protocol helpers: models, efforts (preserving xhigh), runtime policy
   assert.equal(normalizeCodexEffort("off", ["none", "low"]), "none");
   assert.equal(normalizeCodexEffort("off", ["off", "minimal", "low", "xhigh"]), "none");
   assert.equal(normalizeCodexEffort("none", ["off", "minimal", "low", "xhigh"]), "none");
+  // Open-string Codex efforts (ultra / persistent) pass through and preserve their position when clamped.
+  assert.equal(normalizeCodexEffort("ultra"), "ultra");
+  assert.equal(normalizeCodexEffort("persistent"), "persistent");
+  assert.equal(normalizeCodexEffort("persistent", ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"]), "persistent");
+  assert.equal(normalizeCodexEffort("persistent", ["low", "medium", "high", "xhigh", "max", "ultra"]), "ultra");
+  assert.equal(normalizeCodexEffort("persistent", ["low", "medium", "high", "xhigh", "max"]), "max");
+  assert.equal(normalizeCodexEffort("ultra", ["low", "medium", "high", "xhigh", "max"]), "max");
 
   const withNone = normalizeCodexModels({
     data: [
@@ -673,6 +690,13 @@ test("codex protocol helpers: approvals (v2 + legacy v1), requestUserInput form,
     runtimeMode: "full-access",
   });
   assert.equal(noneUnsupportedArgs.some((a) => a.includes("model_reasoning_effort")), false);
+  const persistentArgs = codexExecArgs({
+    thinkingLevel: "persistent",
+    thinkingLevelSet: true,
+    supportedEfforts: ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"],
+    runtimeMode: "full-access",
+  });
+  assert.ok(persistentArgs.includes('model_reasoning_effort="persistent"'));
 });
 
 // ── 2. Direct Transport Client Test (INV-13 LF-only Framing) ────────────────
@@ -716,7 +740,7 @@ test("createCodexAppServerClient handshakes and preserves U+2028/U+2029 intact (
 
 // ── 3. End-to-End Native `codex app-server` Bridge Integration Tests ────────
 
-test("Codex app-server: model/list, streaming deltas, localImage, MCP, persistent thread, xhigh effort, and token usage", async (t) => {
+test("Codex app-server: model/list, streaming deltas, localImage, MCP, persistent thread, xhigh/persistent effort, and token usage", async (t) => {
   const fixture = tempDir("pipi-codex-e2e-");
   const mock = writeMockCodexAppServer(fixture);
   const bridge = startBridge(
@@ -736,7 +760,7 @@ test("Codex app-server: model/list, streaming deltas, localImage, MCP, persisten
     ["gpt-5.4", "gpt-5.3-codex-mini"],
   );
   const { levels } = await bridge.ok("get_available_thinking_levels");
-  assert.deepEqual(levels, ["off", "low", "medium", "high", "xhigh"]);
+  assert.deepEqual(levels, ["off", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"]);
 
   // Select xhigh and verify it is preserved on turn/start
   await bridge.ok("set_thinking_level", { level: "xhigh" });
@@ -772,7 +796,8 @@ test("Codex app-server: model/list, streaming deltas, localImage, MCP, persisten
   assert.equal(stats1.contextUsage.tokens, 1280);
   assert.equal(stats1.contextUsage.contextWindow, 400000);
 
-  // 3. Turn 2 reuses the SAME app-server process and thread!
+  // 3. Turn 2 reuses the SAME app-server process and thread with the persistent effort!
+  await bridge.ok("set_thinking_level", { level: "persistent" });
   await bridge.ok("prompt", { message: "Second turn" });
   await bridge.waitUntil(() => bridge.records.filter((r) => r.type === "agent_settled").length >= 2, "turn 2 settled");
 
@@ -792,6 +817,7 @@ test("Codex app-server: model/list, streaming deltas, localImage, MCP, persisten
   const localImg = turnStarts[0].msg.params.input.find((i) => i.type === "localImage");
   assert.ok(localImg && fs.existsSync(localImg.path), "localImage materialized to readable file on disk");
   assert.equal(turnStarts[0].msg.params.effort, "xhigh");
+  assert.equal(turnStarts[1].msg.params.effort, "persistent");
 
   const stats2 = await bridge.ok("get_session_stats");
   assert.deepEqual(stats2.tokens, { input: 1600, output: 160, cacheRead: 800, cacheWrite: 0, total: 2560 });

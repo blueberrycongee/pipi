@@ -90,8 +90,10 @@ import { HEADER_BAND, HeaderBand } from "./Wallpaper";
 import { TopChrome, type SplitChromeMeta } from "./TopChrome";
 import {
   createSmsThrowSurface,
+  noteThrowContentExtent,
   noteThrowFootEnd,
   noteThrowScrollMetrics,
+  noteThrowScrollState,
   registerSmsThrowComposerShrinkListener,
   registerThrowScrollValue,
   resetSmsThrows,
@@ -826,6 +828,7 @@ function SplitChatView(props: { chat: () => SplitChatController; proseBucket: ()
       lastScrollDir = 0;
       endSettleEpoch++;
       endSettlePasses = 0;
+      cancelReturnToBottom();
       releaseFollowSuppression();
     });
   });
@@ -867,6 +870,7 @@ function SplitChatView(props: { chat: () => SplitChatController; proseBucket: ()
   const disengageFollow = (upward = false) => {
     endSettleEpoch++;
     endSettlePasses = 0;
+    cancelReturnToBottom();
     releasedAt = Date.now();
     if (upward) lastUpwardInputAt = releasedAt;
     if (untracked(scrollMode) !== "free") scrollMode.set("free");
@@ -1062,10 +1066,102 @@ function SplitChatView(props: { chat: () => SplitChatController; proseBucket: ()
     });
   };
 
+  let returnToBottomEpoch = 0;
+  let returningToBottom = false;
+  let returnToBottomFrame: number | undefined;
+  let returnToBottomTimer: ReturnType<typeof setTimeout> | undefined;
+
+  const cancelReturnToBottom = () => {
+    returnToBottomEpoch++;
+    returningToBottom = false;
+    if (returnToBottomFrame !== undefined) cancelAnimationFrame(returnToBottomFrame);
+    returnToBottomFrame = undefined;
+    clearTimeout(returnToBottomTimer);
+    returnToBottomTimer = undefined;
+  };
+  cleanup(cancelReturnToBottom);
+
+  const returnToBottomOnSend = (targetList: ListRef, animated: boolean) => {
+    endSettleEpoch++;
+    endSettlePasses = 0;
+    releaseFollowSuppression();
+    const epoch = ++returnToBottomEpoch;
+    returningToBottom = true;
+    clearTimeout(returnToBottomTimer);
+    returnToBottomTimer = undefined;
+    if (returnToBottomFrame !== undefined) cancelAnimationFrame(returnToBottomFrame);
+    returnToBottomFrame = undefined;
+
+    targetList.scrollToEnd({ animated });
+
+    const isStillOwned = () =>
+      epoch === returnToBottomEpoch &&
+      list === targetList &&
+      untracked(bottomFollowing) &&
+      !isDragging &&
+      Date.now() - inputAt > INPUT_WINDOW_MS;
+
+    const finishReturn = () => {
+      if (epoch !== returnToBottomEpoch) return;
+      returningToBottom = false;
+      clearTimeout(returnToBottomTimer);
+      returnToBottomTimer = undefined;
+    };
+
+    const settlePass = (attempt: number) => {
+      if (!isStillOwned()) {
+        finishReturn();
+        return;
+      }
+      void Promise.all([targetList.measure(), ending?.measure()]).then(([frame, end]) => {
+        if (!isStillOwned()) {
+          finishReturn();
+          return;
+        }
+        const pad = untracked(foot).end;
+        if (frame && end && frame.bounds.size.height > 0) {
+          const endBottom = end.pagePosition.y - frame.pagePosition.y + end.bounds.size.height;
+          if (lastY === undefined || lastY <= 0.5) {
+            noteThrowContentExtent(endBottom + pad, frame.bounds.size.height, throwSurface);
+          }
+          const gap = endBottom + pad - frame.bounds.size.height;
+          if (gap <= 2) {
+            lastDistance = 0;
+            distanceFromEnd.set(0);
+            finishReturn();
+            return;
+          }
+          const useAnimated = animated && attempt === 0 && gap > FOLLOW_THRESHOLD;
+          if (!useAnimated && lastY !== undefined && gap <= FOLLOW_THRESHOLD) {
+            targetList.scrollTo({ y: Math.max(0, lastY + gap), animated: false });
+          } else {
+            targetList.scrollToEnd({ animated: useAnimated });
+          }
+        } else {
+          targetList.scrollToEnd({ animated: animated && attempt === 0 });
+        }
+        if (attempt >= 4) {
+          finishReturn();
+          return;
+        }
+        const delay = attempt === 0 ? (animated ? 220 : 48) : 140;
+        returnToBottomTimer = setTimeout(() => {
+          returnToBottomTimer = undefined;
+          settlePass(attempt + 1);
+        }, delay);
+      });
+    };
+
+    returnToBottomFrame = requestAnimationFrame(() => {
+      returnToBottomFrame = undefined;
+      settlePass(0);
+    });
+  };
+
   let glideInTurn = false;
   const glideEndIntoPlace = () => {
     const targetList = list;
-    if (!targetList || reduceMotion()) return;
+    if (!targetList || reduceMotion() || returningToBottom) return;
     endSettleEpoch++;
     endSettlePasses = 0;
     suppressFollowForGlide();
@@ -1080,7 +1176,9 @@ function SplitChatView(props: { chat: () => SplitChatController; proseBucket: ()
   const follow = (animated: boolean) => {
     inputAt = 0;
     lastUpwardInputAt = 0;
+    releasedAt = 0;
     isDragging = false;
+    wheelDirection = 0;
     scrollMode.set("tail");
     if (animated) list?.scrollToEnd({ animated: true });
     else scheduleEndSettle(2);
@@ -1097,15 +1195,27 @@ function SplitChatView(props: { chat: () => SplitChatController; proseBucket: ()
       const index = rowsNow.findIndex((row) => row.id === staged.id);
       if (index < 0 || staged.id === stagedPromptSeen) return;
       stagedPromptSeen = staged.id;
+      const wasFollowing = scrollMode() === "tail" || scrollMode() === "horizon";
+      const wasAway = distanceFromEnd() > FOLLOW_THRESHOLD || lastDistance > FOLLOW_THRESHOLD;
       const hasHistoryAbove = !persona() && index > 0;
       activePromptId.set(hasHistoryAbove ? staged.id : undefined);
       inputAt = 0;
       lastUpwardInputAt = 0;
+      releasedAt = 0;
       isDragging = false;
+      wheelDirection = 0;
       scrollMode.set(hasHistoryAbove ? "horizon" : "tail");
-      if (reduceMotion()) scheduleEndSettle(2);
-      else if (persona()) glideEndIntoPlace();
-      else scheduleEndGlide();
+      if (list) {
+        if (reduceMotion()) returnToBottomOnSend(list, false);
+        else if (persona()) {
+          if (wasAway || (!wasFollowing && lastY === undefined)) returnToBottomOnSend(list, true);
+          else glideEndIntoPlace();
+        } else if (!wasFollowing || wasAway) {
+          returnToBottomOnSend(list, true);
+        } else {
+          scheduleEndGlide();
+        }
+      }
     });
   });
 
@@ -1163,6 +1273,9 @@ function SplitChatView(props: { chat: () => SplitChatController; proseBucket: ()
   });
   effect(() => {
     noteThrowFootEnd(foot().end, throwSurface);
+  });
+  effect(() => {
+    noteThrowScrollState(bottomFollowing(), distanceFromEnd(), throwSurface);
   });
   cleanup(registerSmsThrowComposerShrinkListener((shrink) => {
     if (!untracked(persona) || shrink <= 0) return;
@@ -1353,9 +1466,13 @@ function SplitChatView(props: { chat: () => SplitChatController; proseBucket: ()
     send: async (mode) => {
       inputAt = 0;
       lastUpwardInputAt = 0;
+      releasedAt = 0;
       isDragging = false;
-      if (untracked(scrollMode) !== "horizon") scrollMode.set("tail");
-      if (!persona()) scheduleEndSettle(2);
+      wheelDirection = 0;
+      if (!persona()) {
+        if (untracked(scrollMode) !== "horizon") scrollMode.set("tail");
+        scheduleEndSettle(2);
+      }
       await c().send(mode);
     },
     stop: () => c().stop(),

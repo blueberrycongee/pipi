@@ -16,7 +16,7 @@ import type { DiscoveredBot, PersonaImportOrigin } from "../lib/bot-import";
 import type { CoatId } from "../mascot/geometry";
 import type { Exit, Transport } from "./client";
 import { createLineSplitter } from "./jsonl";
-import type { Model, SessionModelConfig, SlashCommand, ThinkingLevel } from "./protocol";
+import type { ImageContent, Model, SessionModelConfig, SlashCommand, ThinkingLevel } from "./protocol";
 import type { Trigger, TriggerEvent, TriggerInput, TriggersSnapshot, TriggerTestMode, TriggerTestResult } from "./triggers";
 import type { PresetId, PresetProbeResult } from "../lib/persona-presets";
 import type { SessionLineageSegment } from "../sidecar/session-lineage-core.mjs";
@@ -48,6 +48,9 @@ export interface GroupRecord {
   /** Runtime-only member currently composing the group's reply, when one is. */
   respondingPersonaId?: string;
   respondingState?: "working" | "queued";
+  /** All members currently composing or queued for this group (newest active first). */
+  respondingPersonaIds?: string[];
+  respondingStates?: Record<string, "working" | "queued">;
 }
 
 /** Cached engine catalog shared across fresh sessions and windows by the session daemon. */
@@ -103,6 +106,8 @@ export interface DaemonSession {
   rosterCapability?: string;
   /** The automation that started this session, when an event did. */
   triggerId?: string;
+  /** The group chat that originated this child session, so its completion routes back to that group. */
+  originGroupId?: string;
   runtimeMode: RuntimeMode;
   worktree?: WorktreeInfo;
   status: "idle" | "working" | "blocked" | "failed" | "interrupted";
@@ -1351,7 +1356,7 @@ export class DaemonClient {
     await this.call("group_delete", { groupId });
   }
 
-  async sendGroupMessage(groupId: string, message: string, opts?: { mentions?: string[]; attachments?: unknown }): Promise<{ targetPersonaId: string }> {
+  async sendGroupMessage(groupId: string, message: string, opts?: { mentions?: string[]; attachments?: unknown; images?: ImageContent[] }): Promise<{ targetPersonaId: string }> {
     const res = await this.call("group_send", { groupId, message, ...opts });
     return res as { targetPersonaId: string };
   }

@@ -60,4 +60,7 @@ test("effectiveThinkingLevels falls back to model-advertised Codex effortLevels 
   expect(
     effectiveThinkingLevels(["off", "minimal", "low", "medium", "high", "xhigh"], { effortLevels: ["low", "high"] }, false),
   ).toEqual(["off", "minimal", "low", "medium", "high", "xhigh"]);
+  expect(
+    effectiveThinkingLevels(["off"], { effortLevels: ["persistent", "ultra", "max", "high"] }),
+  ).toEqual(["high", "max", "ultra", "persistent"]);
 });

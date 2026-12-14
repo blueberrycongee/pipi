@@ -929,7 +929,7 @@ test("persona_delete transactionally purges that persona's SQL memories, transcr
   // A group answer carries exact sender_persona_id ownership in SQL; it must
   // disappear with the persona even though it is not part of the persona transcript.
   const group = (await ctrl.call("group_create", { name: "Ghost Squad", memberPersonaIds: ["default", "ghost"], defaultPersonaId: "ghost" })).group;
-  await ctrl.call("group_send", { groupId: group.id, message: "ghostgroup42 please answer" });
+  await ctrl.call("group_send", { groupId: group.id, mentions: ["ghost"], message: "ghostgroup42 please answer" });
   await ctrl.waitUntil(async () => {
     const rows = await memory({ action: "sql", sql: "SELECT COUNT(*) AS count FROM indexed_messages WHERE group_id = ? AND sender_persona_id = 'ghost'", params: [group.id] });
     return rows.rows[0].count > 0;

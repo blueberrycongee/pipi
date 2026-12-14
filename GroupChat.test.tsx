@@ -1056,3 +1056,368 @@ test("group chat throw lands accurately when the 308px group info drawer is dock
   const lastBubble = app.layout(`id:group-chat >> id:group-user-bubble >> nth=${bubbles - 1}`)!;
   expect(Math.abs((lastBubble.x + lastBubble.width) - (composer.x + composer.width))).toBeLessThanOrEqual(1.5);
 }, 40000);
+
+test("group chat supports pasting, previewing, removing, persisting, and sending images without false vision errors", async () => {
+  const now = Date.now();
+  const groupA = groupSeed("g_img_a", "Image Room", now - 90_000);
+  const groupB = groupSeed("g_img_b", "Other Room", now - 80_000);
+  const app = await open("./Harness.tsx", {
+    width: 1180,
+    height: 780,
+    platform: "macos",
+    locale: "en-US",
+    clock: {},
+    storage: {
+      "harness.scenario": "welcome",
+      "harness.runDelay": "200",
+      "pipi.prefs.v1": JSON.stringify({
+        sidebarOpen: true,
+        onboardingCompleted: true,
+        pinnedPersonalAgentIds: ["default", "researcher", `group:${groupA.id}`, `group:${groupB.id}`],
+      }),
+      "harness.daemonSessions": JSON.stringify([
+        personaSeed("default", "Pip", now - 80_000),
+        personaSeed("researcher", "Researcher", now - 70_000),
+      ]),
+      "harness.groups": JSON.stringify([groupA, groupB]),
+    },
+  });
+
+  await openSeededGroup(app, groupA.id);
+  await app.waitFor("id:group-composer-input");
+
+  // Paste an image: must NOT trigger "This model does not take images." and must render thumbnail preview.
+  await app.paste("id:group-composer-input", { files: ["icon.png"] });
+  await app.waitFor("id:group-chat >> id:composer-image", { timeout: 4000 });
+  expect(app.count("text:This model does not take images.")).toBe(0);
+
+  // Removing the pasted thumbnail clears the tray.
+  await app.press("id:group-chat >> label:Remove image");
+  await app.waitUntil(() => app.count("id:group-chat >> id:composer-image") === 0, { timeout: 3000 });
+
+  // Paste again, switch to another group and back: pasted image draft is preserved per group.
+  await app.paste("id:group-composer-input", { files: ["icon.png"] });
+  await app.waitFor("id:group-chat >> id:composer-image", { timeout: 4000 });
+  await app.press(`id:sidebar-group-${groupB.id}`);
+  await app.waitFor("text:Other Room");
+  expect(app.count("id:group-chat >> id:composer-image")).toBe(0);
+  await app.press(`id:sidebar-group-${groupA.id}`);
+  await app.waitFor("id:group-chat >> id:composer-image", { timeout: 4000 });
+
+  // Send with a caption: composer tray clears and timeline renders inline media image + text bubble.
+  await app.type("id:group-composer-input", "Please inspect this screenshot");
+  await app.submit("id:group-composer-input");
+  await app.waitFor("text:Please inspect this screenshot", { timeout: 4000 });
+  await app.waitFor("id:group-transcript >> id:media-image-card", { timeout: 4000 });
+  await app.waitUntil(() => app.count("id:group-chat >> id:composer-image") === 0, { timeout: 3000 });
+
+  // Image-only send (empty text) also works and renders a second inline image card without an empty bubble.
+  const bubblesBefore = app.count("id:group-chat >> id:group-user-bubble");
+  await app.paste("id:group-composer-input", { files: ["icon.png"] });
+  await app.waitFor("id:group-chat >> id:composer-image", { timeout: 4000 });
+  await app.press("id:group-send");
+  await app.waitUntil(() => app.count("id:group-transcript >> id:media-image-card") >= 2, { timeout: 4000 });
+  expect(app.count("id:group-chat >> id:group-user-bubble")).toBe(bubblesBefore);
+}, 30000);
+
+test("group chat respects real text-only model capability when rejecting image pastes", async () => {
+  const now = Date.now();
+  const group = groupSeed("g_text_only", "Text Only Room", now - 90_000);
+  const textOnlyPip = {
+    ...personaSeed("default", "Pip", now - 80_000),
+    choice: { model: { provider: "mock", id: "text-only-model" } },
+  };
+  const textOnlyResearcher = {
+    ...personaSeed("researcher", "Researcher", now - 70_000),
+    choice: { model: { provider: "mock", id: "text-only-model" } },
+  };
+  const app = await open("./Harness.tsx", {
+    width: 1180,
+    height: 780,
+    platform: "macos",
+    locale: "en-US",
+    clock: {},
+    storage: {
+      "harness.scenario": "welcome",
+      "harness.runDelay": "200",
+      "harness.catalogs": JSON.stringify({
+        pi: {
+          models: [{ id: "text-only-model", name: "Text Only", provider: "mock", input: ["text"] }],
+          thinkingLevels: ["off"],
+          updatedAt: now,
+        },
+      }),
+      "pipi.prefs.v1": JSON.stringify({
+        sidebarOpen: true,
+        onboardingCompleted: true,
+        pinnedPersonalAgentIds: ["default", "researcher", `group:${group.id}`],
+      }),
+      "harness.daemonSessions": JSON.stringify([textOnlyPip, textOnlyResearcher]),
+      "harness.groups": JSON.stringify([group]),
+    },
+  });
+
+  await openSeededGroup(app, group.id);
+  await app.waitFor("id:group-composer-input");
+  await app.paste("id:group-composer-input", { files: ["icon.png"] });
+  await app.waitFor("text:This model does not take images.", { timeout: 4000 });
+  expect(app.count("id:group-chat >> id:composer-image")).toBe(0);
+}, 30000);
+
+test("group chat keeps bottom messages clear of single-line and grown image composer in primary and split panes", async () => {
+  const now = Date.now();
+  const history = groupHistoryMessages(24, now - 20_000);
+  const lastMsg = history[history.length - 1];
+  expect(lastMsg.role).toBe("assistant");
+  const group = groupSeed("g_bottom_clear", "Bottom Clear Room", now - 100_000, history);
+  const app = await launchSeededGroup(group, { "harness.runDelay": "2500" });
+
+  await openSeededGroup(app, group.id);
+  await app.waitFor("id:group-composer-input");
+  await app.wait(300);
+
+  const assertClear = (scope: string, minGap: number) => {
+    const composer = app.layout(`${scope} >> id:composer-column`)!;
+    const lastRow = app.layout(`${scope} >> id:group-message-${lastMsg.id}`)!;
+    const bubbleCount = app.count(`${scope} >> id:group-message-${lastMsg.id} >> id:pip-sms-bubble`);
+    expect(bubbleCount).toBeGreaterThan(0);
+    const lastBubble = app.layout(`${scope} >> id:group-message-${lastMsg.id} >> id:pip-sms-bubble >> nth=${bubbleCount - 1}`)!;
+    const avatar = app.layout(`${scope} >> id:group-message-${lastMsg.id} >> id:pip-avatar-badge`);
+    expect(lastBubble.y + lastBubble.height).toBeLessThanOrEqual(lastRow.y + lastRow.height + 1);
+    expect(lastBubble.y + lastBubble.height).toBeLessThan(composer.y - minGap);
+    if (avatar) {
+      expect(avatar.y + avatar.height).toBeLessThan(composer.y - minGap);
+    }
+  };
+
+  // Single-line resting composer
+  assertClear("id:group-chat", 20);
+
+  // Grow composer with a pasted image thumbnail tray: transcript must stay clear above the taller composer.
+  const composerBefore = app.layout("id:group-chat >> id:composer-column")!;
+  await app.paste("id:group-composer-input", { files: ["icon.png"] });
+  await app.waitFor("id:group-chat >> id:composer-image", { timeout: 4000 });
+  await app.wait(350);
+  const composerWithImage = app.layout("id:group-chat >> id:composer-column")!;
+  expect(composerWithImage.height).toBeGreaterThan(composerBefore.height + 30);
+  assertClear("id:group-chat", 16);
+
+  // Clean up image before checking split pane consistency.
+  await app.press("id:group-chat >> label:Remove image");
+  await app.waitUntil(() => app.count("id:group-chat >> id:composer-image") === 0, { timeout: 3000 });
+
+  // Open the same group in split pane and verify bottom clearance holds there too.
+  await app.rightClick(`id:sidebar-group-${group.id}`);
+  await app.chooseMenuItem("Split Right");
+  await app.waitFor("id:split-pane >> id:group-chat", { timeout: 4000 });
+  await app.wait(350);
+  assertClear("id:split-pane >> id:group-chat", 20);
+}, 30000);
+
+test("long multi-section assistant bubbles never overflow or overlap the following user bubble or typing row", async () => {
+  const now = Date.now();
+  const longDocMarkdown = [
+    "1. **Multi-member coordination needs clean visual flow**",
+    "   - When an assistant writes a long structured reply with nested lists, inline `code`, and multiple sections, the bubble wrapper must measure at the full stage width so text wrapping never overflows its row.",
+    "2. **Horizontal dividers and headings stay cohesive**",
+    "   - Document-like replies keep headings and sections inside one rich bubble without spilling past the row bounds.",
+    "",
+    "---",
+    "",
+    "### Recommended Next Steps",
+    "",
+    "Keep the lightweight single-responder default and add three focused improvements:",
+    "",
+    "1. **Targeted handoff**: only wake the 1-2 members needed for a follow-up.",
+    "2. **Automatic role summaries**: derive concise member cards from `PERSONA.md`.",
+    "3. **Optional room purpose**: clarify routing intent without explicit mentions.",
+    "",
+    "Does this direction match what you have in mind for group chat? If so, we can turn it into the next milestone plan.",
+  ].join("\n");
+
+  const multiBubbleMarkdown = [
+    "First conversational paragraph that wraps across multiple lines inside the group timeline.",
+    "",
+    "2. Second ordered item with nested explanation.",
+    "   - Supporting bullet with extra detail to wrap cleanly.",
+    "",
+    "Final follow-up paragraph right before the user replies.",
+  ].join("\n");
+
+  const messages: GroupMessage[] = [
+    ...groupHistoryMessages(8, now - 120_000),
+    { id: "multi-pip", role: "assistant", senderPersonaId: "default", senderName: "Pip", text: multiBubbleMarkdown, at: now - 50_000 },
+    { id: "doc-pip", role: "assistant", senderPersonaId: "researcher", senderName: "Researcher", text: longDocMarkdown, at: now - 30_000 },
+    { id: "user-after", role: "user", text: "Thanks — this orange reply must never overlap the last two lines of the long grey bubble above it.", at: now - 10_000 },
+  ];
+  const group = groupSeed("g_no_overlap", "No Overlap Room", now - 150_000, messages);
+  const app = await launchSeededGroup(group, { "harness.runDelay": "2500" });
+
+  await openSeededGroup(app, group.id);
+  await app.waitFor("id:group-composer-input");
+  await app.wait(300);
+
+  // 1. Every bubble inside multi-pip must stack cleanly with zero vertical overlap.
+  const multiCount = app.count("id:group-message-multi-pip >> id:pip-sms-bubble");
+  expect(multiCount).toBeGreaterThanOrEqual(2);
+  let prevBottom = -Infinity;
+  for (let i = 0; i < multiCount; i++) {
+    const b = app.layout(`id:group-message-multi-pip >> id:pip-sms-bubble >> nth=${i}`)!;
+    expect(b.y).toBeGreaterThanOrEqual(prevBottom - 0.5);
+    prevBottom = b.y + b.height;
+  }
+
+  // 2. Long doc-pip bubble must stay strictly inside its row and strictly above the following user bubble.
+  const docRow = app.layout("id:group-message-doc-pip")!;
+  const docBubble = app.layout("id:group-message-doc-pip >> id:pip-sms-bubble >> nth=0")!;
+  const userBubble = app.layout("id:group-message-user-after >> id:group-user-bubble")!;
+  expect(docBubble.y + docBubble.height).toBeLessThanOrEqual(docRow.y + docRow.height + 1);
+  expect(docBubble.y + docBubble.height).toBeLessThan(userBubble.y);
+
+  // 3. Sending a live user message that triggers GroupTypingRow keeps zero overlap all the way down to the composer.
+  await app.type("id:group-composer-input", "Live follow-up triggering typing state");
+  await app.submit("id:group-composer-input");
+  await app.waitFor("id:group-typing", { timeout: 4000 });
+  await app.wait(300);
+
+  const liveDocBubble = app.layout("id:group-message-doc-pip >> id:pip-sms-bubble >> nth=0")!;
+  const liveUserAfter = app.layout("id:group-message-user-after >> id:group-user-bubble")!;
+  const allUserBubbles = app.count("id:group-chat >> id:group-user-bubble");
+  const latestUserBubble = app.layout(`id:group-chat >> id:group-user-bubble >> nth=${allUserBubbles - 1}`)!;
+  const typingRow = app.layout("id:group-typing")!;
+  const composer = app.layout("id:group-chat >> id:composer-column")!;
+
+  expect(liveDocBubble.y + liveDocBubble.height).toBeLessThan(liveUserAfter.y);
+  expect(latestUserBubble.y + latestUserBubble.height).toBeLessThan(typingRow.y + 1);
+  expect(typingRow.y + typingRow.height).toBeLessThan(composer.y - 16);
+}, 30000);
+
+test("active originGroupId subtask chips render in the group timeline and open the child session in split view", async () => {
+  const now = Date.now();
+  const group = groupSeed("g_subtasks", "Command Room", now - 90_000, [
+    { id: "m1", role: "user", text: "Please inspect visual.rs", at: now - 40_000 },
+    { id: "m2", role: "assistant", senderPersonaId: "default", senderName: "Pip", text: "@Researcher checking visual.rs", mentions: ["researcher"], at: now - 30_000 },
+  ]);
+  const activeSubtask = {
+    id: "s_sub_active",
+    title: "Investigate visual.rs",
+    titleLocked: true,
+    cwd: "/Users/pip/src/nsh",
+    agentId: "pi",
+    agentName: "Pi",
+    driver: "pi",
+    parentId: "s_researcher",
+    initiator: "s_researcher",
+    originGroupId: group.id,
+    runtimeMode: "full-access",
+    status: "working",
+    unread: false,
+    unreadCount: 0,
+    loaded: true,
+    depth: 1,
+    createdAt: now - 20_000,
+    lastActive: now - 1_000,
+  };
+  const blockedSubtask = {
+    id: "s_sub_blocked",
+    title: "Confirm release tag",
+    titleLocked: true,
+    cwd: "/Users/pip/src/pipi",
+    agentId: "pi",
+    agentName: "Pi",
+    driver: "pi",
+    parentId: "s_default",
+    initiator: "s_default",
+    originGroupId: group.id,
+    runtimeMode: "full-access",
+    status: "blocked",
+    unread: false,
+    unreadCount: 0,
+    loaded: true,
+    depth: 1,
+    createdAt: now - 15_000,
+    lastActive: now - 1_000,
+  };
+  const idleSubtask = {
+    ...activeSubtask,
+    id: "s_sub_idle",
+    title: "Completed check",
+    status: "idle",
+  };
+  const otherGroupSubtask = {
+    ...activeSubtask,
+    id: "s_sub_other",
+    title: "Unrelated group run",
+    originGroupId: "g_other_room",
+  };
+
+  const app = await open("./Harness.tsx", {
+    width: 1220,
+    height: 780,
+    platform: "macos",
+    locale: "en-US",
+    clock: {},
+    storage: {
+      "harness.scenario": "welcome",
+      "harness.runDelay": "1000",
+      "pipi.prefs.v1": JSON.stringify({
+        sidebarOpen: true,
+        onboardingCompleted: true,
+        pinnedPersonalAgentIds: ["default", "researcher", `group:${group.id}`],
+      }),
+      "harness.daemonSessions": JSON.stringify([
+        personaSeed("default", "Pip", now - 80_000),
+        personaSeed("researcher", "Researcher", now - 70_000),
+        activeSubtask,
+        blockedSubtask,
+        idleSubtask,
+        otherGroupSubtask,
+      ]),
+      "harness.groups": JSON.stringify([group]),
+    },
+  });
+
+  await openSeededGroup(app, group.id);
+  await app.waitFor("id:group-subtask-strip");
+  await app.waitFor("id:group-subtask-chip-s_sub_active");
+  await app.waitFor("id:group-subtask-chip-s_sub_blocked");
+  await app.waitFor("text:nsh · Investigate visual.rs");
+  await app.waitFor("text:pipi · Confirm release tag");
+  // Completed subtasks and subtasks belonging to other groups must not appear here.
+  expect(app.count("id:group-subtask-chip-s_sub_idle")).toBe(0);
+  expect(app.count("id:group-subtask-chip-s_sub_other")).toBe(0);
+
+  // Clicking the subtask chip opens it directly in the right split pane alongside the group chat.
+  await app.press("id:group-subtask-chip-s_sub_active");
+  await app.waitFor("id:split-pane", { timeout: 4000 });
+  await app.waitFor("id:group-chat");
+}, 30000);
+
+test("group @Member handoff bubble with a Markdown attachment renders concise bubble and native Markdown file card", async () => {
+  const now = Date.now();
+  const mdPath = "/tmp/login-visual-refactor.md";
+  const group = groupSeed("g_handoff_doc", "Design Handoff Room", now - 80_000, [
+    { id: "m1", role: "user", text: "Please draft the full login refactor plan and pass it to Researcher", at: now - 40_000 },
+    {
+      id: "m2",
+      role: "assistant",
+      senderPersonaId: "default",
+      senderName: "Pip",
+      text: "@Researcher Login visual and layout refactor plan",
+      mentions: ["researcher"],
+      attachments: [mdPath],
+      at: now - 30_000,
+    },
+  ]);
+
+  const app = await launchSeededGroup(group, {
+    "harness.files": JSON.stringify({
+      [mdPath]: "# Login visual and layout refactor plan\n\nFull detailed handoff brief for Researcher.\n",
+    }),
+  });
+  await openSeededGroup(app, group.id);
+  await app.waitFor("id:group-message-m2");
+  await app.waitFor("text:@Researcher Login visual and layout refactor plan");
+  await app.waitFor("id:group-message-m2 >> id:media-file-card", { timeout: 4000 });
+  await app.waitFor("text:login-visual-refactor.md");
+}, 30000);

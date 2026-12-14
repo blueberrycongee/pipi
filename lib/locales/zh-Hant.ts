@@ -2300,4 +2300,11 @@ export const messages: Record<string, string> = {
   "Updating…": "更新中…",
   "v{current} → v{latest} · {channel}": "v{current} → v{latest} · {channel}",
   "View {count} more in Settings": "在設定中查看其餘 {count} 個",
+  "{count} running": "{count} 個執行中",
+  "Show all ({count})": "展開全部 ({count})",
+  "Sub-sessions": "子工作階段",
+  "Ultra": "極致",
+  "Persist": "持久",
+  "Automatic task delegation": "自動任務委派",
+  "Keep working on long-running tasks": "持續處理長週期任務",
 };

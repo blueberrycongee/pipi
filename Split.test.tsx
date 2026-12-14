@@ -767,19 +767,20 @@ test("a split personal agent send throws on its own surface, hands off cleanly, 
 }, 30000);
 
 test("primary and split personal agent sends keep independent throw surfaces", async () => {
-  const app = await launch("stream", {
+  const app = await launch("history", {
     ...personaStorage(),
+    "harness.history": JSON.stringify(SPLIT_PIP_HISTORY),
     "harness.throwTelemetryLive": "1",
     "harness.throwMeasureDelay": "40",
   });
-  await app.waitFor("text:What are we building?");
+  await app.waitFor("text:Split reply 14: everything is lined up cleanly and ready for the next step.");
 
   await app.press("id:sidebar-persona-researcher");
-  await app.waitFor("text:Hey, I'm Researcher.");
+  await app.waitFor("text:Split reply 14: everything is lined up cleanly and ready for the next step.");
   await app.dragAndHold("id:sidebar-pip", { x: 860, y: 160 });
   await app.waitFor("id:split-drop-right");
   await app.drop();
-  await app.waitFor("id:split-pane >> text:Hey, I'm Pip.");
+  await app.waitFor("id:split-pane >> text:Split reply 14: everything is lined up cleanly and ready for the next step.");
 
   const primaryText = "primary surface independence probe";
   const splitText = "split surface independence probe";

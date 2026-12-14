@@ -13,10 +13,12 @@ import {
   listGroups,
   loadGroups,
   markGroupRead,
+  MAX_HOPS,
   recentMessages,
   removePersonaFromAllGroups,
   resolveRouteTarget,
   saveGroups,
+  STICKY_WINDOW_MS,
   updateGroup,
   updateLastActive,
 } from "./groups.mjs";
@@ -117,31 +119,57 @@ test("appendMessage adds to timeline and caps at 200", () => {
   assert.ok(capped.messages.length <= 200);
 });
 
-test("resolveRouteTarget: explicit mention routes to mentioned persona", () => {
+test("MAX_HOPS is 4 and STICKY_WINDOW_MS is 10 minutes", () => {
+  assert.equal(MAX_HOPS, 4);
+  assert.equal(STICKY_WINDOW_MS, 10 * 60_000);
+});
+
+test("resolveRouteTarget: explicit mention routes strictly even when busy", () => {
   const store = loadGroups(tmpHome());
   const group = createGroup(store, { name: "T", memberPersonaIds: ["a", "b", "c"], defaultPersonaId: "a" });
-  const result = resolveRouteTarget(store, group.id, ["b"]);
+  const availability = { isBusy: (id) => id === "b", isIdle: (id) => id !== "b" };
+  const result = resolveRouteTarget(store, group.id, ["b", "c"], availability, { rng: () => 0 });
   assert.equal(result.targetPersonaId, "b");
   assert.equal(result.hop, 0);
 });
 
-test("resolveRouteTarget: sticky lastActive within 10min window", () => {
+test("resolveRouteTarget: sticky lastActive within 10min window when idle", () => {
   const store = loadGroups(tmpHome());
-  const group = createGroup(store, { name: "T", memberPersonaIds: ["a", "b"], defaultPersonaId: "a" });
+  const group = createGroup(store, { name: "T", memberPersonaIds: ["a", "b", "c"], defaultPersonaId: "a" });
   updateLastActive(store, group.id, "b");
-  const result = resolveRouteTarget(store, group.id);
-  assert.equal(result.targetPersonaId, "b");
+  const availability = { isBusy: () => false, isIdle: () => true };
+  // Even with rng pointing at "a" or "c", idle sticky "b" wins inside the 10min window.
+  assert.equal(resolveRouteTarget(store, group.id, undefined, availability, { rng: () => 0 }).targetPersonaId, "b");
+  assert.equal(resolveRouteTarget(store, group.id, undefined, availability, { rng: () => 0.99 }).targetPersonaId, "b");
 });
 
-test("resolveRouteTarget: falls back to defaultPersonaId after window expires", () => {
+test("resolveRouteTarget: random idle pick for new group, expired sticky window, or busy sticky member", () => {
   const store = loadGroups(tmpHome());
-  const group = createGroup(store, { name: "T", memberPersonaIds: ["a", "b"], defaultPersonaId: "a" });
+  const group = createGroup(store, { name: "T", memberPersonaIds: ["a", "b", "c"], defaultPersonaId: "a" });
+  // Fresh group (never bound to defaultPersonaId "a"): deterministic rng selects across all idle members.
+  assert.equal(resolveRouteTarget(store, group.id, undefined, undefined, { rng: () => 0.0 }).targetPersonaId, "a");
+  assert.equal(resolveRouteTarget(store, group.id, undefined, undefined, { rng: () => 0.4 }).targetPersonaId, "b");
+  assert.equal(resolveRouteTarget(store, group.id, undefined, undefined, { rng: () => 0.9 }).targetPersonaId, "c");
+
+  // Sticky window expired -> picks randomly among idle members rather than pinning to defaultPersonaId.
   updateLastActive(store, group.id, "b");
   const g = getGroup(store, group.id);
   g.lastActiveAt = Date.now() - 11 * 60_000;
   saveGroups(store);
-  const result = resolveRouteTarget(store, group.id);
-  assert.equal(result.targetPersonaId, "a");
+  assert.equal(resolveRouteTarget(store, group.id, undefined, undefined, { rng: () => 0.9 }).targetPersonaId, "c");
+  assert.equal(resolveRouteTarget(store, group.id, undefined, undefined, { rng: () => 0.4 }).targetPersonaId, "b");
+
+  // Sticky member is still within 10min window, but busy -> picks randomly among remaining idle members.
+  updateLastActive(store, group.id, "b");
+  const busyB = { isBusy: (id) => id === "b", isIdle: (id) => id !== "b" };
+  assert.equal(resolveRouteTarget(store, group.id, undefined, busyB, { rng: () => 0.0 }).targetPersonaId, "a");
+  assert.equal(resolveRouteTarget(store, group.id, undefined, busyB, { rng: () => 0.9 }).targetPersonaId, "c");
+
+  // Everyone busy -> falls back to random pick across all group members.
+  const allBusy = { isBusy: () => true, isIdle: () => false };
+  assert.equal(resolveRouteTarget(store, group.id, undefined, allBusy, { rng: () => 0.0 }).targetPersonaId, "a");
+  assert.equal(resolveRouteTarget(store, group.id, undefined, allBusy, { rng: () => 0.5 }).targetPersonaId, "b");
+  assert.equal(resolveRouteTarget(store, group.id, undefined, allBusy, { rng: () => 0.99 }).targetPersonaId, "c");
 });
 
 test("resolveRouteTarget: mention overrides sticky", () => {
@@ -150,6 +178,21 @@ test("resolveRouteTarget: mention overrides sticky", () => {
   updateLastActive(store, group.id, "b");
   const result = resolveRouteTarget(store, group.id, ["c"]);
   assert.equal(result.targetPersonaId, "c");
+});
+
+test("resolveRouteTarget: multiple groups isolate sticky state and timelines independently", () => {
+  const store = loadGroups(tmpHome());
+  const gA = createGroup(store, { name: "Room A", memberPersonaIds: ["a", "b", "c"] });
+  const gB = createGroup(store, { name: "Room B", memberPersonaIds: ["a", "b", "d"] });
+  updateLastActive(store, gA.id, "b");
+  updateLastActive(store, gB.id, "d");
+  appendMessage(store, gA.id, { role: "user", text: "only in A", at: 1 });
+  appendMessage(store, gB.id, { role: "user", text: "only in B", at: 2 });
+
+  assert.equal(resolveRouteTarget(store, gA.id, undefined, undefined, { rng: () => 0 }).targetPersonaId, "b");
+  assert.equal(resolveRouteTarget(store, gB.id, undefined, undefined, { rng: () => 0 }).targetPersonaId, "d");
+  assert.deepEqual(getGroup(store, gA.id).messages.map((m) => m.text), ["only in A"]);
+  assert.deepEqual(getGroup(store, gB.id).messages.map((m) => m.text), ["only in B"]);
 });
 
 test("removePersonaFromAllGroups cleans up membership", () => {
@@ -301,15 +344,16 @@ test("daemon group_create, group_update, group_mark_read, and group_delete keep 
   assert.ok(pushes.some((p) => p.type === "group_deleted" && p.id === created.group.id));
 });
 
-test("resolveRouteTarget: unmentioned busy sticky/default yields to an idle member, mentions stay strict", () => {
+test("resolveRouteTarget: unmentioned busy member yields to a random idle member, mentions stay strict", () => {
   const store = loadGroups(tmpHome());
   const group = createGroup(store, { name: "T", memberPersonaIds: ["a", "b", "c"], defaultPersonaId: "a" });
   const availability = {
     isBusy: (id) => id === "a",
     isIdle: (id) => id !== "a",
   };
-  assert.equal(resolveRouteTarget(store, group.id, undefined, availability).targetPersonaId, "b");
-  assert.equal(resolveRouteTarget(store, group.id, ["a"], availability).targetPersonaId, "a");
+  assert.equal(resolveRouteTarget(store, group.id, undefined, availability, { rng: () => 0 }).targetPersonaId, "b");
+  assert.equal(resolveRouteTarget(store, group.id, undefined, availability, { rng: () => 0.9 }).targetPersonaId, "c");
+  assert.equal(resolveRouteTarget(store, group.id, ["a"], availability, { rng: () => 0 }).targetPersonaId, "a");
 });
 
 function writeGroupMockAgent(dir) {
@@ -385,7 +429,7 @@ async function oneTurn(prompt, images = []) {
       handoffMessage = /<pipi-group\\b[\\s\\S]*<\\/pipi-group>/.exec(prompt)?.[0] || handoffMessage;
     }
     try {
-      const result = await callMcp("session_send", { personaId: handoffTarget, message: handoffMessage });
+      const result = await callMcp("session_send", { personaId: handoffTarget, message: handoffMessage, silent: true });
       if (result?.error || result?.result?.isError) reply = "handoff-call-error";
       else reply = "<pipi-noop/>";
     } catch (error) {
@@ -615,7 +659,7 @@ test("group handoff keeps the receiving member typing after the noop sender sett
   const groupId = created.group.id;
   ctrl.events.length = 0;
 
-  await ctrl.call("group_send", { groupId, message: "handoff-to:beta reply:handoff-answer wait:handoff-release" });
+  await ctrl.call("group_send", { groupId, mentions: ["alpha"], message: "handoff-to:beta reply:handoff-answer wait:handoff-release" });
   await ctrl.waitUntil(() => latestGroupActivity(ctrl, groupId)?.respondingPersonaId === "beta" && latestGroupActivity(ctrl, groupId)?.respondingState === "working");
   await ctrl.waitUntil(() => ctrl.sessions.get(alpha.id)?.status === "idle");
   await new Promise((resolve) => setTimeout(resolve, 80));
@@ -646,9 +690,9 @@ test("queued group handoff is upgraded to working when flushed behind another gr
   const mainGroup = (await ctrl.call("group_create", { name: "Main", memberPersonaIds: ["alpha", "beta", "gamma"], defaultPersonaId: "alpha" })).group;
   ctrl.events.length = 0;
 
-  await ctrl.call("group_send", { groupId: busyGroup.id, message: "reply:busy-answer wait:busy-release" });
+  await ctrl.call("group_send", { groupId: busyGroup.id, mentions: ["beta"], message: "reply:busy-answer wait:busy-release" });
   await ctrl.waitUntil(() => latestGroupActivity(ctrl, busyGroup.id)?.respondingPersonaId === "beta");
-  await ctrl.call("group_send", { groupId: mainGroup.id, message: "handoff-to:beta reply:main-answer wait:main-release" });
+  await ctrl.call("group_send", { groupId: mainGroup.id, mentions: ["alpha"], message: "handoff-to:beta reply:main-answer wait:main-release" });
   await ctrl.waitUntil(() => {
     const activity = latestGroupActivity(ctrl, mainGroup.id);
     return activity?.respondingPersonaId === "beta" && activity?.respondingState === "queued";
@@ -672,36 +716,39 @@ test("queued group handoff is upgraded to working when flushed behind another gr
 test("parallel group routes keep later members typing when the first member settles", async (t) => {
   const { ctrl, release, startPersona } = await setupGroupDaemon(t, "pipi-group-parallel-");
   const alpha = await startPersona("alpha", "Alpha");
-  await startPersona("beta", "Beta");
-  await startPersona("gamma", "Gamma");
-  const alphaId = alpha.id;
+  const beta = await startPersona("beta", "Beta");
+  const gamma = await startPersona("gamma", "Gamma");
+  const sessionByPersona = new Map([["alpha", alpha.id], ["beta", beta.id], ["gamma", gamma.id]]);
   const group = (await ctrl.call("group_create", { name: "Parallel", memberPersonaIds: ["alpha", "beta", "gamma"], defaultPersonaId: "alpha" })).group;
   ctrl.events.length = 0;
 
-  await ctrl.call("group_send", { groupId: group.id, message: "reply:alpha-answer wait:alpha-release" });
-  await ctrl.waitUntil(() => ctrl.sessions.get(alphaId)?.status === "working");
-  await ctrl.call("group_send", { groupId: group.id, message: "reply:beta-answer wait:beta-release" });
+  const firstSend = await ctrl.call("group_send", { groupId: group.id, message: "reply:first-answer wait:first-release" });
+  const firstPersona = firstSend.targetPersonaId;
+  await ctrl.waitUntil(() => ctrl.sessions.get(sessionByPersona.get(firstPersona))?.status === "working");
+  const secondSend = await ctrl.call("group_send", { groupId: group.id, message: "reply:second-answer wait:second-release" });
+  const secondPersona = secondSend.targetPersonaId;
+  assert.notEqual(secondPersona, firstPersona, "busy first member must yield unaddressed second message to another idle member");
   await ctrl.waitUntil(async () => {
     const read = await ctrl.readGroup(group.id);
-    return read.respondingPersonaIds?.includes("alpha") && read.respondingPersonaIds?.includes("beta");
+    return read.respondingPersonaIds?.includes(firstPersona) && read.respondingPersonaIds?.includes(secondPersona);
   });
 
-  release("alpha-release");
+  release("first-release");
   await ctrl.waitUntil(async () => {
     const read = await ctrl.readGroup(group.id);
-    return read.respondingPersonaId === "beta" && !read.respondingPersonaIds?.includes("alpha");
+    return read.respondingPersonaId === secondPersona && !read.respondingPersonaIds?.includes(firstPersona);
   });
   const during = await ctrl.readGroup(group.id);
   assert.equal(during.respondingState, "working");
 
-  release("beta-release");
+  release("second-release");
   await ctrl.waitUntil(async () => {
     const read = await ctrl.readGroup(group.id);
-    return read.messages.some((message) => message.role === "assistant" && message.text.includes("alpha-answer")) && read.messages.some((message) => message.role === "assistant" && message.text.includes("beta-answer")) && !read.respondingPersonaId;
+    return read.messages.some((message) => message.role === "assistant" && message.text.includes("first-answer")) && read.messages.some((message) => message.role === "assistant" && message.text.includes("second-answer")) && !read.respondingPersonaId;
   });
   const unread = await personaUnreadCounts(ctrl);
-  assert.equal(unread.get("alpha") || 0, 0);
-  assert.equal(unread.get("beta") || 0, 0);
+  assert.equal(unread.get(firstPersona) || 0, 0);
+  assert.equal(unread.get(secondPersona) || 0, 0);
 });
 
 test("handoff strips an already wrapped pipi-group message instead of nesting it twice", async (t) => {
@@ -710,7 +757,7 @@ test("handoff strips an already wrapped pipi-group message instead of nesting it
   await startPersona("beta", "Beta");
   const group = (await ctrl.call("group_create", { name: "Nested", memberPersonaIds: ["alpha", "beta"], defaultPersonaId: "alpha" })).group;
 
-  await ctrl.call("group_send", { groupId: group.id, message: "handoff-to:beta nest-group" });
+  await ctrl.call("group_send", { groupId: group.id, mentions: ["alpha"], message: "handoff-to:beta nest-group" });
   await ctrl.waitUntil(async () => (await ctrl.readGroup(group.id)).messages.some((message) => message.text.includes("group-tags:")));
   const read = await ctrl.readGroup(group.id);
   const reply = read.messages.find((message) => message.text.includes("group-tags:"));
@@ -725,7 +772,7 @@ test("a 1:1 steer sent during a group turn is deferred until the group reply lan
   const group = (await ctrl.call("group_create", { name: "Isolation", memberPersonaIds: ["alpha", "beta"], defaultPersonaId: "alpha" })).group;
   ctrl.events.length = 0;
 
-  await ctrl.call("group_send", { groupId: group.id, message: "reply:group-answer wait:group-release" });
+  await ctrl.call("group_send", { groupId: group.id, mentions: ["alpha"], message: "reply:group-answer wait:group-release" });
   await ctrl.waitUntil(() => latestGroupActivity(ctrl, group.id)?.respondingPersonaId === "alpha");
   ctrl.client.send({ type: "in", sessionId: alpha.id, line: JSON.stringify({ id: "u1", type: "steer", message: "reply:direct-answer" }) });
   await ctrl.waitUntil(() => ctrl.events.some((event) => {
@@ -757,8 +804,65 @@ test("force-stopping a member clears its zombie group typing state", async (t) =
   await startPersona("beta", "Beta");
   const group = (await ctrl.call("group_create", { name: "Zombie", memberPersonaIds: ["alpha", "beta"], defaultPersonaId: "alpha" })).group;
 
-  await ctrl.call("group_send", { groupId: group.id, message: "reply:zombie-answer wait:never-release" });
+  await ctrl.call("group_send", { groupId: group.id, mentions: ["alpha"], message: "reply:zombie-answer wait:never-release" });
   await ctrl.waitUntil(() => latestGroupActivity(ctrl, group.id)?.respondingPersonaId === "alpha");
   await ctrl.call("stop", { sessionId: alpha.id, force: true });
   await ctrl.waitUntil(async () => !(await ctrl.readGroup(group.id)).respondingPersonaId);
+});
+
+const TINY_PNG_BASE64 =
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aRX0AAAAASUVORK5CYII=";
+
+test("group_send materializes pasted images into group attachments and passes resolved imageSupport to vision targets", async (t) => {
+  const { ctrl, startPersona } = await setupGroupDaemon(t, "pipi-group-images-");
+  const alpha = await startPersona("alpha", "Alpha");
+  const beta = await startPersona("beta", "Beta");
+  const sessionByPersona = new Map([["alpha", alpha], ["beta", beta]]);
+  const group = (await ctrl.call("group_create", { name: "Vision Squad", memberPersonaIds: ["alpha", "beta"], defaultPersonaId: "alpha" })).group;
+
+  // 1. Pasted image + text: daemon materializes the image to disk, persists its path on the group message,
+  //    and delivers the image inline because the routed member's live model advertises input: ["text", "image"].
+  const firstSend = await ctrl.call("group_send", {
+    groupId: group.id,
+    message: "reply:saw-image look at this screenshot",
+    images: [{ type: "image", data: TINY_PNG_BASE64, mimeType: "image/png" }],
+  });
+  await ctrl.waitUntil(async () => (await ctrl.readGroup(group.id)).messages.some((m) => m.role === "assistant" && m.text.includes("saw-image")));
+
+  const afterCaption = await ctrl.readGroup(group.id);
+  const userMsg = afterCaption.messages.find((m) => m.role === "user" && m.text.includes("look at this screenshot"));
+  assert.ok(userMsg, "user message should be published to group timeline");
+  assert.equal(Array.isArray(userMsg.attachments) && userMsg.attachments.length, 1);
+  const cachedPath = userMsg.attachments[0];
+  assert.equal(typeof cachedPath, "string");
+  assert.equal(fs.existsSync(cachedPath), true, "materialized image path should exist on disk");
+  assert.deepEqual(fs.readFileSync(cachedPath), Buffer.from(TINY_PNG_BASE64, "base64"));
+
+  const firstTarget = sessionByPersona.get(firstSend.targetPersonaId);
+  assert.ok(firstTarget, "group_send should report a started persona target");
+  const transcriptPath = path.join(firstTarget.cwd, "mock-transcript.jsonl");
+  const rawEntries = fs.readFileSync(transcriptPath, "utf8").trim().split("\n").map((line) => JSON.parse(line).message);
+  const deliveredUser = rawEntries.find((m) => m?.role === "user" && sessionText(m).includes("look at this screenshot"));
+  assert.ok(deliveredUser, "target persona should receive the group prompt");
+  assert.match(sessionText(deliveredUser), /also attached inline as image input/);
+  const deliveredImages = Array.isArray(deliveredUser.content)
+    ? deliveredUser.content.filter((part) => part?.type === "image")
+    : [];
+  assert.equal(deliveredImages.length, 1, "vision-capable target should receive inline image content");
+  assert.equal(deliveredImages[0].mimeType, "image/png");
+  assert.equal(deliveredImages[0].data, TINY_PNG_BASE64);
+
+  // 2. Image-only group message (empty text) is accepted and materialized cleanly.
+  const beforeCount = afterCaption.messages.length;
+  await ctrl.call("group_send", {
+    groupId: group.id,
+    message: "",
+    images: [{ type: "image", data: TINY_PNG_BASE64, mimeType: "image/png" }],
+  });
+  await ctrl.waitUntil(async () => (await ctrl.readGroup(group.id)).messages.length >= beforeCount + 2);
+  const afterImageOnly = await ctrl.readGroup(group.id);
+  const imageOnlyMsg = afterImageOnly.messages.find((m) => m.role === "user" && m.text === "");
+  assert.ok(imageOnlyMsg, "image-only user message should be accepted");
+  assert.equal(Array.isArray(imageOnlyMsg.attachments) && imageOnlyMsg.attachments.length, 1);
+  assert.equal(fs.existsSync(imageOnlyMsg.attachments[0]), true);
 });

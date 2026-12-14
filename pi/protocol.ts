@@ -8,7 +8,7 @@
  * record types must be tolerated: Pi adds them between releases.
  */
 
-export type ThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+export type ThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra" | "persistent";
 export type QueueMode = "all" | "one-at-a-time";
 
 // ── Messages ────────────────────────────────────────────────────────────────
