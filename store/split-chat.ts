@@ -73,12 +73,15 @@ import {
   runtimeMode as appRuntimeMode,
   sessionState,
   setInlineDaemonRuntimeMode,
+  stashComposerDraftFor,
   stopDaemonSession,
+  takeComposerDraftFor,
   thinkingLevels as appThinkingLevels,
   toast,
   unregisterInlineDaemon,
   workspacePath,
   type Attachment,
+  type ComposerDraftIdentity,
   type DocRef,
 } from "./app";
 import { backend, NoPickerError } from "./backend";
@@ -538,6 +541,14 @@ export function createSplitChatController(target: Extract<SplitTarget, { kind: "
   };
   const personaPane = () => target.personaId !== undefined || daemonSessionOfId(daemonIdSignal())?.persona === true;
   const newTranscript = () => new Transcript(() => activeLanguage(), { persona: personaPane });
+  const draftIdentity = (): ComposerDraftIdentity => {
+    const persona = personaForPane();
+    const personaId = persona ? (persona.personaId ?? "default") : target.personaId;
+    const file = untracked(sessionFileSignal) ?? target.file;
+    const daemonId = untracked(daemonIdSignal) ?? target.daemonId;
+    return { personaId, file, daemonId };
+  };
+  const restoredDraft = takeComposerDraftFor(draftIdentity());
 
   const warmRows = peekWarmTranscriptRows(held?.file ?? target.file, held?.id ?? target.daemonId);
   if (warmRows?.length) {
@@ -558,10 +569,10 @@ export function createSplitChatController(target: Extract<SplitTarget, { kind: "
     activity: signal<SplitChatActivity>({ kind: "idle" }),
     cheer: signal(false),
     failedFlash: signal(false),
-    draft: signal(""),
-    attachments: signal<Attachment[]>([]),
-    files: signal<FileAttachment[]>([]),
-    docs: signal<DocRef[]>([]),
+    draft: signal(restoredDraft?.draft ?? ""),
+    attachments: signal<Attachment[]>(restoredDraft?.attachments ?? []),
+    files: signal<FileAttachment[]>(restoredDraft?.files ?? []),
+    docs: signal<DocRef[]>(restoredDraft?.docs ?? []),
     focusTick: signal(0, { equals: false }),
     commands: signal<SlashCommand[]>([]),
     stats: signal<SessionStats | undefined>(undefined),
@@ -1324,6 +1335,12 @@ export function createSplitChatController(target: Extract<SplitTarget, { kind: "
   function dispose() {
     if (s.disposed) return;
     s.disposed = true;
+    stashComposerDraftFor(draftIdentity(), {
+      draft: untracked(s.draft),
+      attachments: untracked(s.attachments),
+      files: untracked(s.files),
+      docs: untracked(s.docs),
+    });
     s.gen++;
     stopTimers(s);
     detachClient(s);

@@ -257,7 +257,7 @@ const USER_ENTRANCE_SPEC: LeanSpec<"opacity" | "translateY"> = {
     ],
   },
   duration: 210,
-  easing: EASING.signature,
+  easing: EASING.settle,
 };
 
 /** iMessage's entrances are springs, and only two things spring: the bubble's

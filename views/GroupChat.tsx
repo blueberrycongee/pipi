@@ -1,5 +1,5 @@
 import { cleanup, computed, effect, keymap, Overlay, platform, reduceMotion, Scroll, signal, Text, untracked, View, type Signal } from "nsh";
-import type { InputRef, ScrollEvent, ScrollRef, ViewRef } from "nsh";
+import type { InputRef, ScrollEvent, ScrollRef, ViewRef, WheelEvent } from "nsh";
 import * as fs from "fs/promises";
 import { Button as BaseButton, Input } from "nsh/base";
 import { Menu, type MenuItem } from "nsh/desktop";
@@ -52,7 +52,7 @@ import { POPUP, PLATFORM_GLASS_REGULAR, GLASS_ISLAND_SURFACE, GLASS_ISLAND_STYLE
 import { uiHeight, uiType, bubbleType, bubbleLeading } from "../ui/typography";
 import { tip } from "../ui/Tip";
 import { HEADER_BAND, HeaderBand, isWallpaperAdjustOpen } from "./Wallpaper";
-import { createTailAnchorCounter, footOf, ScrollToBottomPill } from "./chat-scroll";
+import { createTailAnchorCounter, FOLLOW_THRESHOLD, footOf, ScrollToBottomPill } from "./chat-scroll";
 import { Composer, type ComposerStore } from "./Composer";
 import { createSheetOpen } from "./create-sheet";
 import { createFindController, FindBar, findBarTop } from "./FindBar";
@@ -1062,6 +1062,7 @@ function GroupChatInner(props: { groupId: string; pane?: "primary" | "split"; is
   };
   cleanup(() => messageNodes.clear());
   let followAfterSend = false;
+  let lastScrollY: number | undefined;
   let lastComposerHeight = 0;
   let composerGrowthFollowing = false;
   let initialScrollPending = true;
@@ -1107,10 +1108,16 @@ function GroupChatInner(props: { groupId: string; pane?: "primary" | "split"; is
         "working",
     }));
   });
-  const activeGroupSubtasks = computed(() =>
-    daemonSessions()
-      .filter((session) => !session.persona && session.originGroupId === props.groupId && (session.status === "working" || session.status === "blocked"))
-      .sort((a, b) => a.createdAt - b.createdAt),
+  const activeGroupSubtasks = computed(
+    () =>
+      daemonSessions()
+        .filter((session) => !session.persona && session.originGroupId === props.groupId && (session.status === "working" || session.status === "blocked"))
+        .sort((a, b) => a.createdAt - b.createdAt),
+    {
+      equals: (a, b) =>
+        a.length === b.length &&
+        a.every((item, i) => item.id === b[i]?.id && item.status === b[i]?.status && item.title === b[i]?.title),
+    },
   );
   // Only members whose turns are actively running for this group — never a member
   // that merely has a queued group message behind an unrelated 1:1 or other-group run.
@@ -1561,14 +1568,31 @@ function GroupChatInner(props: { groupId: string; pane?: "primary" | "split"; is
         testID="group-transcript"
         class="min-h-0 flex-1"
         scrollEventThrottle={16}
+        onWheel={(e: WheelEvent) => {
+          if (e.delta.y < -0.1) {
+            nearBottom.set(false);
+            if (!followAfterSend) cancelFollowRaf();
+          }
+        }}
         onScroll={(e: ScrollEvent) => {
           noteThrowScrollMetrics(e.offset.y, e.contentSize.height, e.size.height, throwSurface);
-          const distance = Math.max(0, e.contentSize.height - (e.offset.y + e.size.height));
+          const y = e.offset.y;
+          const prevY = lastScrollY;
+          lastScrollY = y;
+          const distance = Math.max(0, e.contentSize.height - (y + e.size.height));
           distanceFromEnd.set(distance);
           if (composerGrowthFollowing) return;
-          const atEnd = distance <= 80;
-          nearBottom.set(atEnd);
-          if (!atEnd && followRaf !== undefined && !followAfterSend) cancelFollowRaf();
+          if (prevY !== undefined && y < prevY - 0.5 && distance > 1) {
+            nearBottom.set(false);
+            if (!followAfterSend) cancelFollowRaf();
+            return;
+          }
+          if (distance <= 24) {
+            nearBottom.set(true);
+          } else if (prevY === undefined || distance > 80) {
+            nearBottom.set(false);
+            if (!followAfterSend) cancelFollowRaf();
+          }
         }}
         contentClass="grow"
         contentStyle={{
@@ -1740,7 +1764,7 @@ function GroupChatInner(props: { groupId: string; pane?: "primary" | "split"; is
             >
               {transcript}
               <ScrollToBottomPill
-                visible={renderedMessages().length > 0 && distanceFromEnd() > 200}
+                visible={renderedMessages().length > 0 && !nearBottom() && (distanceFromEnd() > FOLLOW_THRESHOLD || newMessageCount() > 0)}
                 bottom={foot().end}
                 waiting={activeGroupSubtasks().some((s) => s.status === "blocked")}
                 streaming={respondingEntries().length > 0}

@@ -476,3 +476,21 @@ test("coding session rows show agent mark, workspace meta, strict status priorit
   await app.waitFor(blockedId);
   expect(app.count(blockedId)).toBe(1);
 });
+
+test("Windows and Linux palettes show Ctrl+Enter instead of ⌘↵ for split hints", async () => {
+  for (const os of ["windows", "linux"] as const) {
+    const app = await open("./Harness.tsx", {
+      width: 1180,
+      height: 820,
+      platform: os,
+      locale: "en-US",
+      storage: { "harness.scenario": "welcome" },
+    });
+    await app.waitFor("text:What are we building?");
+    await app.keyboard.press("mod+k");
+    await app.waitFor("text:↑↓ Navigate · ↵ Open · Ctrl+Enter Split · Esc Close");
+    await app.type("label:Commands", "Pip");
+    await app.waitUntil(() => app.texts().filter((text) => text === "Ctrl+Enter").length === 1, { timeout: 3000 });
+    expect(app.texts().some((text) => text.includes("⌘↵"))).toBe(false);
+  }
+});

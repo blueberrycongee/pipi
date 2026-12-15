@@ -1748,3 +1748,57 @@ test("group chat stop ignores members that are only queued and never kills their
   expect(app.count("id:split-stop")).toBe(1);
   expect(app.count("id:split-pane >> label:Force stop")).toBe(0);
 }, 40000);
+
+test("a small upward scroll (<80pt) in group chat immediately releases auto-follow when a new reply arrives", async () => {
+  const now = Date.now();
+  const group = groupSeed("g_small_scroll", "Small Scroll Room", now - 90_000, groupHistoryMessages(36, now - 20_000));
+  const app = await launchSeededGroup(group, { "harness.runDelay": "4000" });
+  await openSeededGroup(app, group.id);
+  await app.waitFor("id:group-composer-input");
+
+  await app.type("id:group-composer-input", "hold gentle scroll");
+  await app.submit("id:group-composer-input");
+  await app.waitFor("text:hold gentle scroll");
+  await app.wait(50);
+
+  // Scroll up only 30pt (well inside the old 80pt threshold) while Pip's reply is still in flight:
+  // follow must disengage immediately and stay disengaged when the reply arrives.
+  await app.scroll("id:group-transcript", -30);
+  await app.waitFor("text:Pip here — I received “hold gentle scroll”.", { timeout: 6000 });
+  await app.waitFor("label:Scroll to bottom", { timeout: 2500 });
+  expect(app.count("text:1 new")).toBe(1);
+  for (let i = 0; i < 3; i++) {
+    await app.wait(250);
+    expect(app.shows("label:Scroll to bottom")).toBe(true);
+  }
+
+  await app.press("label:Scroll to bottom");
+  await app.waitUntil(() => !app.shows("label:Scroll to bottom"), { timeout: 3000 });
+}, 30000);
+
+test("Cmd+W in a group chat with multiple tabs leaves the group back to chat instead of closing the window, and clicking a group returns focus from split", async () => {
+  const now = Date.now();
+  const group = groupSeed("g_cmdw", "Close Tab Room", now - 80_000);
+  const app = await launchSeededGroup(group);
+  await app.waitFor("text:What are we building?");
+
+  // Create a second tab so openTabs().length > 1, then open a split pane so split holds focus.
+  await app.keyboard.press("mod+t");
+  await app.waitFor("text:What are we building?");
+  await app.keyboard.press("mod+\\");
+  await app.waitFor("id:split-pane >> id:split-composer-input");
+  await app.press("id:split-composer-input");
+
+  // Clicking the group in the sidebar opens it in primary and returns keyboard focus to primary.
+  await openSeededGroup(app, group.id);
+  await app.waitFor("id:group-composer-input");
+  await app.wait(40);
+  await app.keyboard.press("g");
+  await app.waitUntil(() => app.value("id:group-composer-input") === "g", { timeout: 2000 });
+  expect(app.value("id:split-composer-input")).toBe("");
+
+  // Pressing Cmd+W while multiple tabs exist leaves the group back to primary chat without closing the window.
+  await app.keyboard.press("mod+w");
+  await app.waitUntil(() => app.count("id:group-chat") === 0, { timeout: 3000 });
+  await app.waitFor("id:composer-input");
+}, 30000);

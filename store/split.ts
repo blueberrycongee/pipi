@@ -2,6 +2,7 @@ import { batch, computed, signal, untracked } from "nsh";
 import {
   activeAgentId,
   activeProjectPath,
+  composerDraft,
   currentDaemonId,
   currentDaemonSession,
   currentView,
@@ -374,7 +375,10 @@ export function revealGroupChat(groupId: string) {
     focused.set("split");
     return;
   }
-  openGroupChat(groupId);
+  batch(() => {
+    if (cur) focused.set("primary");
+    openGroupChat(groupId);
+  });
 }
 
 /** Closes the split pane without stopping any running daemon session. */
@@ -429,27 +433,27 @@ export function promoteSplitToPrimary(liveRef?: SplitPromoteRef) {
   }
   if (daemonId && daemonSessionOfId(daemonId)) {
     openDaemonSessionTab(daemonId, { newTab: true });
-    if (draft) setDraft(draft);
+    if (draft && !untracked(composerDraft)) setDraft(draft);
     return;
   }
   if (file) {
     const held = daemonSessionByFile(file);
     if (held) openDaemonSessionTab(held.id, { newTab: true });
     else void openSessionTab(file, cwd, { newTab: true, agentId });
-    if (draft) setDraft(draft);
+    if (draft && !untracked(composerDraft)) setDraft(draft);
     return;
   }
   if (isPersona && target.personaId) {
     const existing = personalAgents().find((p) => (p.personaId ?? "default") === target.personaId);
     if (existing) {
       openDaemonSessionTab(existing.id, { newTab: true });
-      if (draft) setDraft(draft);
+      if (draft && !untracked(composerDraft)) setDraft(draft);
       return;
     }
     void ensurePersonalAgent(target.personaId).then((id) => {
       if (id) {
         openDaemonSessionTab(id, { newTab: true });
-        if (draft) setDraft(draft);
+        if (draft && !untracked(composerDraft)) setDraft(draft);
       }
     });
     return;
@@ -460,6 +464,9 @@ export function promoteSplitToPrimary(liveRef?: SplitPromoteRef) {
 registerSplitCoordinator({
   isTabInSplit,
   closeSplit,
+  focusPrimary: () => {
+    if (untracked(split)) focusPane("primary");
+  },
 });
 
 // ── Cross-region drag-to-split coordinator ──────────────────────────────────

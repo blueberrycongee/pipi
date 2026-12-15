@@ -360,8 +360,12 @@ function closeTabOrWindow() {
   const win = activeMainWindow();
   if (win && win.state()?.visible === false) return;
   const id = activeTabId();
-  if (id && openTabs().length > 1) void closeTab(id);
-  else void handleWindowClose();
+  if (openTabs().length > 1) {
+    if (id) void closeTab(id);
+    else showChat();
+    return;
+  }
+  void handleWindowClose();
 }
 
 /** ⌘L: jump back to chat and focus the composer; if the strip only holds documents, open a chat tab beside them instead of replacing the doc. */
@@ -391,7 +395,7 @@ export const applicationMenuInstallLog: string[] = [];
 
 function applicationMenu() {
   applicationMenuInstallCount++;
-  const severalTabs = openTabs().length > 1 && activeTabId() !== undefined;
+  const severalTabs = openTabs().length > 1;
   const bindModB = !editorOwnsModB();
   const canFind = canFindInConversation();
   Menu.setApplicationMenu([
@@ -638,7 +642,7 @@ function applicationMenu() {
 const applicationMenuSignature = computed(() =>
   JSON.stringify([
     activeLanguage(),
-    openTabs().length > 1 && activeTabId() !== undefined,
+    openTabs().length > 1,
     openTabs().length >= 2,
     closedTabStack().length > 0,
     currentView().name,

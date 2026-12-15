@@ -1,3 +1,4 @@
+import * as fs from "fs/promises";
 import { afterAll, expect, open, test } from "nsh/test";
 import { removeTempDirs, tempDir } from "./tests/temp-tree";
 
@@ -1496,4 +1497,105 @@ test("closing Settings with Escape keeps keyboard focus on primary Chat instead 
 
   await app.keyboard.press("y");
   await app.waitUntil(() => app.value("id:composer-input") === "xy", { timeout: 2000 });
+}, 40000);
+
+const TINY_PNG = Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+  "base64",
+);
+
+test("closing and reopening a split session preserves its unsent draft and image attachment, and splitting primary carries them over", async () => {
+  const dir = tempDir("pipi-split-draft-stash");
+  const imgPath = `${dir}/shot.png`;
+  await fs.mkdir(dir, { recursive: true });
+  await fs.writeFile(imgPath, TINY_PNG);
+
+  const app = await launch();
+  await app.waitFor("text:What are we building?");
+  await app.press(row(REFACTOR));
+  await app.waitFor(`label:Conversation >> text:${REFACTOR}`);
+
+  // Open NOTES in the right split pane, type a draft, and attach a file.
+  await app.rightClick(row(NOTES));
+  await app.chooseMenuItem("Split Right");
+  await app.waitFor("id:split-pane");
+  await app.waitFor(`id:split-pane >> text:${NOTES}`);
+  await app.type("id:split-composer-input", "keep this split draft");
+  await app.dropFiles("id:split-composer-input", [`file://${imgPath}`]);
+  await app.waitFor("id:split-pane >> label:Remove file");
+
+  // Toggle split closed with Cmd+\ and reopen the same session: draft and file attachment must still be there.
+  await app.keyboard.press("mod+\\");
+  await app.waitUntil(() => app.count("id:split-pane") === 0);
+  await app.rightClick(row(NOTES));
+  await app.chooseMenuItem("Split Right");
+  await app.waitFor("id:split-pane");
+  await app.waitFor("id:split-pane >> label:Remove file");
+  expect(app.value("id:split-composer-input")).toBe("keep this split draft");
+
+  // Close split, compose a draft + inline image in primary REFACTOR, then open REFACTOR in split:
+  // both draft and image move with it and survive another Cmd+\ close & reopen.
+  await app.keyboard.press("mod+\\");
+  await app.waitUntil(() => app.count("id:split-pane") === 0);
+  await app.type("id:composer-input", "carry from primary");
+  await app.dropFiles("id:composer-input", [`file://${imgPath}`]);
+  await app.waitFor("label:Remove image");
+
+  await app.rightClick(row(REFACTOR));
+  await app.chooseMenuItem("Split Right");
+  await app.waitFor("id:split-pane");
+  await app.waitFor("id:split-pane >> label:Remove image");
+  expect(app.value("id:split-composer-input")).toBe("carry from primary");
+
+  await app.keyboard.press("mod+\\");
+  await app.waitUntil(() => app.count("id:split-pane") === 0);
+  await app.rightClick(row(REFACTOR));
+  await app.chooseMenuItem("Split Right");
+  await app.waitFor("id:split-pane");
+  await app.waitFor("id:split-pane >> label:Remove image");
+  expect(app.value("id:split-composer-input")).toBe("carry from primary");
+}, 40000);
+
+test("opening a new tab or clicking a sidebar session while split is focused returns keyboard focus to primary", async () => {
+  const app = await launch();
+  await app.waitFor("text:What are we building?");
+  await app.press(row(REFACTOR));
+  await app.waitFor(`label:Conversation >> text:${REFACTOR}`);
+
+  // Open NOTES in split right; split pane owns focus initially.
+  await app.rightClick(row(NOTES));
+  await app.chooseMenuItem("Split Right");
+  await app.waitFor("id:split-pane");
+  await app.waitFor("id:split-composer-input");
+  await app.press("id:split-composer-input");
+  await app.keyboard.press("s");
+  await app.waitUntil(() => app.value("id:split-composer-input") === "s", { timeout: 2000 });
+
+  // Cmd+T opens a new primary tab and returns focus to primary.
+  await app.keyboard.press("mod+t");
+  await app.waitFor("text:What are we building?");
+  await app.wait(40);
+  await app.keyboard.press("a");
+  await app.waitUntil(() => app.value("id:composer-input") === "a", { timeout: 2000 });
+  expect(app.value("id:split-composer-input")).toBe("s");
+
+  // Re-focus split, then click a sidebar session: focus returns to primary.
+  await app.press("id:split-composer-input");
+  await app.keyboard.press("t");
+  await app.waitUntil(() => app.value("id:split-composer-input") === "st", { timeout: 2000 });
+  await app.press(row(REFACTOR));
+  await app.waitFor(`label:Conversation >> text:${REFACTOR}`);
+  await app.wait(40);
+  await app.keyboard.press("b");
+  await app.waitUntil(() => app.value("id:composer-input") === "b", { timeout: 2000 });
+  expect(app.value("id:split-composer-input")).toBe("st");
+
+  // Re-focus split, then click a Super Agent in sidebar: focus returns to primary.
+  await app.press("id:split-composer-input");
+  await app.press("id:sidebar-pip");
+  await app.waitFor("text:Hey, I'm Pip.");
+  await app.wait(40);
+  await app.keyboard.press("c");
+  await app.waitUntil(() => app.value("id:composer-input") === "c", { timeout: 2000 });
+  expect(app.value("id:split-composer-input")).toBe("st");
 }, 40000);

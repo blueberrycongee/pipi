@@ -371,6 +371,35 @@ export interface UserBubbleMetrics {
   lines: number;
 }
 
+function realisticGraphemeWidth14(cluster: string): number {
+  const first = cluster.codePointAt(0) ?? 0;
+  if (first === 0x20) return 3.9;
+  if (first === 0x09) return 15.6;
+  if (isEmojiCluster(cluster)) return 16.5;
+  if (isFullwidthScalar(first)) return 14.0;
+  if (first < 0x80) {
+    if (isNarrowAscii(first)) return 4.1;
+    if (isVeryWideAscii(first)) return 10.5;
+    if (first >= 0x41 && first <= 0x5a) return 8.6;
+    return isWideAscii(first) ? 9.4 : 6.6;
+  }
+  return 9.0;
+}
+
+/**
+ * Unbiased 14pt outer bubble width estimate for aligning the throw clone's
+ * sliding ink with the composer text at frame 0 before native layout returns.
+ */
+export function estimateRealisticBubbleWidth(text: string, maxOuterWidthPt: number, fontScale = 1): number {
+  const innerMax = Math.max(40, maxOuterWidthPt - 28);
+  let widest = 0;
+  for (const paragraph of text.split("\n")) {
+    const unwrapped = splitGraphemes(paragraph).reduce((sum, cluster) => sum + realisticGraphemeWidth14(cluster), 0) * fontScale;
+    widest = Math.max(widest, Math.min(innerMax, unwrapped));
+  }
+  return Math.min(maxOuterWidthPt, Math.max(32, widest + 28));
+}
+
 /**
  * Estimates an SMS user bubble before native text layout exists. Width is an
  * upper-bound estimate: once a paragraph wraps, the widest wrapped line is

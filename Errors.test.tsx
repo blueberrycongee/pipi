@@ -1,4 +1,8 @@
-import { expect, open, test } from "nsh/test";
+import * as fs from "fs/promises";
+import { afterAll, expect, open, test } from "nsh/test";
+import { removeTempDirs, tempDir } from "./tests/temp-tree";
+
+afterAll(removeTempDirs);
 
 // How a run's errors reach the reader (`pi/transcript.ts`, `store/app.ts`):
 // nothing shows only to be withdrawn, and nothing is said twice.
@@ -104,6 +108,26 @@ test("a message Pi turns down is said once, in a toast, and comes back to the co
   await app.wait(300);
   expect(app.texts().filter((text) => text === toast)).toHaveLength(1);
   expect(app.value("label:Message")).toBe("refuse this");
+});
+
+test("a refused coding send restores both the text draft and attached screenshot", async () => {
+  const dir = tempDir("pipi-refused-attachment");
+  const imgPath = `${dir}/error.png`;
+  await fs.mkdir(dir, { recursive: true });
+  await fs.writeFile(
+    imgPath,
+    Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==", "base64"),
+  );
+  const app = await launch();
+  await app.waitFor("text:What are we building?");
+  await app.type("label:Message", "refuse with screenshot");
+  await app.dropFiles("label:Message", [`file://${imgPath}`]);
+  await app.waitFor("label:Remove image");
+
+  await app.submit("label:Message");
+  await app.waitFor("text:The message was not sent: No API key found for the selected model.");
+  expect(app.value("label:Message")).toBe("refuse with screenshot");
+  expect(app.count("label:Remove image")).toBe(1);
 });
 
 test("a queued message comes back to the composer when the run dies before delivering it", async () => {

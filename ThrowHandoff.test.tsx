@@ -15,12 +15,15 @@ interface Sample {
 
 interface ThrowTelemetryRow {
   id: string;
+  originX: number;
+  unitWidth: number;
   targetY: number;
   errorPt: number;
   durationMs: number;
   targetWidth: number;
   targetHeight: number;
   measures: number;
+  gateReads: number;
   retargets: number;
   scaleAtHandoff: number;
   scaleErrorPt: number;
@@ -54,13 +57,13 @@ function handoffStorage(text: string, traceMs = 1500) {
   };
 }
 
-async function runHandoffTrace(text: string, traceMs = 1500) {
+async function runHandoffTrace(text: string, overrides: Record<string, string> = {}) {
   const app = await open("./Harness.tsx", {
     width: 960,
     height: 680,
     platform: "macos",
     locale: "en-US",
-    storage: handoffStorage(text, traceMs),
+    storage: { ...handoffStorage(text), ...overrides },
   });
   await app.press("id:sidebar-pip");
   await app.waitUntil(() => Boolean(app.storage()["harness.traceOut"]), { timeout: 30000 });
@@ -77,6 +80,7 @@ function finalShell(samples: Sample[], rowId: string) {
 }
 
 function expectHealthyHandoff(tele: ThrowTelemetryRow) {
+  expect(tele.gateReads).toBeGreaterThan(0);
   expect(tele.errorPt).toBeLessThan(0.25);
   expect(tele.verifiedErrorPt).toBeLessThan(0.25);
   expect(tele.scaleErrorPt).toBeLessThan(0.25);
@@ -85,6 +89,29 @@ function expectHealthyHandoff(tele: ThrowTelemetryRow) {
   expect(tele.scaleSteadyMs).toBeGreaterThanOrEqual(160);
   expect(tele.clipCleared).toBe(true);
 }
+
+test("a short draft launches from full input width while gliding its ink into the bubble before the tail", async () => {
+  const { app, samples, tele } = await runHandoffTrace("好呀", {
+    "harness.throwMeasureDelay": "0",
+    "harness.then": `${SEND - 700}:draft:好呀;${SEND}:send:`,
+  });
+  expectHealthyHandoff(tele);
+  const root = samples.find((s) => s.id === "throw-root")!;
+  const field = app.layout("id:composer-input")!;
+  // Full-width iMessage capsule morph: takeoff spans the composer field rather than a compact pill.
+  const launchRight = root.v.x + tele.originX + tele.unitWidth;
+  expect(launchRight).toBeGreaterThan(field.x + field.width);
+  const flight = samples.filter((s) => s.id === `throw:${tele.id}`);
+  // Unified ink starts near the composer's left edge and glides monotonically to 0 before handoff.
+  expect(flight[0].v.sx).toBeLessThan(-200);
+  expect(Math.abs(flight[flight.length - 1].v.sx)).toBeLessThan(0.1);
+  for (let i = 1; i < flight.length; i++) {
+    expect(flight[i].v.sx + 0.05).toBeGreaterThanOrEqual(flight[i - 1].v.sx);
+  }
+  const firstWhite = flight.find((s) => s.v.wt > 0.25)!;
+  expect(firstWhite.v.tail).toBeLessThan(0.15);
+  for (const { v } of flight) expect(v.dk + v.wt).toBeGreaterThan(0.85);
+}, 120000);
 
 test("white ink is exactly scale 1 through the final landing stretch, with the clip gone and shell geometry matching", async () => {
   const { samples, tele } = await runHandoffTrace("这是一条三十字左右的中文消息用来检查发送动画是否自然顺畅");

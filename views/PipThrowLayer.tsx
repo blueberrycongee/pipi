@@ -52,6 +52,7 @@ function ThrowClone(props: { flight: SmsThrowFlight; smsSlot: () => SmsSlot | un
   traceMotion(() => `throw:${f.id}`, {
     x: f.tx,
     y: f.ty,
+    sx: f.textSlideX,
     bg: f.bgOpacity,
     dk: f.darkTextOpacity,
     wt: f.whiteTextOpacity,
@@ -93,24 +94,38 @@ function ThrowClone(props: { flight: SmsThrowFlight; smsSlot: () => SmsSlot | un
             <View class={`pointer-events-none absolute inset-0 ${radius()} corner-squircle bg-brand`} style={{ opacity: f.bgOpacity }} />
           </If>
           {/* White SMS text is pre-laid out at the target bubble width, exactly
-              as UserRow will set it, so the crossfade never re-wraps a line. */}
-          <View class="max-w-full self-end gap-1.5 px-3.5 py-[7px]" style={{ maxWidth: f.maxWidth, opacity: f.whiteTextOpacity }}>
-            <View>
+              as UserRow will set it, so the morph never re-wraps a line. When
+              the draft fits without reflowing (`sharedInk`), both ink colors
+              share this single layout and glide rightward on `textSlideX` in
+              lockstep with the shrinking left clip edge. */}
+          <View
+            class="max-w-full self-end gap-1.5 px-3.5 py-[7px]"
+            style={f.sharedInk ? { maxWidth: f.maxWidth, transform: [{ translateX: f.textSlideX }] } : { maxWidth: f.maxWidth }}
+          >
+            <View class="relative">
               <Text
                 class={`${bubbleType()} text-brand-foreground ${folded() ? "line-clamp-6" : ""}`}
-                style={folded() ? { maskImage: "linear-gradient(to bottom, black 64%, transparent 94%)" } : undefined}
+                style={{
+                  opacity: f.whiteTextOpacity,
+                  maskImage: folded() ? "linear-gradient(to bottom, black 64%, transparent 94%)" : undefined,
+                }}
               >
                 {f.text}
               </Text>
+              <If when={clipped() && f.sharedInk}>
+                <Text class={`pointer-events-none absolute inset-0 ${bubbleType()} text-foreground`} style={{ opacity: f.darkTextOpacity }}>
+                  {f.text}
+                </Text>
+              </If>
             </View>
             <If when={folded()}>
               {/* Matches UserRow's expand chevron foot seat and 6pt gap exactly. */}
-              <View class="-mx-1 -mb-1 h-5 select-none items-center justify-center rounded-md corner-squircle">
+              <View class="-mx-1 -mb-1 h-5 select-none items-center justify-center rounded-md corner-squircle" style={{ opacity: f.whiteTextOpacity }}>
                 <Icon name="chevronDown" size={12} tone="brand-foreground" />
               </View>
             </If>
           </View>
-          <If when={clipped()}>
+          <If when={clipped() && !f.sharedInk}>
             {/* Composer ink keeps the input's own width and line breaks, bottom-
                 aligned with the field, and leaves in the first crossfade window. */}
             <View

@@ -894,6 +894,7 @@ export function Palette() {
     if (inSplit && action.split) action.split();
     else action.run();
   };
+  const splitShortcut = () => (platform.os === "macos" ? "⌘↵" : keymap.label("mod+enter"));
   const openHighlightedInSplit = () => {
     const id = highlighted() ?? actions().find((action) => !action.disabled)?.id;
     execute(id ? byId().get(id) : undefined, true);
@@ -937,7 +938,9 @@ export function Palette() {
         empty={<Text class={`py-10 text-center ${uiType("sm")} text-muted-foreground`}>{tr("Nothing matches.", "无匹配结果。")}</Text>}
         footer={
           <View class="border-t-[0.5px] border-hairline px-4 py-2">
-            <Text class={`${uiType("2xs")} text-subtle`}>{tr("↑↓ Navigate · ↵ Open · ⌘↵ Split · Esc Close", "↑↓ 移动 · ↵ 打开 · ⌘↵ 分屏 · Esc 关闭")}</Text>
+            <Text class={`${uiType("2xs")} text-subtle`}>
+              {tr("↑↓ Navigate · ↵ Open · ⌘↵ Split · Esc Close", "↑↓ 移动 · ↵ 打开 · ⌘↵ 分屏 · Esc 关闭").replace("⌘↵", splitShortcut())}
+            </Text>
           </View>
         }
         renderItem={(entry) => {
@@ -990,7 +993,7 @@ export function Palette() {
                 <Text class={`max-w-[110px] shrink-0 truncate ${uiType("2xs")} text-subtle`}>{action.meta}</Text>
               ) : null}
               {entry.checked ? <Icon name="check" size={14} tone="brand-text" /> : null}
-              {action?.split && highlighted() === entry.id ? <Text class={`${uiType("xs")} text-subtle`}>⌘↵</Text> : entry.shortcutLabel ? <Text class={`${uiType("xs")} text-subtle`}>{entry.shortcutLabel}</Text> : null}
+              {action?.split && highlighted() === entry.id ? <Text class={`${uiType("xs")} text-subtle`}>{splitShortcut()}</Text> : entry.shortcutLabel ? <Text class={`${uiType("xs")} text-subtle`}>{entry.shortcutLabel}</Text> : null}
             </View>
           );
         }}

@@ -42,7 +42,7 @@ import {
   type ViewRef,
 } from "nsh";
 import { chatStageWidth, smsUserBubbleMaxWidth } from "../lib/layout";
-import { estimateUserBubbleMetrics } from "../lib/user-lines";
+import { estimateRealisticBubbleWidth, estimateUserBubbleMetrics, hardBreakLines } from "../lib/user-lines";
 import { hasUserMarkdown } from "../lib/user-markdown";
 import { FONT_SIZES, readingSize } from "../store/prefs";
 import { bubbleLineHeight } from "./typography";
@@ -104,8 +104,12 @@ export interface SmsThrowFlight {
   maxWidth: number;
   /** Fixed unscaled width of the throw unit. Its visual capsule is clipped narrower from the left; the right edge never moves within it. */
   unitWidth: number;
-  /** The capsule width at lift-off: input text width plus bubble padding on both sides. */
+  /** The capsule width at lift-off: full input width plus bubble padding on both sides (iMessage wide-to-narrow morph). */
   inputCapsuleWidth: number;
+  /** Both colors share one glyph layout and glide rightward with the shrinking clip edge when no paragraph reflows. */
+  sharedInk: boolean;
+  /** Unbiased outer bubble width estimate used to align sliding ink at frame 0. */
+  realisticWidth: number;
   /** Vertical inset the composer input applies above and below its text. */
   inputVerticalPadding: number;
   /** Current left inset of the capsule clip in the unit's unscaled coordinates. */
@@ -117,6 +121,9 @@ export interface SmsThrowFlight {
   widthLockTimer?: ReturnType<typeof setTimeout>;
   tx: AnimatedValue;
   ty: AnimatedValue;
+  /** Pure compositor translateX carrying unified ink from composer left into the right-aligned bubble. */
+  textSlideX: AnimatedValue;
+  textSlideStarted: boolean;
   bgOpacity: AnimatedValue;
   darkTextOpacity: AnimatedValue;
   whiteTextOpacity: AnimatedValue;
@@ -178,34 +185,43 @@ export interface SmsThrowFlight {
 const BUBBLE_PAD_X = 14;
 const BUBBLE_PAD_Y = 7;
 
+/** Matches composer input horizontal inset (`pl-0.5` = 2pt). */
+const INPUT_TEXT_INSET = 2;
+
 /**
- * Native spring parameters measured frame-by-frame from macOS iMessage. X is
- * the tauter of the two so the right edge reaches its rail first; Y is allowed
- * a light 2–3pt upward overshoot before it falls back into the seat.
+ * Native spring parameters calibrated to macOS iMessage. X stays near critical
+ * damping so the right edge tracks cleanly onto the rail; Y keeps a light
+ * 2–3pt upward overshoot before settling into its seat.
  */
-const THROW_SPRING_X = { stiffness: 300, damping: 30, mass: 1 };
+const THROW_SPRING_X = { stiffness: 300, damping: 31.5, mass: 1 };
 const THROW_SPRING_Y = { stiffness: 155, damping: 18.5, mass: 1 };
 
 /**
- * Uniform whole-bubble gather, anchored at the right-bottom corner. It is a
- * short exact keyframe curve rather than a spring: the ink never overshoots
- * past 1, and the channel is mathematically finished long before handoff.
+ * Uniform whole-bubble gather, anchored at the right-bottom corner. Starts at 1
+ * (zero frame-0 jump), contracts softly to 0.968, and returns to exact 1.000
+ * long before handoff.
  */
-const SCALE_START = 0.98;
-const SCALE_CONTRACT = 0.94;
+const SCALE_START = 1;
+const SCALE_CONTRACT = 0.968;
 const SCALE_MORPH_MS = 250;
 const SCALE_STEADY_GUARD_MS = 40;
 const SCALE_FINAL_EPS = 0.0002;
 
-/** Morph channel timing (ms), all measured from the real-device send films. */
-const WIDTH_MORPH_MS = 170;
+/**
+ * Morph channel timing (ms). The capsule width squeeze and unified text glide
+ * share Apple's fluid deceleration curve so the shrinking left wall carries
+ * the text smoothly into the bubble; the tail blooms once the capsule narrows.
+ */
+const WIDTH_MORPH_MS = 210;
+const WIDTH_MORPH_CSS = "cubic-bezier(0.32, 0.72, 0, 1)" as const;
+const WIDTH_MORPH_EASING = Easing.bezier(0.32, 0.72, 0, 1);
 const BG_OPACITY_MS = 170;
-const DARK_TEXT_OUT_MS = 130;
-const WHITE_TEXT_IN_DELAY_MS = 30;
-const WHITE_TEXT_IN_END_MS = 170;
-const TAIL_IN_MS = 140;
-/** CSS easeOutCubic, used by the native clip-path width transition. */
-const EASE_OUT_CUBIC_CSS = "cubic-bezier(0.33, 1, 0.68, 1)";
+const DARK_TEXT_OUT_MS = 112;
+const SHARED_DARK_TEXT_OUT_MS = 84;
+const WHITE_TEXT_IN_DELAY_MS = 12;
+const WHITE_TEXT_IN_END_MS = 96;
+const TAIL_IN_DELAY_MS = 64;
+const TAIL_IN_MS = BG_OPACITY_MS - TAIL_IN_DELAY_MS;
 
 /** If the row never reaches layout (a virtualized edge case), continue toward the conservative estimate rather than freezing mid-air. */
 const MEASURE_FALLBACK_MS = 140;
@@ -638,6 +654,17 @@ function scheduleWidthUnlock(flight: SmsThrowFlight) {
   }, wait);
 }
 
+function startTextSlide(flight: SmsThrowFlight) {
+  if (!flight.sharedInk || flight.textSlideStarted || flight.cancelled || flight.finished) return;
+  flight.textSlideStarted = true;
+  void flight.textSlideX
+    .timing(0, { duration: WIDTH_MORPH_MS, easing: WIDTH_MORPH_EASING })
+    .then(() => {
+      if (!flight.cancelled && !flight.finished) flight.textSlideX.set(0);
+    })
+    .catch(() => undefined);
+}
+
 function moveClipInset(flight: SmsThrowFlight, inset: number) {
   const next = Math.max(0, inset);
   const width = flight.unitWidth - next;
@@ -646,7 +673,8 @@ function moveClipInset(flight: SmsThrowFlight, inset: number) {
     if (width > 0) flight.unclippedWidth.set(width);
     return;
   }
-  if (Math.abs(untracked(flight.clipInset) - next) < 0.01) return;
+  // Release the clip after the morph finishes even if the width already matches.
+  if (flight.clipChangedAt && Math.abs(untracked(flight.clipInset) - next) < 0.01) return;
   flight.clipInset.set(next);
   flight.clipChangedAt = Date.now();
   scheduleWidthUnlock(flight);
@@ -749,6 +777,7 @@ function measureFlightTarget(state: SmsThrowSurfaceState, flight: SmsThrowFlight
       flight.targetWidth = bubbleBox.bounds.size.width;
       flight.targetHeight = bubbleBox.bounds.size.height;
       moveClipInset(flight, flight.unitWidth - flight.targetWidth);
+      startTextSlide(flight);
       // Scroll-invariant content bottom: measuredBottom + scrollY at the same
       // instant. As the list scrolls, the slot bottom's on-screen position is
       // always `invariantY - offset` — every later scroll event retargets with math.
@@ -824,8 +853,6 @@ function retargetFlight(state: SmsThrowSurfaceState, flight: SmsThrowFlight, x: 
       flight.pendingScrollTarget = { x, y };
       scheduleScrollTargetCatchup(state, flight);
     }
-    // A measurement that confirms the estimate still has to start the settle
-    // clock: the launch's own clock is deliberately left unarmed until then.
     if (force) armSettleClock(state, flight);
     return false;
   }
@@ -982,6 +1009,7 @@ function finishFlight(
   // live position arithmetically, the real bubble is always exactly there.
   flight.tx.set(flight.targetX);
   flight.ty.set(flight.targetY);
+  flight.textSlideX.set(0);
   flight.bgOpacity.set(1);
   flight.whiteTextOpacity.set(1);
   flight.darkTextOpacity.set(0);
@@ -1049,13 +1077,20 @@ function startMorphAnimations(flight: SmsThrowFlight, onScaleDone: () => void) {
     onScaleDone();
   });
   void flight.bgOpacity.timing(1, { duration: BG_OPACITY_MS, easing: easeOutQuad });
-  void flight.darkTextOpacity.timing(0, { duration: DARK_TEXT_OUT_MS, easing: easeOutCubic });
+  void flight.darkTextOpacity.timing(0, {
+    duration: flight.sharedInk ? SHARED_DARK_TEXT_OUT_MS : DARK_TEXT_OUT_MS,
+    easing: flight.sharedInk ? Easing.inOut(Easing.quad) : easeOutCubic,
+  });
   void flight.whiteTextOpacity.timing(1, {
     duration: WHITE_TEXT_IN_END_MS - WHITE_TEXT_IN_DELAY_MS,
     delay: WHITE_TEXT_IN_DELAY_MS,
     easing: easeOutCubic,
   });
-  void flight.tailOpacity.timing(1, { duration: TAIL_IN_MS, easing: easeOutQuad });
+  void flight.tailOpacity.timing(1, {
+    duration: TAIL_IN_MS,
+    delay: TAIL_IN_DELAY_MS,
+    easing: Easing.inOut(Easing.quad),
+  });
 }
 
 export interface SmsThrowEligibilityInput {
@@ -1157,6 +1192,9 @@ export function launchSmsThrow(rowId: string, text: string, opts?: { folded?: bo
   const estimate = estimateUserBubbleMetrics(text, maxWidth, fontScale, folded, bubbleLineHeight(), 2 * BUBBLE_PAD_Y);
   const estimatedWidth = Math.min(maxWidth, estimate.width);
   const inputCapsuleWidth = Math.max(32, origin.width + 2 * BUBBLE_PAD_X);
+  const sharedInk = !folded && estimate.lines === hardBreakLines(text) && estimatedWidth < maxWidth - 2 && estimatedWidth < inputCapsuleWidth - 4;
+  const realisticWidth = sharedInk ? Math.min(estimatedWidth, estimateRealisticBubbleWidth(text, maxWidth, fontScale)) : estimatedWidth;
+  const initialTextSlideX = sharedInk ? Math.min(0, -(inputCapsuleWidth - realisticWidth) + INPUT_TEXT_INSET) : 0;
   const unitWidth = Math.max(inputCapsuleWidth, Math.ceil(maxWidth) + 1);
   const initialInset = Math.max(0, unitWidth - inputCapsuleWidth);
   const netDisplacement = Math.max(0, estimate.height - composerShrink);
@@ -1201,12 +1239,16 @@ export function launchSmsThrow(rowId: string, text: string, opts?: { folded?: bo
     maxWidth,
     unitWidth,
     inputCapsuleWidth,
+    sharedInk,
+    realisticWidth,
     inputVerticalPadding,
     clipInset: signal(initialInset),
     unclippedWidth: signal<number | undefined>(undefined),
     clipChangedAt: 0,
     tx: createAnimatedValue(startX),
     ty: createAnimatedValue(startY),
+    textSlideX: createAnimatedValue(initialTextSlideX),
+    textSlideStarted: false,
     bgOpacity: createAnimatedValue(0),
     darkTextOpacity: createAnimatedValue(1),
     whiteTextOpacity: createAnimatedValue(0),
@@ -1248,9 +1290,10 @@ export function launchSmsThrow(rowId: string, text: string, opts?: { folded?: bo
   // transition; it is armed one frame after mount so the transition has an
   // initial clip to leave from.
   startMorphAnimations(flight, scaleDone);
+  // Keep the launch settle clock armed. If the first slot read races
+  // bottom-follow and the confirming read matches the estimate, neither read
+  // restarts the spring; the handoff gate still needs to fire on schedule.
   retargetFlight(state, flight, estTargetX, estTargetY, true, "estimate");
-  clearTimeout(flight.finishTimer);
-  flight.finishTimer = undefined;
 
   state.thrownIds.add(rowId);
   clearTimeout(state.launchHideTimer);
@@ -1265,7 +1308,11 @@ export function launchSmsThrow(rowId: string, text: string, opts?: { folded?: bo
   });
   flight.clipStartFrame = requestAnimationFrame(() => {
     flight.clipStartFrame = undefined;
-    if (!flight.cancelled && !flight.finished) moveClipInset(flight, flight.unitWidth - flight.estimatedWidth);
+    if (flight.cancelled || flight.finished) return;
+    if (!flight.hasMeasuredTarget) {
+      moveClipInset(flight, flight.unitWidth - (flight.sharedInk ? flight.realisticWidth : flight.estimatedWidth));
+    }
+    startTextSlide(flight);
   });
   state.launchHideTimer = setTimeout(() => {
     state.launchHideTimer = undefined;
@@ -1339,5 +1386,5 @@ export function smsThrowClipRadii(slot?: { first: boolean; last: boolean }): str
 export const smsThrowClipTransition = {
   transitionProperty: "clip-path",
   transitionDuration: WIDTH_MORPH_MS,
-  transitionTimingFunction: EASE_OUT_CUBIC_CSS,
+  transitionTimingFunction: WIDTH_MORPH_CSS,
 } as const;

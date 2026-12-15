@@ -11,6 +11,17 @@ Format guidelines for contributors and agents are defined in `AGENTS.md` (`## Re
 
 ### Fixed
 
+## v0.3.17 (2026-12-16)
+
+### Improved
+
+- **Fluid iMessage-style send morph**: Super Agent messages now glide smoothly from the full composer width into their outgoing bubble with phase-locked text motion, delayed tail emergence, and faster turn handoff.
+- **Sharper project memory relay**: Expanded the relay context budget for Chinese/CJK project decisions and filtered out generic filename and unit noise so child sessions receive the right project rules.
+
+### Fixed
+
+- **Draft, focus, and scroll continuity**: Closing or switching split panes preserves unsent drafts and attachments, switching primary tabs returns keyboard focus from the split pane, failed sends keep attached images, slight upward scrolling in group chats disengages auto-follow immediately, `⌘W` in group chats closes the tab before the window, and the command palette shows native split shortcuts on Windows and Linux.
+
 ## v0.3.16 (2026-12-15)
 
 ### New

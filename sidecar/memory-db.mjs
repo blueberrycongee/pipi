@@ -21,7 +21,7 @@ const DEFAULT_PINNED_BYTES = 4096;
 const DEFAULT_PINNED_LIMIT = 30;
 const DEFAULT_SEARCH_LIMIT = 20;
 const DEFAULT_RELAY_ITEMS = 3;
-const DEFAULT_RELAY_BYTES = 1200;
+const DEFAULT_RELAY_BYTES = 2800;
 const MEMORY_ID_BYTES = 12;
 const SCHEMA_VERSION = 3;
 const TRANSCRIPT_READ_BYTES = 128 * 1024;
@@ -2578,6 +2578,8 @@ const RELAY_LATIN_STOPWORDS = new Set([
   "will", "should", "would", "could", "just", "only", "also", "then", "than", "when",
   "where", "what", "how", "why", "who", "not", "but", "you", "your", "our", "their",
   "about", "some", "more", "very", "here", "there", "repo", "project", "run",
+  "md", "mjs", "cjs", "ts", "js", "tsx", "jsx", "css", "json", "yaml", "yml",
+  "px", "em", "rem", "ms",
 ]);
 
 const RELAY_CJK_STOPWORDS = new Set([
@@ -2586,8 +2588,10 @@ const RELAY_CJK_STOPWORDS = new Set([
   "因为", "所以", "如果", "但是", "看看", "检查", "修改", "调整", "一下", "项目",
 ]);
 
-function extractRelayTerms(text) {
+function extractRelayTerms(text, { projectBasename } = {}) {
   const analysis = analyzeQuery(text);
+  const rawBasename = String(projectBasename ?? "").trim().toLowerCase();
+  const excludedProject = [...rawBasename].length >= 2 ? rawBasename : "";
   const latin = [];
   const latinSeen = new Set();
   const cjkWords = [];
@@ -2598,18 +2602,20 @@ function extractRelayTerms(text) {
   for (const clause of analysis.clauses) {
     if (clause.type === "latin") {
       const lower = clause.exact.toLowerCase();
-      if (lower.length < 2 || RELAY_LATIN_STOPWORDS.has(lower) || latinSeen.has(lower)) continue;
+      if (lower.length < 2 || lower === excludedProject || RELAY_LATIN_STOPWORDS.has(lower) || latinSeen.has(lower)) continue;
       latinSeen.add(lower);
       latin.push(lower);
     } else {
+      const exactLower = clause.exact.toLowerCase();
       for (const word of clause.terms) {
         const lower = word.toLowerCase();
-        if ([...lower].length < 2 || RELAY_CJK_STOPWORDS.has(lower) || cjkWordSeen.has(lower)) continue;
+        if ([...lower].length < 2 || lower === excludedProject || RELAY_CJK_STOPWORDS.has(lower) || cjkWordSeen.has(lower)) continue;
         cjkWordSeen.add(lower);
         cjkWords.push(lower);
       }
-      for (const bg of cjkBigrams(clause.exact.toLowerCase())) {
-        if ([...bg].length < 2 || RELAY_CJK_STOPWORDS.has(bg) || cjkBigramSeen.has(bg)) continue;
+      if (exactLower === excludedProject) continue;
+      for (const bg of cjkBigrams(exactLower)) {
+        if ([...bg].length < 2 || bg === excludedProject || RELAY_CJK_STOPWORDS.has(bg) || cjkBigramSeen.has(bg)) continue;
         cjkBigramSeen.add(bg);
         cjkBigramsOut.push(bg);
       }
@@ -2681,6 +2687,7 @@ function scoreRelayCandidate(row, queryProfile, now) {
     if (matchedUnits < 2 && titleHits === 0 && coverage < 0.4) return null;
   } else {
     if (matchWeight < 0.65) return null;
+    if (matchedUnits < 2 && titleHits === 0 && coverage < 0.35) return null;
   }
 
   const scopePrior = isGlobal ? 0 : 0.35;
@@ -2712,7 +2719,8 @@ export function selectProjectRelayMemories(db, {
   const projectValues = projectLookupValues(project);
   const empty = { project: canonicalProject, memories: [], text: "", block: "", bytes: 0, skippedForBudget: 0 };
   if (!canonicalProject || !projectValues.length) return empty;
-  const queryProfile = extractRelayTerms(taskText);
+  const projectBasename = path.basename(canonicalProject).toLowerCase();
+  const queryProfile = extractRelayTerms(taskText, { projectBasename });
   if (!queryProfile.latin.length && !queryProfile.cjkWords.length && !queryProfile.cjkBigrams.length) return empty;
 
   const pid = cleanOptionalText(personaId) || "default";

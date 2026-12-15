@@ -455,6 +455,7 @@ export function chatTabTitle(tab: OpenTab): string {
 
 /** Shows a tab: its chat session attaches, or its document opens. */
 export function selectTab(tab: OpenTab) {
+  splitCoordinator?.focusPrimary();
   noteDraftFolder();
   if (tab.kind === "doc") {
     ensureDoc(tab.ref);
@@ -489,6 +490,7 @@ export function openSessionTab(path: string, cwd?: string, options?: { newTab?: 
   if (hidden && hidden !== path && !tabs().some((t) => ownsChat(t, hidden))) banShownChatRef(hidden);
   let result: ReturnType<typeof openSession>;
   batch(() => {
+    splitCoordinator?.focusPrimary();
     placeTab({ kind: "chat", ref: path, file: path }, options?.newTab ? "new" : "replace");
     activeDraftRef.set(undefined);
     result = openSession(path, cwd, options?.agentId);
@@ -506,6 +508,7 @@ export function openDaemonSessionTab(sessionId: string, options?: { newTab?: boo
   const hidden = liveChatRef();
   if (hidden && hidden !== ref && !tabs().some((t) => ownsChat(t, hidden))) banShownChatRef(hidden);
   batch(() => {
+    splitCoordinator?.focusPrimary();
     placeTab({ kind: "chat", ref, ...(ds.file ? { file: ds.file } : {}) }, options?.newTab ? "new" : "replace");
     activeDraftRef.set(undefined);
     openDaemonSession(sessionId);
@@ -522,6 +525,7 @@ export function openNewSessionTab(options?: { newTab?: boolean; cwd?: string; ag
   // A new session from a chat goes back to the project last worked in.
   const cwd = options?.cwd ?? (isChatFolder(activeProjectPath()) ? lastProject() : undefined);
   batch(() => {
+    splitCoordinator?.focusPrimary();
     noteDraftFolder();
     const list = tabs();
     if (options?.newTab) {
@@ -746,6 +750,7 @@ export function openDocTab(path: string, options?: { newTab?: boolean }) {
   ensureDoc(path);
   const tab: OpenTab = { kind: "doc", ref: path };
   batch(() => {
+    splitCoordinator?.focusPrimary();
     placeTab(tab, options?.newTab ? "new" : "replace");
     showDoc(path);
   });
@@ -1037,6 +1042,7 @@ export function registerSplitDocPathReader(read: () => string | undefined) {
 export interface SplitTabCoordinator {
   isTabInSplit: (tab: OpenTab) => boolean;
   closeSplit: () => void;
+  focusPrimary: () => void;
 }
 
 let splitCoordinator: SplitTabCoordinator | undefined;

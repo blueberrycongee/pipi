@@ -496,7 +496,7 @@ function loadComposerDraftFor(key: string, fallbackDaemonKey?: string) {
 }
 
 function promoteActiveDraftKeyFromLiveSession() {
-  if (activeComposerDraftKey !== "draft") return;
+  if (activeComposerDraftKey !== "draft" || untracked(heading)) return;
   const ds = untracked(currentDaemonSession);
   if (ds?.persona) {
     activeComposerDraftKey = sessionIdentityKey({ personaId: ds.personaId ?? "default" });
@@ -525,6 +525,110 @@ function swapComposerDraftForGoal(goal: Heading) {
   loadComposerDraftFor(toKey, fallbackDaemonKey);
   activeComposerDraftKey = toKey;
   lastComposerDraftSwap = { from: fromKey, to: toKey };
+}
+
+export interface ComposerDraftIdentity {
+  personaId?: string;
+  file?: string;
+  daemonId?: string;
+}
+
+export interface ComposerDraftSnapshot {
+  draft: string;
+  attachments: Attachment[];
+  files: FileAttachment[];
+  docs: DocRef[];
+}
+
+function resolveComposerDraftKeys(identity: ComposerDraftIdentity): { key?: string; fallbackDaemonKey?: string } {
+  const targetDaemon = identity.daemonId
+    ? daemonSessionOfId(identity.daemonId)
+    : identity.file
+      ? daemonSessionByFile(identity.file)
+      : undefined;
+  const personaId = identity.personaId ?? (targetDaemon?.persona ? (targetDaemon.personaId ?? "default") : undefined);
+  const file = identity.file ?? targetDaemon?.file;
+  const daemonId = identity.daemonId ?? targetDaemon?.id;
+  if (!personaId && !file && !daemonId) return {};
+  const key = sessionIdentityKey({ personaId, file, daemonId });
+  const fallbackDaemonKey = !personaId && file && daemonId ? `daemon:${daemonId}` : undefined;
+  return { key, fallbackDaemonKey };
+}
+
+/** Stashes an unsent draft and attachments for a session identity (shared between primary and split panes). */
+export function stashComposerDraftFor(identity: ComposerDraftIdentity, payload: ComposerDraftSnapshot) {
+  promoteActiveDraftKeyFromLiveSession();
+  const { key, fallbackDaemonKey } = resolveComposerDraftKeys(identity);
+  if (!key) return;
+  savedComposerDrafts.delete(key);
+  if (fallbackDaemonKey) savedComposerDrafts.delete(fallbackDaemonKey);
+  const hasContent = Boolean(payload.draft || payload.attachments.length || payload.files.length || payload.docs.length);
+  if (hasContent) {
+    savedComposerDrafts.set(key, {
+      draft: payload.draft,
+      attachments: [...payload.attachments],
+      files: [...payload.files],
+      docs: [...payload.docs],
+    });
+    while (savedComposerDrafts.size > SAVED_DRAFT_LIMIT) {
+      const oldest = savedComposerDrafts.keys().next().value;
+      if (oldest === undefined) break;
+      savedComposerDrafts.delete(oldest);
+    }
+  }
+  const matchesPrimary =
+    activeComposerDraftKey === key ||
+    (fallbackDaemonKey !== undefined && activeComposerDraftKey === fallbackDaemonKey);
+  if (matchesPrimary && untracked(view).name !== "chat") {
+    batch(() => {
+      draft.set(payload.draft);
+      attachments.set([...payload.attachments]);
+      fileAttachments.set([...payload.files]);
+      docRefs.set([...payload.docs]);
+    });
+  }
+}
+
+/** Takes any stashed (or live-primary) unsent draft and attachments for a session identity. */
+export function takeComposerDraftFor(identity: ComposerDraftIdentity): ComposerDraftSnapshot | undefined {
+  promoteActiveDraftKeyFromLiveSession();
+  const { key, fallbackDaemonKey } = resolveComposerDraftKeys(identity);
+  if (!key) return undefined;
+  const matchesPrimary =
+    !untracked(heading) &&
+    (activeComposerDraftKey === key ||
+      (fallbackDaemonKey !== undefined && activeComposerDraftKey === fallbackDaemonKey));
+  if (matchesPrimary) {
+    const text = untracked(draft);
+    const imgs = untracked(attachments);
+    const files = untracked(fileAttachments);
+    const docs = untracked(docRefs);
+    if (text || imgs.length > 0 || files.length > 0 || docs.length > 0) {
+      savedComposerDrafts.delete(key);
+      if (fallbackDaemonKey) savedComposerDrafts.delete(fallbackDaemonKey);
+      batch(() => {
+        draft.set("");
+        attachments.set([]);
+        fileAttachments.set([]);
+        docRefs.set([]);
+      });
+      return { draft: text, attachments: [...imgs], files: [...files], docs: [...docs] };
+    }
+  }
+  let held = savedComposerDrafts.get(key);
+  if (held) {
+    savedComposerDrafts.delete(key);
+  } else if (fallbackDaemonKey && fallbackDaemonKey !== key) {
+    held = savedComposerDrafts.get(fallbackDaemonKey);
+    if (held) savedComposerDrafts.delete(fallbackDaemonKey);
+  }
+  if (!held) return undefined;
+  return {
+    draft: held.draft,
+    attachments: [...held.attachments],
+    files: [...held.files],
+    docs: [...held.docs],
+  };
 }
 
 function revertLastComposerDraftSwap() {
@@ -8067,6 +8171,7 @@ async function dispatchPrompt(
     const burst = runTranscript.coalesceStaged(stagedIds, text, images, preStaged.burstKey);
     if (burst) runTranscript.markBurstDispatched(burst);
   }
+  const sentAttachments = clearComposer ? [...untracked(attachments)] : unsentAttachments;
   enableLiveRowEntrance();
   let stagedId: string | undefined;
   batch(() => {
@@ -8183,7 +8288,14 @@ async function dispatchPrompt(
         running.set(false);
         activity.set({ kind: "idle" });
       }
-      draft.set(draft() ? `${draft()}\n\n${text}` : text);
+      if (text) draft.set(draft() ? `${draft()}\n\n${text}` : text);
+      if (sentAttachments.length) {
+        const merged = [...attachments()];
+        for (const item of sentAttachments) {
+          if (!merged.some((k) => k.data === item.data && k.mimeType === item.mimeType)) merged.push(item);
+        }
+        attachments.set(merged);
+      }
       if (handoff) pendingHandoff.set(handoff);
     });
     // Said once, as every app error is: a toast. The message is back in the composer, and the conversation

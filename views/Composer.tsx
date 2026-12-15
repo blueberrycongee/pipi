@@ -1225,7 +1225,7 @@ export function Composer(props?: {
   const columnWidth = signal(0);
   const effectiveColumnWidth = () => (columnWidth() > 0 ? columnWidth() : compactLayout() ? 360 : 600);
   const isTyping = () => s.draft().length > 0 || composing();
-  const showEngineLabel = () => effectiveColumnWidth() >= ENGINE_LABEL_MIN_WIDTH && !isTyping();
+  const showEngineLabel = () => effectiveColumnWidth() >= ENGINE_LABEL_MIN_WIDTH && !isTyping() && !isSmsThrowLaunching(throwSurface);
   const showContextMeter = () => effectiveColumnWidth() >= CONTEXT_METER_MIN_WIDTH;
   const engineAdapter = () => s.engineAdapter?.() ?? null;
   const ready = () => s.ready();

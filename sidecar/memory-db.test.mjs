@@ -1592,7 +1592,7 @@ test("split excluded-source subqueries use selective indexes and benchmark 500 f
       samples.sort((left, right) => left - right);
       return { p50: samples[Math.floor(samples.length * 0.5)], p95: samples[Math.floor(samples.length * 0.95)] };
     } finally {
-      statement.close();
+      statement.close?.();
     }
   };
   const legacy = measure(legacySql);
@@ -1674,6 +1674,145 @@ test("selectProjectRelayMemories packs whole relevant decisions within budget, s
   });
   assert.equal(unrelated.block, "");
   assert.equal(unrelated.memories.length, 0);
+});
+
+test("selectProjectRelayMemories relays ~1000-byte CJK project decisions intact under the default 2800-byte budget", (t) => {
+  const { db } = openTestDb(t);
+  const project = "/repo/pipi";
+  const content = [
+    "2026-12-09 拍板并落地：彻底弃用旧版磁盘摘要文件，后端提示词与开场注入全面切向 SQL-First Memory 架构，",
+    "包含 memory 工具新增列表查询与固定置顶注入，新建角色不再创建历史遗留文件，仅保留磁盘残留的一次性幂等静默入库；",
+    "桌面端保持极简与无感后台记忆能力，不向导航抽屉或顶栏堆叠额外记忆入口，所有项目决策默认通过对话直接沉淀与检索。",
+    "涉及跨会话派发子任务时，项目级决策必须整条原样注入而不可截断条件子句，确保长中文决策在默认接力预算内能够稳定生效，",
+    "避免高分核心决策因为字节上限过紧而被整条跳过并顺延注入低相关性条目，同时保留调用方显式传入 maxBytes 覆盖预算上限的能力，",
+    "在隔离 worktree 派发场景下依然折叠归并回主仓库维度，并严格遵守 persona 与 excluded_sources 边界，",
+    "确保历史项目决策仅作为背景约束注入且不越权授予任何新的执行权限。",
+  ].join("");
+  const contentBytes = Buffer.byteLength(content, "utf8");
+  assert.ok(contentBytes >= 950 && contentBytes <= 1200, `test fixture should be a ~1000-byte CJK decision, got ${contentBytes}`);
+  const decision = rememberMemory(db, {
+    title: "无感后台记忆架构与接力预算定调",
+    content,
+    personaId: "pip",
+    scope: "project",
+    project,
+    kind: "decision",
+    sourceKind: "user",
+    sourceSessionId: "s_arch",
+  });
+
+  const relayed = selectProjectRelayMemories(db, {
+    personaId: "pip",
+    project,
+    taskText: "排查记忆架构接力预算策略",
+  });
+  assert.deepEqual(relayed.memories.map((row) => row.id), [decision.id]);
+  assert.equal(relayed.skippedForBudget, 0);
+  assert.ok(relayed.block.includes(content), "whole ~1000-byte CJK decision should relay without truncation");
+  assert.ok(relayed.bytes > 1200 && relayed.bytes <= 2800, `expected default relay bytes in (1200, 2800], got ${relayed.bytes}`);
+
+  const capped = selectProjectRelayMemories(db, {
+    personaId: "pip",
+    project,
+    taskText: "排查记忆架构接力预算策略",
+    maxBytes: 1200,
+  });
+  assert.equal(capped.block, "");
+  assert.equal(capped.memories.length, 0);
+  assert.equal(capped.skippedForBudget, 1, "explicit maxBytes override still skips oversized items");
+});
+
+test("selectProjectRelayMemories filters project basename, extension noise, and single-body-hit false positives in long tasks", (t) => {
+  const { db } = openTestDb(t);
+  const project = "/repo/pipi";
+  const basenameNoise = rememberMemory(db, {
+    title: "工作区约定",
+    content: "在 pipi 仓库中请保持 md 文档与 mjs 脚本整洁，间距统一使用 px 单位，遵循通用规则。",
+    personaId: "pip",
+    scope: "project",
+    project,
+    kind: "decision",
+  });
+  const singleBodyHit = rememberMemory(db, {
+    title: "构建发布检查清单",
+    content: "每次打包发版前须复验签名证书与安装脚本中的规则配置，避免遗漏上线步骤。",
+    personaId: "pip",
+    scope: "project",
+    project,
+    kind: "decision",
+  });
+  const titleHitDecision = rememberMemory(db, {
+    title: "导出表格排版规范",
+    content: "所有导出视图统一固定表头与千分位格式。",
+    personaId: "pip",
+    scope: "project",
+    project,
+    kind: "decision",
+  });
+  const twoTermDecision = rememberMemory(db, {
+    title: "异步队列限流",
+    content: "后台批处理任务遇到数据库锁冲突时必须采用指数退避重试，禁止无限自旋。",
+    personaId: "pip",
+    scope: "project",
+    project,
+    kind: "decision",
+  });
+  const uiDecision = rememberMemory(db, {
+    title: "桌面 UI 交互规范",
+    content: "禁止在侧边抽屉之上堆叠模态弹窗。",
+    personaId: "pip",
+    scope: "project",
+    project,
+    kind: "decision",
+  });
+
+  // Only project basename and file-extension/CSS-unit noise yields no relay block.
+  const onlyNoise = selectProjectRelayMemories(db, {
+    personaId: "pip",
+    project,
+    taskText: "check pipi md mjs px json yaml rem ms",
+  });
+  assert.equal(onlyNoise.block, "");
+  assert.equal(onlyNoise.memories.length, 0);
+
+  // CJK project basename alone also returns empty safely rather than relaying the whole project.
+  const cjkProject = "/repo/星河";
+  rememberMemory(db, {
+    title: "星河仓库说明",
+    content: "星河默认启用严格模式。",
+    personaId: "pip",
+    scope: "project",
+    project: cjkProject,
+    kind: "decision",
+  });
+  const onlyCjkBasename = selectProjectRelayMemories(db, {
+    personaId: "pip",
+    project: cjkProject,
+    taskText: "星河",
+  });
+  assert.equal(onlyCjkBasename.block, "");
+  assert.equal(onlyCjkBasename.memories.length, 0);
+
+  // Long task: single body hit on generic word ("规则") + filtered basename/extension tokens are rejected,
+  // while title-hit and two-term body-hit decisions still relay cleanly.
+  const longTask = selectProjectRelayMemories(db, {
+    personaId: "pip",
+    project,
+    taskText: "优化 pipi 的 sidecar/worker.mjs，核对 px 规则并排查数据库写入异常时的退避策略，同时核对导出流程与 README.md",
+  });
+  const longTaskIds = longTask.memories.map((row) => row.id);
+  assert.ok(longTaskIds.includes(titleHitDecision.id), "title hit in long task should relay");
+  assert.ok(longTaskIds.includes(twoTermDecision.id), "two-term body hit in long task should relay");
+  assert.equal(longTaskIds.includes(basenameNoise.id), false, "basename + extension + single generic body word must not relay");
+  assert.equal(longTaskIds.includes(singleBodyHit.id), false, "single generic body hit without title hit must not relay");
+
+  // High-semantic short tokens like "ui" remain active.
+  const uiRelay = selectProjectRelayMemories(db, {
+    personaId: "pip",
+    project,
+    taskText: "修改 pipi 的 UI 抽屉布局",
+  });
+  assert.deepEqual(uiRelay.memories.map((row) => row.id), [uiDecision.id]);
 });
 
 test("openMemoryDb smoothly migrates a legacy v2 SQLite database to v3 without losing data", (t) => {
