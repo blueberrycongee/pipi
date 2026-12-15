@@ -102,8 +102,11 @@ function runValue(app: App, key: "engine" | "model" | "thinking"): string | unde
     }
     return undefined;
   }
+  // Since `049a2a2` the thinking control is the canvas-drawn EffortFader: no label spans
+  // carry a font weight, so selection is read from the radio slots' accessibility state,
+  // exactly like the engine rows above (same pattern as Persona.test.tsx).
   for (const label of THINKING_LABELS) {
-    if (pickedWeight(app, `id:agent-settings-run-thinking-${label.toLowerCase()} >> text:${label}`)) return label;
+    if (app.accessibility(`id:agent-settings-run-thinking-${label.toLowerCase()}`)?.selected === true) return label;
   }
   return undefined;
 }
@@ -174,7 +177,8 @@ test("Pip delivers completed IM messages without streaming jitter, while avatar 
 
   // While Pip is working: the quiet status label carries thinking/tool phases, and the iMessage
   // typing bubble appears only once Pip is writing. Sample frames through the whole run.
-  await app.waitFor("id:pip-active-avatar");
+  await app.waitFor("id:pip-working-label");
+  expect(app.count("id:pip-active-avatar")).toBe(0);
   let probedClickDuringRun = false;
   let sawLiveCard = false;
   let sawLivePhase = false;
@@ -204,12 +208,12 @@ test("Pip delivers completed IM messages without streaming jitter, while avatar 
       if (showsInChat(app, "The list follows by hand. Let me check the tests before changing it.")) {
         sawCommentaryDuringRun = true;
       }
-      if (!probedClickDuringRun && elapsed >= 600 && app.shows("id:pip-active-avatar")) {
+      if (!probedClickDuringRun && elapsed >= 600 && app.shows("id:pip-working-label")) {
         probedClickDuringRun = true;
-        await app.hover("id:pip-active-avatar");
+        await app.hover("id:pip-working-label");
         await app.wait(300);
         expect(app.shows("id:pip-status-card")).toBe(false);
-        await app.press("id:pip-active-avatar");
+        await app.press("id:pip-working-label");
       }
       if (app.shows("id:pip-status-card")) {
         sawLiveCard = true;
@@ -243,37 +247,34 @@ test("Pip delivers completed IM messages without streaming jitter, while avatar 
   expect(sawLivePhase).toBe(true);
 
   // Once settled, the typing bubble disappears and every completed block stands as iMessage SMS
-  // bubbles alongside Pip's avatar. The stream itself carries no process pill: steps stay hidden
-  // until opened from the avatar's card.
+  // bubbles flush with the left stream edge (no redundant 1:1 left avatar). The stream itself
+  // carries no process pill: steps stay hidden until opened from the bubble's message menu.
   await app.waitUntil(() => showsInChat(app, "Everything else is as it was, and the tests pass."), { timeout: 10_000 });
   expect(app.shows("id:pip-typing-bubble")).toBe(false);
   expect(app.count("id:pip-sms-bubble")).toBeGreaterThanOrEqual(1);
-  expect(app.count("id:pip-message-avatar")).toBeGreaterThanOrEqual(1);
-  const messageAvatarBox = app.layout("id:pip-message-avatar");
-  expect(messageAvatarBox?.width).toBe(28);
-  expect(messageAvatarBox?.height).toBe(28);
+  expect(app.count("id:pip-message-avatar")).toBe(0);
+  expect(app.count("id:pip-active-avatar")).toBe(0);
   expect(app.count("id:pip-process-toggle")).toBe(0);
   expect(showsInChat(app, "The list follows by hand. Let me check the tests before changing it.")).toBe(true);
 
-  // Hovering the delivered message's Pip avatar opens nothing; clicking it opens the compact
-  // card (turn summary + the one door to the turn's process), with no noisy status restatement.
-  await app.hover("id:pip-message-avatar");
-  await app.wait(300);
-  expect(app.shows("id:pip-status-card")).toBe(false);
-  await app.press("id:pip-message-avatar");
-  await app.waitFor("id:pip-status-card");
-  expect(app.count("id:pip-status-card >> text:Ready")).toBe(0);
-  expect(app.count("id:pip-status-turn-summary")).toBe(1);
-  expect(app.count("id:pip-status-card >> text:Pi · Claude Sonnet 4.5")).toBe(1);
+  // Opening a delivered bubble's message menu exposes the turn summary and process toggle.
+  const tailBubble = `id:pip-sms-bubble >> nth=${app.count("id:pip-sms-bubble") - 1}`;
+  await app.rightClick(tailBubble);
+  await app.waitFor("id:pip-message-menu");
+  expect(app.count("id:pip-menu-turn-summary")).toBe(1);
+  expect(app.count("id:pip-process-toggle")).toBe(1);
 
-  // Pressing it unfolds the process into the stream while the card stays open; pressing it again folds it back.
+  // Pressing Show process unfolds the process into the stream and closes the menu; reopening it folds the process back.
   await app.press("id:pip-process-toggle");
+  await app.waitUntil(() => !app.shows("id:pip-message-menu"));
   await app.waitUntil(() => showsInChat(app, "View reasoning"));
+  await app.rightClick(tailBubble);
+  await app.waitFor("id:pip-message-menu");
   await app.press("id:pip-process-toggle");
   await app.waitUntil(() => !showsInChat(app, "View reasoning"));
 });
 
-test("compact Pip bubbles spend the avatar gutter on reading width, restoring it on desktop", async () => {
+test("1:1 Pip bubbles sit flush with the stream edge on desktop and compact viewports", async () => {
   const normal = "This compact reply carries enough words to fill the available bubble width, wrapping across several lines so the maximum-width constraint decides the bubble geometry rather than the intrinsic text width.";
   const codeLine = "const result = calculateSomethingWithAnIntentionallyLongCallName(alpha, beta, gamma, delta, epsilon, zeta, theta);";
   const history = JSON.stringify([
@@ -282,15 +283,19 @@ test("compact Pip bubbles spend the avatar gutter on reading width, restoring it
   ]);
   const app = await launch({ "harness.scenario": "history", "harness.history": history });
   await app.press("id:sidebar-pip");
-  await app.waitFor("id:pip-message-avatar");
+  await app.waitFor("id:pip-sms-bubble");
 
-  const desktopAvatar = app.layout("id:pip-message-avatar")!;
-  const desktopTailBubble = app.layout("id:pip-sms-bubble >> nth=1")!;
-  expect(desktopAvatar.width).toBe(28);
-  expect(Math.abs(desktopTailBubble.x - desktopAvatar.x - 40)).toBeLessThanOrEqual(1);
+  expect(app.count("id:pip-message-avatar")).toBe(0);
+  const desktopConversation = app.layout("label:Conversation")!;
+  const desktopNormal = app.layout("id:pip-sms-bubble >> nth=0")!;
+  const desktopWide = app.layout("id:pip-sms-bubble >> nth=1")!;
+  const desktopStageLeft = desktopConversation.x + 24 + Math.max(0, (desktopConversation.width - 48 - 960) / 2);
+  expect(Math.abs(desktopNormal.x - desktopStageLeft)).toBeLessThanOrEqual(1);
+  expect(Math.abs(desktopWide.x - desktopStageLeft)).toBeLessThanOrEqual(1);
 
   await app.setViewport(390, 844);
-  await app.waitUntil(() => app.count("id:pip-message-avatar") === 0);
+  await app.wait(80);
+  expect(app.count("id:pip-message-avatar")).toBe(0);
   const conversation = app.layout("label:Conversation")!;
   const normalBubble = app.layout("id:pip-sms-bubble >> nth=0")!;
   const wideBubble = app.layout("id:pip-sms-bubble >> nth=1")!;
@@ -305,14 +310,15 @@ test("compact Pip bubbles spend the avatar gutter on reading width, restoring it
   expect(textVisible(app, normal)).toBe(true);
 
   await app.setViewport(1180, 1100);
-  await app.waitFor("id:pip-message-avatar");
-  const restoredAvatar = app.layout("id:pip-message-avatar")!;
-  const restoredTailBubble = app.layout("id:pip-sms-bubble >> nth=1")!;
-  expect(restoredAvatar.width).toBe(28);
-  expect(Math.abs(restoredTailBubble.x - restoredAvatar.x - 40)).toBeLessThanOrEqual(1);
+  await app.wait(80);
+  expect(app.count("id:pip-message-avatar")).toBe(0);
+  const restoredNormal = app.layout("id:pip-sms-bubble >> nth=0")!;
+  const restoredWide = app.layout("id:pip-sms-bubble >> nth=1")!;
+  expect(Math.abs(restoredNormal.x - desktopStageLeft)).toBeLessThanOrEqual(1);
+  expect(Math.abs(restoredWide.x - desktopStageLeft)).toBeLessThanOrEqual(1);
 });
 
-test("compact Pip media rows leave no outer avatar or indent behind", async () => {
+test("1:1 Pip media rows leave no outer avatar or indent behind on desktop or compact viewports", async () => {
   const presentedDetails = {
     pipiMedia: true,
     title: "Generated deliverables",
@@ -336,14 +342,17 @@ test("compact Pip media rows leave no outer avatar or indent behind", async () =
   ]);
   const app = await launch({ "harness.scenario": "history", "harness.history": history });
   await app.press("id:sidebar-pip");
-  await app.waitFor("id:pip-message-avatar");
+  await app.waitFor("id:media-gallery >> nth=0");
 
-  const desktopAvatar = app.layout("id:pip-message-avatar")!;
+  expect(app.count("id:pip-message-avatar")).toBe(0);
+  const desktopConversation = app.layout("label:Conversation")!;
   const desktopMedia = app.layout("id:media-gallery >> nth=0")!;
-  expect(Math.abs(desktopMedia.x - desktopAvatar.x - 40)).toBeLessThanOrEqual(1);
+  const desktopStageLeft = desktopConversation.x + 24 + Math.max(0, (desktopConversation.width - 48 - 960) / 2);
+  expect(Math.abs(desktopMedia.x - desktopStageLeft)).toBeLessThanOrEqual(1);
 
   await app.setViewport(390, 844);
-  await app.waitUntil(() => app.count("id:pip-message-avatar") === 0);
+  await app.wait(80);
+  expect(app.count("id:pip-message-avatar")).toBe(0);
   const conversation = app.layout("label:Conversation")!;
   const media = app.layout("id:media-gallery >> nth=0")!;
   expect(Math.abs(media.x - (conversation.x + 24))).toBeLessThanOrEqual(1);
@@ -352,7 +361,7 @@ test("compact Pip media rows leave no outer avatar or indent behind", async () =
   expect(media.clipped).toBe(false);
 });
 
-test("compact Pip process rows keep only their light border indent", async () => {
+test("1:1 Pip process rows keep only their light border indent on desktop and compact viewports", async () => {
   const app = await launch();
   await app.waitFor("text:What are we building?");
   await app.press("id:sidebar-pip");
@@ -361,13 +370,21 @@ test("compact Pip process rows keep only their light border indent", async () =>
   await app.submit("label:Message");
   await app.waitFor("text:Everything else is as it was, and the tests pass.", { timeout: 20_000 });
 
-  await app.press("id:pip-message-avatar");
-  await app.waitFor("id:pip-status-card");
+  const tailBubble = `id:pip-sms-bubble >> nth=${app.count("id:pip-sms-bubble") - 1}`;
+  await app.rightClick(tailBubble);
+  await app.waitFor("id:pip-message-menu");
   await app.press("id:pip-process-toggle");
   await app.waitFor("text:View reasoning", { timeout: 10_000 });
 
+  expect(app.count("id:pip-message-avatar")).toBe(0);
+  const desktopBubble = app.layout(tailBubble)!;
+  const desktopReasoning = app.layout("text:View reasoning")!;
+  expect(desktopReasoning.x - desktopBubble.x).toBeGreaterThanOrEqual(0);
+  expect(desktopReasoning.x - desktopBubble.x).toBeLessThan(20);
+
   await app.setViewport(390, 844);
-  await app.waitUntil(() => app.count("id:pip-message-avatar") === 0);
+  await app.wait(80);
+  expect(app.count("id:pip-message-avatar")).toBe(0);
   const conversation = app.layout("label:Conversation")!;
   const reasoning = app.layout("text:View reasoning")!;
   expect(reasoning.x - (conversation.x + 24)).toBeGreaterThanOrEqual(0);
@@ -485,8 +502,9 @@ test("Pip click card stays free of duplicate child session chips and error notic
   await app.press("text:The model returned an error");
   expect(showsInChat(app, "529 overloaded")).toBe(true);
 
-  // Even after Pip's turn settled, the active child session keeps Pip's active avatar alive at the bottom.
-  await app.waitFor("id:pip-active-avatar");
+  // Even after Pip's turn settled, the active child session keeps Pip's working status row alive at the bottom.
+  await app.waitFor("id:pip-working-label");
+  expect(app.count("id:pip-active-avatar")).toBe(0);
   await app.waitFor("id:pip-waiting-label");
   expect(app.shows("id:pip-typing-bubble")).toBe(false);
   expect(app.count("id:pip-working-label >> text:Waiting on 1 session")).toBeGreaterThan(0);
@@ -528,13 +546,14 @@ test("Pip status card keeps a long command concise, truncated, and click-only", 
 
   await app.type("label:Message", "run long-command");
   await app.submit("label:Message");
-  await app.waitFor("id:pip-active-avatar");
+  await app.waitFor("id:pip-working-label");
+  expect(app.count("id:pip-active-avatar")).toBe(0);
 
-  await app.hover("id:pip-active-avatar");
+  await app.hover("id:pip-working-label");
   await app.wait(300);
   expect(app.shows("id:pip-status-card")).toBe(false);
 
-  await app.press("id:pip-active-avatar");
+  await app.press("id:pip-working-label");
   await app.waitFor("id:pip-status-card");
   expect(app.count("id:pip-status-card >> text:Running node")).toBe(1);
   expect(app.count("id:pip-status-card >> text:JSON.parse")).toBe(0);
@@ -545,7 +564,7 @@ test("Pip status card keeps a long command concise, truncated, and click-only", 
   expect(detail.height).toBeLessThanOrEqual(18);
 });
 
-test("a compact persona question uses the full stream width without its avatar column", async () => {
+test("a 1:1 persona question sits flush with the stream edge without an avatar column", async () => {
   const app = await launch();
   await app.waitFor("text:What are we building?");
   await app.press("id:sidebar-pip");
@@ -553,13 +572,16 @@ test("a compact persona question uses the full stream width without its avatar c
 
   await app.type("label:Message", "ask a question");
   await app.submit("label:Message");
-  await app.waitFor("id:persona-question-avatar");
-  const desktopAvatar = app.layout("id:persona-question-avatar")!;
+  await app.waitFor("id:persona-question-bubble");
+  expect(app.count("id:persona-question-avatar")).toBe(0);
+  const desktopConversation = app.layout("label:Conversation")!;
   const desktopBubble = app.layout("id:persona-question-bubble")!;
-  expect(Math.abs(desktopBubble.x - desktopAvatar.x - 40)).toBeLessThanOrEqual(1);
+  const desktopStageLeft = desktopConversation.x + 24 + Math.max(0, (desktopConversation.width - 48 - 960) / 2);
+  expect(Math.abs(desktopBubble.x - desktopStageLeft)).toBeLessThanOrEqual(1);
 
   await app.setViewport(390, 844);
-  await app.waitUntil(() => app.count("id:persona-question-avatar") === 0);
+  await app.wait(80);
+  expect(app.count("id:persona-question-avatar")).toBe(0);
   const conversation = app.layout("label:Conversation")!;
   const bubble = app.layout("id:persona-question-bubble")!;
   const form = app.layout("id:persona-question-bubble >> id:question-form")!;
@@ -571,7 +593,9 @@ test("a compact persona question uses the full stream width without its avatar c
   expect(form.clipped).toBe(false);
 
   await app.setViewport(1180, 1100);
-  await app.waitFor("id:persona-question-avatar");
+  await app.wait(80);
+  expect(app.count("id:persona-question-avatar")).toBe(0);
+  expect(app.shows("id:persona-question-bubble")).toBe(true);
 });
 
 test("a persona question arrives in the message stream while the composer stays usable", async () => {
@@ -705,8 +729,13 @@ test("Pip SMS bubbles render issue-8 tables as cells in both exact and lazy-list
   const firstHeader = app.layout("text:模块 >> nth=0")!;
   const secondHeader = app.layout("text:工作内容 >> nth=0")!;
   expect(Math.abs(firstHeader.y - secondHeader.y)).toBeLessThanOrEqual(1);
-  expect(secondHeader.x - firstHeader.x).toBeGreaterThanOrEqual(90);
-  expect(firstHeader.width).toBeGreaterThanOrEqual(70);
+  // Since `7a2f8fe` table columns size by content instead of the old uniform 96px floor:
+  // narrow CJK headers stay compact (the 48-64px range `ProseTable.test.tsx` pins down),
+  // so the column pitch must sit inside that compact band rather than beyond 90px.
+  expect(secondHeader.x - firstHeader.x).toBeGreaterThanOrEqual(48);
+  expect(secondHeader.x - firstHeader.x).toBeLessThan(96);
+  expect(secondHeader.x).toBeGreaterThanOrEqual(firstHeader.x + firstHeader.width);
+  expect(firstHeader.width).toBeGreaterThanOrEqual(20);
 
   const lazyHeader = app.layout("text:模块 >> nth=1")!;
   expect(lazyHeader.hidden).toBe(false);

@@ -57,6 +57,7 @@ import {
   currentDaemonSession,
   daemonSessionOfId,
   descendantSessionsOf,
+  focusComposer,
   hasPendingPersonaBurst,
   headingDaemonSession,
   hasModel,
@@ -139,7 +140,9 @@ import { StudioMat } from "../ui/StudioMat";
 import { tip } from "../ui/Tip";
 import { FOCUS_RING, GLASS_REGULAR, LIQUID_GLASS_ANDROID, LIQUID_GLASS_IOS, LIQUID_GLASS_STYLE, LIQUID_GLASS_SURFACE, POPUP, PRESS, PRESS_SCALE } from "../ui/styles";
 import { uiHeight, uiMinHeight, uiType } from "../ui/typography";
+import { findInChatRows, type ChatFindMatch } from "../lib/find-in-chat";
 import { Composer } from "./Composer";
+import { createFindController, FindBar, findBarTop } from "./FindBar";
 import { hasFormTakeover, hasInlinePrompt } from "./ExtensionDialog";
 import { isKnownMissingPath, MediaStreamContext } from "./Media";
 import { channelTypeForPreset } from "../lib/persona-presets";
@@ -153,6 +156,8 @@ import { PipThrowLayer } from "./PipThrowLayer";
 import { cachedProseRows, pipBubbleRows, proseRows } from "./Prose";
 import {
   type ChatRow,
+  type TranscriptPaneScope,
+  PRIMARY_TRANSCRIPT_SCOPE,
   enterConversation,
   evictConversation,
   heldActions,
@@ -167,6 +172,7 @@ import {
   foldProjectionToken,
   trackRecallingUsers,
   TranscriptRow,
+  TranscriptScopeContext,
   turnChoice,
   turnDefault,
   turnSay,
@@ -182,7 +188,7 @@ import { MobileBubbleSheetLayer } from "../mobile/BubbleSheet";
 import { PipLongPressFocusLayer, PipMessageMenuLayer, PipReplyFocusLayer } from "./PipMessageLayers";
 import { SurfaceActiveContext } from "./PipAdornments";
 import { resetEditHistories } from "./pip-edit-history";
-import { FOLLOW_THRESHOLD, footOf, HORIZON_GAP, INPUT_WINDOW_MS, keyboardNetOcclusion, mobileComposerHomeInset, mobileRestFigureOf, RELEASE_SETTLE_MS, restFigureOf, scrollPillBottom, ScrollToBottomPill, type ScrollMode, UPWARD_GUARD_MS } from "./chat-scroll";
+import { ASSISTANT_VISIBLE_ROW_KINDS, createTailAnchorCounter, FOLLOW_THRESHOLD, footOf, HORIZON_GAP, INPUT_WINDOW_MS, keyboardNetOcclusion, mobileComposerHomeInset, mobileRestFigureOf, RELEASE_SETTLE_MS, restFigureOf, scrollPillBottom, ScrollToBottomPill, type ScrollMode, UPWARD_GUARD_MS } from "./chat-scroll";
 
 /** Floating capsule surface over transcripts and wallpapers: native Liquid Glass on macOS, frosted on Windows, solid on Linux. */
 const FLOATING_CAPSULE_SURFACE =
@@ -1500,6 +1506,18 @@ export function Chat(props?: { onAttachImage?: () => void; onAttachFile?: () => 
    */
   const scrollMode = signal<ScrollMode>("tail");
   const bottomFollowing = computed(() => scrollMode() === "tail" || scrollMode() === "horizon");
+  const newMessageCount = signal(0);
+  const tailCounter = createTailAnchorCounter<{ id: string; kind: string }>((row) => ASSISTANT_VISIBLE_ROW_KINDS.has(row.kind));
+  let trackedScrollSessionKey = untracked(conversationKey);
+  effect(() => {
+    const key = conversationKey();
+    const rows = transcriptRows();
+    const away = !bottomFollowing();
+    const resetting = key !== trackedScrollSessionKey || isLeavingSession() || isSnapshotPending();
+    trackedScrollSessionKey = key;
+    const next = resetting ? tailCounter.reset(rows) : tailCounter.sync(rows, away);
+    if (untracked(newMessageCount) !== next) newMessageCount.set(next);
+  });
   // The active surface owns the same mode reactively for its native list; the global signal remains
   // the transient control channel used by the pane's scroll logic while that surface is active.
   effect(() => {
@@ -1945,6 +1963,40 @@ export function Chat(props?: { onAttachImage?: () => void; onAttachFile?: () => 
       disengageFollow(false);
       inputAt = Date.now();
       list?.scrollToIndex({ index, viewPosition: 0.35, animated: !untracked(reduceMotion) });
+    });
+  });
+
+  const find = createFindController<ChatFindMatch>({
+    target: "primary-chat",
+    search: (query) =>
+      findInChatRows(displayRows(), query, {
+        lang: activeLanguage(),
+        isExpanded: (id) => PRIMARY_TRANSCRIPT_SCOPE.folds.isOpen(id, false),
+      }),
+    onJump: (match) => {
+      disengageFollow(false);
+      inputAt = Date.now();
+      list?.scrollToIndex({ index: match.index, viewPosition: 0.5, animated: !untracked(reduceMotion) });
+    },
+    onRestoreFocus: () => focusComposer(),
+  });
+
+  const primaryTranscriptScope: TranscriptPaneScope = {
+    ...PRIMARY_TRANSCRIPT_SCOPE,
+    findMatchOf: find.matchOf,
+  };
+
+  let prevFindConvKey = untracked(conversationKey);
+  effect(() => {
+    const key = conversationKey();
+    const inChat = currentView().name === "chat";
+    untracked(() => {
+      if (key !== prevFindConvKey) {
+        prevFindConvKey = key;
+        if (find.open()) find.close(false);
+      } else if (!inChat && find.open()) {
+        find.close(false);
+      }
     });
   });
 
@@ -2847,7 +2899,10 @@ export function Chat(props?: { onAttachImage?: () => void; onAttachFile?: () => 
 
   // The way back to the end the reader asked for: a live reply still moves it
   // under the flight, but the flight is theirs.
-  const jumpToLatest = () => follow(!reduceMotion());
+  const jumpToLatest = () => {
+    newMessageCount.set(tailCounter.reset(untracked(transcriptRows)));
+    follow(!reduceMotion());
+  };
 
   effect(() => {
     const cue = sendAnchorTick();
@@ -3472,6 +3527,7 @@ export function Chat(props?: { onAttachImage?: () => void; onAttachFile?: () => 
               isolateGroups: () => isPersonaSession(),
             }}
           >
+            <TranscriptScopeContext.Provider value={primaryTranscriptScope}>
             <View
               selectable
               onSelectionChange={platform.desktop ? onSelection : undefined}
@@ -3724,16 +3780,20 @@ export function Chat(props?: { onAttachImage?: () => void; onAttachFile?: () => 
                 }}
               </Each>
             </View>
+            </TranscriptScopeContext.Provider>
           </MediaStreamContext.Provider>
         </If>
         <If when={presentation().stage === "transcript"}>
           <ScrollToBottomPill
             visible={!bottomFollowing() && distanceFromEnd() > FOLLOW_THRESHOLD}
             bottom={scrollPillBottom(visualFoot().end)}
+            waiting={Boolean(pendingDialog()) || (headingDaemonSession() ?? currentDaemonSession())?.status === "blocked"}
+            streaming={isRunning()}
+            newCount={newMessageCount()}
             onPress={jumpToLatest}
           />
           <If when={!visualPersona()}>
-            <PromptJumpPill visible={promptAway() !== undefined} prompt={promptAway} top={horizonInset()} onPress={jumpToPrompt} />
+            <PromptJumpPill visible={!find.open() && promptAway() !== undefined} prompt={promptAway} top={horizonInset()} onPress={jumpToPrompt} />
           </If>
         </If>
         {/* On phones and phone-narrow widths the composer stays docked at the bottom; the welcome/starting stage centers cleanly above it. */}
@@ -3788,6 +3848,19 @@ export function Chat(props?: { onAttachImage?: () => void; onAttachFile?: () => 
           drawer
         />
       </If>
+      <FindBar
+        open={find.open}
+        focusTick={find.focusTick}
+        top={() => findBarTop(visualPersona())}
+        query={find.query}
+        hasSettledQuery={find.hasSettledQuery}
+        activeIndex={find.activeIndex}
+        total={find.total}
+        onQueryChange={find.setQuery}
+        onNext={find.stepNext}
+        onPrev={find.stepPrev}
+        onClose={() => find.close(true)}
+      />
       {/* The composer's column: the spacers over and under it are where it stands (`hero`). */}
       <View
         class="pointer-events-none absolute inset-0 z-10"

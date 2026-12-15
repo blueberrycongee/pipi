@@ -94,6 +94,12 @@ export interface DaemonSession {
   description?: string;
   /** Latest short human-facing reply preview (persona sessions only, capped at 120 chars). */
   lastPreview?: string;
+  /** Monotonic count of visible 1:1 Super Agent reply surfaces in this daemon run (volatile, never persisted). */
+  visibleReplySeq?: number;
+  /** What the newest visible reply surface was: prose, a card/media surface, a blocking approval, or a failure. */
+  visibleReplyKind?: "reply" | "card" | "blocked" | "failed";
+  /** Cleaned short preview of the newest visible reply or failure; empty when the frontend should use its localized fallback. */
+  lastVisibleReplyPreview?: string;
   /** The engine/model/thinking choices the persona was created with (persona sessions only). */
   choice?: { model?: { provider: string; id: string }; thinkingLevel?: ThinkingLevel; modelConfigs?: Record<string, string | boolean> };
   /** The session that created this persona through `persona_create`, when one did. */
@@ -1290,8 +1296,8 @@ export class DaemonClient {
   }
 
   /** Aborts the session's current turn and every run under it. */
-  async stopTree(sessionId: string, options?: { force?: boolean }): Promise<void> {
-    await this.call("stop", { sessionId, ...(options?.force ? { force: true } : {}) });
+  async stopTree(sessionId: string, options?: { force?: boolean; groupId?: string }): Promise<void> {
+    await this.call("stop", { sessionId, ...(options?.force ? { force: true } : {}), ...(options?.groupId ? { groupId: options.groupId } : {}) });
   }
 
   /** Aborts every running session tree in the daemon. */

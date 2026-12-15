@@ -5,6 +5,7 @@ import type { ReplyPart } from "../lib/doc-wire";
 import { tr } from "../lib/i18n";
 import type { Mood } from "../mascot/geometry";
 import type { ImageContent } from "../pi/protocol";
+import type { PipTurnMeta } from "../pi/turns";
 import { backend } from "./backend";
 
 /** The six macOS Messages tapbacks, in their native order. */
@@ -222,6 +223,12 @@ export interface PipMessageSnapshot {
   at?: number;
   /** Footnotes rendered inside the bubble, so a focus replica keeps its exact height. */
   footnotes?: TextViewDocument["footnotes"];
+  /** Settled turn metadata (duration, summary, process details) for the bubble's action menu. */
+  turnMeta?: PipTurnMeta;
+  /** Whether this turn's process rows are unfolded in the stream. */
+  processOpen?: () => boolean;
+  /** Toggles this turn's process rows in the stream, closed over the bubble's fixed turnId. */
+  onToggleProcess?: () => void;
 }
 
 export interface PipMessageMenuAnchor {

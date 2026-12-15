@@ -44,6 +44,7 @@ test("silent edit turns replay without confirmation text; protocol markers never
   assert.equal(replay[3].content[0].text, "");
   assert.equal(replay[3].silentEdit, true);
   assert.equal(replay[4].content[0].text, "extra");
+  assert.equal(replay[4].silentEdit, undefined);
   assert.equal(replay[6].content[0].text, "");
 });
 
@@ -134,11 +135,24 @@ test("standalone protocol endings strip in every persona replay position, while 
   assert.equal(stripSilentProtocol("`<no-reply/>`"), "");
   assert.equal(stripSilentProtocol("``<no-reply/>``"), "");
   assert.equal(stripSilentProtocol("[edited]"), "");
+  assert.equal(stripSilentProtocol("<no-reply>"), "");
+  assert.equal(stripSilentProtocol("<pipi-noop>"), "");
+  assert.equal(stripSilentProtocol("<pipi-noop/>"), "");
+  assert.equal(stripSilentProtocol("\u200b"), "");
+  assert.equal(stripSilentProtocol("\ufeff"), "");
+  assert.equal(stripSilentProtocol("\u200b<no-reply>\ufeff"), "");
+  assert.equal(stripSilentProtocol("\u200b<no-\u200breply>\ufeff"), "");
   assert.equal(stripSilentProtocol("<no-reply/>\n\n<no-reply />"), "");
   assert.equal(stripSilentProtocol("记住了。\n\n<no-reply/>\n"), "记住了。");
   assert.equal(stripSilentProtocol("第一段\n<no-reply/>\n\n第二段"), "第一段\n\n第二段");
   assert.equal(stripSilentProtocol("Done <no-reply/>"), "Done <no-reply/>");
   assert.equal(silentEditReply("<no-reply />"), true);
+  assert.equal(silentEditReply("<no-reply>"), true);
+  assert.equal(silentEditReply("<pipi-noop>"), true);
+  assert.equal(silentEditReply("<pipi-noop/>"), true);
+  assert.equal(silentEditReply("\u200b"), true);
+  assert.equal(silentEditReply("\u200b<no-reply>\ufeff"), true);
+  assert.equal(silentEditReply("\u200b<no-\u200breply>\ufeff"), true);
   assert.equal(silentEditReply("`<no-reply/>`"), true);
   assert.equal(silentEditReply("Done <no-reply/>"), false);
   const fenced = "```xml\n<no-reply/>\n```";

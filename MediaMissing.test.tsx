@@ -100,12 +100,13 @@ function expectMediaGeometry(app: App, expectedFiles: number, expectedImages = 0
   expect(fileCards.length).toBe(expectedFiles);
   expect(imageCards.length).toBe(expectedImages);
   const gallery = app.layout("id:media-gallery");
-  const avatar = app.layout("id:pip-message-avatar >> nth=0");
   const followUp = app.layout("label:Conversation >> text:follow-up after gallery");
+  const followUpBubble = app.layout("id:pip-sms-bubble >> nth=0");
+  expect(app.count("id:pip-message-avatar")).toBe(0);
   expect(gallery).not.toBeNull();
-  expect(avatar).not.toBeNull();
   expect(followUp).not.toBeNull();
-  if (!gallery || !avatar || !followUp || fileCards.length !== expectedFiles || imageCards.length !== expectedImages) return;
+  expect(followUpBubble).not.toBeNull();
+  if (!gallery || !followUp || !followUpBubble || fileCards.length !== expectedFiles || imageCards.length !== expectedImages) return;
 
   for (const card of fileCards) expect(card.width).toBeGreaterThanOrEqual(320);
   for (const card of [...fileCards, ...imageCards]) expect(card.height).toBeGreaterThan(0);
@@ -131,9 +132,8 @@ function expectMediaGeometry(app: App, expectedFiles: number, expectedImages = 0
 
   const mediaBottom = Math.max(...media.map((card) => card.y + card.height));
   const galleryBottom = gallery.y + gallery.height;
-  const avatarBottom = avatar.y + avatar.height;
+  expect(Math.abs(gallery.x - followUpBubble.x)).toBeLessThanOrEqual(1);
   expect(galleryBottom).toBeGreaterThanOrEqual(mediaBottom - 0.5);
-  expect(Math.abs(avatarBottom - (galleryBottom - 2))).toBeLessThanOrEqual(4);
   expect(followUp.y).toBeGreaterThanOrEqual(mediaBottom - 0.5);
   for (const card of media) expect(card.clipped).toBe(false);
 }

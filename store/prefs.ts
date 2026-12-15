@@ -142,6 +142,8 @@ interface Prefs {
   pipCoat: CoatId;
   /** macOS: whether idle Pip on a large stage puts on headphones while the Mac plays music. */
   pipListeningCompanion: boolean;
+  /** Native desktop notifications for visible Super Agent replies and group messages. */
+  desktopNotifications: boolean;
   language: Language;
   /** Whether the first-run welcome guide has been completed or dismissed. */
   onboardingCompleted: boolean;
@@ -240,6 +242,7 @@ const DEFAULTS: Prefs = {
   fontSizes: { ui: FONT_SIZES.ui.default, reading: FONT_SIZES.reading.default, code: FONT_SIZES.code.default },
   pipCoat: "ghost",
   pipListeningCompanion: true,
+  desktopNotifications: false,
   language: "system",
   onboardingCompleted: false,
   sidebarOpen: true,
@@ -643,6 +646,7 @@ export async function loadPrefs() {
         accentColor: isAccentChoice(parsed.accentColor) ? parsed.accentColor : "auto",
         transcriptWidth: isTranscriptWidth(parsed.transcriptWidth) ? parsed.transcriptWidth : "medium",
         pipListeningCompanion: typeof parsed.pipListeningCompanion === "boolean" ? parsed.pipListeningCompanion : true,
+        desktopNotifications: typeof parsed.desktopNotifications === "boolean" ? parsed.desktopNotifications : false,
         // Existing installs predate the guide: absence in a stored prefs object
         // means "already at home", while a truly fresh install has no object at all.
         onboardingCompleted: typeof parsed.onboardingCompleted === "boolean" ? parsed.onboardingCompleted : true,
@@ -812,6 +816,7 @@ export const accentColor = computed(() => prefs().accentColor);
 export const transcriptWidth = computed(() => prefs().transcriptWidth);
 export const pipCoat = computed<CoatId>(() => (isCoat(prefs().pipCoat) ? prefs().pipCoat : "ghost"));
 export const pipListeningCompanion = computed(() => prefs().pipListeningCompanion);
+export const desktopNotifications = computed(() => prefs().desktopNotifications);
 export const language = computed(() => prefs().language);
 export const onboardingCompleted = computed(() => prefs().onboardingCompleted);
 export type SidebarMode = "hidden" | "rail" | "full";
@@ -966,6 +971,11 @@ export function setPipCoat(next: CoatId) {
 export function setPipListeningCompanion(enabled: boolean) {
   if (prefs().pipListeningCompanion === enabled) return;
   change({ pipListeningCompanion: enabled });
+}
+
+export function setDesktopNotifications(enabled: boolean) {
+  if (prefs().desktopNotifications === enabled) return;
+  change({ desktopNotifications: Boolean(enabled) });
 }
 
 export function setLanguage(next: Language) {

@@ -312,20 +312,23 @@ test("Agent Space settings renames a persona and puts a custom avatar on every p
   await app.keyboard.press("escape");
   await app.waitUntil(() => app.count("id:persona-inspector") === 0);
 
-  // The same image backs the working footer, each delivered message avatar, and
-  // the click-open status card — never only the centered header.
+  // The same image backs the sidebar, centered header, and the click-open status card,
+  // while 1:1 desktop bubbles and working footer hide redundant left avatars.
   await app.type("label:Message", "make a plan in steps");
   await app.submit("label:Message");
-  await app.waitFor("id:pip-active-avatar");
-  expect(app.count("label:Super Agent avatar")).toBeGreaterThanOrEqual(3);
-  await app.waitUntil(() => app.count("id:pip-message-avatar") > 0, { timeout: 20_000 });
-  expect(app.count("label:Super Agent avatar")).toBeGreaterThanOrEqual(3);
-  await app.press("id:pip-message-avatar");
+  await app.waitFor("id:pip-working-label");
+  expect(app.count("id:pip-active-avatar")).toBe(0);
+  expect(app.count("label:Super Agent avatar")).toBeGreaterThanOrEqual(2);
+  await app.press("id:pip-working-label");
   await app.waitFor("id:pip-status-card");
   expect(app.count("id:pip-status-card >> label:Super Agent avatar")).toBe(1);
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => app.count("id:pip-sms-bubble") > 0, { timeout: 20_000 });
+  expect(app.count("id:pip-message-avatar")).toBe(0);
+  expect(app.count("label:Super Agent avatar")).toBeGreaterThanOrEqual(2);
 }, 120000);
 
-test("a daemon-pushed avatar and clearAvatar update an open conversation's message bubbles live", async () => {
+test("a daemon-pushed avatar and clearAvatar update an open conversation's header and sidebar live", async () => {
   const push = (patch: Record<string, unknown>) => encodeURIComponent(JSON.stringify(patch));
   const app = await launch({
     "harness.then": `1800:persona:default:${push({ avatar: personaAvatarFixture.url })};12000:persona:default:${push({ avatar: null })}`,
@@ -336,16 +339,20 @@ test("a daemon-pushed avatar and clearAvatar update an open conversation's messa
 
   await app.type("label:Message", "hello there");
   await app.submit("label:Message");
-  await app.waitUntil(() => app.count("id:pip-message-avatar") > 0, { timeout: 20_000 });
+  await app.waitUntil(() => app.count("id:pip-sms-bubble") > 0, { timeout: 20_000 });
+  expect(app.count("id:pip-message-avatar")).toBe(0);
 
-  await app.waitUntil(() => app.count("id:pip-message-avatar >> label:Super Agent avatar") > 0, { timeout: 6000 });
-  await app.waitUntil(() => app.count("id:pip-message-avatar >> label:Super Agent avatar") === 0, { timeout: 14000 });
+  await app.waitUntil(() => app.count("id:persona-header >> label:Super Agent avatar") > 0, { timeout: 6000 });
+  expect(app.count("id:sidebar-pip >> label:Super Agent avatar")).toBeGreaterThan(0);
+  await app.waitUntil(() => app.count("id:persona-header >> label:Super Agent avatar") === 0, { timeout: 14000 });
+  expect(app.count("id:sidebar-pip >> label:Super Agent avatar")).toBe(0);
 
   await app.press("id:sidebar-recents >> text:Look around and tell me what this project is");
   await app.waitUntil(() => app.count("id:persona-header") === 0);
   await app.press("id:sidebar-pip");
   await app.waitUntil(() => app.count("id:persona-header") === 1);
-  expect(app.count("id:pip-message-avatar >> label:Super Agent avatar")).toBe(0);
+  expect(app.count("id:persona-header >> label:Super Agent avatar")).toBe(0);
+  expect(app.count("id:sidebar-pip >> label:Super Agent avatar")).toBe(0);
 });
 
 test("a custom persona avatar is the running cue in the sidebar and the tab strip", async () => {

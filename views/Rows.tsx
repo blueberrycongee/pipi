@@ -5,6 +5,7 @@ import { Menu } from "nsh/desktop";
 import { sourceIcon } from "../lib/automation";
 import type { AutomationReceipt } from "../lib/automation-receipt";
 import { automationOf, automationsReady, openAutomationDetail, openAutomationLink } from "../store/triggers";
+import type { FindMatchState } from "../lib/find-in-chat";
 import { clip, clockTime, conversationTime, validTimestamp } from "../lib/format";
 import { chatProseMeasure, chatStage, CODING_USER_BUBBLE_CAPS, mobileUserBubbleCaps, SMS_USER_BUBBLE_CAPS } from "../lib/layout";
 import { activeLanguage, tr, tf, tp } from "../lib/i18n";
@@ -23,6 +24,7 @@ import {
 } from "../lib/media";
 import { compactLayout, hapticSelection, isTouchLayout, markHorizontalScrollTouch } from "../lib/layout";
 import { hardBreakLines, measuredUserLineCount, noteUserMeasuredLines, roughUserLines, USER_FOLD_LINES, USER_PREFOLD_LINES } from "../lib/user-lines";
+import { hasUserMarkdown, userMarkdownExtraFoldLines } from "../lib/user-markdown";
 import { userAnchor } from "../lib/pip-anchors";
 import { createPipLongPress } from "../lib/pip-long-press";
 import type { ImageContent } from "../pi/protocol";
@@ -50,6 +52,8 @@ import type { Mood } from "../mascot/geometry";
 import { Pip } from "../mascot/Pip";
 import { openMobileBubbleSheet } from "../mobile/BubbleSheet";
 import {
+  activeAgent,
+  activeTranscriptHasEarlier,
   conversationKey,
   copyMessage,
   copyText,
@@ -85,7 +89,7 @@ import { currentSmsBubbleInnerWidth, invalidateSmsThrowTarget, isSmsBubbleFlying
 import { RollingText } from "../ui/RollingText";
 import { FOCUS_RING, HOVER_REVEAL, PRESS, PRESS_SCALE } from "../ui/styles";
 import { tip } from "../ui/Tip";
-import { bubbleLeading, bubbleType, readingType, codeType, uiHeight, uiMinHeight, uiType } from "../ui/typography";
+import { bubbleLeading, bubbleLineHeight, bubbleType, readingType, codeType, uiHeight, uiMinHeight, uiType } from "../ui/typography";
 import { readingSize, FONT_SIZES } from "../store/prefs";
 import { MediaGallery, MediaStreamContext, mediaZoomOptions, openMediaZoom } from "./Media";
 import { PersonaCreatedCard } from "./PersonaCreatedCard";
@@ -93,6 +97,7 @@ import { PipMessageAdornments, PipMessageHoverActions, PipQuotePreview, pipMenuN
 import { BubbleTail, PipAvatarBadge, PipBubbleView, smsOutgoingRadius, useSmsOutgoingBubbleMotion, type PipPresenceScope } from "./PipPresence";
 import { beginMeasuredPipLongPressFocus } from "./pip-focus-measure";
 import { evictProseConversation, proseClasses, ProseBlock, proseVeilUntil, switchProseConversation, type PipBubbleRow, type ProseRow } from "./Prose";
+import { UserMarkdown } from "./UserMarkdown";
 
 /**
  * The rows of the chat. `List` recycles its cells, so every row reads its
@@ -427,9 +432,10 @@ export interface TranscriptPaneScope {
   reportHorizon: (id: string, node: ViewRef | undefined) => void;
   codingUserBubbleCaps?: readonly [string, string];
   allowPrimaryActions?: boolean;
+  findMatchOf?: (rowId: string) => FindMatchState;
 }
 
-const PRIMARY_TRANSCRIPT_SCOPE: TranscriptPaneScope = {
+export const PRIMARY_TRANSCRIPT_SCOPE: TranscriptPaneScope = {
   folds: primaryFolds,
   isPersona: isPersonaSession,
   cwd: workspacePath,
@@ -860,12 +866,19 @@ function UserRow(props: { row: DisplayUserRow; presence?: PipPresenceScope }) {
   const scope = TranscriptScopeContext();
   const isPersona = () => (props.presence?.isPersona ? props.presence.isPersona() : scope.isPersona());
   const allowPrimary = () => scope.allowPrimaryActions !== false;
-  // The fork command names a message by its place among the user's messages on screen.
+  // The fork command names a message by its stable Pi tree entryId when known,
+  // falling back to its screen ordinal only when no unloaded earlier history shifts it.
   const ordinal = () =>
     scope
       .rows()
       .filter((row) => row.kind === "user")
       .findIndex((row) => row.id === props.row.id);
+  const canFork = () =>
+    allowPrimary() &&
+    activeAgent().driver === "pi" &&
+    !queued() &&
+    (Boolean(props.row.entryId) || (!activeTranscriptHasEarlier() && ordinal() >= 0));
+  const triggerFork = () => void forkFrom({ index: ordinal(), entryId: props.row.entryId });
   const sms = () => props.row.sms;
   const isSms = () => Boolean(sms());
   const open = () => scope.folds.isOpen(props.row.id, false);
@@ -883,6 +896,7 @@ function UserRow(props: { row: DisplayUserRow; presence?: PipPresenceScope }) {
     return read;
   };
   const said = () => parts().said;
+  const rich = () => hasUserMarkdown(said());
   const fileMedia = () => parts().files.map((file, idx) => fileAttachmentToMedia(file, `${props.row.id}:att:${idx}`, scope.cwd()));
   const applyMeasuredLines = (n: number) => {
     const wasFolded = folded();
@@ -891,7 +905,11 @@ function UserRow(props: { row: DisplayUserRow; presence?: PipPresenceScope }) {
   const foldable = () => {
     const measured = measuredUserLineCount(said(), readingSize());
     if (measured !== undefined) return measured > USER_FOLD_LINES;
-    return hardBreakLines(said()) > USER_FOLD_LINES || roughUserLines(said(), currentSmsBubbleInnerWidth(props.presence?.throwSurface), readingSize() / FONT_SIZES.reading.default) >= USER_PREFOLD_LINES;
+    const extra = rich() ? userMarkdownExtraFoldLines(said()) : 0;
+    return (
+      hardBreakLines(said()) + extra > USER_FOLD_LINES ||
+      roughUserLines(said(), currentSmsBubbleInnerWidth(props.presence?.throwSurface), readingSize() / FONT_SIZES.reading.default) + extra >= USER_PREFOLD_LINES
+    );
   };
   const folded = () => foldable() && !open();
   const fold = () => scope.folds.toggle(props.row.id, false);
@@ -909,7 +927,9 @@ function UserRow(props: { row: DisplayUserRow; presence?: PipPresenceScope }) {
                 { label: tr("Edit", "编辑"), onSelect: () => recallQueuedRow(props.row, true) },
                 { label: tr("Remove From Queue", "从队列中移除"), onSelect: () => recallQueuedRow(props.row, false) },
               ]
-            : [{ label: tr("Fork From Here", "从此处创建分支"), onSelect: () => void forkFrom(ordinal()) }]
+            : canFork()
+              ? [{ label: tr("Fork From Here", "从此处创建分支"), onSelect: triggerFork }]
+              : []
           : []),
       ],
       at,
@@ -1094,7 +1114,9 @@ function UserRow(props: { row: DisplayUserRow; presence?: PipPresenceScope }) {
                 { label: tr("Edit", "编辑"), onSelect: () => recallQueuedRow(props.row, true) },
                 { label: tr("Remove From Queue", "从队列中移除"), onSelect: () => recallQueuedRow(props.row, false) },
               ]
-            : [{ label: tr("Fork From Here", "从此处创建分支"), onSelect: () => void forkFrom(ordinal()) }]
+            : canFork()
+              ? [{ label: tr("Fork From Here", "从此处创建分支"), onSelect: triggerFork }]
+              : []
           : []),
       ],
       e.pagePosition,
@@ -1166,25 +1188,62 @@ function UserRow(props: { row: DisplayUserRow; presence?: PipPresenceScope }) {
                   <BubbleTail side="right" tone="brand" />
                 </If>
                 <If when={said()}>
-                  {/* While folded the whole message takes the press; while open it is plain selectable text again. */}
+                  {/* While folded the whole message takes the press; while open it is selectable content again. */}
                   <View
                     role={folded() ? "button" : undefined}
                     onPress={folded() ? fold : undefined}
                     accessibilityState={folded() ? { expanded: false } : undefined}
                   >
-                    <Text
-                      class={`${textType()} ${isSms() ? "text-brand-foreground" : "text-secondary-foreground"} ${folded() ? "line-clamp-6" : ""}`}
-                      style={folded() ? { maskImage: "linear-gradient(to bottom, black 64%, transparent 94%)" } : undefined}
-                      onTextLayout={(e) => {
-                        const n = e.lines.length;
-                        // Fewer lines than the text's own breaks (or a zero-height headless stub box) is not a real layout pass.
-                        if (n < hardBreakLines(said()) || (n === 1 && (e.lines[0]?.bounds.size.height ?? 0) === 0)) return;
-                        if (folded() && n >= USER_FOLD_LINES) return;
-                        applyMeasuredLines(n);
-                      }}
+                    <If
+                      when={rich()}
+                      else={
+                        <Text
+                          class={`${textType()} ${isSms() ? "text-brand-foreground" : "text-secondary-foreground"} ${folded() ? "line-clamp-6" : ""}`}
+                          style={folded() ? { maskImage: "linear-gradient(to bottom, black 64%, transparent 94%)" } : undefined}
+                          onTextLayout={(e) => {
+                            const n = e.lines.length;
+                            // Fewer lines than the text's own breaks (or a zero-height headless stub box) is not a real layout pass.
+                            if (n < hardBreakLines(said()) || (n === 1 && (e.lines[0]?.bounds.size.height ?? 0) === 0)) return;
+                            if (folded() && n >= USER_FOLD_LINES) return;
+                            applyMeasuredLines(n);
+                          }}
+                        >
+                          {said()}
+                        </Text>
+                      }
                     >
-                      {said()}
-                    </Text>
+                      <View
+                        style={
+                          folded()
+                            ? {
+                                maxHeight: USER_FOLD_LINES * bubbleLineHeight(),
+                                overflow: "hidden",
+                                maskImage: "linear-gradient(to bottom, black 64%, transparent 94%)",
+                              }
+                            : undefined
+                        }
+                      >
+                        <View
+                          class="shrink-0"
+                          onLayout={(e) => {
+                            const height = e.bounds.size.height;
+                            if (height <= 0) return;
+                            const eqLines = Math.ceil(height / bubbleLineHeight());
+                            if (folded() && eqLines >= USER_FOLD_LINES) return;
+                            applyMeasuredLines(eqLines);
+                          }}
+                        >
+                          <UserMarkdown
+                            text={said()}
+                            tone={isSms() ? "brand" : "neutral"}
+                            rowId={props.row.id}
+                            interactive={!folded()}
+                            textClass={textType()}
+                            onInteractStart={platform.desktop ? tapbackPress.cancel : undefined}
+                          />
+                        </View>
+                      </View>
+                    </If>
                   </View>
                 </If>
                 {/* A document that rode on the message is named, not printed: its words are in the document, a press away. */}
@@ -1270,6 +1329,18 @@ function UserRow(props: { row: DisplayUserRow; presence?: PipPresenceScope }) {
                 tipPlacement="bottom"
                 label={tr("Remove from queue", "从队列中移除")}
                 onPress={() => recallQueuedRow(props.row, false)}
+              />
+            </If>
+            <If when={platform.desktop && canFork()}>
+              <IconButton
+                testID={surfaceActive() ? "user-message-fork" : undefined}
+                icon="fork"
+                tone="subtle"
+                size="sm"
+                tipPlacement="bottom"
+                label={tr("Fork From Here", "从此处创建分支")}
+                onPress={triggerFork}
+                class={`transition-opacity duration-150 motion-reduce:transition-none ${HOVER_REVEAL}`}
               />
             </If>
             <If when={platform.desktop && Boolean(props.row.text)}>
@@ -2765,6 +2836,14 @@ export function TranscriptRow(props: { row: ChatRow; activityMaxHeight: number; 
 
 function TranscriptRowInner(props: { row: ChatRow; activityMaxHeight: number; presence?: PipPresenceScope }) {
   const scope = TranscriptScopeContext();
+  const surface = SurfaceActiveContext();
+  const findMatch = (): FindMatchState => scope.findMatchOf?.(props.row.id) ?? "none";
+  const findHighlightClass = () => {
+    const match = findMatch();
+    if (match === "current") return "rounded-xl bg-brand/[0.08] inset-ring-1 inset-ring-brand/30";
+    if (match === "match") return "rounded-xl bg-brand/[0.03]";
+    return "";
+  };
   const pipSlot = (): PipRowSlot | undefined => ("pip" in props.row ? props.row.pip : undefined);
   const isPipProcess = () => scope.isPersona() && scope.folds.processTurns().has(props.row.id);
   const isStreamingRow = () =>
@@ -2831,12 +2910,12 @@ function TranscriptRowInner(props: { row: ChatRow; activityMaxHeight: number; pr
           <PipBubbleView
             row={row()}
             presence={props.presence}
-            processOpen={() => {
-              const turnId = row().pip.meta?.turnId;
+            processOpen={(id) => {
+              const turnId = id ?? row().pip.meta?.turnId;
               return turnId ? (scope.folds.chosen(turnId) ?? false) : false;
             }}
-            onToggleProcess={() => {
-              const turnId = row().pip.meta?.turnId;
+            onToggleProcess={(id) => {
+              const turnId = id ?? row().pip.meta?.turnId;
               if (turnId) scope.folds.toggleTurn(turnId, scope.folds.chosen(turnId) ?? false, false);
             }}
             renderCopy={(id, text, cls) => <CopyButton id={id} text={text} label={tr("Copy reply", "复制回复")} class={cls} />}
@@ -2859,10 +2938,11 @@ function TranscriptRowInner(props: { row: ChatRow; activityMaxHeight: number; pr
     </>
   );
 
-  // `pip-bubble` owns its own bottom-left avatar gutter; other Pip rows (media,
-  // footer) align cleanly to the same 40pt bubble edge.
-  const needsOuterPipAvatar = () => !isTouchLayout() && props.row.kind !== "pip-bubble" && Boolean(pipSlot()?.tail);
-  const needsOuterPipIndent = () => !isTouchLayout() && props.row.kind !== "pip-bubble" && Boolean(pipSlot()?.indent);
+  // `pip-bubble` owns its own bottom-left avatar gutter when `showBubbleAvatar` is enabled
+  // (group chats); 1:1 personal agent rows align directly to the left stream edge.
+  const showBubbleAvatar = () => Boolean(props.presence?.showBubbleAvatar);
+  const needsOuterPipAvatar = () => showBubbleAvatar() && props.row.kind !== "pip-bubble" && Boolean(pipSlot()?.tail);
+  const needsOuterPipIndent = () => showBubbleAvatar() && props.row.kind !== "pip-bubble" && Boolean(pipSlot()?.indent);
 
   const lag = useBubbleLag(
     () => props.row.id,
@@ -2900,7 +2980,11 @@ function TranscriptRowInner(props: { row: ChatRow; activityMaxHeight: number; pr
         if (id && hoveredCodingReplyId() === id) hoveredCodingReplyId.set(undefined);
       }}
     >
-      <View style={fold.style} class={!isPipProcess() && indentedProcess() ? "pl-7" : undefined}>
+      <View
+        testID={surface.active() && findMatch() === "current" ? "find-current-match" : undefined}
+        style={fold.style}
+        class={[!isPipProcess() && indentedProcess() ? "pl-7" : "", findHighlightClass()].filter(Boolean).join(" ") || undefined}
+      >
         <If
           when={needsOuterPipAvatar()}
           else={
@@ -2908,9 +2992,7 @@ function TranscriptRowInner(props: { row: ChatRow; activityMaxHeight: number; pr
               when={needsOuterPipIndent()}
               else={
                 <If when={isPipProcess()} else={renderBody()}>
-                  <View class={isTouchLayout() ? undefined : "pl-10"}>
-                    <View class={`border-l border-hairline ${isTouchLayout() ? "pl-2.5" : "pl-3"}`}>{renderBody()}</View>
-                  </View>
+                  <View class={`border-l border-hairline ${isTouchLayout() ? "pl-2.5" : "pl-3"}`}>{renderBody()}</View>
                 </If>
               }
             >

@@ -193,6 +193,33 @@ export function triggersForPersona(list: readonly Trigger[], personaId: string):
 
 const everySeconds = (seconds: number | undefined, fallback: number) => intervalText(Math.max(1, Math.round((seconds ?? fallback) / 60)));
 
+/** How often a trigger checks or runs, in a few words; `undefined` for push/event sources without a cadence. */
+export function cadenceLabel(source: TriggerSource): string | undefined {
+  switch (source.type) {
+    case "command":
+      return everySeconds(source.intervalSeconds, 60);
+    case "http":
+      return everySeconds(source.intervalSeconds, 300);
+    case "schedule":
+      if (source.at && !source.everyMinutes && !source.cron) return tr("One time", "一次性");
+      return scheduleText(source);
+    default:
+      return undefined;
+  }
+}
+
+/** When a command automation fires, in a few words (without repeating the command itself). */
+export function commandModeSummary(mode: CommandMode | undefined): string {
+  switch (mode) {
+    case "on-non-empty":
+      return tr("Fires on any output", "有输出时触发");
+    case "on-exit-nonzero":
+      return tr("Fires on error exit", "以错误退出时触发");
+    default:
+      return tr("Fires when output changes", "输出有变化时触发");
+  }
+}
+
 /**
  * When a trigger runs, in one plain sentence: what a person reads under its
  * name — no syntax, no route, no target.
@@ -226,6 +253,14 @@ export function runsSummary(trigger: Pick<Trigger, "source">, home: string): str
       return tf("When another session {events}", "其他会话{events}时", { events: events.join(tr(" / ", "／")) });
     }
   }
+}
+
+/** Detail-view "Runs" summary: command automations show cadence + trigger mode, keeping the full command in SourceBlock. */
+export function detailRunsSummary(trigger: Pick<Trigger, "source">, home: string): string {
+  if (trigger.source.type === "command") {
+    return `${everySeconds(trigger.source.intervalSeconds, 60)} · ${commandModeSummary(trigger.source.mode)}`;
+  }
+  return runsSummary(trigger, home);
 }
 
 export type TriggerStanding = "watching" | "paused" | "completed" | "stopped" | "error";

@@ -56,7 +56,7 @@ import type { CredentialKind } from "../pi/credentials";
 import { DaemonClient, DaemonError, daemonSessionHasLiveWork, type DaemonSession, type PersonaImportInput, type PersonaPresetAdoptInput, type PersonaPresetAdoptResult, type SessionLineageSegment } from "../pi/daemon";
 import type { TriggerSourceType } from "../pi/triggers";
 import type { CreateSheetView } from "../views/create-sheet";
-import { groups, setGroupList, upsertGroup, removeGroup, clearGroupUnread, appendGroupMessage, updateGroupActivity } from "./groups";
+import { groups, groupById, setGroupList, upsertGroup, removeGroup, clearGroupUnread, appendGroupMessage, updateGroupActivity } from "./groups";
 import type { PresetId, PresetProbeResult } from "../lib/persona-presets";
 import type {
   Commands,
@@ -208,6 +208,20 @@ import {
   wallpaperVideoClickAction,
   worktreeIsolationDefault,
 } from "./prefs";
+import {
+  closeDesktopNotification,
+  closeDesktopNotificationForTarget,
+  configureDesktopNotifications,
+  forgetDaemonSessionNotification,
+  forgetGroupNotification,
+  ingestDaemonSessionsForNotifications,
+  ingestGroupMessageForNotification,
+  refreshNotificationPermission,
+  resetDaemonNotificationBaselines,
+  startDesktopNotifications,
+  teardownDesktopNotifications,
+  type DesktopNotificationTarget,
+} from "./notifications";
 
 /**
  * The app's state: the active coding agent harness (Pi, Claude Code, Codex,
@@ -644,6 +658,9 @@ export interface DaemonVolatileState {
   error?: string;
   unread: boolean;
   unreadCount?: number;
+  visibleReplySeq?: number;
+  visibleReplyKind?: DaemonSession["visibleReplyKind"];
+  lastVisibleReplyPreview?: string;
   loaded: boolean;
   lastActive: number;
 }
@@ -658,6 +675,9 @@ function extractDaemonVolatile(session: DaemonSession): DaemonVolatileState {
     ...(session.error !== undefined ? { error: session.error } : {}),
     unread: session.unread,
     ...(session.unreadCount !== undefined ? { unreadCount: session.unreadCount } : {}),
+    ...(session.visibleReplySeq !== undefined ? { visibleReplySeq: session.visibleReplySeq } : {}),
+    ...(session.visibleReplyKind !== undefined ? { visibleReplyKind: session.visibleReplyKind } : {}),
+    ...(session.lastVisibleReplyPreview !== undefined ? { lastVisibleReplyPreview: session.lastVisibleReplyPreview } : {}),
     loaded: session.loaded,
     lastActive: session.lastActive,
   };
@@ -673,6 +693,9 @@ function sameDaemonVolatile(a: DaemonVolatileState, b: DaemonVolatileState): boo
     a.error === b.error &&
     a.unread === b.unread &&
     a.unreadCount === b.unreadCount &&
+    a.visibleReplySeq === b.visibleReplySeq &&
+    a.visibleReplyKind === b.visibleReplyKind &&
+    a.lastVisibleReplyPreview === b.lastVisibleReplyPreview &&
     a.loaded === b.loaded &&
     a.lastActive === b.lastActive
   );
@@ -1590,6 +1613,8 @@ export function onGroupCleanup(listener: GroupCleanup): () => void {
 }
 
 function handleGroupRemoved(groupId: string) {
+  pendingDesktopNotificationTargets.delete(`group:${groupId}`);
+  forgetGroupNotification(groupId);
   removeGroup(groupId);
   const boardId = groupBoardId(groupId);
   if (personaOrder().includes(boardId)) setPersonaOrder(personaOrder().filter((id) => id !== boardId));
@@ -3714,6 +3739,8 @@ export function sessionDisplayTitle(session: SessionSummary, fallback = tr("New 
 }
 
 function removeDaemonSessionLocal(sessionId: string) {
+  forgetDaemonSessionNotification(sessionId);
+  pendingDesktopNotificationTargets.delete(`persona:${sessionId}`);
   const list = untracked(daemonSessionList);
   const at = daemonSessionPosition(list, sessionId);
   const removed = at >= 0 ? list[at] : undefined;
@@ -3767,6 +3794,8 @@ function retireDaemonSessionsMissing(present: ReadonlySet<string>) {
   const kept = list.filter((session) => !goneIds.has(session.id));
   batch(() => {
     for (const session of gone) {
+      forgetDaemonSessionNotification(session.id);
+      pendingDesktopNotificationTargets.delete(`persona:${session.id}`);
       deleteDaemonCells(session.id);
       visitedByDaemon.delete(session.id);
       recoveredZombieIds.delete(session.id);
@@ -3854,6 +3883,7 @@ function scheduleDaemonSessionRefresh(cwd: string | undefined) {
 
 export function upsertDaemonSessions(incoming: readonly DaemonSession[], options?: { hydrate?: boolean }) {
   const fromHydration = options?.hydrate === true;
+  ingestDaemonSessionsForNotifications(incoming.filter((session) => !dismissedDaemonIds.has(session.id)), { hydrate: fromHydration });
   if (!incoming.length) {
     // An empty full registry is the whole truth: a replacement daemon holding no
     // sessions retires every row the one before it left behind.
@@ -4055,6 +4085,7 @@ export function upsertDaemonSessions(incoming: readonly DaemonSession[], options
       }
     }
   }
+  schedulePendingDesktopNotificationFlush();
 }
 
 export function upsertDaemonSession(session: DaemonSession) {
@@ -4138,6 +4169,126 @@ export function registerInlineDaemon(id: string, isFront: () => boolean) {
 export function unregisterInlineDaemon(id: string) {
   inlineDaemonWatchers.delete(id);
   inlineDaemonWatcherVersion.update((version) => version + 1);
+}
+
+/** The split pane's current target in the shape the app shell needs for notification visibility. */
+export interface SplitVisibilitySnapshot {
+  chatDaemonId?: string;
+  chatPersonaId?: string;
+  groupId?: string;
+}
+
+type SplitVisibilityReader = () => SplitVisibilitySnapshot | undefined;
+let splitVisibilityReader: SplitVisibilityReader | undefined;
+
+/** `store/split.ts` registers its reader here; importing that module directly would complete a store cycle. */
+export function registerSplitVisibilityReader(reader: SplitVisibilityReader): () => void {
+  splitVisibilityReader = reader;
+  return () => {
+    if (splitVisibilityReader === reader) splitVisibilityReader = undefined;
+  };
+}
+
+function splitVisibility(): SplitVisibilitySnapshot | undefined {
+  try {
+    return splitVisibilityReader?.();
+  } catch {
+    return undefined;
+  }
+}
+
+/** True when the persona conversation is visible in the primary pane, either split pane chat, or a frontmost inline watcher. */
+export function isPersonaSessionVisible(session: DaemonSession): boolean {
+  if (isStageView()) return false;
+  if (view().name === "chat") {
+    const inFlight = heading();
+    const inFlightId = inFlight?.daemonId ?? (inFlight?.file ? daemonSessionByFile(inFlight.file)?.id : undefined);
+    const primaryId = inFlight ? inFlightId : openDaemonId();
+    if (primaryId === session.id) return true;
+  }
+  const split = splitVisibility();
+  if (split?.chatDaemonId === session.id) return true;
+  if (session.persona === true && split?.chatPersonaId && split.chatPersonaId === (session.personaId ?? "default")) return true;
+  return inlineDaemonWatchers.get(session.id)?.() === true;
+}
+
+/** True when the group timeline is visible in the primary pane or in a split pane. */
+export function isGroupVisible(groupId: string): boolean {
+  if (isStageView()) return false;
+  const shown = view();
+  if (shown.name === "group" && shown.groupId === groupId) return true;
+  return splitVisibility()?.groupId === groupId;
+}
+
+// Once a notification's conversation is the thing in front — including when the
+// person returns from Settings or brings an already-open chat back to the
+// foreground — its system banner has done its job and leaves quietly.
+let visiblePrimaryDesktopNotificationKey: string | undefined;
+effect(() => {
+  const foreground = appForeground();
+  const shown = view();
+  const inFlight = heading();
+  let key: string | undefined;
+  if (foreground && shown.name === "group") {
+    key = `group:${shown.groupId}`;
+  } else if (foreground && shown.name === "chat" && !inFlight) {
+    const id = openDaemonId();
+    const session = id ? untracked(() => daemonSessionOfId(id)) : undefined;
+    if (id && session?.persona === true) key = `persona:${id}`;
+  }
+  if (key && key !== visiblePrimaryDesktopNotificationKey) closeDesktopNotification(key);
+  visiblePrimaryDesktopNotificationKey = key;
+});
+
+const pendingDesktopNotificationTargets = new Map<string, DesktopNotificationTarget>();
+const PENDING_DESKTOP_NOTIFICATION_TARGETS = 8;
+let pendingDesktopNotificationFlush: Promise<void> | undefined;
+
+function holdDesktopNotificationTarget(target: DesktopNotificationTarget) {
+  const key = target.kind === "persona" ? `persona:${target.sessionId}` : `group:${target.groupId}`;
+  if (pendingDesktopNotificationTargets.has(key)) return;
+  if (pendingDesktopNotificationTargets.size >= PENDING_DESKTOP_NOTIFICATION_TARGETS) {
+    const oldest = pendingDesktopNotificationTargets.keys().next().value;
+    if (oldest) pendingDesktopNotificationTargets.delete(oldest);
+  }
+  pendingDesktopNotificationTargets.set(key, target);
+}
+
+function openDesktopNotificationTarget(target: DesktopNotificationTarget): boolean {
+  if (target.kind === "persona") {
+    const session = daemonSessionOfId(target.sessionId);
+    if (!session) {
+      holdDesktopNotificationTarget(target);
+      return false;
+    }
+    if (session.persona !== true) return true;
+    openDaemonSession(target.sessionId);
+    return true;
+  }
+  if (!groupById(target.groupId)) {
+    holdDesktopNotificationTarget(target);
+    return false;
+  }
+  openGroupChat(target.groupId);
+  return true;
+}
+
+function flushPendingDesktopNotificationTargets() {
+  for (const [key, target] of [...pendingDesktopNotificationTargets]) {
+    const ready = target.kind === "persona" ? daemonSessionOfId(target.sessionId)?.persona === true : groupById(target.groupId) !== undefined;
+    if (!ready) continue;
+    pendingDesktopNotificationTargets.delete(key);
+    openDesktopNotificationTarget(target);
+    closeDesktopNotification(key);
+  }
+}
+
+function schedulePendingDesktopNotificationFlush() {
+  if (pendingDesktopNotificationTargets.size === 0 || pendingDesktopNotificationFlush) return;
+  pendingDesktopNotificationFlush = Promise.resolve().then(() => {
+    pendingDesktopNotificationFlush = undefined;
+    flushPendingDesktopNotificationTargets();
+  });
 }
 
 export function onStoreTeardown(listener: () => void): () => void {
@@ -4269,6 +4420,7 @@ async function ensureDaemon(): Promise<DaemonClient | undefined> {
       const owningBackend = backend();
       try {
         daemonHydrated = false;
+        resetDaemonNotificationBaselines();
         const connect = owningBackend.connectDaemon;
         if (!connect) return undefined;
         const current = () => backend() === owningBackend;
@@ -4304,11 +4456,11 @@ async function ensureDaemon(): Promise<DaemonClient | undefined> {
           },
           onGroupMessage: (groupId, message, group) => {
             if (!current()) return;
+            ingestGroupMessageForNotification(groupId, message, group);
             appendGroupMessage(groupId, message);
             if (group) updateGroupActivity(group);
-            const shown = view();
             // Foreground only: a group that arrived while the window is unfocused stays unread.
-            if (shown.name === "group" && shown.groupId === groupId && appForeground()) void started.markGroupRead(groupId).catch(() => {});
+            if (isGroupVisible(groupId) && appForeground()) void started.markGroupRead(groupId).catch(() => {});
           },
           onGroupDeleted: (groupId) => {
             if (current()) handleGroupRemoved(groupId);
@@ -4356,7 +4508,10 @@ async function ensureDaemon(): Promise<DaemonClient | undefined> {
         pushDaemonConfig();
         pushWorkspaces();
         void refreshWorkspaceHealth();
-        void started.listGroups().then((groups) => setGroupList(groups)).catch(() => {});
+        void started.listGroups().then((groups) => {
+          setGroupList(groups);
+          schedulePendingDesktopNotificationFlush();
+        }).catch(() => {});
         return started;
       } catch (error) {
         if (backend() === owningBackend) {
@@ -5036,6 +5191,9 @@ let unlistenWorkspaces: (() => void) | undefined;
 /** Lets go of everything this store evaluation holds (invoked before a hot-reload re-boot). The daemon's sessions are not its to stop. */
 function teardownStore() {
   generation++;
+  teardownDesktopNotifications();
+  pendingDesktopNotificationTargets.clear();
+  visiblePrimaryDesktopNotificationKey = undefined;
   unlistenDaemonPrefs?.();
   unlistenDaemonPrefs = undefined;
   unlistenWorkspaces?.();
@@ -5140,6 +5298,12 @@ export async function boot() {
   prevTeardown?.();
   killAllSidecars();
   g[STORE_TEARDOWN_KEY] = teardownStore;
+  configureDesktopNotifications({
+    isViewingPersona: isPersonaSessionVisible,
+    isViewingGroup: isGroupVisible,
+    openTarget: openDesktopNotificationTarget,
+  });
+  startDesktopNotifications();
   unlistenDaemonPrefs = onDaemonPrefsChange(() => pushDaemonConfig());
   unlistenWorkspaces = onWorkspacesChange(pushWorkspaces);
 
@@ -8254,11 +8418,11 @@ export async function stop() {
 }
 
 /** Stops a nested daemon session (and its children) from the sidebar's child row. */
-export async function stopDaemonSession(sessionId: string) {
+export async function stopDaemonSession(sessionId: string, options?: { groupId?: string }) {
   const force = daemonSessionOfId(sessionId)?.stopping === true || localStoppingIds().includes(sessionId);
   markLocalStopping(sessionId);
   try {
-    await (daemonClient?.stopTree(sessionId, { force }) ?? Promise.resolve());
+    await (daemonClient?.stopTree(sessionId, { force, ...(options?.groupId ? { groupId: options.groupId } : {}) }) ?? Promise.resolve());
   } catch (error) {
     clearLocalStopping(sessionId);
     toast(
@@ -8280,6 +8444,7 @@ export async function stopAllDaemonSessions() {
 export function openDaemonSession(sessionId: string) {
   const session = daemonSessionOfId(sessionId);
   if (!session) return;
+  if (session.persona) closeDesktopNotificationForTarget({ kind: "persona", sessionId });
   if (session.persona) clearCollapsedPersonaBirth(session.personaId ?? "default");
   const wasUnread = Boolean(session.unread || (session.file && unreadSessionsSet().has(session.file)));
   clearDaemonUnreadLocal(session.id);
@@ -8731,13 +8896,23 @@ export function duplicateSession() {
   return changeSession(tr("Could not duplicate the session", "无法复制会话"), () => request("clone"), undefined, true);
 }
 
-export async function forkFrom(index: number) {
+export async function forkFrom(targetOrIndex: number | { index: number; entryId?: string }) {
   if (running() || bashRunning()) {
     toast("info", tr("Wait for the run to finish before forking.", "请等待当前运行结束后再创建分支。"));
     return;
   }
+  const index = typeof targetOrIndex === "number" ? targetOrIndex : targetOrIndex.index;
+  const entryId = typeof targetOrIndex === "number" ? undefined : targetOrIndex.entryId;
+  // When only a tail window is loaded, a local screen ordinal is shifted relative
+  // to Pi's full `get_fork_messages` list — require a stable `entryId` instead.
+  if (!entryId && activeTranscriptHasEarlier()) {
+    toast("warning", tr("This message cannot be forked from.", "无法从这条消息创建分支。"));
+    return;
+  }
   const candidates = await attempt(tr("Could not fork", "无法创建分支"), () => request("get_fork_messages"));
-  const target = candidates?.messages[index];
+  const target = entryId
+    ? candidates?.messages.find((m) => m.entryId === entryId)
+    : candidates?.messages[index];
   if (!target) return void toast("warning", tr("This message cannot be forked from.", "无法从这条消息创建分支。"));
   let text = "";
   const ok = await changeSession(tr("Could not fork", "无法创建分支"), async () => {
@@ -9179,6 +9354,7 @@ export function showDoc(docId: string) {
 }
 
 export function openGroupChat(groupId: string) {
+  closeDesktopNotificationForTarget({ kind: "group", groupId });
   const cur = view();
   batch(() => {
     returnTarget.set(null);
@@ -9372,6 +9548,7 @@ export function leaveStage() {
 }
 
 export function showSettings(section: SettingsSection = "general") {
+  void refreshNotificationPermission();
   closePersonaInspector();
   const cur = view();
   if (cur.name !== "settings" || cur.section !== section || cur.agent !== undefined) {

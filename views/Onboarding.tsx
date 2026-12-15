@@ -3,7 +3,8 @@ import { cleanup, Clipboard, createAnimatedValue, createMotion, effect, keymap, 
 import { Button as BaseButton } from "nsh/base";
 import type { AgentHarnessStatus, RuntimeMode } from "../agents/types";
 import { formatAgentMeta, runtimeModeIcon, runtimeModeText, tr, tf } from "../lib/i18n";
-import { effectiveTitleBarBottom, SHEET_INSET, TITLE_BAR_HEIGHT, titleBarArea } from "../lib/layout";
+import { SHEET_INSET, TITLE_BAR_HEIGHT, titleBarArea } from "../lib/layout";
+import { effectiveTitleBarBottom } from "../lib/platform-chrome";
 import { userDisplayName } from "../lib/user-name";
 import { visiblePersonaPresets, type PresetDefinition } from "../lib/persona-presets";
 import {

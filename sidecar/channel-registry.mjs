@@ -43,7 +43,7 @@ export function channelAttachmentPlan(attachments) {
 export function sanitizeChannelReply(
   answer,
   {
-    isNoopReply = (value) => String(value ?? "").trim() === "<pipi-noop/>",
+    isNoopReply = (value) => /^`*\s*<pipi-noop\s*\/?>\s*`*$/i.test(String(value ?? "").replace(/[\u200b-\u200d\u2060\ufeff]/g, "").trim()),
     isSilentEditReply,
   } = {},
 ) {
@@ -95,7 +95,7 @@ export function createChannelRegistry(options = {}) {
     normalizePersonaId = (value) => String(value ?? "").trim(),
     deliverInbound,
     onStatusChange,
-    isNoopReply = (text) => String(text ?? "").trim() === "<pipi-noop/>",
+    isNoopReply = (text) => /^`*\s*<pipi-noop\s*\/?>\s*`*$/i.test(String(text ?? "").replace(/[\u200b-\u200d\u2060\ufeff]/g, "").trim()),
     isSilentEditReply = () => false,
     defaultPersonaId = "default",
     logger = console,

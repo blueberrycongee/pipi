@@ -29,7 +29,7 @@ import { channelTypeForPreset, RADAR_TOPIC_PACKS, SOURCE_FILE_EXTENSIONS, visibl
 import type { AgentMessage, ExtensionUiForm, HistoryWatermark, ImageContent, Model, SessionModelConfig, SessionState } from "../pi/protocol";
 import type { SessionSummary } from "../pi/sessions";
 import type { Trigger, TriggerEvent, TriggerInput, TriggersSnapshot, TriggerSource, TriggerTestMode, TriggerTestResult } from "../pi/triggers";
-import type { UsageSlice, UsageStats } from "../pi/usage";
+import type { UsageHour, UsageSlice, UsageStats } from "../pi/usage";
 import type { Backend } from "../store/backend";
 
 /**
@@ -128,6 +128,8 @@ export interface FakeOptions {
   reply?: string;
   /** Every `get_state`/`get_messages`/`get_entries` carries the daemon's history watermark, so a warm switch can hit it. */
   historyWatermark?: boolean;
+  /** When set, `get_entries` returns only the trailing N user turns and sets `truncatedHead: true`. */
+  tailTurns?: number;
   /**
    * The first `times` agent processes go away on their own `after` ms after
    * starting, as one whose input closed does: exit code 0, nothing on stderr.
@@ -158,6 +160,8 @@ export interface FakeOptions {
   update?: { version?: string; notes?: string; canInstall?: boolean; bytes?: number; rate?: number; unknownSize?: boolean; shell?: boolean; package?: boolean; build?: number };
   /** The machine can tell whether music plays (macOS's probe), and does: Pip's listening companion. Unset, there is no probe at all. */
   musicPlaying?: boolean | (() => boolean);
+  /** Simulate an older daemon UsageStats payload without `rhythm`, `hourly`, or `daily[].sessions`. */
+  usageLegacy?: boolean;
 }
 
 const MODELS: Model[] = [
@@ -180,7 +184,7 @@ const DELIVERY_ECHO_PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQ
  * Usage as the scanner reports it from a machine with each kind of agent: Pi and
  * Claude Code name a cost, Codex reports tokens without one, Kimi reports nothing.
  */
-function sampleUsage(): UsageStats {
+function sampleUsage(legacy = false): UsageStats {
   const pi = tokens(41_200, 96_400, 3_812_000, 268_000);
   const claude = tokens(1_840, 38_600, 1_944_000, 121_500);
   const codex = tokens(212_000, 18_400, 1_506_000, 0);
@@ -190,6 +194,7 @@ function sampleUsage(): UsageStats {
     pi.cacheRead + claude.cacheRead + codex.cacheRead,
     pi.cacheWrite + claude.cacheWrite + codex.cacheWrite,
   );
+  const dailySessionCounts = [2, 3, 2, 4, 5, 3, 4, 4];
   const allSlice: UsageSlice = {
     totals: {
       ...allTokens,
@@ -213,6 +218,30 @@ function sampleUsage(): UsageStats {
       { provider: "anthropic", model: "claude-sonnet-4-5", messages: 402, tokens: pi, reportedCost: 4.31, estimatedCost: 0, cost: 4.31, unpriced: 0, cacheSavings: 10.29 },
       { provider: "claude", model: "claude-opus-4-5", messages: 96, tokens: claude, reportedCost: 3.11, estimatedCost: 0, cost: 3.11, unpriced: 0, cacheSavings: 8.75 },
       { provider: "codex", model: "gpt-5.3-codex", messages: 52, tokens: codex, reportedCost: 0, estimatedCost: 0.89, cost: 0.89, unpriced: 0, cacheSavings: 2.35 },
+      {
+        provider: "antigravity",
+        model: "gemini-pro-orchestrator-neon",
+        messages: 14,
+        tokens: tokens(18_000, 6_000, 240_000, 0),
+        reportedCost: 0,
+        estimatedCost: 0.18,
+        cost: 0.18,
+        unpriced: 0,
+        cacheSavings: 0.68,
+        pricing: { status: "priced", key: "gemini-4-neon", via: "alias" },
+      },
+      {
+        provider: "devin",
+        model: "swe-2-1-medium",
+        messages: 9,
+        tokens: tokens(12_000, 4_000, 160_000, 0),
+        reportedCost: 0,
+        estimatedCost: 0,
+        cost: 0,
+        unpriced: 176_000,
+        cacheSavings: 0,
+        pricing: { status: "no-public-price" },
+      },
     ],
     daily: [9, 8, 6, 5, 4, 2, 1, 0].map((back, index) => {
       const reportedCost = 0.2 * (index + 1);
@@ -223,10 +252,29 @@ function sampleUsage(): UsageStats {
         reportedCost,
         estimatedCost,
         cost: reportedCost + estimatedCost,
+        ...(legacy ? {} : { sessions: dailySessionCounts[index] }),
       };
     }),
   };
   const todayTokens = tokens(12_000, 14_000, 420_000, 18_000);
+  const hourlySeed: Record<number, { sessions: number; tokens: number; cost: number }> = {
+    9: { sessions: 1, tokens: 40_000, cost: 0.14 },
+    10: { sessions: 3, tokens: 160_000, cost: 0.55 },
+    11: { sessions: 2, tokens: 120_000, cost: 0.41 },
+    14: { sessions: 1, tokens: 44_000, cost: 0.15 },
+    15: { sessions: 2, tokens: 100_000, cost: 0.35 },
+  };
+  const todayHourly: UsageHour[] = Array.from({ length: 24 }, (_, hour) => {
+    const seed = hourlySeed[hour];
+    return {
+      hour,
+      sessions: seed?.sessions ?? 0,
+      tokens: seed?.tokens ?? 0,
+      reportedCost: seed?.cost ?? 0,
+      estimatedCost: 0,
+      cost: seed?.cost ?? 0,
+    };
+  });
   const todaySlice: UsageSlice = {
     totals: {
       ...todayTokens,
@@ -246,14 +294,30 @@ function sampleUsage(): UsageStats {
     models: [
       { provider: "anthropic", model: "claude-sonnet-4-5", messages: 62, tokens: todayTokens, reportedCost: 1.6, estimatedCost: 0, cost: 1.6, unpriced: 0, cacheSavings: 1.13 },
     ],
-    daily: [{ day: dayKey(0), tokens: todayTokens.total, reportedCost: 1.6, estimatedCost: 0, cost: 1.6 }],
+    daily: [
+      {
+        day: dayKey(0),
+        tokens: todayTokens.total,
+        reportedCost: 1.6,
+        estimatedCost: 0,
+        cost: 1.6,
+        ...(legacy ? {} : { sessions: 4 }),
+      },
+    ],
+    ...(legacy ? {} : { hourly: todayHourly }),
   };
   const d7Slice: UsageSlice = {
     ...allSlice,
     daily: allSlice.daily.slice(-5),
   };
+  const nowDate = new Date();
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const fmtLocal = (d: Date) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  const weekStart = fmtLocal(new Date(nowDate.getFullYear(), nowDate.getMonth(), nowDate.getDate() - ((nowDate.getDay() + 6) % 7)));
+  const monthStart = fmtLocal(new Date(nowDate.getFullYear(), nowDate.getMonth(), 1));
   return {
     scannedAt: Date.now(),
+    pricingSnapshot: "2026-12-15",
     ...allSlice,
     ranges: {
       today: todaySlice,
@@ -261,6 +325,17 @@ function sampleUsage(): UsageStats {
       d30: allSlice,
       all: allSlice,
     },
+    ...(legacy
+      ? {}
+      : {
+          rhythm: {
+            nowHour: 15,
+            weekStart,
+            weekSessions: 9,
+            monthStart,
+            monthSessions: 27,
+          },
+        }),
   };
 }
 
@@ -1311,14 +1386,69 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
           return snapshotState();
         case "get_entries": {
           if (agentId !== "pi") throw new Error("Unknown command: get_entries");
-          const entries = messages.map((message, i) => ({
+          const allEntries = messages.map((message, i) => ({
             id: String(i), parentId: i ? String(i - 1) : null,
             ...(message.role === "compactionSummary"
               ? { type: "compaction", firstKeptEntryId: String(i), summary: message.summary, tokensBefore: message.tokensBefore, timestamp: message.timestamp }
               : { type: "message", message }),
           }));
+          let start = 0;
+          let truncatedHead = false;
+          if (options.tailTurns && options.tailTurns > 0) {
+            let seenUsers = 0;
+            for (let i = messages.length - 1; i >= 0; i--) {
+              if (messages[i].role === "user") {
+                seenUsers++;
+                if (seenUsers >= options.tailTurns) {
+                  start = i;
+                  break;
+                }
+              }
+            }
+            if (start > 0) truncatedHead = true;
+          }
+          const entries = truncatedHead
+            ? allEntries.slice(start).map((entry, idx) => (idx === 0 ? { ...entry, parentId: null } : entry))
+            : allEntries;
           const watermark = historyWatermark();
-          return { entries, leafId: entries.at(-1)?.id ?? null, ...(watermark ? { historyWatermark: watermark } : {}) };
+          return {
+            entries,
+            leafId: entries.at(-1)?.id ?? null,
+            ...(truncatedHead ? { truncatedHead: true } : {}),
+            ...(watermark ? { historyWatermark: watermark } : {}),
+          };
+        }
+        case "get_fork_messages": {
+          const forkMessages: { entryId: string; text: string }[] = [];
+          for (let i = 0; i < messages.length; i++) {
+            const m = messages[i];
+            if (m.role !== "user") continue;
+            const text =
+              typeof m.content === "string"
+                ? m.content
+                : m.content
+                    .filter((b): b is { type: "text"; text: string } => b.type === "text")
+                    .map((b) => b.text)
+                    .join("\n");
+            forkMessages.push({ entryId: String(i), text });
+          }
+          return { messages: forkMessages };
+        }
+        case "fork": {
+          const entryId = String(command.entryId ?? "");
+          const idx = messages.findIndex((_, i) => String(i) === entryId);
+          if (idx < 0 || messages[idx]?.role !== "user") return { cancelled: true };
+          const target = messages[idx];
+          const text =
+            typeof target.content === "string"
+              ? target.content
+              : target.content
+                  .filter((b): b is { type: "text"; text: string } => b.type === "text")
+                  .map((b) => b.text)
+                  .join("\n");
+          messages = messages.slice(0, idx);
+          sessionId = `session-${++sessionSeq}`;
+          return { text, cancelled: false };
         }
         case "get_messages": {
           // The fake Pi's compactions retain no older messages in model context.
@@ -1707,7 +1837,15 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
     const at = Date.now();
     if (mode === "baseline") {
       const polled = trigger.source.type === "http" || trigger.source.type === "command";
-      if (polled) replaceTrigger({ ...trigger, watch: { checkedAt: at, value: SAMPLE_READING, matched: false } });
+      if (polled) {
+        const next: Trigger = { ...trigger, watch: { checkedAt: at, value: SAMPLE_READING, matched: false } };
+        delete next.sourceError;
+        replaceTrigger(next);
+      } else if (trigger.source.type === "fs" && trigger.sourceError) {
+        const next: Trigger = { ...trigger };
+        delete next.sourceError;
+        replaceTrigger(next);
+      }
       pushTriggers();
       if (polled) return { mode: "baseline", ok: true, currentValue: SAMPLE_READING, conditionMet: false };
       if (trigger.source.type === "schedule") {
@@ -2289,7 +2427,7 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
       return transport(startOpts.cwd, startOpts.agentId, startOpts.agentId === "pi" ? (options.history ?? []) : [], startOpts.customAgent);
     },
     async usageStats() {
-      return sampleUsage();
+      return sampleUsage(Boolean(options.usageLegacy));
     },
     async worktreeStatus(cwd) {
       return {

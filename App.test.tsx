@@ -182,6 +182,8 @@ test("Usage shows what each agent reported: a cost only where one was named, no 
   await app.press("label:Settings");
   await app.press("id:settings-nav-usage");
   await app.waitFor("text:By agent");
+  await app.press("id:usage-metric-tokens");
+  await app.waitFor("text:No usage reported: Kimi Code (2 sessions)");
   const texts = app.texts();
   // Pi and Claude Code named a cost; Codex reported tokens and none.
   expect(texts.some((text) => text.endsWith(" · $4.31"))).toBe(true);

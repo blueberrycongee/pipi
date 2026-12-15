@@ -167,10 +167,6 @@ export const topBarHeight = () => {
   return TITLE_BAR_HEIGHT + paneTopInset();
 };
 
-/** Actual top clearance needed to sit below native window chrome (`58pt` on Linux CSD, `51pt` elsewhere). */
-export const effectiveTitleBarBottom = () =>
-  platform.os === "macos" ? TITLE_BAR_HEIGHT + SHEET_INSET : Math.max(TITLE_BAR_HEIGHT + SHEET_INSET, titleBarArea().height);
-
 /** Measured horizontal safe span of one pane's top chrome, in pane-local points. */
 export type TopChromeSafeSpan = { width: number; left: number; right: number };
 

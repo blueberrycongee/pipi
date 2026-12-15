@@ -9,6 +9,7 @@
 // they are stripped here, before the 120-character budget is spent.
 
 const DEFAULT_IMAGE_FALLBACK = "[Image]";
+const PREVIEW_SCAN_MAX_CHARS = 32_768;
 
 const isSpace = (c) => c === " " || c === "\t" || c === "\n" || c === "\r" || c === "\f" || c === "\v";
 
@@ -88,21 +89,19 @@ function stripBlockNoise(text) {
   return out.join("\n");
 }
 
-function closingBracket(text, open) {
-  let depth = 0;
-  for (let at = open; at < text.length; at++) {
+function bracketCloseTable(text) {
+  const close = new Int32Array(text.length).fill(-1);
+  const open = [];
+  for (let at = 0; at < text.length; at++) {
     const c = text[at];
     if (c === "\\") {
       at++;
       continue;
     }
-    if (c === "[") depth++;
-    else if (c === "]") {
-      depth--;
-      if (depth === 0) return at;
-    }
+    if (c === "[") open.push(at);
+    else if (c === "]" && open.length) close[open.pop()] = at;
   }
-  return -1;
+  return close;
 }
 
 function closingParen(text, open) {
@@ -159,12 +158,14 @@ function partialLinkEnd(text, start) {
  * so neither `file://` nor `https://` source can leak into the row.
  */
 function expandLinks(text, imageFallback) {
-  let out = "";
+  const out = [];
+  const bracketClose = bracketCloseTable(text);
   let at = 0;
+  let missingParen = false;
   while (at < text.length) {
     const c = text[at];
     if (c === "\\" && at + 1 < text.length) {
-      out += text.slice(at, at + 2);
+      out.push(text.slice(at, at + 2));
       at += 2;
       continue;
     }
@@ -172,13 +173,18 @@ function expandLinks(text, imageFallback) {
     const image = c === "!" && text[at + 1] === "[";
     const bracket = image ? at + 1 : c === "[" ? at : -1;
     if (bracket >= 0) {
-      const close = closingBracket(text, bracket);
+      const close = bracketClose[bracket];
+      if (close === -1 && text.indexOf("]", bracket + 1) === -1) {
+        out.push(text.slice(at));
+        break;
+      }
       if (close > bracket && text[close + 1] === "(") {
         const label = text.slice(bracket + 1, close).trim();
-        const end = closingParen(text, close + 1);
+        const end = missingParen ? -1 : closingParen(text, close + 1);
+        if (end === -1 && !missingParen && text.indexOf(")", close + 2) === -1) missingParen = true;
         const shown = label || (image ? imageFallback : "");
         if (end >= 0) {
-          out += shown;
+          out.push(shown);
           at = end + 1;
           continue;
         }
@@ -186,15 +192,15 @@ function expandLinks(text, imageFallback) {
         const destStart = close + 2;
         const destEnd = partialLinkEnd(text, destStart);
         const partial = text.slice(destStart, destEnd).trimEnd();
-        out += shown + (/(?:…|\.\.\.)$/.test(partial) ? "…" : "");
+        out.push(shown + (/(?:…|\.\.\.)$/.test(partial) ? "…" : ""));
         at = destEnd;
         continue;
       }
     }
-    out += c;
+    out.push(c);
     at++;
   }
-  return out;
+  return out.join("");
 }
 
 
@@ -232,6 +238,7 @@ export function previewMarkdownSource(value, options = {}) {
   if (value === undefined || value === null) return "";
   const imageFallback = typeof options.imageFallback === "string" && options.imageFallback ? options.imageFallback : DEFAULT_IMAGE_FALLBACK;
   let text = String(value);
+  if (text.length > PREVIEW_SCAN_MAX_CHARS) text = text.slice(0, PREVIEW_SCAN_MAX_CHARS);
   if (!text.trim()) return "";
   text = stripProtocolNoise(text);
   text = stripHtmlComments(text);

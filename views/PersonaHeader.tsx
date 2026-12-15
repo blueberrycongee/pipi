@@ -21,6 +21,7 @@ import {
 } from "../store/app";
 import { backend } from "../store/backend";
 import { pipListeningCompanion } from "../store/prefs";
+import { isSplitOpen } from "../store/split";
 import { Button, IconButton } from "../ui/Button";
 import { Icon } from "../ui/Icon";
 import { appForeground, EASING, LayerActive, popupHiddenStyle, popupLeavingStyle, popupStyle } from "../ui/motion";
@@ -589,13 +590,14 @@ export function PersonaHeader(props: {
   /** The identity itself: on mobile a bar-riding glass pill; on desktop the avatar standing over its name plate, and in a split the panel's chevron beside the name. */
 
   const renderCapsule = () => {
+    const dimmed = () => isSplitOpen() && props.focused !== undefined && !props.focused();
     return (
       <BaseButton
         testID="persona-header-capsule"
         accessibilityLabel={props.drawer ? tr("Super Agent Details", "Super Agent 详情") : tr("Edit Super Agent", "编辑 Super Agent")}
         tooltip={props.drawer ? tip(tr("Super Agent Details", "Super Agent 详情"), "mod+shift+i", "bottom") : undefined}
         onPress={props.drawer ? () => togglePersonaInspector(persona()?.personaId ?? "default", "primary") : undefined}
-        class="pointer-events-auto items-center"
+        class={`pointer-events-auto items-center transition-opacity duration-150 motion-reduce:transition-none ${dimmed() ? "opacity-65" : "opacity-100"}`}
       >
         <View
           testID="persona-header-avatar-frame"

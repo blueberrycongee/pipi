@@ -5,7 +5,7 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { tempDir } from "../tests/node-temp.mjs";
-import { indexPath, indexDeltaPath, indexEntry, loadIndex, readSessionFileFull, saveIndex, scanSessionFile, scanSessionListFile, titleWords } from "./session-index.mjs";
+import { USAGE_FOLD, compareEntries, indexEntries, indexPath, indexDeltaPath, indexEntry, loadIndex, readSessionFileFull, saveIndex, scanSessionFile, scanSessionListFile, titleWords } from "./session-index.mjs";
 
 const writePiSession = (firstText) => {
   const dir = tempDir("pipi-session-index-");
@@ -537,4 +537,88 @@ test("compaction merges entries scanned while the snapshot is being written", as
   const reloaded = await loadIndex();
   assert.ok(reloaded.files[fileC], "the entry is readable after the next save");
   assert.ok(fs.readFileSync(indexPath(), "utf8").length > 0);
+});
+
+test("cached full entries lacking usageFold rescan on full indexEntries while light listing hits cache untouched", async () => {
+  const dir = tempDir("pipi-session-index-usagefold-");
+  const file = path.join(dir, "session.jsonl");
+  const t = new Date(2026, 11, 15, 10, 15, 0);
+  writeLines(file, [
+    { type: "session", id: "s_fold", timestamp: t.toISOString() },
+    { type: "message", timestamp: t.toISOString(), message: { role: "user", content: "hi", timestamp: t.getTime() } },
+  ]);
+  const stat = fs.statSync(file);
+  const legacyFull = await scanSessionFile(file, stat);
+  delete legacyFull.usageFold;
+  for (const part of Object.values(legacyFull.daily)) delete part.hours;
+
+  const index = { files: { [file]: legacyFull }, dirty: false };
+  const [lightHit] = await indexEntries(index, [file], { light: true });
+  assert.equal(lightHit, legacyFull, "light listing returns legacy full entry without rescanning");
+  assert.equal(lightHit.usageFold, undefined);
+  assert.equal(index.dirty, false);
+
+  const [fullRescanned] = await indexEntries(index, [file]);
+  assert.equal(fullRescanned.usageFold, USAGE_FOLD);
+  const dayKey = Object.keys(fullRescanned.daily)[0];
+  assert.deepEqual(fullRescanned.daily[dayKey].hours["10"], [0, 0, 0]);
+  assert.equal(index.dirty, true);
+});
+
+test("appending into a new hour matches fullScan and never mutates prior hours arrays", async () => {
+  const dir = tempDir("pipi-session-index-append-hour-");
+  const file = path.join(dir, "session.jsonl");
+  const h9 = new Date(2026, 11, 15, 9, 20, 0);
+  const h10 = new Date(2026, 11, 15, 10, 5, 0);
+  writeLines(file, [
+    { type: "session", id: "s_hour_append", timestamp: h9.toISOString() },
+    { type: "message", timestamp: h9.toISOString(), message: { role: "user", content: "hour nine", timestamp: h9.getTime() } },
+    {
+      type: "message",
+      timestamp: h9.toISOString(),
+      message: {
+        role: "assistant",
+        timestamp: h9.getTime(),
+        content: [],
+        provider: "anthropic",
+        model: "claude-sonnet-4-5",
+        usage: { input: 100, output: 50, totalTokens: 150, cost: { total: 0.01 } },
+      },
+    },
+  ]);
+  const index = { files: {}, dirty: false };
+  const prior = await indexEntry(index, file);
+  const dayKey = Object.keys(prior.daily)[0];
+  const priorHoursSnapshot = JSON.parse(JSON.stringify(prior.daily[dayKey].hours));
+
+  appendLines(file, [
+    { type: "message", timestamp: h10.toISOString(), message: { role: "user", content: "hour ten", timestamp: h10.getTime() } },
+    {
+      type: "message",
+      timestamp: h10.toISOString(),
+      message: {
+        role: "assistant",
+        timestamp: h10.getTime(),
+        content: [],
+        provider: "anthropic",
+        model: "claude-sonnet-4-5",
+        usage: { input: 200, output: 100, totalTokens: 300, cost: { total: 0.02 } },
+      },
+    },
+  ]);
+
+  const merged = await indexEntry(index, file);
+  const full = await fullScan(file);
+  assert.deepEqual(merged, full);
+  assert.deepEqual(merged.daily[dayKey].hours["9"], [150, 0.01, 0]);
+  assert.deepEqual(merged.daily[dayKey].hours["10"], [300, 0.02, 0]);
+  assert.deepEqual(prior.daily[dayKey].hours, priorHoursSnapshot, "prior cached hours were not mutated in place");
+});
+
+test("compareEntries prefers current usageFold when mtime and full scan tie", () => {
+  const older = { mtimeMs: 1000, scan: "full" };
+  const newer = { mtimeMs: 1000, scan: "full", usageFold: USAGE_FOLD };
+  assert.ok(compareEntries(newer, older) > 0);
+  assert.ok(compareEntries(older, newer) < 0);
+  assert.equal(compareEntries(newer, { ...newer }), 0);
 });

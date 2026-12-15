@@ -1,8 +1,15 @@
 // Pure message_edit protocol cleanup and snapshot overlay helpers shared
 // between Node sidecars and the QuickJS client. Keep zero `node:*` imports.
 
-const runawaySilentStart = /^(?:\[edited\]|<no-reply\s*\/>|<pipi-noop\s*\/>)[ \t]*(?:\r?\n[ \t]*)+(?:user[ \t]*(?:\r?\n[ \t]*)+)?<USER_REQUEST>/i;
-const runawayProtocolShell = /(?:(?:^(?:\[edited\]|<no-reply\s*\/>|<pipi-noop\s*\/>)[ \t]*(?:\r?\n[ \t]*)+|^user[ \t]*(?:\r?\n[ \t]*)+)?<USER_REQUEST>\s*<pipi-message\b(?:[^>\"']|\"[^\"]*\"|'[^']*')*>[\s\S]*?<\/pipi-message>\s*<\/USER_REQUEST>(?:\s*<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>)?)/gim;
+// Zero-width format characters are not visible prose. They are stripped only
+// for visibility/protocol detection; substantive text is never rewritten.
+const invisibleNoise = /[\u200b-\u200d\u2060\ufeff]/g;
+export const stripInvisibleNoise = (text) => String(text ?? "").replace(invisibleNoise, "");
+export const hasVisibleText = (text) => stripInvisibleNoise(text).trim().length > 0;
+
+const silentEnding = /^(?:\[edited\]|<no-reply\s*\/?>|<pipi-noop\s*\/?>)$/i;
+const runawaySilentStart = /^(?:\[edited\]|<no-reply\s*\/?>|<pipi-noop\s*\/?>)[ \t]*(?:\r?\n[ \t]*)+(?:user[ \t]*(?:\r?\n[ \t]*)+)?<USER_REQUEST>/i;
+const runawayProtocolShell = /(?:(?:^(?:\[edited\]|<no-reply\s*\/?>|<pipi-noop\s*\/?>)[ \t]*(?:\r?\n[ \t]*)+|^user[ \t]*(?:\r?\n[ \t]*)+)?<USER_REQUEST>\s*<pipi-message\b(?:[^>\"']|\"[^\"]*\"|'[^']*')*>[\s\S]*?<\/pipi-message>\s*<\/USER_REQUEST>(?:\s*<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>)?)/gim;
 
 const insideFence = (text, offset) => {
   let fence;
@@ -32,20 +39,39 @@ export const stripRunawayProtocolShell = (text) => {
   });
 };
 
-const silentMarkerLine = (line) => {
-  const trimmed = line.trim();
-  const unwrapped = trimmed.replace(/^`+/, "").replace(/`+$/, "").trim();
-  return /^(?:\[edited\]|<no-reply\s*\/>|<pipi-noop\s*\/>)$/i.test(unwrapped);
+const canonicalSilentLine = (line) => {
+  const trimmed = stripInvisibleNoise(line).trim();
+  const unwrapped = trimmed.replace(/^`+/, "").replace(/`+$/, "");
+  return stripInvisibleNoise(unwrapped).trim();
+};
+
+export const silentMarkerLine = (line) => silentEnding.test(canonicalSilentLine(line));
+export const runawaySilentProtocolStart = (text) => runawaySilentStart.test(stripInvisibleNoise(text).trim());
+
+/** Exact protocol-only replies: one or more silent marker lines, never prose. */
+export const strictSilentProtocolReply = (raw) => {
+  if (typeof raw !== "string") return false;
+  const trimmed = stripInvisibleNoise(raw).trim();
+  if (!trimmed) return false;
+  const lines = trimmed.split(/\r?\n/);
+  if (lines.some((line) => /^ {0,3}(?:`{3,}|~{3,})/.test(line))) return false;
+  let marker = false;
+  for (const line of lines) {
+    if (!stripInvisibleNoise(line).trim()) continue;
+    if (!silentMarkerLine(line)) return false;
+    marker = true;
+  }
+  return marker;
 };
 
 /** A message opening on the silence protocol is silent however much noise follows the marker. */
-const silentProtocolOpening = (text) => {
-  const trimmed = text.trim();
+export const silentProtocolOpening = (text) => {
+  const trimmed = stripInvisibleNoise(text).trim();
   if (!trimmed) return false;
   const firstLine = trimmed.split(/\r?\n/, 1)[0];
   if (/^ {0,3}(?:`{3,}|~{3,})/.test(firstLine)) return false;
-  const unwrapped = trimmed.replace(/^`+/, "").trimStart();
-  return /^(?:\[edited\]|<no-reply\s*\/>|<pipi-noop\s*\/>)/i.test(unwrapped);
+  const unwrapped = stripInvisibleNoise(trimmed.replace(/^`+/, "")).trimStart();
+  return /^(?:\[edited\]|<no-reply\s*\/?>|<pipi-noop\s*\/?>)/i.test(unwrapped);
 };
 
 const stripSilentMarkerLines = (text) => {
@@ -71,26 +97,42 @@ const stripSilentMarkerLines = (text) => {
   }
   if (!removed) return text;
   const joined = kept.join("\n");
-  return joined.trim() ? joined.replace(/^\n+/, "").replace(/\n+$/, "") : "";
+  return hasVisibleText(joined) ? joined.replace(/^\n+/, "").replace(/\n+$/, "") : "";
 };
 
 /** Removes protocol-only endings without cutting inline prose that merely discusses them. */
 export const stripSilentProtocol = (text) => {
   if (typeof text !== "string") return text;
-  if (runawaySilentStart.test(text.trim()) || silentProtocolOpening(text)) return "";
-  return stripSilentMarkerLines(stripRunawayProtocolShell(text));
+  const detection = stripInvisibleNoise(text);
+  if (!detection.trim()) return "";
+  if (runawaySilentProtocolStart(detection) || silentProtocolOpening(detection)) return "";
+  const stripped = stripSilentMarkerLines(stripRunawayProtocolShell(text));
+  return hasVisibleText(stripped) ? stripped : "";
 };
 
 export const silentEditReply = (text) => {
-  const trimmed = text.trim();
-  return !trimmed || runawaySilentStart.test(trimmed) || !stripSilentProtocol(text).trim();
+  const trimmed = stripInvisibleNoise(text).trim();
+  return !trimmed || runawaySilentProtocolStart(trimmed) || !hasVisibleText(stripSilentProtocol(text));
 };
 
 export const visibleEditVersions = (versions) => (versions ?? []).flatMap((version) => {
   if (!version || typeof version.content !== "string") return [];
   const content = stripSilentProtocol(version.content);
-  return content.trim() && !silentEditReply(content) ? [{ ...version, content }] : [];
+  return hasVisibleText(content) && !silentEditReply(content) ? [{ ...version, content }] : [];
 });
+
+const protocolSurfaceBlock = (block) =>
+  block &&
+  typeof block === "object" &&
+  (block.type === "image" || block.type === "audio" || block.type === "resource" || block.type === "presented_media" || block.type === "created_persona" || block.type === "automation_receipt");
+
+const visibleAssistantSurface = (message) => {
+  if (message?.role !== "assistant") return false;
+  const text = messageText(message);
+  if (hasVisibleText(text) && !silentEditReply(text)) return true;
+  const content = message?.content;
+  return Array.isArray(content) && content.some((block) => protocolSurfaceBlock(block));
+};
 
 const cleanTextBlocks = (content, stripProtocol = true) => Array.isArray(content)
   ? content.map((block) => block?.type === "text" && typeof block.text === "string" ? { ...block, text: stripProtocol ? stripSilentProtocol(block.text) : stripRunawayProtocolShell(block.text) } : block)
@@ -132,7 +174,7 @@ export function editableMessage(messages) {
   for (let i = messages.length - 1; i >= 0; i--) {
     const message = messages[i];
     if (message.role === "user" && !backgroundDelivery(message)) return undefined;
-    if (message.role === "assistant" && message.stopReason === "stop" && answerText(message).trim() && !silentEditReply(answerText(message))) return message;
+    if (message.role === "assistant" && message.stopReason === "stop" && hasVisibleText(answerText(message)) && !silentEditReply(answerText(message))) return message;
   }
 }
 
@@ -163,6 +205,8 @@ export function editSnapshot(messages, edits, stripProtocol = true) {
     const editTurn = edits.some((edit) => edit.userAt === userAt && edit.turnAt !== undefined && message.timestamp >= edit.turnAt);
     const updated = editedMessage(message, edits, stripProtocol);
     if (!editTurn) return updated;
-    return { ...updated, silentEdit: true, content: updated.content.map((block) => block.type === "text" && silentEditReply(block.text) ? { ...block, text: "" } : block) };
+    const content = updated.content.map((block) => block.type === "text" && silentEditReply(block.text) ? { ...block, text: "" } : block);
+    const completion = { ...updated, content };
+    return visibleAssistantSurface(completion) ? completion : { ...completion, silentEdit: true };
   });
 }

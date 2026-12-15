@@ -20,6 +20,7 @@ import {
   VEIL_MIN_FADE_MS,
   VEIL_MIST_CUTOFF,
   VEIL_MIST_EPSILON,
+  VEIL_MIST_MAX_BLOCK_CHARS,
   VEIL_MIST_WEIGHT_DARK,
   VEIL_MIST_WEIGHT_LIGHT,
   veilBoost,
@@ -44,6 +45,7 @@ test("veil constants and cadence math", () => {
   expect(VEIL_MIN_FADE_MS).toBe(220);
   expect(VEIL_MAX_FADE_MS).toBe(340);
   expect(VEIL_EMA_SEED_MS).toBe(92);
+  expect(VEIL_MIST_MAX_BLOCK_CHARS).toBe(500);
   // duration = clamp(ema*3, 220, 340); seed 92 -> 276, fast stream -> floor, slow -> ceiling.
   expect(veilDurationMs(92)).toBe(276);
   expect(veilDurationMs(30)).toBe(220);

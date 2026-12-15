@@ -442,7 +442,7 @@ test("an already-open edit history mounts visible on fresh mount and on a recycl
   expect(recycled.height()).toBe(96);
 });
 
-test("a recycled PipBubbleView cell allocates 0 companion channels while non-tail and plays companion entrance when flipping to tail", async () => {
+test("a recycled PipBubbleView cell allocates 0 companion channels in 1:1 and plays companion entrance in group chats when flipping to tail", async () => {
   markRowsSeen(["prior-row"]);
   const makeRow = (id: string, rowId: string, tail: boolean): PipBubbleRow => ({
     kind: "pip-bubble",
@@ -458,15 +458,31 @@ test("a recycled PipBubbleView cell allocates 0 companion channels while non-tai
     pip: { lead: !tail, tail, indent: true },
   });
 
-  const currentRow = signal<PipBubbleRow>(makeRow("m1#b0", "m1", false));
+  const directRow = signal<PipBubbleRow>(makeRow("d1#b0", "d1", false));
+  const groupRow = signal<PipBubbleRow>(makeRow("m1#b0", "m1", false));
   const before = _pipCompanionEntranceAllocationsForProbe();
 
   _setTouchLayoutOverrideForTest(false);
   try {
+    // Default 1:1 personal agent bubble hides the left avatar column: 0 companion channels even on tail.
     PipBubbleView({
       get row() {
-        return currentRow();
+        return directRow();
       },
+    });
+    await wait(16);
+    expect(_pipCompanionEntranceAllocationsForProbe()).toBe(before);
+    directRow.set(makeRow("d2#b1", "d2", true));
+    await wait(16);
+    expect(_pipCompanionEntranceAllocationsForProbe()).toBe(before);
+    expect(isRowSeen("d2#b1#companion")).toBe(false);
+
+    // Group chat bubble (`showBubbleAvatar: true`): 0 while non-tail, +3 on each tail mount.
+    PipBubbleView({
+      get row() {
+        return groupRow();
+      },
+      presence: { showBubbleAvatar: true, onAvatarPress: () => {} },
     });
     await wait(16);
 
@@ -475,19 +491,19 @@ test("a recycled PipBubbleView cell allocates 0 companion channels while non-tai
     expect(isRowSeen("m1#b0#companion")).toBe(false);
 
     // Recycled cell transitions `tail: false -> true` onto a newly arriving tail bubble.
-    currentRow.set(makeRow("m2#b1", "m2", true));
+    groupRow.set(makeRow("m2#b1", "m2", true));
     await wait(16);
     expect(_pipCompanionEntranceAllocationsForProbe()).toBe(before + 3);
     expect(isRowSeen("m2#b1#companion")).toBe(true);
 
     // Transitioning back `tail: true -> false` does not allocate or mark the mid-cluster row's companion.
-    currentRow.set(makeRow("m3#b0", "m3", false));
+    groupRow.set(makeRow("m3#b0", "m3", false));
     await wait(16);
     expect(_pipCompanionEntranceAllocationsForProbe()).toBe(before + 3);
     expect(isRowSeen("m3#b0#companion")).toBe(false);
 
     // Transitioning `tail: false -> true` again plays the companion entrance for the new tail bubble.
-    currentRow.set(makeRow("m4#b1", "m4", true));
+    groupRow.set(makeRow("m4#b1", "m4", true));
     await wait(16);
     expect(_pipCompanionEntranceAllocationsForProbe()).toBe(before + 6);
     expect(isRowSeen("m4#b1#companion")).toBe(true);
@@ -556,6 +572,13 @@ test("launchSmsThrow skips empty, sparse top-of-thread, and scrolled-up surfaces
     expect(launchSmsThrow("u-bottom", "short bottom hop", { surface })).toBe(true);
     expect(wasSmsBubbleThrown("u-bottom", surface)).toBe(true);
     expect(isSmsBubbleFlying("u-bottom", surface)).toBe(true);
+
+    // 5. Rich user markdown skips Throw + Morph even at bottom so useSmsBubbleEntrance owns it (0pt jump).
+    expect(launchSmsThrow("u-rich-code", "Check `views/Rows.tsx`", { surface })).toBe(false);
+    expect(wasSmsBubbleThrown("u-rich-code", surface)).toBe(false);
+    expect(isSmsBubbleFlying("u-rich-code", surface)).toBe(false);
+    expect(launchSmsThrow("u-rich-fence", "```ts\nconst x = 1;\n```", { surface })).toBe(false);
+    expect(wasSmsBubbleThrown("u-rich-fence", surface)).toBe(false);
   } finally {
     resetSmsThrows(surface);
     registerThrowLayerRoot(undefined, surface);

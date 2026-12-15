@@ -1,9 +1,10 @@
 import { cleanup, createAnimatedValue, effect, platform, reduceMotion, signal, Text, untracked, View } from "nsh";
 import { Button as BaseButton } from "nsh/base";
-import { tr } from "../lib/i18n";
+import { tp, tr } from "../lib/i18n";
 import { compactLayout, MOBILE_COMPOSER_PILL_HEIGHT } from "../lib/layout";
 import { glassDuringResize } from "../lib/resize";
 import { FONT_SIZES } from "../store/prefs";
+import { DotMatrixSpinner } from "../ui/DotMatrixSpinner";
 import { GlassPill } from "../ui/Glass";
 import { Icon } from "../ui/Icon";
 import { EASING, SPRING } from "../ui/motion";
@@ -88,14 +89,118 @@ const SCROLL_PILL_SURFACE =
       ? "rounded-full border-[0.5px] border-hairline bg-popover/76 shadow-field hover:border-hairline-hover hover:bg-popover/86 active:bg-popover/90 dark:bg-popover/72 dark:shadow-field-dark dark:hover:bg-popover/82 dark:active:bg-popover/86"
       : "rounded-full border-[0.5px] border-hairline bg-popover shadow-field hover:border-hairline-hover hover:bg-muted active:bg-muted";
 
+/** Assistant-visible row kinds counted for the scrolled-away "N new" pill badge. */
+export const ASSISTANT_VISIBLE_ROW_KINDS = new Set<string>([
+  "text",
+  "media",
+  "persona-card",
+  "automation-receipt",
+  "delivery",
+]);
+
+export interface TailAnchorCounter<T extends { id: string }> {
+  reset(rows: readonly T[]): number;
+  sync(rows: readonly T[], away: boolean): number;
+  count(): number;
+}
+
+/**
+ * Tail-anchored unseen-message counter for scrolled-away transcripts:
+ * - Immune to streaming updates on the same row ID (`seenIds`).
+ * - Immune to prepended earlier history (only scans rows strictly after `lastAnchorId`).
+ * - Immune to fold/unfold UI state (operates on raw transcript rows).
+ * - Resets cleanly on return to bottom, pill click, session switch, or whole-list reload.
+ */
+export function createTailAnchorCounter<T extends { id: string }>(
+  isCounted: (row: T) => boolean,
+): TailAnchorCounter<T> {
+  let lastAnchorId: string | undefined;
+  let seenIds = new Set<string>();
+  let count = 0;
+
+  const reset = (rows: readonly T[]) => {
+    count = 0;
+    lastAnchorId = rows.length > 0 ? rows[rows.length - 1]!.id : undefined;
+    seenIds = new Set<string>();
+    for (const row of rows) {
+      if (isCounted(row)) seenIds.add(row.id);
+    }
+    return count;
+  };
+
+  const sync = (rows: readonly T[], away: boolean) => {
+    if (!away) return reset(rows);
+    const anchorIdx = lastAnchorId ? rows.findIndex((row) => row.id === lastAnchorId) : -1;
+    if (anchorIdx < 0) {
+      lastAnchorId = rows.length > 0 ? rows[rows.length - 1]!.id : undefined;
+      seenIds = new Set<string>();
+      for (const row of rows) {
+        if (isCounted(row)) seenIds.add(row.id);
+      }
+      return count;
+    }
+    for (let i = anchorIdx + 1; i < rows.length; i++) {
+      const row = rows[i]!;
+      if (isCounted(row) && !seenIds.has(row.id)) {
+        seenIds.add(row.id);
+        count += 1;
+      }
+    }
+    if (rows.length > 0) lastAnchorId = rows[rows.length - 1]!.id;
+    return count;
+  };
+
+  return { reset, sync, count: () => count };
+}
+
+type ScrollPillState = "waiting" | "streaming" | "new" | "default";
+
 /** Floating pill shown when the reader scrolls up past the follow threshold,
  * or when a long reply pauses at the reading horizon, offering a crisp return to the bottom. */
-export function ScrollToBottomPill(props: { visible: boolean; bottom: number; onPress: () => void }) {
+export function ScrollToBottomPill(props: {
+  visible: boolean;
+  bottom: number;
+  onPress: () => void;
+  waiting?: boolean;
+  streaming?: boolean;
+  newCount?: number;
+}) {
   const mounted = signal(false);
   const opacity = createAnimatedValue(0);
   const translateY = createAnimatedValue(8);
   const scale = createAnimatedValue(0.94);
   let timer: ReturnType<typeof setTimeout> | undefined;
+
+  const state = (): ScrollPillState => {
+    if (props.waiting) return "waiting";
+    if (props.streaming) return "streaming";
+    if ((props.newCount ?? 0) > 0) return "new";
+    return "default";
+  };
+
+  const label = () => {
+    switch (state()) {
+      case "waiting":
+        return tr("Waiting for input", "等待回答");
+      case "streaming":
+        return tr("Responding", "正在输出");
+      case "new":
+        return tp(props.newCount ?? 0, "{count} new", "{count} new", "{count} 条新消息");
+      default:
+        return tr("Jump to latest", "回到最新");
+    }
+  };
+
+  const leading = () => {
+    const s = state();
+    if (s === "waiting") {
+      return <View testID="scroll-pill-waiting-dot" class="size-1.5 shrink-0 rounded-full bg-brand" />;
+    }
+    if (s === "streaming") {
+      return <DotMatrixSpinner size={10} class="shrink-0" />;
+    }
+    return undefined;
+  };
 
   effect(() => {
     const show = props.visible;
@@ -160,7 +265,8 @@ export function ScrollToBottomPill(props: { visible: boolean; bottom: number; on
               class={`${props.visible ? "pointer-events-auto" : "pointer-events-none"} ${uiHeight(28)} flex-row items-center gap-1.5 px-3 ${SCROLL_PILL_SURFACE} ${PRESS} ${PRESS_SCALE} ${FOCUS_RING}`}
               style={platform.os === "linux" ? undefined : glassDuringResize(GLASS_REGULAR)}
             >
-              <Text class={`${uiType("xs")} font-medium text-foreground`}>{tr("Jump to latest", "回到最新")}</Text>
+              {leading()}
+              <Text class={`${uiType("xs")} font-medium text-foreground ${state() === "new" ? "tabular-nums" : ""}`}>{label()}</Text>
               <View class="rotate-180">
                 <Icon name="arrowUp" size={12} tone="muted-foreground" />
               </View>
@@ -170,7 +276,9 @@ export function ScrollToBottomPill(props: { visible: boolean; bottom: number; on
           <View class={props.visible ? "pointer-events-auto" : "pointer-events-none"}>
             <GlassPill
               size="sm"
-              label={tr("Jump to latest", "回到最新")}
+              leading={leading()}
+              label={label()}
+              labelClass={state() === "new" ? "tabular-nums" : undefined}
               accessibilityLabel={tr("Scroll to bottom", "滚动到底部")}
               onPress={props.onPress}
               trailing={

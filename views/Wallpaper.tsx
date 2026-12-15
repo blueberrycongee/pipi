@@ -21,6 +21,7 @@ import {
   type ViewStyle,
 } from "nsh";
 import { Button as BaseButton } from "nsh/base";
+import { isAvailable as desktopAvailable, windowState } from "nsh/desktop";
 import { tr } from "../lib/i18n";
 import { edgeFade } from "../lib/scroll-mask";
 import { glassDuringResize } from "../lib/resize";
@@ -30,6 +31,7 @@ import {
   DEFAULT_WALLPAPER_ADJUSTMENT,
   DYNAMIC_WALLPAPER_ENABLED,
   hexToRgb,
+  isAnimatedWallpaperEffect,
   isAvailableWallpaperEffect,
   isDefaultAdjustment,
   isDynamicWallpaperConfig,
@@ -38,8 +40,10 @@ import {
   MIN_WALLPAPER_ZOOM,
   panAdjustment,
   resolveWallpaperPreset,
+  shouldPauseWallpaper,
   WALLPAPER_PRESET_SHADERS,
   WALLPAPER_SHADERS,
+  wallpaperPresetRenderScale,
   wallpaperPresetUniforms,
   wallpaperShaderUniforms,
   zoomAdjustmentAround,
@@ -63,9 +67,10 @@ import {
   wallpaperThemeColors,
   wallpaperVideoClickAction,
 } from "../store/app";
+import { isOnboardingOpen } from "../store/onboarding";
 import { accentColor, themePreset } from "../store/prefs";
 import { Button, IconButton } from "../ui/Button";
-import { EASING, FloatingLayer, LayerActive } from "../ui/motion";
+import { appForeground, EASING, FloatingLayer, LayerActive } from "../ui/motion";
 import { GLASS_REGULAR, HEADER_GLASS, PAGE_GLASS, WALLPAPER_FROST } from "../ui/styles";
 import { uiType } from "../ui/typography";
 
@@ -101,14 +106,29 @@ function wallpaperKindOf(config: WallpaperConfig): "shader" | "video" | "image" 
   return config.kind ?? (config.preset ? "shader" : isVideoWallpaperPath(config.path) ? "video" : "image");
 }
 
+function readWindowVisibility(): { windowVisible?: boolean; windowMinimized?: boolean } {
+  if (!desktopAvailable) return {};
+  const win = windowState();
+  if (!win) return {};
+  return { windowVisible: win.visible, windowMinimized: win.minimized };
+}
+
+function isSystemWallpaperPaused(): boolean {
+  const { windowVisible, windowMinimized } = readWindowVisibility();
+  return shouldPauseWallpaper({
+    dynamicEnabled: DYNAMIC_WALLPAPER_ENABLED,
+    surfacePaused: isOnboardingOpen(),
+    userPaused: false,
+    reducedMotion: reduceMotion(),
+    pauseMode: wallpaperPauseMode(),
+    lifecycle: appForeground() ? "active" : lifecycle(),
+    windowVisible,
+    windowMinimized,
+  });
+}
+
 function isGlobalWallpaperPaused(): boolean {
-  if (!DYNAMIC_WALLPAPER_ENABLED) return true;
-  if (wallpaperPaused() || reduceMotion()) return true;
-  const mode = wallpaperPauseMode();
-  const state = lifecycle();
-  if (mode === "inactive" && state !== "active") return true;
-  if (mode === "background" && state === "background") return true;
-  return false;
+  return wallpaperPaused() || isSystemWallpaperPaused();
 }
 
 function flushLureTarget(nx: number, ny: number) {
@@ -187,7 +207,29 @@ export function notifyWallpaperPointerLeave() {
 export function triggerWallpaperInteraction(pageX?: number, pageY?: number) {
   if (!DYNAMIC_WALLPAPER_ENABLED) return;
   const wp = wallpaper();
-  if (!wp || !wallpaperInteractive()) return;
+  if (!wp || !wallpaperInteractive() || isSystemWallpaperPaused()) return;
+
+  const kind = wallpaperKindOf(wp);
+  if (kind === "video") {
+    const action = wallpaperVideoClickAction();
+    if (action === "pause") {
+      toggleWallpaperPaused();
+      return;
+    }
+    if (wallpaperPaused()) return;
+    if (action === "burst") {
+      clearTimeout(burstTimer);
+      videoSpeedBoost.set(1.85);
+      burstTimer = setTimeout(() => {
+        videoSpeedBoost.set(1.0);
+      }, 650);
+    } else if (action === "seek") {
+      videoSeekTick.set(videoSeekTick() + 1);
+    }
+    return;
+  }
+
+  if (wallpaperPaused()) return;
   if (typeof pageX === "number" && typeof pageY === "number") {
     cursorX.set(clamp01(pageX / Math.max(windowViewport.width, 1)));
     cursorY.set(clamp01(pageY / Math.max(windowViewport.height, 1)));
@@ -197,22 +239,6 @@ export function triggerWallpaperInteraction(pageX?: number, pageY?: number) {
 
   clickPulse.set(1.0);
   void clickPulse.timing(0, { duration: 1400, easing: EASING.exit });
-
-  const kind = wp.kind ?? (isVideoWallpaperPath(wp.path) ? "video" : "image");
-  if (kind === "video") {
-    const action = wallpaperVideoClickAction();
-    if (action === "burst") {
-      clearTimeout(burstTimer);
-      videoSpeedBoost.set(1.85);
-      burstTimer = setTimeout(() => {
-        videoSpeedBoost.set(1.0);
-      }, 650);
-    } else if (action === "seek") {
-      videoSeekTick.set(videoSeekTick() + 1);
-    } else if (action === "pause") {
-      toggleWallpaperPaused();
-    }
-  }
 }
 
 export function notifyWallpaperClick(pageX: number, pageY: number) {
@@ -255,12 +281,22 @@ const WALLPAPER_OVERSCAN = 1.06;
 const WALLPAPER_INTERACTIVE_OVERSCAN = 1.09;
 const PARALLAX_MAX_PX = 14;
 
+/** Primary live-shader underlay props as last evaluated, exported for headless tests. */
+export const wallpaperShaderProbe = {
+  mounted: false,
+  preset: "" as WallpaperPreset | "",
+  renderScale: 1,
+  paused: false,
+};
+
 function EffectSurface(props: {
   effect: WallpaperEffect;
   config: WallpaperConfig;
   adjustment: WallpaperAdjustment;
   alpha?: number;
   paused?: boolean;
+  renderScale?: number;
+  probe?: boolean;
 }) {
   const layerActive = LayerActive();
   const isDark = () => colorScheme() === "dark";
@@ -274,13 +310,18 @@ function EffectSurface(props: {
 
   const isPaused = () => {
     if (!DYNAMIC_WALLPAPER_ENABLED) return false;
-    if (props.paused || !layerActive()) return true;
-    if (wallpaperPaused() || reduceMotion()) return true;
-    const mode = wallpaperPauseMode();
-    const state = lifecycle();
-    if (mode === "inactive" && state !== "active") return true;
-    if (mode === "background" && state === "background") return true;
-    return false;
+    const { windowVisible, windowMinimized } = readWindowVisibility();
+    return shouldPauseWallpaper({
+      dynamicEnabled: DYNAMIC_WALLPAPER_ENABLED,
+      surfacePaused: props.paused,
+      layerActive: layerActive(),
+      userPaused: wallpaperPaused(),
+      reducedMotion: reduceMotion(),
+      pauseMode: wallpaperPauseMode(),
+      lifecycle: appForeground() ? "active" : lifecycle(),
+      windowVisible,
+      windowMinimized,
+    });
   };
 
   const interactiveActive = () => DYNAMIC_WALLPAPER_ENABLED && !props.paused && wallpaperInteractive() && !isPaused();
@@ -290,7 +331,7 @@ function EffectSurface(props: {
   let seekSegment = 0;
 
   effect(() => {
-    if (props.paused || !layerActive()) return;
+    if (isPaused()) return;
     const e = agentActivityEnergy();
     untracked(() => {
       void energyLevel.timing(e, { duration: 1200, easing: EASING.entrance });
@@ -393,6 +434,32 @@ function EffectSurface(props: {
   });
 
   const activePreset = (): WallpaperPreset => resolveWallpaperPreset(props.config.preset) ?? "jelly";
+  const activePresetRenderScale = (preset: WallpaperPreset): number =>
+    wallpaperPresetRenderScale(preset, props.renderScale);
+
+  effect(() => {
+    if (!props.probe) return;
+    if (canRender() && kind() === "shader") {
+      const preset = activePreset();
+      wallpaperShaderProbe.mounted = true;
+      wallpaperShaderProbe.preset = preset;
+      wallpaperShaderProbe.renderScale = activePresetRenderScale(preset);
+      wallpaperShaderProbe.paused = isPaused();
+    } else {
+      wallpaperShaderProbe.mounted = false;
+      wallpaperShaderProbe.preset = "";
+      wallpaperShaderProbe.renderScale = 1;
+      wallpaperShaderProbe.paused = false;
+    }
+  });
+
+  cleanup(() => {
+    if (!props.probe) return;
+    wallpaperShaderProbe.mounted = false;
+    wallpaperShaderProbe.preset = "";
+    wallpaperShaderProbe.renderScale = 1;
+    wallpaperShaderProbe.paused = false;
+  });
 
   const activePresetUniforms = () => {
     // The window's rectangle inside the shader's box, in its uv — while the
@@ -443,6 +510,7 @@ function EffectSurface(props: {
               <Shader
                 source={WALLPAPER_PRESET_SHADERS[preset()]}
                 uniforms={activePresetUniforms()}
+                renderScale={activePresetRenderScale(preset())}
                 paused={isPaused()}
                 class="absolute inset-0"
               />
@@ -512,7 +580,7 @@ function EffectSurface(props: {
                 <ShaderEffect
                   source={WALLPAPER_SHADERS[shaderEffect()]}
                   uniforms={activeEffectUniforms(shaderEffect())}
-                  paused={isPaused()}
+                  paused={isPaused() || !isAnimatedWallpaperEffect(shaderEffect())}
                   class="absolute inset-0 overflow-hidden"
                 >
                   {renderMediaContent()}
@@ -538,6 +606,8 @@ export function CroppedWallpaperSurface(props: {
   effect?: WallpaperEffect;
   alpha?: number;
   paused?: boolean;
+  renderScale?: number;
+  probe?: boolean;
 }) {
   const adjustment = computed(() =>
     clampAdjustment(props.adjustment ?? props.config.adjustment),
@@ -550,6 +620,8 @@ export function CroppedWallpaperSurface(props: {
       adjustment={adjustment()}
       alpha={props.alpha}
       paused={props.paused}
+      renderScale={props.renderScale}
+      probe={props.probe}
     />
   );
 }
@@ -557,7 +629,7 @@ export function CroppedWallpaperSurface(props: {
 /** The wallpaper laid once under the whole window: every region above it —
  * the sidebar's frost, the page's wash — shows the same picture, so it runs
  * on from one into the next. */
-export function WallpaperUnderlay() {
+export function WallpaperUnderlay(props: { paused?: boolean; probe?: boolean } = {}) {
   return (
     <If when={wallpaper()}>
       {(wp) => (
@@ -571,7 +643,12 @@ export function WallpaperUnderlay() {
               }
             }}
           >
-            <CroppedWallpaperSurface config={wp()} effect={wallpaperEffect()} />
+            <CroppedWallpaperSurface
+              config={wp()}
+              effect={wallpaperEffect()}
+              paused={props.paused}
+              probe={props.probe}
+            />
           </View>
         </If>
       )}

@@ -15,7 +15,7 @@ import {
   personalAgents,
 } from "../store/app";
 import { ensureDoc, revealDoc } from "../store/docs";
-import { focusedPane, isSplitOpen, openSplit } from "../store/split";
+import { focusedPane, isSplitOpen, openSplit, splitTarget } from "../store/split";
 import { IconButton } from "../ui/Button";
 import { Icon } from "../ui/Icon";
 import { keepLast } from "../ui/motion";
@@ -23,7 +23,7 @@ import { StageCanvas, StageHeader } from "../ui/StageSurface";
 import { FOCUS_RING, PRESS } from "../ui/styles";
 import { uiHeight, uiType } from "../ui/typography";
 import { DocEditor } from "./DocEditor";
-import { toggleGroupDrawerHere } from "./GroupChat";
+import { toggleGroupDrawerHere, toggleSplitGroupDrawerHere } from "./GroupChat";
 import { activeSplitPersonaId } from "./SplitPane";
 import { OwnerAvatar, personaOf } from "./persona-meta";
 
@@ -39,6 +39,10 @@ export function toggleAgentSpaceHere() {
   if (isStageView()) return;
   const insp = personaInspector();
   if (isSplitOpen() && focusedPane() === "split") {
+    if (splitTarget()?.kind === "group") {
+      toggleSplitGroupDrawerHere();
+      return;
+    }
     const splitPid = activeSplitPersonaId();
     if (splitPid) {
       if (insp.open && insp.targetPane === "split") closePersonaInspector();
@@ -109,10 +113,12 @@ export function PersonaRulesStage() {
 
   const personaTitle = (
     <View testID="agent-space-persona-title" class="min-w-0 flex-row items-center gap-2">
-      <OwnerAvatar personaId={personaId()} size={20} />
-      <Text class="max-w-[160px] truncate text-[13px] font-medium text-foreground">{persona().name}</Text>
-      <Text class="text-[13px] text-subtle">·</Text>
-      <Text class="font-mono text-[13px] font-medium text-muted-foreground">PERSONA.md</Text>
+      <View class="shrink-0">
+        <OwnerAvatar personaId={personaId()} size={20} />
+      </View>
+      <Text class="min-w-0 shrink max-w-[160px] truncate text-[13px] font-medium text-foreground">{persona().name}</Text>
+      <Text class="shrink-0 text-[13px] text-subtle">·</Text>
+      <Text class="min-w-0 shrink truncate font-mono text-[13px] font-medium text-muted-foreground">PERSONA.md</Text>
     </View>
   );
 

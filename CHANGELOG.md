@@ -11,6 +11,25 @@ Format guidelines for contributors and agents are defined in `AGENTS.md` (`## Re
 
 ### Fixed
 
+## v0.3.16 (2026-12-15)
+
+### New
+
+- **In-conversation search (`⌘F`)**: Find text across coding sessions, Super Agent chats, split panes, and group chats with instant navigation and subtle highlights while keeping document search intact.
+- **Desktop notifications**: Opt-in native notifications alert you when a Super Agent or group sends a visible reply while you are away or viewing another thread, and jump straight there on click.
+- **Session rhythm & cost estimates in Usage**: Track hourly sessions for Today alongside weekly and monthly counts, switch charts across Sessions, Tokens, and Cost, and see API-equivalent cost estimates for current subscription models.
+
+### Improved
+
+- **Redesigned Shortcuts & keyboard flow**: Browse and search shortcuts with physical keycaps (`⌘/`), navigate Settings and split panes (`⌘⌥←/→`) smoothly from the keyboard, and spot active panes with gentle peripheral dimming.
+- **Cleaner chats & everyday polish**: Desktop 1:1 Super Agent chats hide redundant left avatars for wider reading room, sent messages support safe lightweight Markdown, command palette rows show engine icons and live status dots, scroll pills reflect live reply state, and automation errors use a calm monochrome layout with expandable details.
+- **Cross-platform chrome & faster performance**: Windows and Linux title bars and docked inspectors follow native geometry, live wallpaper shaders scale efficiently and pause when hidden, streaming blur-in eliminates subview churn, and memory search runs up to 150× faster.
+
+### Fixed
+
+- **Accurate Super Agent unread badges**: Silent runs, internal relays, and empty protocol turns no longer leave phantom unread badges on Super Agents.
+- **Group chat stability & focus safety**: Fixed a group-dispatch error that could interrupt the daemon or leave members stuck typing, scoped group stops to the active group only, kept split document editors from stealing focus after closing Settings, and restored click-to-resume on paused video wallpapers.
+
 ## v0.3.15 (2026-12-15)
 
 ### New

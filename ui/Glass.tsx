@@ -75,10 +75,12 @@ export function GlassButton(props: {
  */
 export function GlassPill(props: {
   label?: string;
+  labelClass?: string;
   accessibilityLabel: string;
   onPress?: () => void;
   icon?: IconName;
   iconTone?: Tone;
+  leading?: JSX.Element;
   trailing?: JSX.Element;
   size?: "md" | "sm";
   disabled?: boolean;
@@ -110,12 +112,13 @@ export function GlassPill(props: {
       style={LIQUID_GLASS_STYLE}
     >
       {props.icon ? <Icon name={props.icon} size={small() ? 14 : 16} tone={props.iconTone ?? "foreground"} /> : null}
+      {props.leading}
       {props.label ? (
         <Text
           maxFontSizeMultiplier={1.4}
           adjustsFontSizeToFit
           minimumFontScale={0.8}
-          class={`shrink line-clamp-1 font-medium text-foreground ${small() ? "text-sm" : "text-base"}`}
+          class={`shrink line-clamp-1 font-medium text-foreground ${small() ? "text-sm" : "text-base"} ${props.labelClass ?? ""}`}
         >
           {props.label}
         </Text>

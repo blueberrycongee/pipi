@@ -1,7 +1,8 @@
 import { platform, safeArea, Scroll, signal, Text, View } from "nsh";
 import { Dialog } from "nsh/base";
-import { tr, tf } from "../lib/i18n";
+import { activeLanguage, tr, tf } from "../lib/i18n";
 import { hapticMedium, hapticSelection } from "../lib/layout";
+import { formatPipTurnSummary } from "../lib/pip-status";
 import { copyText } from "../store/app";
 import {
   beginPipReply,
@@ -91,6 +92,17 @@ function MobileBubbleActions(props: { message: PipMessageSnapshot; text: string;
           <MobileBubbleActionRow testID="mobile-bubble-copy" icon="copy" label={tr("Copy", "拷贝")} onPress={props.onCopy} />
         </If>
         <MobileBubbleActionRow testID="mobile-bubble-reply" icon="quote" label={tr("Reply", "回复")} onPress={props.onReply} />
+        <If when={Boolean(props.message.turnMeta?.hasDetails && props.message.onToggleProcess)}>
+          <MobileBubbleActionRow
+            testID="pip-process-toggle"
+            icon="thinking"
+            label={(props.message.processOpen?.() ?? false) ? tr("Hide process", "收起过程") : tr("Show process", "查看过程")}
+            onPress={() => {
+              props.message.onToggleProcess?.();
+              closeMobileBubbleSheet();
+            }}
+          />
+        </If>
         <If when={Boolean(props.text)}>
           <MobileBubbleActionRow testID="mobile-bubble-select" label={tr("Select Text", "选择文本")} onPress={showTextSelection} />
         </If>
@@ -119,6 +131,7 @@ export function MobileBubbleSheetLayer() {
   const state = () => sheet();
   const message = () => state()?.message;
   const text = () => message()?.copyText || message()?.text || "";
+  const turnSummary = () => formatPipTurnSummary(message()?.turnMeta, activeLanguage());
   const selecting = () => state()?.mode === "select";
   const close = () => closeMobileBubbleSheet();
 
@@ -153,6 +166,9 @@ export function MobileBubbleSheetLayer() {
             </Text>
             <If when={!selecting() && Boolean(message()?.author)}>
               <Text class={`line-clamp-1 ${uiType("sm")} text-muted-foreground`}>{message()?.author ?? ""}</Text>
+            </If>
+            <If when={!selecting() && Boolean(turnSummary())}>
+              <Text testID="pip-menu-turn-summary" class={`line-clamp-1 ${uiType("xs")} text-subtle`}>{turnSummary()}</Text>
             </If>
           </View>
           <GlassButton icon="x" size="sm" label={tr("Close", "关闭")} onPress={close} />

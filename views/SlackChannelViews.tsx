@@ -24,7 +24,7 @@ import type {
   ChannelSetupBubbleProps,
   ChannelUiAdapter,
 } from "./ChannelRegistry";
-import { BubbleTail, PipAvatarBadge, smsIncomingRadius } from "./PipPresence";
+import { BubbleTail, smsIncomingRadius } from "./PipPresence";
 
 const NARROW_PANE_WIDTH = 340;
 const COPY_RESET_MS = 1800;
@@ -596,15 +596,9 @@ export function SlackSetupBubble(props: ChannelSetupBubbleProps) {
           lastMeasuredHeight = height;
         }}
       >
-        <View class={`flex-row items-end ${isTouchLayout() ? "" : "gap-3"}`} style={entrance}>
-          <If when={!isTouchLayout()}>
-            <View class="w-7 shrink-0 pb-0.5">
-              <PipAvatarBadge presence={props.presence} rowId={() => "slack-setup"} testID="slack-bubble-avatar" />
-            </View>
-          </If>
-          <View class="min-w-0 flex-1 items-start">
-            <View
-              testID="slack-setup-bubble"
+        <View class="min-w-0 items-start" style={entrance}>
+          <View
+            testID="slack-setup-bubble"
               class={`relative self-start ${textCap()} ${smsIncomingRadius(true, true)} corner-squircle bg-sms-incoming px-3.5 py-2.5`}
             >
               <BubbleTail side="left" tone="sms-incoming" />
@@ -707,7 +701,6 @@ export function SlackSetupBubble(props: ChannelSetupBubbleProps) {
                 </View>
               </If>
             </View>
-          </View>
         </View>
       </View>
     </If>

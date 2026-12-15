@@ -3,6 +3,7 @@ import {
   cleanup,
   type CompositeAnimation,
   computed,
+  context,
   createAnimatedValue,
   effect,
   type JSX,
@@ -12,6 +13,7 @@ import {
   signal,
   untracked,
   View,
+  type ViewRef,
   type ViewStyle,
 } from "nsh";
 import { glassDuringResize } from "../lib/resize";
@@ -26,6 +28,16 @@ export const RIGHT_INSPECTOR_WIDTH = 308;
 /** Minimum pane width for desktop docked (push) layout; narrower panes or splits slide in as a frosted overlay. */
 export const RIGHT_INSPECTOR_DOCK_THRESHOLD = 820;
 
+export interface RightInspectorFrameValue {
+  /** Width in points currently occupied by a docked right inspector to the right of the pane. */
+  dockedRightInset: () => number;
+}
+
+/** Exposes the active docked inspector width to pane-internal top chrome so caption avoidance clears without ghost padding. */
+export const RightInspectorFrameContext = context<RightInspectorFrameValue>({
+  dockedRightInset: () => 0,
+});
+
 const EXIT_UNMOUNT_MS = 210;
 const OVERLAY_SCRIM_OPACITY = 0.45;
 const IS_MAC = platform.os === "macos";
@@ -36,8 +48,12 @@ interface PortalOverlayEntry {
 }
 
 const overlayHostCount = signal(0);
+const overlayInspectorCount = signal(0);
 const portalOverlays = signal<readonly PortalOverlayEntry[]>([]);
 let nextPortalOverlayId = 1;
+
+/** True while any `RightInspector` is currently presented as a floating overlay or mobile sheet. */
+export const isRightInspectorOverlayOpen = () => overlayInspectorCount() > 0;
 
 /**
  * Window-level portal host for `RightInspector` overlays.
@@ -112,6 +128,11 @@ export function RightInspector(props: {
   dockedTestID?: string;
   overlayTestID?: string;
   backdropTestID?: string;
+  accessibilityLabel?: string;
+  /** Skip focusing the overlay dialog root when an inner control (e.g. group rename input) owns initial focus. */
+  suppressInitialFocus?: () => boolean;
+  /** Called after the inspector closes so the host pane can restore focus to its surface. */
+  onRestoreFocus?: () => void;
   mobileTitle?: () => string;
   inspector: () => JSX.Element;
   /** Primary pane content to sit beside the docked inspector; omit for overlay-only hosts (e.g. SplitPane). */
@@ -147,6 +168,18 @@ export function RightInspector(props: {
   const dockedActive = computed(() => platform.desktop && props.open() && canDock());
   const overlayActive = computed(() => platform.desktop && props.open() && overlayAllowed() && !canDock());
   const mobileActive = computed(() => !platform.desktop && props.open() && overlayAllowed());
+
+  let countedOverlay = false;
+  const syncOverlayCount = (active: boolean) => {
+    if (active === countedOverlay) return;
+    countedOverlay = active;
+    overlayInspectorCount.update((n) => Math.max(0, n + (active ? 1 : -1)));
+  };
+  effect(() => {
+    const active = overlayActive() || mobileActive();
+    untracked(() => syncOverlayCount(active));
+  });
+  cleanup(() => syncOverlayCount(false));
 
   // ── Docked animation state ───────────────────────────────────────────────
   const initialDocked = untracked(dockedActive);
@@ -245,6 +278,11 @@ export function RightInspector(props: {
   const backdropOpacity = createAnimatedValue(initialOverlay ? OVERLAY_SCRIM_OPACITY : 0);
   let overlayAnim: CompositeAnimation | null = null;
   let overlayTimer: ReturnType<typeof setTimeout> | undefined;
+  let panelRef: ViewRef | undefined;
+  let focusTimer: ReturnType<typeof setTimeout> | undefined;
+  let needsInitialFocus = untracked(overlayActive);
+  let restoreFocusPending = false;
+  let disposed = false;
 
   const clearOverlayTimer = () => {
     if (overlayTimer !== undefined) {
@@ -252,6 +290,68 @@ export function RightInspector(props: {
       overlayTimer = undefined;
     }
   };
+  const clearFocusTimer = () => {
+    if (focusTimer !== undefined) {
+      clearTimeout(focusTimer);
+      focusTimer = undefined;
+    }
+  };
+  const scheduleOverlayFocus = () => {
+    clearFocusTimer();
+    if (disposed || !untracked(overlayActive) || untracked(() => Boolean(props.suppressInitialFocus?.()))) {
+      needsInitialFocus = false;
+      return;
+    }
+    focusTimer = setTimeout(() => {
+      focusTimer = undefined;
+      if (disposed || !untracked(overlayActive) || untracked(() => Boolean(props.suppressInitialFocus?.()))) return;
+      panelRef?.focus();
+    }, 0);
+  };
+  const handleOverlayPanelRef = (node: ViewRef | undefined) => {
+    panelRef = node;
+    if (node && needsInitialFocus) {
+      needsInitialFocus = false;
+      scheduleOverlayFocus();
+    }
+  };
+
+  let prevOverlayForFocus = false;
+  effect(() => {
+    const active = overlayActive();
+    untracked(() => {
+      if (active && !prevOverlayForFocus) {
+        needsInitialFocus = true;
+        if (panelRef) {
+          needsInitialFocus = false;
+          scheduleOverlayFocus();
+        }
+      } else if (!active && prevOverlayForFocus) {
+        needsInitialFocus = false;
+        clearFocusTimer();
+        panelRef?.blur();
+      }
+      prevOverlayForFocus = active;
+    });
+  });
+
+  let prevOpenForRestore = untracked(props.open);
+  effect(() => {
+    const nowOpen = props.open();
+    untracked(() => {
+      if (nowOpen) {
+        restoreFocusPending = false;
+      } else if (prevOpenForRestore) {
+        restoreFocusPending = true;
+        queueMicrotask(() => {
+          if (disposed || !restoreFocusPending || untracked(props.open)) return;
+          restoreFocusPending = false;
+          props.onRestoreFocus?.();
+        });
+      }
+      prevOpenForRestore = nowOpen;
+    });
+  });
 
   let overlayInitialized = false;
   let prevOverlay = initialOverlay;
@@ -319,7 +419,11 @@ export function RightInspector(props: {
         onPress={props.onClose}
       />
       <View
+        ref={handleOverlayPanelRef}
         testID={overlayActive() ? props.overlayTestID : undefined}
+        role="dialog"
+        accessibilityLabel={props.accessibilityLabel}
+        focusable={overlayActive()}
         class={`absolute bottom-0 right-0 top-0 w-[308px] max-w-[86%] border-l-[0.5px] border-hairline shadow-popover ${overlaySurfaceClass()}`}
         style={{
           transform: [{ translateX: overlaySlideX }],
@@ -354,11 +458,16 @@ export function RightInspector(props: {
   });
 
   cleanup(() => {
+    disposed = true;
+    restoreFocusPending = false;
+    needsInitialFocus = false;
     unregisterPortal();
     clearDockedTimer();
     clearOverlayTimer();
+    clearFocusTimer();
     dockedAnim?.stop();
     overlayAnim?.stop();
+    panelRef = undefined;
   });
 
   const inlineOverlayNode = (
@@ -412,10 +521,12 @@ export function RightInspector(props: {
 
   return (
     <>
-      <View class="relative min-w-0 flex-1">
-        {props.children}
-        {inlineOverlayNode}
-      </View>
+      <RightInspectorFrameContext.Provider value={{ dockedRightInset: () => (dockedActive() ? RIGHT_INSPECTOR_WIDTH : 0) }}>
+        <View class="relative min-w-0 flex-1">
+          {props.children}
+          {inlineOverlayNode}
+        </View>
+      </RightInspectorFrameContext.Provider>
       {dockedNode}
       {mobileNode}
     </>

@@ -9,6 +9,12 @@ export interface MessageEditRecord {
   userAt?: number;
 }
 
+export function stripInvisibleNoise(text: unknown): string;
+export function hasVisibleText(text: unknown): boolean;
+export function silentMarkerLine(line: string): boolean;
+export function silentProtocolOpening(text: string): boolean;
+export function strictSilentProtocolReply(text: unknown): boolean;
+export function runawaySilentProtocolStart(text: string): boolean;
 export function stripRunawayProtocolShell(text: string): string;
 export function stripSilentProtocol(text: string): string;
 export function silentEditReply(text: string): boolean;

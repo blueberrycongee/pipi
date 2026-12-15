@@ -17,12 +17,16 @@ import {
   currentRuntimeCeiling,
   currentView,
   daemonSessionOfId,
+  daemonStatusOf,
   hasProbedAgents,
   isAgentNotInstalledFailure,
+  isCompareOpen,
+  isPaletteOpen,
   isStageView,
   openAgentSpace,
   openPersonaInspector,
   onStoreTeardown,
+  pendingDialog,
   personaInspector,
   personalAgents,
   placeLabel,
@@ -36,7 +40,9 @@ import { storedPersonaAgentChoice, storedSessionChoice } from "../store/prefs";
 import {
   focusedPane,
   focusPane,
+  focusPaneSurface,
   isSplitOpen,
+  registerPaneFocus,
   setSplitLiveSession,
   setSplitRatio,
   SPLIT_RATIO_DEFAULT,
@@ -59,6 +65,7 @@ import {
   DURATION,
   EASING,
   keepLast,
+  LayerActive,
   PATIENCE_MS,
   popupHiddenStyle,
   popupLeavingStyle,
@@ -69,14 +76,17 @@ import { RollingText } from "../ui/RollingText";
 import { FOCUS_RING, GLASS_REGULAR, POPUP, PRESS, WALLPAPER_FROST } from "../ui/styles";
 import { tip } from "../ui/Tip";
 import { uiHeight, uiType } from "../ui/typography";
-import { FOLLOW_THRESHOLD, footOf, HORIZON_GAP, INPUT_WINDOW_MS, RELEASE_SETTLE_MS, scrollPillBottom, ScrollToBottomPill, type ScrollMode, UPWARD_GUARD_MS } from "./chat-scroll";
+import { ASSISTANT_VISIBLE_ROW_KINDS, createTailAnchorCounter, FOLLOW_THRESHOLD, footOf, HORIZON_GAP, INPUT_WINDOW_MS, RELEASE_SETTLE_MS, scrollPillBottom, ScrollToBottomPill, type ScrollMode, UPWARD_GUARD_MS } from "./chat-scroll";
 import { chatRowsExpansion, processTurnTracker } from "./Chat";
+import { findInChatRows, type ChatFindMatch } from "../lib/find-in-chat";
 import { Composer, type ComposerStore } from "./Composer";
 import { DocEditor } from "./DocEditor";
+import { createFindController, FindBar, findBarTop } from "./FindBar";
 import { GroupChat } from "./GroupChat";
 import { isKnownMissingPath, MediaStreamContext } from "./Media";
 import { allocateProseConversation, evictProseConversation } from "./Prose";
 import { createFoldController, TranscriptRow, TranscriptScopeContext, type ChatRow, type TranscriptPaneScope } from "./Rows";
+import { createSheetOpen } from "./create-sheet";
 import { AgentSettingsTab, isAgentInspectorEditing } from "./AgentSettingsTab";
 import { PersonaHeader } from "./PersonaHeader";
 import { PersonaQuestionBubble } from "./PersonaQuestion";
@@ -740,6 +750,18 @@ function SplitChatView(props: { chat: () => SplitChatController; proseBucket: ()
   let ending: ViewRef | undefined;
   const scrollMode = signal<ScrollMode>("tail");
   const bottomFollowing = computed(() => scrollMode() === "tail" || scrollMode() === "horizon");
+  const newMessageCount = signal(0);
+  const tailCounter = createTailAnchorCounter<{ id: string; kind: string }>((row) => ASSISTANT_VISIBLE_ROW_KINDS.has(row.kind));
+  let trackedSplitScrollKey = untracked(() => c().key);
+  effect(() => {
+    const key = c().key;
+    const rows = c().rows();
+    const away = !bottomFollowing();
+    const resetting = key !== trackedSplitScrollKey;
+    trackedSplitScrollKey = key;
+    const next = resetting ? tailCounter.reset(rows) : tailCounter.sync(rows, away);
+    if (untracked(newMessageCount) !== next) newMessageCount.set(next);
+  });
   const distanceFromEnd = signal(0);
   const activePromptId = signal<string | undefined>(undefined);
   let stagedPromptSeen = "";
@@ -1183,7 +1205,10 @@ function SplitChatView(props: { chat: () => SplitChatController; proseBucket: ()
     if (animated) list?.scrollToEnd({ animated: true });
     else scheduleEndSettle(2);
   };
-  const jumpToLatest = () => follow(!reduceMotion());
+  const jumpToLatest = () => {
+    newMessageCount.set(tailCounter.reset(untracked(() => c().rows())));
+    follow(!reduceMotion());
+  };
 
   // A newly staged prompt starts the same reading contract as the primary chat:
   // with history above it rides toward the horizon; at the conversation's start it simply follows the tail.
@@ -1334,6 +1359,7 @@ function SplitChatView(props: { chat: () => SplitChatController; proseBucket: ()
     if (!untracked(isSplitOpen)) resetSplitFolds();
   });
 
+  let findMatchOfRef: (rowId: string) => "none" | "match" | "current" = () => "none";
   const splitScope: TranscriptPaneScope = {
     folds: splitFolds,
     isPersona: persona,
@@ -1344,6 +1370,7 @@ function SplitChatView(props: { chat: () => SplitChatController; proseBucket: ()
     reportHorizon: reportSplitHorizon,
     codingUserBubbleCaps: SPLIT_USER_BUBBLE_CAPS,
     allowPrimaryActions: false,
+    findMatchOf: (rowId) => findMatchOfRef(rowId),
   };
 
   const trackProcessRows = processTurnTracker();
@@ -1389,6 +1416,34 @@ function SplitChatView(props: { chat: () => SplitChatController; proseBucket: ()
     splitFolds.setProcessTurns(trackProcessRows(visibleRows, display.processOf, foldKey));
     return visibleRows;
   });
+
+  const find = createFindController<ChatFindMatch>({
+    target: "split-chat",
+    search: (query) =>
+      findInChatRows(listRows(), query, {
+        lang: activeLanguage(),
+        isExpanded: (id) => splitFolds.isOpen(id, false),
+      }),
+    onJump: (match) => {
+      disengageFollow(false);
+      inputAt = Date.now();
+      list?.scrollToIndex({ index: match.index, viewPosition: 0.5, animated: !untracked(reduceMotion) });
+    },
+    onRestoreFocus: () => c().requestFocus(),
+  });
+  findMatchOfRef = find.matchOf;
+
+  let prevSplitFindKey = untracked(() => c().key);
+  effect(() => {
+    const key = c().key;
+    const splitOpen = isSplitOpen();
+    untracked(() => {
+      if (!splitOpen || key !== prevSplitFindKey) {
+        prevSplitFindKey = key;
+        if (find.open()) find.close(false);
+      }
+    });
+  });
   const hasRunningTurn = computed(() => {
     const rows = listRows();
     for (let at = rows.length - 1; at >= 0; at--) {
@@ -1424,6 +1479,11 @@ function SplitChatView(props: { chat: () => SplitChatController; proseBucket: ()
     }
     return undefined;
   };
+
+  effect(() => {
+    const ctrl = c();
+    cleanup(registerPaneFocus("split", () => ctrl.requestFocus()));
+  });
 
   const composerStore: ComposerStore = {
     isActive: () => isSplitOpen() && !isStageView(),
@@ -1685,6 +1745,9 @@ function SplitChatView(props: { chat: () => SplitChatController; proseBucket: ()
       <ScrollToBottomPill
         visible={showTranscript() && !bottomFollowing() && distanceFromEnd() > FOLLOW_THRESHOLD}
         bottom={scrollPillBottom(foot().end)}
+        waiting={Boolean(c().pendingDialog()) || daemonStatusOf(c().daemonId()) === "blocked"}
+        streaming={c().running()}
+        newCount={newMessageCount()}
         onPress={() => {
           jumpToLatest();
         }}
@@ -1732,6 +1795,19 @@ function SplitChatView(props: { chat: () => SplitChatController; proseBucket: ()
           onOpenDetails={(id) => openPersonaInspector(id, "split")}
         />
       </If>
+      <FindBar
+        open={find.open}
+        focusTick={find.focusTick}
+        top={() => findBarTop(persona())}
+        query={find.query}
+        hasSettledQuery={find.hasSettledQuery}
+        activeIndex={find.activeIndex}
+        total={find.total}
+        onQueryChange={find.setQuery}
+        onNext={find.stepNext}
+        onPrev={find.stepPrev}
+        onClose={() => find.close(true)}
+      />
 
       {/* Unified Composer — exact same component & capabilities as the primary pane, docked over the transcript's measured foot. */}
       <View
@@ -1751,6 +1827,11 @@ function SplitChatView(props: { chat: () => SplitChatController; proseBucket: ()
         overlayOnly
         allowOverlay={() => !isStageView()}
         escapeBlocked={isAgentInspectorEditing}
+        accessibilityLabel={tr("Super Agent Details", "Super Agent 详情")}
+        onRestoreFocus={() => {
+          if (!isSplitOpen() || isStageView() || isPaletteOpen() || isCompareOpen() || createSheetOpen() || pendingDialog()) return;
+          focusPaneSurface("split");
+        }}
         overlayTestID="persona-inspector-overlay"
         backdropTestID="persona-inspector-backdrop"
         mobileTitle={() => tr("Super Agent Details", "Super Agent 详情")}
@@ -1862,7 +1943,9 @@ export function SplitPane() {
             {/* Pane body: document editor or live chat */}
             <View class="relative min-h-0 flex-1">
               {target().kind === "doc" ? (
-                <DocEditor path={(target() as Extract<SplitTarget, { kind: "doc" }>).path} pane="split" />
+                <LayerActive.Provider value={() => !isStageView()}>
+                  <DocEditor path={(target() as Extract<SplitTarget, { kind: "doc" }>).path} pane="split" />
+                </LayerActive.Provider>
               ) : target().kind === "group" ? (
                 <GroupChat groupId={(target() as Extract<SplitTarget, { kind: "group" }>).groupId} pane="split" />
               ) : (

@@ -22,7 +22,7 @@ import { EASING } from "../ui/motion";
 import { QrCode } from "../ui/QrCode";
 import { FOCUS_RING, PRESS } from "../ui/styles";
 import { bubbleType, uiType } from "../ui/typography";
-import { BubbleTail, PipAvatarBadge, smsIncomingRadius, type PipPresenceScope } from "./PipPresence";
+import { BubbleTail, smsIncomingRadius, type PipPresenceScope } from "./PipPresence";
 
 export { weChatBubbleMode, type WeChatBubbleMode };
 
@@ -362,21 +362,14 @@ export function WeChatPairingBubble(props: {
           lastMeasuredHeight = height;
         }}
       >
-        <View class={`flex-row items-end ${isTouchLayout() ? "" : "gap-3"}`} style={entrance}>
-          <If when={!isTouchLayout()}>
-            <View class="w-7 shrink-0 pb-0.5">
-              <PipAvatarBadge presence={props.presence} rowId={() => "wechat-setup"} testID="wechat-bubble-avatar" />
-            </View>
-          </If>
-          <View class="min-w-0 flex-1 items-start">
-            <If when={mode() === "connect"}>
-              <If when={ownQr() !== undefined} else={connectBubble()}>
-                {qrBubble()}
-              </If>
+        <View class="min-w-0 items-start" style={entrance}>
+          <If when={mode() === "connect"}>
+            <If when={ownQr() !== undefined} else={connectBubble()}>
+              {qrBubble()}
             </If>
-            <If when={mode() === "pairing"}>{pairingBubble()}</If>
-            <If when={mode() === "paired"}>{pairedBubble()}</If>
-          </View>
+          </If>
+          <If when={mode() === "pairing"}>{pairingBubble()}</If>
+          <If when={mode() === "paired"}>{pairedBubble()}</If>
         </View>
       </View>
     </If>

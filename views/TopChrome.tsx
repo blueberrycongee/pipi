@@ -84,6 +84,7 @@ import {
 } from "../ui/styles";
 import { tip } from "../ui/Tip";
 import { uiHeight, uiType } from "../ui/typography";
+import { RightInspectorFrameContext } from "./RightInspector";
 import {
   OpenDocumentsSection,
   PopoverDocFooter,
@@ -113,6 +114,7 @@ function TopChromeCircleButton(props: {
   icon: IconName;
   label: string;
   shortcut?: string;
+  tipAlign?: "start" | "center" | "end";
   active?: boolean;
   disabled?: boolean;
   onPress: () => void;
@@ -123,7 +125,7 @@ function TopChromeCircleButton(props: {
         ref={props.buttonRef}
         testID={props.testID}
         accessibilityLabel={props.label}
-        tooltip={tip(props.label, props.shortcut, "bottom")}
+        tooltip={tip(props.label, props.shortcut, "bottom", props.tipAlign)}
         disabled={props.disabled}
         onPress={props.onPress}
         class={`pointer-events-auto size-9 shrink-0 items-center justify-center rounded-full ${GLASS_ISLAND_SURFACE} ${GLASS_ISLAND_INTERACTIVE} ${PRESS} ${PRESS_SCALE} ${FOCUS_RING} disabled:opacity-40`}
@@ -231,7 +233,7 @@ function DocPill(props: { pane: "primary" | "split"; path: () => string | undefi
         const p = props.path();
         if (p) Menu.popup(documentActionMenuItems(p, isSplit), e.pagePosition);
       }}
-      class={`pointer-events-auto h-9 min-w-0 max-w-full flex-row items-center gap-1.5 rounded-full pl-3 pr-2.5 transition-colors duration-150 ease-out-quint motion-reduce:transition-none ${GLASS_ISLAND_SURFACE} ${GLASS_ISLAND_INTERACTIVE} ${FOCUS_RING}`}
+      class={`pointer-events-auto h-9 min-w-0 max-w-full flex-row items-center gap-1.5 rounded-full pl-3 pr-2.5 transition duration-150 ease-out-quint motion-reduce:transition-none ${GLASS_ISLAND_SURFACE} ${GLASS_ISLAND_INTERACTIVE} ${FOCUS_RING} ${isSplitOpen() && !isFocused() ? "opacity-65" : "opacity-100"}`}
       style={probeTopChromeStyle(glassDuringResize(GLASS_ISLAND_STYLE))}
     >
       <If when={isFocused()}>
@@ -419,7 +421,10 @@ export function TopChrome(props: {
     }
     return 12;
   });
-  const rightInset = computed(() => (isRightmost() ? titleBarRightPadding(titleBarArea().right, 12, 0) : 12));
+  const inspectorFrame = RightInspectorFrameContext();
+  const rightInset = computed(() =>
+    isRightmost() ? titleBarRightPadding(titleBarArea().right, 12, inspectorFrame.dockedRightInset()) : 12,
+  );
 
   const stripWidth = signal(0);
   const leftClusterWidth = signal(0);
@@ -645,6 +650,7 @@ export function TopChrome(props: {
                       testID="top-chrome-more"
                       icon="more"
                       label={tr("More actions", "更多操作")}
+                      tipAlign="end"
                       onPress={() => {
                         const doc = props.mode() === "doc" ? props.docPath?.() : undefined;
                         void Menu.popup(doc ? documentActionMenuItems(doc, false) : codingSessionActionMenuItems());
@@ -657,6 +663,7 @@ export function TopChrome(props: {
                     icon="info"
                     label={tr("Super Agent Details", "Super Agent 详情")}
                     shortcut="mod+shift+i"
+                    tipAlign="end"
                     active={personaInspector().open && personaInspector().targetPane === "primary"}
                     onPress={toggleAgentSpace}
                   />

@@ -1,7 +1,7 @@
-import { trFor, type Lang } from "./i18n";
+import { tfFor, trFor, type Lang } from "./i18n";
 import { daemonSessionHasLiveWork, type DaemonSession } from "../pi/daemon";
 import type { Row, ToolRow } from "../pi/transcript";
-import { classifyTool, describePipActiveStep, elapsedSeconds, type ProcessStep, selectActiveStep } from "../pi/turns";
+import { classifyTool, describePipActiveStep, elapsedSeconds, spokenDuration, type PipTurnMeta, type ProcessStep, selectActiveStep } from "../pi/turns";
 
 export type PipPhase =
   | "idle"
@@ -88,6 +88,21 @@ export function formatElapsedCompact(ms: number): string {
   const seconds = total % 60;
   if (hours > 0) return minutes > 0 ? `${hours}h ${minutes}m` : `${hours}h`;
   return seconds > 0 ? `${minutes}m ${seconds}s` : `${minutes}m`;
+}
+
+/** Formats a settled Pip turn's concise duration and tool summary for status cards and message menus. */
+export function formatPipTurnSummary(meta: PipTurnMeta | undefined, lang: Lang): string {
+  if (!meta) return "";
+  const parts: string[] = [];
+  if (meta.durationMs !== undefined) {
+    parts.push(
+      meta.durationMs < 1000
+        ? trFor(lang, "Under 1s", "不到 1 秒")
+        : tfFor(lang, "Finished in {duration}", "用时 {duration}", { duration: spokenDuration(meta.durationMs, lang) }),
+    );
+  }
+  if (meta.summary) parts.push(meta.summary);
+  return parts.join(" · ");
 }
 
 /** Collects the rows belonging to the trailing in-flight turn (ignoring queued user bubbles behind it). */

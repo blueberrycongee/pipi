@@ -6,6 +6,8 @@ import { chatStage, chatStagePadding, mobileUserBubbleCaps, pipBubbleCaps, SMS_U
 import { computePipFocusCorridor, PIP_FOCUS_TAPBACK_WIDTH, type PipFocusCorridorGeometry } from "../lib/pip-focus-corridor";
 import { edgeFadeMask } from "../lib/scroll-mask";
 import { choosePipMenuPlacement, PIP_MENU_GAP, PIP_MENU_MARGIN } from "../lib/pip-menu-position";
+import { formatPipTurnSummary } from "../lib/pip-status";
+import { hasUserMarkdown } from "../lib/user-markdown";
 import { Pip } from "../mascot/Pip";
 import type { Mood } from "../mascot/geometry";
 import { copyMessage, toast } from "../store/app";
@@ -40,10 +42,11 @@ import { PipMessageAdornments, pipMenuNode, pipMessageNode } from "./PipAdornmen
 import { personaHeaderClearance } from "./PersonaHeader";
 import { BubbleTail } from "./PipPresence";
 import { PipBubbleBlocks, type PipBubbleRow } from "./Prose";
+import { UserMarkdown } from "./UserMarkdown";
 import { beginMeasuredPipReply, faithfulFocusReplica, measurePipFocusFrame, primePipFocusMeasurement, registerPipFocusRoot } from "./pip-focus-measure";
 export { beginMeasuredPipLongPressFocus, beginMeasuredPipReply } from "./pip-focus-measure";
 
-function MenuItem(props: { icon?: "quote" | "image" | "copy"; label: string; testID: string; onPress: () => void; chevron?: boolean }) {
+function MenuItem(props: { icon?: "quote" | "image" | "copy" | "thinking"; label: string; testID: string; onPress: () => void; chevron?: boolean }) {
   return (
     <View
       testID={props.testID}
@@ -285,6 +288,11 @@ export function PipMessageMenuLayer() {
     const room = overlayRoom();
     return room === undefined ? undefined : Math.max(32, Math.floor(room - 30));
   };
+  const menuTime = () => {
+    const ts = validTimestamp(shown()?.at);
+    return ts !== undefined ? conversationTime(ts, Date.now(), activeLanguage()) : "";
+  };
+  const turnSummary = () => formatPipTurnSummary(shown()?.turnMeta, activeLanguage());
 
   return (
     <View ref={(node: ViewRef | undefined) => root.set(node)} class="pointer-events-none absolute inset-0 z-40">
@@ -324,14 +332,34 @@ export function PipMessageMenuLayer() {
                     closePipMessageMenu();
                   }}
                 />
-                <If when={validTimestamp(shown()!.at)}>
-                  {(ts) => (
-                    <View class="mt-0.5 border-t-[0.5px] border-hairline px-2 pt-1.5 pb-0.5">
-                      <Text testID="pip-menu-time" class={`${uiType("2xs")} tabular-nums text-subtle`}>
-                        {conversationTime(ts(), Date.now(), activeLanguage())}
-                      </Text>
-                    </View>
-                  )}
+                <If when={Boolean(shown()!.turnMeta?.hasDetails && shown()!.onToggleProcess)}>
+                  <MenuItem
+                    testID="pip-process-toggle"
+                    icon="thinking"
+                    label={(shown()!.processOpen?.() ?? false) ? tr("Hide process", "收起过程") : tr("Show process", "查看过程")}
+                    onPress={() => {
+                      shown()!.onToggleProcess?.();
+                      closePipMessageMenu();
+                    }}
+                  />
+                </If>
+                <If when={Boolean(menuTime() || turnSummary())}>
+                  <View class="mt-0.5 gap-0.5 border-t-[0.5px] border-hairline px-2 pb-0.5 pt-1.5">
+                    <If when={menuTime()}>
+                      {(time) => (
+                        <Text testID="pip-menu-time" class={`${uiType("2xs")} tabular-nums text-subtle`}>
+                          {time()}
+                        </Text>
+                      )}
+                    </If>
+                    <If when={turnSummary()}>
+                      {(summary) => (
+                        <Text testID="pip-menu-turn-summary" class={`truncate ${uiType("2xs")} text-subtle`}>
+                          {summary()}
+                        </Text>
+                      )}
+                    </If>
+                  </View>
                 </If>
               </View>
             )}
@@ -508,6 +536,7 @@ function FocusPipBubble(props: { target: PipFocusTarget; lift: ReturnType<typeof
 function FocusUserBubble(props: { target: PipFocusTarget; lift: ReturnType<typeof createAnimatedValue>; scroll: FocusScrollProps; ids: FocusIds }) {
   const radius = userRadius(props.target);
   const images = () => (props.target.imageBlocks?.length ?? 0) > 0 || props.target.images > 0;
+  const rich = () => Boolean(props.target.text && hasUserMarkdown(props.target.text));
   return (
     <View testID={props.ids.bubble} class="pointer-events-none max-w-full items-end gap-1.5">
       <If when={images()}>
@@ -522,7 +551,12 @@ function FocusUserBubble(props: { target: PipFocusTarget; lift: ReturnType<typeo
           {(props.target.tail ?? props.target.last ?? true) ? <BubbleTail side="right" tone="brand" /> : null}
           <FocusScrolledContent clipClass={`${radius} corner-squircle`} contentClass="gap-1.5 px-3.5 py-[7px]" part="text" scroll={props.scroll}>
             <View>
-              <Text class={`${bubbleType()} text-brand-foreground`}>{props.target.text}</Text>
+              <If
+                when={rich()}
+                else={<Text class={`${bubbleType()} text-brand-foreground`}>{props.target.text}</Text>}
+              >
+                <UserMarkdown text={props.target.text} tone="brand" rowId={props.target.rowId} interactive={false} />
+              </If>
             </View>
           </FocusScrolledContent>
         </View>
@@ -536,7 +570,7 @@ function FocusReplyLayout(props: { target: PipFocusTarget; lift: ReturnType<type
     const box = props.frame;
     if (!box) return undefined;
     return props.target.side === "left"
-      ? Math.max(0, Math.round(box.x - 40))
+      ? Math.max(0, Math.round(box.x))
       : Math.max(0, Math.round(box.paneWidth - (box.x + box.width)));
   };
   const outerClass = () => `pointer-events-none ${pad() === undefined ? chatStagePadding(true) : ""}`.trim();
@@ -548,11 +582,8 @@ function FocusReplyLayout(props: { target: PipFocusTarget; lift: ReturnType<type
     return (
       <View class={outerClass()} style={outerStyle()}>
         <View class={`pointer-events-none ${chatStage(true)}`}>
-          <View class="pointer-events-none flex-row items-start gap-3">
-            <View class="pointer-events-none w-7 shrink-0" />
-            <View class="pointer-events-none min-w-0 flex-1 items-start">
-              <FocusPipBubble target={props.target} lift={props.lift} scroll={props.scroll} ids={props.ids} />
-            </View>
+          <View class="pointer-events-none min-w-0 items-start">
+            <FocusPipBubble target={props.target} lift={props.lift} scroll={props.scroll} ids={props.ids} />
           </View>
         </View>
       </View>

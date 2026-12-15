@@ -1,14 +1,16 @@
-import { cleanup, effect, Scroll, signal, Text, untracked, View } from "nsh";
+import { cleanup, effect, platform, Scroll, signal, Text, untracked, View } from "nsh";
 import type { ContextMenuEvent, JSX } from "nsh";
-import { AlertDialog, Button as BaseButton, Input, Popover } from "nsh/base";
+import { AlertDialog, Button as BaseButton, Collapsible, Input, Popover } from "nsh/base";
 import { Menu, type MenuItem } from "nsh/desktop";
 import type { RuntimeMode } from "../agents/types";
 import {
   ago,
   baselineSummary,
+  cadenceLabel,
   conditionNeedsValue,
   conditionsFor,
   conditionText,
+  detailRunsSummary,
   draftForPreset,
   draftOf,
   draftProblem,
@@ -29,7 +31,7 @@ import {
 } from "../lib/automation";
 import { tildePath } from "../lib/format";
 import { runtimeModeText, tf, tr } from "../lib/i18n";
-import type { CommandMode, HttpCondition, HttpExtract, SessionEventKind, Trigger, TriggerSourceType } from "../pi/triggers";
+import type { CommandMode, HttpCondition, HttpExtract, SessionEventKind, Trigger, TriggerSource, TriggerSourceType } from "../pi/triggers";
 import {
   activeAgentId,
   availableAgents,
@@ -64,7 +66,7 @@ import { openDaemonSessionTab } from "../store/tabs";
 import { Button, IconButton } from "../ui/Button";
 import { Segmented, Switch, TextField } from "../ui/Controls";
 import { EmptyMark } from "../ui/EmptyMark";
-import { Icon } from "../ui/Icon";
+import { Icon, type IconName } from "../ui/Icon";
 import { popupHiddenStyle, popupLeavingStyle, popupStyle } from "../ui/motion";
 import { FIELD_SURFACE, FOCUS_RING, POPUP, PRESS, PRESS_SCALE } from "../ui/styles";
 import { tip } from "../ui/Tip";
@@ -297,25 +299,195 @@ function RecentRuns(props: { trigger: Trigger }) {
   );
 }
 
+type AutomationDiagnosticKind = "stopped" | "expired" | "error";
+
+interface AutomationDiagnostic {
+  kind: AutomationDiagnosticKind;
+  message: string;
+  icon: IconName;
+  title: string;
+  at?: number;
+}
+
+/** Single source of truth for abnormal automation states, aligned with `standing()` priority. */
+function diagnosticOf(trigger: Trigger, pausedAll: boolean): AutomationDiagnostic | undefined {
+  const state = standing(trigger, pausedAll);
+  if (state === "stopped") {
+    return {
+      kind: "stopped",
+      message: trigger.disabledReason || trigger.sourceError || "",
+      icon: "pause",
+      title: tr("Paused automatically", "已自动暂停"),
+      at: trigger.lastEvent?.at ?? trigger.watch?.checkedAt ?? trigger.lastFiredAt,
+    };
+  }
+  if (state === "completed" && trigger.disabledReason) {
+    return {
+      kind: "expired",
+      message: trigger.disabledReason,
+      icon: "alert",
+      title: tr("Reminder expired", "提醒已过期"),
+      at: trigger.expiredAt ?? trigger.completedAt ?? trigger.lastEvent?.at,
+    };
+  }
+  if ((state === "error" || state === "paused") && trigger.sourceError) {
+    return {
+      kind: "error",
+      message: trigger.sourceError,
+      icon: "alert",
+      title: tr("Last check didn't succeed", "上次检查未成功"),
+      at: trigger.watch?.checkedAt ?? trigger.lastEvent?.at ?? trigger.lastFiredAt,
+    };
+  }
+  return undefined;
+}
+
+function hideSourceLastChecked(trigger: Trigger, diag: AutomationDiagnostic | undefined): boolean {
+  if (!diag || !pollsSource(trigger)) return false;
+  if (diag.kind === "error") return true;
+  return !trigger.watch?.checkedAt || diag.at === trigger.watch.checkedAt;
+}
+
+/** Calm monochrome diagnostic and recovery strip: human-first by default, technical details folded behind a disclosure. */
+function AutomationDiagnosticCard(props: { trigger: Trigger; diagnostic: AutomationDiagnostic; onEdit: () => void }) {
+  const detailsOpen = signal(false);
+  const copied = signal(false);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  cleanup(() => clearTimeout(timer));
+
+  let lastTriggerId = untracked(() => props.trigger.id);
+  effect(() => {
+    const id = props.trigger.id;
+    if (id !== lastTriggerId) {
+      lastTriggerId = id;
+      detailsOpen.set(false);
+      copied.set(false);
+      clearTimeout(timer);
+    }
+  });
+
+  const t = () => props.trigger;
+  const diag = () => props.diagnostic;
+  const busy = () => isTestingAutomation(t().id);
+  const canRetry = () => diag().kind === "error" && (pollsSource(t()) || t().source.type === "fs");
+  const commandText = () => (t().source.type === "command" ? (t().source as Extract<TriggerSource, { type: "command" }>).command : undefined);
+  const hasDetails = () => Boolean(diag().message.trim());
+  const copy = async () => {
+    const cmd = commandText();
+    await copyText(cmd ? `${diag().message}\n${cmd}` : diag().message);
+    copied.set(true);
+    clearTimeout(timer);
+    timer = setTimeout(() => copied.set(false), 1500);
+  };
+
+  return (
+    <View
+      testID="agent-automation-diagnostic"
+      class="rounded-xl corner-squircle border-[0.5px] border-hairline bg-card/90 px-3.5 py-2.5 dark:bg-secondary/70"
+    >
+      <View class="flex-row flex-wrap items-center justify-between gap-x-3 gap-y-2">
+        <View class="min-w-[180px] flex-1 flex-row items-center gap-2">
+          <View class="shrink-0">
+            <Icon name={diag().icon} size={14} tone="muted-foreground" />
+          </View>
+          <View class="min-w-0 flex-1 flex-row flex-wrap items-baseline gap-x-1.5 gap-y-0.5">
+            <Text testID="agent-automation-diagnostic-title" class={`${uiType("sm")} font-medium text-foreground`}>
+              {diag().title}
+            </Text>
+            <If when={diag().at}>
+              {(at) => (
+                <Text class={`${uiType("xs")} tabular-nums text-subtle`}>{`· ${ago(at(), Date.now())}`}</Text>
+              )}
+            </If>
+          </View>
+        </View>
+        <View class="shrink-0 flex-row items-center gap-1.5">
+          <If when={canRetry()}>
+            <Button
+              testID="agent-automation-problem-retry"
+              size="sm"
+              variant="secondary"
+              label={busy() ? tr("Checking…", "检测中…") : tr("Retry", "重试")}
+              stableLabels={[tr("Retry", "重试"), tr("Checking…", "检测中…")]}
+              disabled={busy()}
+              onPress={() => void testAutomation(t().id, "baseline")}
+            />
+          </If>
+          <If when={diag().kind === "stopped"}>
+            <Button
+              testID="agent-automation-problem-resume"
+              size="sm"
+              variant="secondary"
+              label={tr("Resume", "恢复")}
+              onPress={() => void setAutomationEnabled(t().id, true)}
+            />
+          </If>
+          <Button
+            testID="agent-automation-problem-edit"
+            size="sm"
+            variant="ghost"
+            label={tr("Edit", "编辑")}
+            onPress={props.onEdit}
+          />
+        </View>
+      </View>
+
+      <If when={hasDetails()}>
+        <View>
+          <BaseButton
+            testID="agent-automation-problem-toggle"
+            accessibilityLabel={tr("Technical details", "技术详情")}
+            accessibilityState={{ expanded: detailsOpen() }}
+            onPress={() => detailsOpen.update((open) => !open)}
+            class={`-mx-1 mt-1.5 flex-row items-center gap-1 self-start rounded-sm px-1 py-0.5 ${PRESS} ${FOCUS_RING} hover:bg-accent`}
+          >
+            <View class={`transition-transform duration-150 ease-out-quint motion-reduce:transition-none ${detailsOpen() ? "rotate-90" : ""}`}>
+              <Icon name="chevronRight" size={11} tone="subtle" />
+            </View>
+            <Text class={`${uiType("xs")} text-subtle`}>{tr("Technical details", "技术详情")}</Text>
+          </BaseButton>
+          <Collapsible
+            open={detailsOpen()}
+            reveal
+            content={
+              <View class="mt-2 flex-row items-start gap-1.5 rounded-lg corner-squircle border-[0.5px] border-hairline bg-sunken/70 py-2 pl-2.5 pr-1.5">
+                <View selectable class="min-w-0 flex-1 gap-1.5">
+                  <Text testID="automation-problem" class={`font-mono ${uiType("xs")} leading-relaxed text-muted-foreground`}>
+                    {diag().message}
+                  </Text>
+                  <If when={commandText()}>
+                    {(cmd) => (
+                      <Text testID="automation-problem-command" class={`font-mono ${uiType("2xs")} leading-relaxed text-subtle`}>
+                        {cmd()}
+                      </Text>
+                    )}
+                  </If>
+                </View>
+                <IconButton
+                  testID="agent-automation-problem-copy"
+                  icon={copied() ? "check" : "copy"}
+                  tone={copied() ? "success" : "subtle"}
+                  size="sm"
+                  label={copied() ? tr("Copied", "已复制") : tr("Copy details", "复制详情")}
+                  onPress={() => void copy()}
+                />
+              </View>
+            }
+          />
+        </View>
+      </If>
+    </View>
+  );
+}
+
 /** What only this kind of source has to say: a webhook's address and key, a watch's baseline, a folder's path. */
-function SourceBlock(props: { trigger: Trigger }) {
+function SourceBlock(props: { trigger: Trigger; hideLastChecked?: boolean }) {
   const t = () => props.trigger;
   const secret = () => (t().source.type === "webhook" ? (t().source as { secret?: string }).secret : undefined);
   const hint = () => (t().source.type === "webhook" ? (t().source as { secretHint?: string }).secretHint : undefined);
   const url = () => t().webhook?.url ?? `http://127.0.0.1:<port>/hooks/${t().id}`;
-  const problem = () => t().sourceError || t().disabledReason;
   return (
     <View class="gap-3">
-      <If when={problem()}>
-        {(text) => (
-          <View class="rounded-xl corner-squircle bg-destructive/8 px-3 py-2">
-            <Text testID="automation-problem" class={`${uiType("xs")} leading-relaxed text-destructive`}>
-              {text()}
-            </Text>
-          </View>
-        )}
-      </If>
-
       <If when={t().source.type === "webhook"}>
         <View testID="automation-webhook" class="gap-2.5">
           <Text class={`${uiType("xs")} text-subtle`}>{tr("Webhook", "Webhook")}</Text>
@@ -347,11 +519,13 @@ function SourceBlock(props: { trigger: Trigger }) {
         <CopyField testID="automation-topic-emit" label={tr("Send a test event", "发送测试事件")} value={triggerSnippet(t())} />
       </If>
 
-      <If when={pollsSource(t())}>
+      <If when={pollsSource(t()) && (!props.hideLastChecked || Boolean(baselineSummary(t())))}>
         <View class="gap-1.5">
-          <Text class={`${uiType("xs")} text-subtle`}>
-            {t().watch?.checkedAt ? tf("Last checked {when}", "上次检查：{when}", { when: ago(t().watch!.checkedAt!, Date.now()) }) : tr("Not checked yet", "尚未检查")}
-          </Text>
+          <If when={!props.hideLastChecked}>
+            <Text class={`${uiType("xs")} text-subtle`}>
+              {t().watch?.checkedAt ? tf("Last checked {when}", "上次检查：{when}", { when: ago(t().watch!.checkedAt!, Date.now()) }) : tr("Not checked yet", "尚未检查")}
+            </Text>
+          </If>
           <If when={baselineSummary(t())}>
             {(baseline) => (
               <View selectable class="self-start rounded-md corner-squircle bg-sunken px-2 py-1">
@@ -974,13 +1148,15 @@ function Detail(props: { trigger: Trigger; narrow: boolean; onBack: () => void; 
   const t = () => props.trigger;
   const state = () => standing(t(), automationsPaused());
   const stateCopy = () => standingText(t(), automationsPaused());
+  const diag = () => diagnosticOf(t(), automationsPaused());
+  const hideLastChecked = () => hideSourceLastChecked(t(), diag());
   const off = () => state() === "paused" || state() === "completed";
-  const hasSourceDetails = () =>
-    Boolean(t().sourceError || t().disabledReason) ||
-    t().source.type === "webhook" ||
-    t().source.type === "topic" ||
-    pollsSource(t()) ||
-    t().source.type === "fs";
+  const hasSourceDetails = () => {
+    const type = t().source.type;
+    if (type === "webhook" || type === "topic" || type === "fs") return true;
+    if (pollsSource(t())) return Boolean(baselineSummary(t())) || !hideLastChecked();
+    return false;
+  };
   const goToOwner = () => {
     const target = t().target;
     if (target.type === "persona") {
@@ -1027,7 +1203,7 @@ function Detail(props: { trigger: Trigger; narrow: boolean; onBack: () => void; 
             <Text testID="agent-automation-detail-kind" class={`shrink-0 ${uiType("xs")} text-subtle`}>
               {sourceKindLabel(t().source.type)}
             </Text>
-            <If when={state() !== "watching"}>
+            <If when={state() !== "watching" && !diag()}>
               <>
                 <Text class={`${uiType("xs")} text-subtle`}>·</Text>
                 <Text testID="agent-automation-detail-standing" class={`shrink-0 ${uiType("xs")} ${stateCopy().tone}`}>
@@ -1103,10 +1279,13 @@ function Detail(props: { trigger: Trigger; narrow: boolean; onBack: () => void; 
       </View>
 
       <Scroll class="min-h-0 flex-1 pt-6" contentClass="gap-6 pb-8">
+        <If when={diag()}>
+          {(diagnostic) => <AutomationDiagnosticCard trigger={t()} diagnostic={diagnostic()} onEdit={props.onEdit} />}
+        </If>
         <DetailSection title={tr("Runs", "触发条件")}>
           <View class="gap-1">
             <Text testID="agent-automation-detail-runs" class={`${uiType("base")} leading-relaxed text-foreground`}>
-              {runsSummary(t(), backend().home())}
+              {detailRunsSummary(t(), backend().home())}
             </Text>
             <If when={t().source.type === "schedule" && t().nextAt}>
               <Text class={`${uiType("xs")} text-subtle`}>{tf("Next run: {when}", "下次运行：{when}", { when: new Date(t().nextAt!).toLocaleString() })}</Text>
@@ -1118,7 +1297,7 @@ function Detail(props: { trigger: Trigger; narrow: boolean; onBack: () => void; 
         </If>
         <If when={hasSourceDetails()}>
           <DetailSection title={tr("What to listen to", "监听什么")}>
-            <SourceBlock trigger={t()} />
+            <SourceBlock trigger={t()} hideLastChecked={hideLastChecked()} />
           </DetailSection>
         </If>
         <RecentRuns trigger={t()} />
@@ -1391,6 +1570,9 @@ export function AgentAutomationsTab(props: {
     const t = () => props.trigger;
     const ownerId = () => triggerOwnerPersonaId(t());
     const state = () => standing(t(), automationsPaused());
+    const diag = () => diagnosticOf(t(), automationsPaused());
+    const abnormal = () => state() === "error" || state() === "stopped";
+    const cadence = () => cadenceLabel(t().source);
     const off = () => state() === "paused" || state() === "completed";
     const selected = () => mode() !== "create" && selectedId() === t().id;
     const lastFiredText = () => {
@@ -1398,11 +1580,6 @@ export function AgentAutomationsTab(props: {
       return firedAt ? ago(firedAt, Date.now()) : undefined;
     };
     const line = () => {
-      if (state() === "error" || state() === "stopped") {
-        const detail = t().lastEvent?.reason ?? t().sourceError ?? t().disabledReason;
-        const text = detail ? (detail.length > 40 ? `${detail.slice(0, 40)}…` : detail) : tr("Error · tap for details", "出错 · 点击查看详情");
-        return { text, tone: "text-destructive" };
-      }
       if (state() === "paused") return { text: t().enabled ? tr("Paused (all)", "已暂停（全局）") : tr("Paused", "已暂停"), tone: "text-subtle" };
       if (state() === "completed") return { text: tr("Completed", "已完成"), tone: "text-subtle" };
       return { text: runsSummary(t(), backend().home()), tone: "text-muted-foreground" };
@@ -1432,19 +1609,57 @@ export function AgentAutomationsTab(props: {
             <Text class={`truncate ${uiType("base")} font-medium ${off() ? "text-muted-foreground" : "text-foreground"}`}>
               {t().name}
             </Text>
-            <View class="min-w-0 flex-row items-center gap-1">
-              <Text class={`min-w-0 shrink truncate ${uiType("xs")} ${line().tone}`}>{line().text}</Text>
-              <If when={lastFiredText()}>
-                {(when) => (
-                  <>
-                    <Text class={`shrink-0 ${uiType("xs")} text-subtle`}>·</Text>
-                    <Text testID={`agent-automation-fired-${t().id}`} class={`shrink-0 tabular-nums ${uiType("xs")} text-subtle`}>
-                      {when()}
+            <If
+              when={abnormal()}
+              else={
+                <View class="min-w-0 flex-row items-center gap-1">
+                  <Text class={`min-w-0 shrink truncate ${uiType("xs")} ${line().tone}`}>{line().text}</Text>
+                  <If when={lastFiredText()}>
+                    {(when) => (
+                      <>
+                        <Text class={`shrink-0 ${uiType("xs")} text-subtle`}>·</Text>
+                        <Text testID={`agent-automation-fired-${t().id}`} class={`shrink-0 tabular-nums ${uiType("xs")} text-subtle`}>
+                          {when()}
+                        </Text>
+                      </>
+                    )}
+                  </If>
+                </View>
+              }
+            >
+              <View
+                class="min-w-0 flex-row items-center gap-1"
+                tooltip={platform.desktop && diag()?.message ? tip(diag()!.message, undefined, "top") : undefined}
+              >
+                <View testID={`agent-automation-status-icon-${t().id}`} class="shrink-0">
+                  <Icon
+                    name={state() === "error" ? "alert" : "pause"}
+                    size={11}
+                    tone={state() === "error" ? "muted-foreground" : "subtle"}
+                  />
+                </View>
+                <Text
+                  testID={`agent-automation-status-${t().id}`}
+                  class={`shrink-0 ${uiType("xs")} text-muted-foreground`}
+                >
+                  {state() === "error" ? tr("Didn't succeed", "检查未成功") : tr("Stopped", "已停止")}
+                </Text>
+                <If when={cadence()}>
+                  {(label) => (
+                    <Text testID={`agent-automation-cadence-${t().id}`} class={`min-w-0 shrink truncate ${uiType("xs")} text-subtle`}>
+                      {`· ${label()}`}
                     </Text>
-                  </>
-                )}
-              </If>
-            </View>
+                  )}
+                </If>
+                <If when={diag()?.at}>
+                  {(at) => (
+                    <Text testID={`agent-automation-problem-at-${t().id}`} class={`shrink-0 tabular-nums ${uiType("xs")} text-subtle`}>
+                      {`· ${ago(at(), Date.now())}`}
+                    </Text>
+                  )}
+                </If>
+              </View>
+            </If>
           </View>
         </BaseButton>
         <View class="absolute inset-y-0 right-2.5 justify-center">

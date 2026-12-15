@@ -8,7 +8,8 @@
 //   - `reportedCost`: exact USD reported by the engine (`!unpriced` / `cost > 0`)
 //   - `estimatedCost`: public API-equivalent reference cost from `pricing.mjs`
 //     for unpriced turns whose model is recognized (`cost = reportedCost + estimatedCost`)
-//   - `unpriced`: tokens with neither reported cost nor known reference price
+//   - `unpriced`: tokens with neither reported cost nor known reference price;
+//     each model row carries `pricing: { status, key?, via? }` saying why
 //   - `cacheSavings`: USD saved vs. uncached input rate when model pricing is known
 //
 // Exposes backward-compatible top-level `{ totals, agents, models, daily }` (all-time)
@@ -17,7 +18,7 @@ import fsp from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { agentDirPath, externalSessionsBase, legacyExternalSessionsBase } from "./env-paths.mjs";
-import { lookupModelPrice } from "./pricing.mjs";
+import { PRICING_SNAPSHOT_DATE, resolveModelPrice } from "./pricing.mjs";
 import { closeScanWorkerPool, indexEntries, loadIndex, mapLimit, saveIndex } from "./session-index.mjs";
 
 const ZERO = () => ({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 });
@@ -38,6 +39,11 @@ export function localDayKey(ms) {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 }
 
+/** The UI-facing part of a price resolution: why a row is (or is not) priced. */
+function pricingOf({ status, key, via }) {
+  return status === "priced" ? { status, key, via } : { status };
+}
+
 function priceModels(modelsObj, fallbackUnpriced) {
   let estimatedCost = 0;
   let unpriced = 0;
@@ -49,14 +55,18 @@ function priceModels(modelsObj, fallbackUnpriced) {
     const ut = part.unpricedTokens ?? ZERO();
     const reportedCost = Number(part.cost) || 0;
     const rawUnpriced = Number(part.unpriced) || Number(ut.total) || 0;
-    const price = lookupModelPrice(part.model);
+    const resolved = resolveModelPrice(part.model, part.provider);
+    const price = resolved.price;
     let partEstimated = 0;
     let partUnpriced = 0;
     let partSavings = 0;
     if (price) {
       if (ut.total > 0) {
         partEstimated =
-          (ut.input * price.input + ut.output * price.output + ut.cacheRead * price.cacheRead + ut.cacheWrite * price.cacheWrite) /
+          (ut.input * price.input +
+            ut.output * price.output +
+            ut.cacheRead * price.cacheRead +
+            ut.cacheWrite * (price.cacheWrite ?? price.input)) /
           1e6;
       }
       partSavings = (tokens.cacheRead * Math.max(0, price.input - price.cacheRead)) / 1e6;
@@ -78,13 +88,20 @@ function priceModels(modelsObj, fallbackUnpriced) {
       unpriced: partUnpriced,
       cacheSavings: partSavings,
       messages: Number(part.messages) || 0,
+      pricing: pricingOf(resolved),
     });
   }
   unpriced += Math.max(0, (Number(fallbackUnpriced) || 0) - accountedUnpriced);
   return { estimatedCost, unpriced, cacheSavings, pricedParts };
 }
 
-function blankSlice() {
+const dayActive = (d) =>
+  (Number(d?.user) || 0) > 0 ||
+  (Number(d?.assistant) || 0) > 0 ||
+  (Number(d?.tokens) || Number(d?.tokenTotals?.total) || 0) > 0 ||
+  (Number(d?.cost) || 0) > 0;
+
+function blankSlice({ hourly = false } = {}) {
   return {
     total: {
       tokens: ZERO(),
@@ -100,6 +117,16 @@ function blankSlice() {
     agents: new Map(),
     models: new Map(),
     daily: new Map(),
+    hourly: hourly
+      ? Array.from({ length: 24 }, (_, hour) => ({
+          hour,
+          sessions: 0,
+          tokens: 0,
+          reportedCost: 0,
+          estimatedCost: 0,
+          cost: 0,
+        }))
+      : undefined,
     sessions: 0,
   };
 }
@@ -129,6 +156,7 @@ function foldModelsIntoSlice(into, pricedParts) {
       unpriced: 0,
       cacheSavings: 0,
       messages: 0,
+      pricing: part.pricing,
     };
     into.models.set(part.key, bucket);
     addTokens(bucket.tokens, part.tokens);
@@ -141,15 +169,16 @@ function foldModelsIntoSlice(into, pricedParts) {
   }
 }
 
-function foldDaySummary(into, day, tokens, reportedCost, estimatedCost) {
+function foldDaySummary(into, day, tokens, reportedCost, estimatedCost, session = 0) {
   const cost = reportedCost + estimatedCost;
-  if (!tokens && !cost) return;
-  const bucket = into.daily.get(day) ?? { day, tokens: 0, reportedCost: 0, estimatedCost: 0, cost: 0 };
+  if (!tokens && !cost && !session) return;
+  const bucket = into.daily.get(day) ?? { day, tokens: 0, reportedCost: 0, estimatedCost: 0, cost: 0, sessions: 0 };
   into.daily.set(day, bucket);
   bucket.tokens += tokens;
   bucket.reportedCost += reportedCost;
   bucket.estimatedCost += estimatedCost;
   bucket.cost += cost;
+  bucket.sessions += session;
 }
 
 function applyAllTime(entry, into) {
@@ -184,7 +213,8 @@ function applyAllTime(entry, into) {
 
   for (const [day, d] of Object.entries(entry.daily ?? {})) {
     const dayPricing = priceModels(d.models, d.unpriced);
-    foldDaySummary(into, day, Number(d.tokens) || 0, Number(d.cost) || 0, dayPricing.estimatedCost);
+    const session = entry.counted && dayActive(d) ? 1 : 0;
+    foldDaySummary(into, day, Number(d.tokens) || 0, Number(d.cost) || 0, dayPricing.estimatedCost, session);
   }
   if (!entry.counted) {
     if (!agent.sessions) into.agents.delete(owner);
@@ -235,7 +265,37 @@ function applyWindow(entry, into, matchDay) {
     agent.cacheSavings += dayPricing.cacheSavings;
 
     foldModelsIntoSlice(into, dayPricing.pricedParts);
-    foldDaySummary(into, day, Number(d.tokens) || 0, dayReported, dayEstimated);
+    const session = entry.counted && dayActive(d) ? 1 : 0;
+    foldDaySummary(into, day, Number(d.tokens) || 0, dayReported, dayEstimated, session);
+
+    if (into.hourly && entry.counted && d.hours && typeof d.hours === "object") {
+      const hourEntries = [];
+      let sumUnpriced = 0;
+      let sumTokens = 0;
+      for (const [hKey, val] of Object.entries(d.hours)) {
+        const h = Number(hKey);
+        if (!Number.isInteger(h) || h < 0 || h > 23 || !Array.isArray(val)) continue;
+        const hTokens = Number(val[0]) || 0;
+        const hReported = Number(val[1]) || 0;
+        const hUnpriced = Number(val[2]) || 0;
+        hourEntries.push([h, hTokens, hReported, hUnpriced]);
+        sumUnpriced += hUnpriced;
+        sumTokens += hTokens;
+      }
+      for (const [h, hTokens, hReported, hUnpriced] of hourEntries) {
+        const bucket = into.hourly[h];
+        bucket.sessions += 1;
+        bucket.tokens += hTokens;
+        bucket.reportedCost += hReported;
+        let hEstimated = 0;
+        if (dayEstimated > 0) {
+          if (sumUnpriced > 0) hEstimated = (dayEstimated * hUnpriced) / sumUnpriced;
+          else if (sumTokens > 0) hEstimated = (dayEstimated * hTokens) / sumTokens;
+        }
+        bucket.estimatedCost += hEstimated;
+        bucket.cost += hReported + hEstimated;
+      }
+    }
   }
 
   if (!entry.counted || !hadActivity) {
@@ -277,6 +337,7 @@ function finalizeSlice(into) {
       .sort(sortByTokens),
     models: [...into.models.values()].sort(sortByTokens),
     daily: [...into.daily.values()].sort((a, b) => a.day.localeCompare(b.day)),
+    ...(into.hourly ? { hourly: into.hourly } : {}),
   };
 }
 
@@ -317,22 +378,33 @@ export function dedupeEntries(entries) {
  */
 export function aggregateUsageEntries(entries, now = Date.now()) {
   const unique = dedupeEntries(entries);
+  const nowDate = new Date(now);
   const todayKey = localDayKey(now);
   const d7Cutoff = localDayKey(now - 6 * 86_400_000);
   const d30Cutoff = localDayKey(now - 29 * 86_400_000);
+  const weekStartDate = new Date(nowDate.getFullYear(), nowDate.getMonth(), nowDate.getDate() - ((nowDate.getDay() + 6) % 7));
+  const weekStart = localDayKey(weekStartDate.getTime());
+  const monthStart = localDayKey(new Date(nowDate.getFullYear(), nowDate.getMonth(), 1).getTime());
 
   const slices = {
-    today: blankSlice(),
+    today: blankSlice({ hourly: true }),
     d7: blankSlice(),
     d30: blankSlice(),
     all: blankSlice(),
   };
 
+  let weekSessions = 0;
+  let monthSessions = 0;
   for (const entry of unique) {
     applyAllTime(entry, slices.all);
     applyWindow(entry, slices.today, (day) => day === todayKey);
     applyWindow(entry, slices.d7, (day) => day >= d7Cutoff);
     applyWindow(entry, slices.d30, (day) => day >= d30Cutoff);
+    if (entry.counted) {
+      const dailyEntries = Object.entries(entry.daily ?? {});
+      if (dailyEntries.some(([day, d]) => day >= weekStart && dayActive(d))) weekSessions++;
+      if (dailyEntries.some(([day, d]) => day >= monthStart && dayActive(d))) monthSessions++;
+    }
   }
 
   const all = finalizeSlice(slices.all);
@@ -342,8 +414,16 @@ export function aggregateUsageEntries(entries, now = Date.now()) {
 
   return {
     scannedAt: now,
+    pricingSnapshot: PRICING_SNAPSHOT_DATE,
     ...all,
     ranges: { today, d7, d30, all },
+    rhythm: {
+      nowHour: nowDate.getHours(),
+      weekStart,
+      weekSessions,
+      monthStart,
+      monthSessions,
+    },
   };
 }
 

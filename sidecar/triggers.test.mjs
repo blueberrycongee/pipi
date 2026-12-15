@@ -1582,7 +1582,7 @@ test("http validation: the scheme, the extract, the condition and its value are 
 });
 
 test("<pipi-noop/> is recognised alone, and marks the event it answers as needing nothing", async (t) => {
-  for (const reply of ["<pipi-noop/>", "  <pipi-noop />\n", "`<pipi-noop/>`", "<PIPI-NOOP/>"]) assert.equal(isNoopReply(reply), true, reply);
+  for (const reply of ["<pipi-noop/>", "<pipi-noop>", "  <pipi-noop />\n", "`<pipi-noop/>`", "<PIPI-NOOP/>", "\u200b<pipi-noop>\ufeff", "\u200b<pipi-no\u200bop>\ufeff"]) assert.equal(isNoopReply(reply), true, reply);
   for (const reply of ["", "Nothing changed. <pipi-noop/>", "<pipi-noop/> but look at this", "<no-reply/>"]) assert.equal(isNoopReply(reply), false, reply);
   const ctx = setup(t);
   const engine = ctx.make();

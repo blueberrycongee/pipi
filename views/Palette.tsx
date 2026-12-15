@@ -31,7 +31,10 @@ import {
   daemonSessionOfId,
   daemonRunningOf,
   daemonSessions,
+  daemonStatusOf,
+  daemonTopologyByFile,
   daemonUnreadCountOf,
+  daemonUnreadOf,
   daemonSessionTitle,
   duplicateSession,
   ensurePersonalAgent,
@@ -41,10 +44,14 @@ import {
   isCurrentSessionArchived,
   isPaletteOpen,
   isPersonaSession,
+  isRunning,
+  isSessionRunning,
+  isSessionUnread,
   groupIdFromBoardId,
   openLocalFile,
   openAgentSpace,
   openWorkspace,
+  pendingDialog,
   personalAgentIds,
   personalAgents,
   personaCoatOf,
@@ -89,8 +96,9 @@ import {
   pickDocTab,
   saveDocAs,
 } from "../store/tabs";
-import { openSplit, revealGroupChat, toggleSplitView } from "../store/split";
+import { focusPane, focusPaneSurface, isSplitOpen, openSplit, revealGroupChat, splitSide, toggleSplitView, type FocusedPane } from "../store/split";
 import { groups } from "../store/groups";
+import { AGENT_LOGO_IDS, AgentLogo } from "../ui/AgentLogo";
 import { Icon, type IconName } from "../ui/Icon";
 import { FloatingLayer } from "../ui/motion";
 import { runtimeModeIcon, runtimeModeText, thinkingText, tr, tf } from "../lib/i18n";
@@ -118,6 +126,30 @@ interface Action extends CommandItem {
     members: GroupMemberRef[];
     unread: boolean;
   };
+  sessionMark?: {
+    agentId?: string;
+    status?: "blocked" | "working" | "unread";
+  };
+  meta?: string;
+  statusPriority?: number;
+}
+
+const KNOWN_AGENT_LOGO_IDS = new Set<string>(AGENT_LOGO_IDS);
+type SessionStatus = "blocked" | "working" | "unread";
+
+function sessionStatusPriority(status: SessionStatus | undefined): number {
+  if (status === "blocked") return 3;
+  if (status === "working") return 2;
+  if (status === "unread") return 1;
+  return 0;
+}
+
+function sortCodingSessions(items: readonly Action[], ranks: Record<string, number>, limit?: number): Action[] {
+  const sorted = items
+    .map((item, index) => ({ item, index, rank: ranks[item.id] ?? 0 }))
+    .sort((a, b) => (b.item.statusPriority ?? 0) - (a.item.statusPriority ?? 0) || b.rank - a.rank || a.index - b.index)
+    .map(({ item }) => item);
+  return limit === undefined ? sorted : sorted.slice(0, limit);
 }
 
 const PERMISSION_MODES: readonly RuntimeMode[] = ["approval-required", "auto-accept-edits", "full-access"];
@@ -145,7 +177,7 @@ function applyPaletteMru(items: readonly Action[]): Action[] {
       out.push(
         ...slice
           .map((item, index) => ({ item, index, rank: ranks[item.id] ?? 0 }))
-          .sort((a, b) => b.rank - a.rank || a.index - b.index)
+          .sort((a, b) => (b.item.statusPriority ?? 0) - (a.item.statusPriority ?? 0) || b.rank - a.rank || a.index - b.index)
           .map(({ item }) => item),
       );
     }
@@ -227,6 +259,8 @@ export function Palette() {
     const workspaceGroup = tr("Workspace", "工作区");
     const appearanceGroup = tr("Appearance", "外观");
     const permissionModes: RuntimeMode[] = ["approval-required", "auto-accept-edits", "full-access"];
+    const text = query().trim();
+    const mruRanks = paletteMru();
     const sessionActions: Action[] = [];
     const seenWorkspaces = new Set<string>();
     const recentWs = recentWorkspaces();
@@ -235,7 +269,9 @@ export function Palette() {
     const saved = savedSessions();
     const byWs = workspaceSessions();
     const activeFile = sessionState()?.sessionFile;
-    outer: for (const cwd of recentWs) {
+    const hasPendingDialog = Boolean(pendingDialog());
+    const sessionsGroup = tr("Sessions", "历史会话");
+    for (const cwd of recentWs) {
       if (!cwd || seenWorkspaces.has(cwd)) continue;
       seenWorkspaces.add(cwd);
       const list = cwd === activeProj ? saved : (byWs[cwd] ?? []);
@@ -244,19 +280,70 @@ export function Palette() {
         const rawTitle = sessionDisplayTitle(session, tr("New session", "新会话"));
         const parent = sessionParentOf(session.path);
         const title = parent ? `${parent.title} › ${rawTitle}` : rawTitle;
+        const isActive = cwd === activeProj && session.path === activeFile;
+        const daemon = daemonTopologyByFile(session.path);
+        const blocked = daemonStatusOf(daemon?.id) === "blocked" || (isActive && hasPendingDialog);
+        const working = !blocked && isSessionRunning(session.path);
+        const unread = !blocked && !working && !isActive && isSessionUnread(session.path);
+        const status: SessionStatus | undefined = blocked ? "blocked" : working ? "working" : unread ? "unread" : undefined;
         sessionActions.push({
           id: `session:${cwd}:${session.path}`,
-          label: multiWorkspace && folder ? `${folder} / ${title}` : title,
-          group: tr("Sessions", "历史会话"),
+          label: title,
+          meta: multiWorkspace && folder ? folder : undefined,
+          group: sessionsGroup,
           keywords: [folder, title, rawTitle, "session"],
           icon: "message",
-          checked: cwd === activeProj && session.path === activeFile,
+          checked: isActive,
+          sessionMark: { agentId: session.agentId ?? daemon?.agentId, status },
+          statusPriority: sessionStatusPriority(status),
           run: () => void openSessionTab(session.path, cwd),
           split: () => openSplit({ kind: "chat", ref: session.path, file: session.path, cwd, agentId: session.agentId, title }, "right"),
         });
-        if (sessionActions.length >= 20) break outer;
       }
     }
+    const visibleSessionActions = sortCodingSessions(sessionActions, mruRanks, text ? undefined : 20);
+    const daemonSessionActions: Action[] = daemonSessions()
+      .filter((ds) => !ds.file && (ds.parentId || ds.initiator === "external"))
+      .map((ds): Action => {
+        const cwd = projectCwdOf(ds.cwd, ds);
+        const folder = basename(cwd);
+        const parent = ds.parentId ? daemonSessionOfId(ds.parentId) : undefined;
+        const ownTitle = daemonSessionTitle(ds);
+        const title = parent ? `${daemonSessionTitle(parent)} › ${ownTitle}` : ownTitle;
+        const isActive = ds.id === currentDaemonId();
+        const liveStatus = daemonStatusOf(ds.id) ?? ds.status;
+        const blocked = liveStatus === "blocked" || (isActive && hasPendingDialog);
+        const working = !blocked && (daemonRunningOf(ds.id) || (isActive && isRunning()));
+        const unread = !blocked && !working && !isActive && (daemonUnreadOf(ds.id) || ds.unread === true);
+        const status: SessionStatus | undefined = blocked ? "blocked" : working ? "working" : unread ? "unread" : undefined;
+        return {
+          id: `daemon-session:${ds.id}`,
+          label: title,
+          meta: multiWorkspace && folder ? folder : undefined,
+          group: sessionsGroup,
+          keywords: [folder, title, ownTitle, "session"],
+          icon: "message",
+          checked: isActive,
+          sessionMark: { agentId: ds.agentId, status },
+          statusPriority: sessionStatusPriority(status),
+          run: () => openDaemonSessionTab(ds.id),
+          split: () =>
+            openSplit(
+              {
+                kind: "chat",
+                ref: ds.file ?? `daemon:${ds.id}`,
+                ...(ds.file ? { file: ds.file } : {}),
+                daemonId: ds.id,
+                ...(ds.persona ? { personaId: ds.personaId ?? "default" } : {}),
+                cwd,
+                agentId: ds.agentId,
+                title,
+              },
+              "right",
+            ),
+        };
+      });
+    const visibleDaemonSessionActions = sortCodingSessions(daemonSessionActions, mruRanks, text ? undefined : 30);
     const contextGroup = tr("Current context", "当前上下文");
     const contextActions: Action[] = [];
     const pin = (action: Action) => {
@@ -554,6 +641,36 @@ export function Palette() {
         icon: "split",
         run: () => toggleSplitView("right"),
       },
+      ...(isSplitOpen()
+        ? [
+            {
+              id: "focus-left-pane",
+              label: tr("Focus Left Pane", "聚焦左侧分屏"),
+              group: workspaceGroup,
+              keywords: ["split", "pane", "focus", "left", "分屏", "聚焦", "左"],
+              shortcut: "mod+alt+left",
+              icon: "arrowLeft" as const,
+              run: () => {
+                const target: FocusedPane = splitSide() === "left" ? "split" : "primary";
+                focusPane(target);
+                focusPaneSurface(target);
+              },
+            },
+            {
+              id: "focus-right-pane",
+              label: tr("Focus Right Pane", "聚焦右侧分屏"),
+              group: workspaceGroup,
+              keywords: ["split", "pane", "focus", "right", "分屏", "聚焦", "右"],
+              shortcut: "mod+alt+right",
+              icon: "arrowRight" as const,
+              run: () => {
+                const target: FocusedPane = splitSide() === "right" ? "split" : "primary";
+                focusPane(target);
+                focusPaneSurface(target);
+              },
+            },
+          ]
+        : []),
       ...(gitWorkspaceInfo().isGitRepo
         ? [
             {
@@ -674,7 +791,8 @@ export function Palette() {
           run: () => void chooseModel(item),
         }),
       ),
-      ...sessionActions,
+      ...visibleSessionActions,
+      ...visibleDaemonSessionActions,
       // Document actions and every saved document in the configured documents folder.
       {
         id: "open-doc",
@@ -720,49 +838,15 @@ export function Palette() {
           split: () => openSplit({ kind: "doc", path: note.path }, "right"),
         };
       }),
-      ...daemonSessions()
-        .filter((ds) => !ds.file && (ds.parentId || ds.initiator === "external"))
-        .slice(0, 30)
-        .map((ds): Action => {
-          const cwd = projectCwdOf(ds.cwd, ds);
-          const folder = basename(cwd);
-          const multi = recentWorkspaces().length > 1;
-          const parent = ds.parentId ? daemonSessionOfId(ds.parentId) : undefined;
-          const ownTitle = daemonSessionTitle(ds);
-          const title = parent ? `${daemonSessionTitle(parent)} › ${ownTitle}` : ownTitle;
-          return {
-            id: `daemon-session:${ds.id}`,
-            label: multi && folder ? `${folder} / ${title}` : title,
-            group: tr("Sessions", "历史会话"),
-            keywords: [folder, title, ownTitle, "session"],
-            icon: "message",
-            checked: ds.id === currentDaemonId(),
-            run: () => openDaemonSessionTab(ds.id),
-            split: () =>
-              openSplit(
-                {
-                  kind: "chat",
-                  ref: ds.file ?? `daemon:${ds.id}`,
-                  ...(ds.file ? { file: ds.file } : {}),
-                  daemonId: ds.id,
-                  ...(ds.persona ? { personaId: ds.personaId ?? "default" } : {}),
-                  cwd,
-                  agentId: ds.agentId,
-                  title,
-                },
-                "right",
-              ),
-          };
-        }),
       ...archivedSessionItems()
         .slice(0, 15)
         .map(({ cwd, session }): Action => {
           const folder = basename(cwd);
-          const multi = recentWorkspaces().length > 1;
           const title = sessionDisplayTitle(session, tr("New session", "新会话"));
           return {
             id: `archived-session:${cwd}:${session.path}`,
-            label: multi && folder ? `${folder} / ${title}` : title,
+            label: title,
+            meta: multiWorkspace && folder ? folder : undefined,
             group: tr("Archived Sessions", "已归档会话"),
             keywords: [folder, title, "archived", "session", "已归档", "归档"],
             icon: "archive",
@@ -774,7 +858,6 @@ export function Palette() {
     ];
     const lower = lowerActions.filter((action) => !contextIds.has(action.id));
     const merged = applyPaletteMru([...contextActions, ...superAgentActions, ...lower]);
-    const text = query().trim();
     if (!text) return merged;
     return [
       ...merged,
@@ -861,6 +944,8 @@ export function Palette() {
           const action = byId().get(entry.id);
           const mark = action?.personaMark;
           const groupMark = action?.groupMark;
+          const sessionMark = action?.sessionMark;
+          const resolvedAgentId = sessionMark ? sessionMark.agentId || "pi" : "";
           return (
             <View testID={`palette-row-${entry.id.replace(/[^A-Za-z0-9_-]/g, "-")}`} class="flex-1 flex-row items-center gap-2.5">
               {mark ? (
@@ -881,10 +966,29 @@ export function Palette() {
                     <View class="absolute -bottom-0.5 -right-0.5 size-1.5 rounded-full bg-brand" />
                   ) : null}
                 </View>
+              ) : sessionMark ? (
+                <View class="relative size-5 shrink-0 items-center justify-center">
+                  {KNOWN_AGENT_LOGO_IDS.has(resolvedAgentId) ? (
+                    <AgentLogo id={resolvedAgentId} size={16} />
+                  ) : (
+                    <Icon name="terminal" size={16} tone="muted-foreground" />
+                  )}
+                  {sessionMark.status ? (
+                    <View
+                      testID={`palette-session-status-${sessionMark.status}`}
+                      class={`absolute -bottom-0.5 -right-0.5 size-1.5 rounded-full ${
+                        sessionMark.status === "blocked" ? "bg-warning" : sessionMark.status === "working" ? "bg-success" : "bg-brand"
+                      }`}
+                    />
+                  ) : null}
+                </View>
               ) : (
                 <Icon name={action?.icon ?? "dot"} size={uiIconSize(16)} tone="muted-foreground" />
               )}
-              <Text class={`flex-1 truncate ${uiType("base")} text-foreground`}>{entry.label}</Text>
+              <Text class={`min-w-0 flex-1 truncate ${uiType("base")} text-foreground`}>{entry.label}</Text>
+              {action?.meta ? (
+                <Text class={`max-w-[110px] shrink-0 truncate ${uiType("2xs")} text-subtle`}>{action.meta}</Text>
+              ) : null}
               {entry.checked ? <Icon name="check" size={14} tone="brand-text" /> : null}
               {action?.split && highlighted() === entry.id ? <Text class={`${uiType("xs")} text-subtle`}>⌘↵</Text> : entry.shortcutLabel ? <Text class={`${uiType("xs")} text-subtle`}>{entry.shortcutLabel}</Text> : null}
             </View>

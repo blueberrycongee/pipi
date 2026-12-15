@@ -127,6 +127,7 @@ import {
 import { IconButton } from "../ui/Button";
 import { DotMatrixSpinner } from "../ui/DotMatrixSpinner";
 import { Icon, type IconName } from "../ui/Icon";
+import { tip } from "../ui/Tip";
 import { popupMenu } from "../ui/menu";
 import { animateNextLayout, appForeground, delayedFade, EASING, Presence, Reveal } from "../ui/motion";
 import { FOCUS_RING, HOVER_REVEAL, PRESS, WALLPAPER_FROST } from "../ui/styles";
@@ -3220,6 +3221,7 @@ export function Sidebar(props?: { inDrawer?: boolean; folders?: boolean; bottomI
                 if (e.button === "middle") startNewSession(true);
               }}
               accessibilityLabel={tr("New session", "新会话")}
+              tooltip={platform.desktop && !touch() ? tip(tr("New session", "新会话"), "mod+n", "right") : undefined}
               class={`${
                 touch()
                   ? "h-11 gap-2.5 rounded-xl bg-sidebar-accent/70 px-3.5 active:scale-[0.98] motion-reduce:active:scale-100"

@@ -384,12 +384,13 @@ test("font sizes apply independently to chrome, chat, and code, persist, and res
   expect(app.spanStyle("id:session-pill-title >> text:Look around and tell me what this project is").fontSize).toBe(12);
 });
 
-test("Shortcuts lists the app's keys as platform caps", async () => {
+test("Shortcuts lists real app bindings as physical split keycaps with zero zombie rows", async () => {
   const app = await open("./Harness.tsx", {
     width: 1180,
     height: 780,
     platform: "macos",
     locale: "en-US",
+    reducedMotion: true,
     storage: { "harness.scenario": "welcome" },
   });
   await app.waitFor("text:What are we building?");
@@ -402,13 +403,56 @@ test("Shortcuts lists the app's keys as platform caps", async () => {
   await app.waitFor("text:Complete the highlighted command");
 
   const texts = app.texts();
-  for (const row of ["New session", "Compare agents", "Stop", "Send", "Queue a follow-up", "Slash commands", "Command palette", "Super Agent Panel", "Switch to tab 1–9", "Reopen closed tab", "Toggle split view", "Toggle the bottom panel", "Toggle sidebar width", "Escape"]) {
+  for (const row of [
+    "Command palette",
+    "Keyboard shortcuts",
+    "Hide or show sidebar",
+    "Super Agent Details",
+    "New tab",
+    "Previous tab",
+    "Next tab",
+    "Switch to tab 1–9",
+    "Reopen closed tab",
+    "Toggle split view",
+    "Toggle sidebar width",
+    "Escape",
+    "New session",
+    "Compare agents",
+    "Stop",
+    "Open in split view",
+    "Send",
+    "Insert a new line",
+    "Queue a follow-up",
+    "Slash commands",
+    "Ask Pip",
+    "Switch image",
+    "Zoom and reset image",
+  ]) {
     expect(texts).toContain(row);
   }
-  // On macOS a `keymap.label` cap renders with ⌘; literal caps stay literal.
-  for (const cap of ["⌘N", "⇧⌘O", "⌘.", "⌘↩", "/", "!", "!!", "⌘K", "⌘1", "⌘9", "⇧⌘T", "⌘\\", "⇧⌘B", "⌘B", "⌘,", "⇧⌘I"]) {
-    expect(texts).toContain(cap);
+  // Retired / zombie shortcuts are gone.
+  for (const zombie of ["Toggle the bottom panel", "Super Agent Panel", "Next and previous tab"]) {
+    expect(texts).not.toContain(zombie);
   }
+  // Chords split into individual physical keycaps in Apple HIG order (no fused "⇧⌘O").
+  expect(texts).not.toContain("⇧⌘O");
+  expect(texts).not.toContain("⌘K");
+  expect(app.count("id:shortcut-row-compare-agents >> text:⇧")).toBe(1);
+  expect(app.count("id:shortcut-row-compare-agents >> text:⌘")).toBe(1);
+  expect(app.count("id:shortcut-row-compare-agents >> text:O")).toBe(1);
+  expect(app.count("id:shortcut-row-command-palette >> text:⌘")).toBe(1);
+  expect(app.count("id:shortcut-row-command-palette >> text:K")).toBe(1);
+  expect(app.count("id:shortcut-row-queue-followup >> text:⌘")).toBe(1);
+  expect(app.count("id:shortcut-row-queue-followup >> text:↩")).toBe(1);
+  expect(app.count("id:shortcut-row-switch-tab-number >> text:–")).toBe(1);
+  expect(app.count("id:shortcut-row-complete-highlighted >> text:/")).toBe(1);
+  expect(app.count("id:shortcut-row-complete-highlighted >> text:↩")).toBe(1);
+  expect(app.count("id:shortcut-row-complete-highlighted >> text:⇥")).toBe(1);
+  expect(app.count("id:shortcut-row-run-shell-command >> text:!")).toBe(1);
+  expect(app.count("id:shortcut-row-run-shell-command >> text:!!")).toBe(1);
+  expect(app.count("id:shortcut-row-lightbox-zoom >> text:+")).toBe(1);
+  expect(app.count("id:shortcut-row-lightbox-zoom >> text:−")).toBe(1);
+  expect(app.count("id:shortcut-row-lightbox-zoom >> text:0")).toBe(1);
 });
 
 test("Settings section switches land settled on the first frame", async () => {
@@ -911,23 +955,128 @@ test("Settings → Usage displays 2-tier pricing, cache hit rate, and switches t
   expect(allTexts).toContain("Reported $7.42 · Est. $0.89");
   expect(allTexts).toContain("255k in · 153k out · 92% cached");
   expect(allTexts).toContain("760 msgs · 1.9k tools");
-  expect(allTexts).toContain("No usage reported: Kimi Code (2 sessions)");
   expect(allTexts).toContain("gpt-5.3-codex");
   expect(allTexts).not.toContain("Total");
+
+  // Silent agent footnote appears in Tokens / Cost metrics (Sessions metric promotes Kimi to a row).
+  await app.press("id:usage-metric-tokens");
+  await app.waitFor("text:No usage reported: Kimi Code (2 sessions)");
 
   // Switch timeframe to Today: KPI cards and agent list update instantaneously.
   await app.press("text:Today");
   await app.waitFor("text:$1.60");
   const todayTexts = app.texts();
   expect(todayTexts).toContain("12k in · 14k out · 93% cached");
-  expect(todayTexts).toContain("80 msgs · 140 tools");
+  expect(todayTexts).toContain("Peak 10:00 · 3");
   expect(todayTexts).not.toContain("Claude Code");
+  await app.hover("id:usage-stat-sessions");
+  await app.wait(800);
+  await app.waitUntil(() => app.texts().some((text) => text.endsWith("80 msgs · 140 tools")));
 
   // Switch to 7d and back to All.
   await app.press("text:7d");
   await app.waitFor("text:Last 7 days");
   await app.press("text:All");
   await app.waitFor("text:≈$8.31");
+});
+
+test("Settings → Usage shows session rhythm by hour without losing tokens and cost", async () => {
+  const app = await open("./Harness.tsx", {
+    width: 1180,
+    height: 780,
+    platform: "macos",
+    locale: "en-US",
+    storage: { "harness.scenario": "welcome" },
+  });
+  await app.waitFor("text:What are we building?");
+  await app.press("label:Settings");
+  await app.press("id:settings-nav-usage");
+  await app.waitFor("text:By agent");
+
+  // Default metric is Sessions: silent agents become regular rows, footnote hides, By model labels its Tokens basis.
+  expect(app.shows("id:usage-metric-sessions")).toBe(true);
+  expect(app.shows("id:usage-model-basis")).toBe(true);
+  expect(app.texts()).toContain("Kimi Code");
+  expect(app.texts()).not.toContain("No usage reported: Kimi Code (2 sessions)");
+
+  // Today renders 24 hourly slots with tooltip on active past hours and none on future hours.
+  await app.press("text:Today");
+  await app.waitFor("text:Today by hour");
+  expect(app.shows("id:usage-chart")).toBe(true);
+  for (let h = 0; h < 24; h++) {
+    expect(app.shows(`id:usage-hour-${h}`)).toBe(true);
+  }
+  await app.hover("id:usage-hour-10");
+  await app.wait(800);
+  await app.waitFor("text:10:00–11:00 · 3 sessions · 160k tokens · $0.55");
+  await app.hover("id:usage-hour-16");
+  await app.wait(800);
+  expect(app.texts().some((text) => text.includes("16:00–17:00"))).toBe(false);
+
+  // Rolling 7d and 30d show calendar week / month session counts in the Sessions card detail.
+  await app.press("text:7d");
+  await app.waitFor("text:This week 9");
+  await app.press("text:30d");
+  await app.waitFor("text:This month 27");
+
+  // Tokens and Cost modes keep full existing breakdown and silent footnote.
+  await app.press("id:usage-metric-tokens");
+  await app.waitFor("text:No usage reported: Kimi Code (2 sessions)");
+  expect(app.shows("id:usage-model-basis")).toBe(false);
+  await app.press("id:usage-metric-cost");
+  await app.waitFor("text:≈$8.31");
+  expect(app.texts()).toContain("No usage reported: Kimi Code (2 sessions)");
+
+  // Legacy payload without rhythm gracefully falls back to 2 metrics, no Today chart, and msgs/tools detail.
+  const legacyApp = await open("./Harness.tsx", {
+    width: 1180,
+    height: 780,
+    platform: "macos",
+    locale: "en-US",
+    storage: { "harness.scenario": "welcome", "harness.usageLegacy": "1" },
+  });
+  await legacyApp.waitFor("text:What are we building?");
+  await legacyApp.press("label:Settings");
+  await legacyApp.press("id:settings-nav-usage");
+  await legacyApp.waitFor("text:By agent");
+  expect(legacyApp.shows("id:usage-metric-sessions")).toBe(false);
+  expect(legacyApp.shows("id:usage-metric-tokens")).toBe(true);
+  expect(legacyApp.shows("id:usage-metric-cost")).toBe(true);
+  await legacyApp.press("text:Today");
+  await legacyApp.waitFor("text:80 msgs · 140 tools");
+  expect(legacyApp.shows("id:usage-chart")).toBe(false);
+});
+
+test("Settings → Usage names why a model is unpriced and which price an alias borrows, without new badges", async () => {
+  const app = await open("./Harness.tsx", {
+    width: 1180,
+    height: 780,
+    platform: "macos",
+    locale: "en-US",
+    storage: { "harness.scenario": "welcome" },
+  });
+  await app.waitFor("text:What are we building?");
+  await app.press("label:Settings");
+  await app.press("id:settings-nav-usage");
+  await app.waitFor("text:By model");
+
+  const texts = app.texts();
+  expect(texts).toContain("swe-2-1-medium");
+  expect(texts.some((text) => text.endsWith(" · 9 calls · No public price"))).toBe(true);
+  // A priced row carries no reason, and the alias row keeps its own id on screen.
+  expect(texts.some((text) => text.endsWith(" · 14 calls"))).toBe(true);
+  expect(texts.filter((text) => text.includes("No public price"))).toHaveLength(1);
+  expect(texts).toContain("gemini-pro-orchestrator-neon");
+
+  await app.hover("text:≈$8.31");
+  await app.wait(800);
+  await app.waitUntil(() =>
+    app.texts().some((text) => text.endsWith(" · Estimated at public API list prices as of 2026-12-15; subscription plans may cost less.")),
+  );
+
+  await app.hover("text:264k · ≈$0.18");
+  await app.wait(800);
+  await app.waitFor("text:Priced as gemini-4-neon");
 });
 
 test("Settings → Memory presents cross-agent memories cleanly without schema jargon or budget meters", async () => {
@@ -1139,4 +1288,211 @@ test("Escape clears Settings search first and steps back from Pi Providers witho
 
   await app.keyboard.press("escape");
   await app.waitUntil(() => app.count("id:settings-nav-agents") === 0);
+});
+
+
+test("Shortcuts supports live search, group tabs, empty state clear, and layered Escape", async () => {
+  const app = await open("./Harness.tsx", {
+    width: 1180,
+    height: 780,
+    platform: "macos",
+    locale: "en-US",
+    reducedMotion: true,
+    storage: { "harness.scenario": "welcome" },
+  });
+  await app.waitFor("text:What are we building?");
+
+  await app.press("label:Settings");
+  await app.waitFor("id:settings-nav-shortcuts");
+  await app.press("id:settings-nav-shortcuts");
+  await app.waitFor("id:shortcuts-search");
+
+  // Group filter narrows visible sections.
+  await app.press("id:shortcuts-group-input");
+  await app.waitFor("id:shortcuts-section-input");
+  expect(app.count("id:shortcuts-section-navigation")).toBe(0);
+  expect(app.count("id:shortcuts-section-docs")).toBe(0);
+
+  // Typing a search query searches across all groups automatically.
+  await app.type("id:shortcuts-search", "split");
+  await app.waitFor("id:shortcut-row-toggle-split-view");
+  expect(app.count("id:shortcut-row-open-in-split-view")).toBe(1);
+  expect(app.count("id:shortcuts-match-count")).toBe(1);
+
+  // First Escape clears the shortcuts search without closing Settings.
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => app.value("id:shortcuts-search") === "");
+  expect(app.count("id:settings-nav-shortcuts")).toBe(1);
+  expect(app.count("id:shortcuts-section-navigation")).toBe(1);
+
+  // No-match state renders empty card with a working Clear filter action.
+  await app.type("id:shortcuts-search", "zzzz-no-match");
+  await app.waitFor("id:shortcuts-empty");
+  await app.press("id:shortcuts-clear-filter");
+  await app.waitUntil(() => app.value("id:shortcuts-search") === "");
+  expect(app.count("id:shortcuts-section-navigation")).toBe(1);
+
+  // Second Escape with empty search closes Settings.
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => app.count("id:settings-nav-shortcuts") === 0);
+});
+
+test("Settings provides dialog/tablist semantics, keyboard search selection, roving vertical tabs, and focus return", async () => {
+  const app = await open("./Harness.tsx", {
+    width: 1180,
+    height: 780,
+    platform: "macos",
+    locale: "en-US",
+    reducedMotion: true,
+    storage: { "harness.scenario": "welcome" },
+  });
+  await app.waitFor("text:What are we building?");
+  await app.waitFor("id:composer-input");
+
+  // Open Settings via shortcut: dialog semantics + auto-focus on nav search input.
+  await app.keyboard.press("mod+,");
+  await app.waitFor("id:settings-modal-panel");
+  const dialogNode = app.accessibility("id:settings-modal-panel");
+  expect(dialogNode?.role).toBe("dialog");
+  expect(dialogNode?.label).toBe("Settings");
+  const tablistNode = app.accessibility("label:Settings sections");
+  expect(tablistNode?.role).toBe("tablist");
+  expect(app.accessibility("id:settings-nav-general")?.role).toBe("tab");
+  expect(app.accessibility("id:settings-nav-general")?.selected).toBe(true);
+
+  // Typing immediately after opening lands in settings-nav-search (auto-focused on open).
+  await app.wait(40);
+  await app.keyboard.press("a");
+  await app.waitUntil(() => app.value("id:settings-nav-search") === "a", { timeout: 2000 });
+
+  // Multi-hit search: ArrowDown/ArrowUp move selected highlight without NaN, Enter navigates to highlighted hit.
+  await app.clear("id:settings-nav-search");
+  await app.type("id:settings-nav-search", "agent");
+  await app.waitFor("id:settings-search-hit-agents");
+  await app.waitFor("id:settings-search-hit-providers");
+  await app.waitFor("id:settings-search-hit-agent-collab");
+  expect(app.accessibility("id:settings-search-hit-agents")?.selected).toBe(true);
+  expect(app.accessibility("id:settings-search-hit-providers")?.selected).toBe(false);
+
+  await app.keyboard.press("down");
+  await app.waitUntil(() => app.accessibility("id:settings-search-hit-providers")?.selected === true, { timeout: 2000 });
+  expect(app.accessibility("id:settings-search-hit-agents")?.selected).toBe(false);
+
+  await app.keyboard.press("up");
+  await app.waitUntil(() => app.accessibility("id:settings-search-hit-agents")?.selected === true, { timeout: 2000 });
+
+  // Step down to "agent-collab" (index 3, Sessions) and press Enter to jump to Sessions.
+  await app.keyboard.press("down");
+  await app.keyboard.press("down");
+  await app.keyboard.press("down");
+  await app.waitUntil(() => app.accessibility("id:settings-search-hit-agent-collab")?.selected === true, { timeout: 2000 });
+  await app.keyboard.press("enter");
+  await app.waitUntil(() => app.accessibility("id:settings-nav-sessions")?.selected === true, { timeout: 2000 });
+  expect(app.value("id:settings-nav-search")).toBe("");
+
+  // Zero-hit search guards ArrowDown/ArrowUp safely without crashing or NaN state.
+  await app.type("id:settings-nav-search", "zzzznotfound");
+  await app.waitFor("text:No matching settings");
+  await app.keyboard.press("down");
+  await app.keyboard.press("up");
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => app.value("id:settings-nav-search") === "", { timeout: 2000 });
+
+  // Native vertical <Tabs> roving keyboard navigation: Tab enters the single Tab stop at the selected tab (Sessions),
+  // then ArrowDown/ArrowUp/Home/End move between tabs cleanly.
+  await app.keyboard.press("tab");
+  await app.keyboard.press("down");
+  await app.waitUntil(() => app.accessibility("id:settings-nav-memory")?.selected === true, { timeout: 2000 });
+  await app.keyboard.press("up");
+  await app.waitUntil(() => app.accessibility("id:settings-nav-sessions")?.selected === true, { timeout: 2000 });
+  await app.keyboard.press("end");
+  await app.waitUntil(() => app.accessibility("id:settings-nav-about")?.selected === true, { timeout: 2000 });
+  await app.keyboard.press("home");
+  await app.waitUntil(() => app.accessibility("id:settings-nav-general")?.selected === true, { timeout: 2000 });
+
+  // Focus inside the right-hand content pane must NOT let ArrowDown/ArrowUp hijack SettingsNav sections.
+  await app.press("id:settings-nav-agents");
+  await app.waitFor("label:Search coding agents");
+  await app.type("label:Search coding agents", "pi");
+  await app.keyboard.press("down");
+  await app.keyboard.press("down");
+  await app.wait(60);
+  expect(app.accessibility("id:settings-nav-agents")?.selected).toBe(true);
+  await app.clear("label:Search coding agents");
+
+  // Shortcuts page lists the new split pane focus shortcuts.
+  await app.press("id:settings-nav-shortcuts");
+  await app.waitFor("text:Focus left or right pane");
+
+  // Leaving Settings via Escape restores keyboard focus to the underlying chat composer.
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => app.count("id:settings-nav-general") === 0, { timeout: 2000 });
+  await app.wait(40);
+  await app.keyboard.press("k");
+  await app.waitUntil(() => app.value("id:composer-input") === "k", { timeout: 2000 });
+});
+
+test("mod+/ toggles Shortcuts directly on desktop and lands straight on Shortcuts in narrow windows", async () => {
+  const desktop = await open("./Harness.tsx", {
+    width: 1180,
+    height: 780,
+    platform: "macos",
+    locale: "en-US",
+    reducedMotion: true,
+    storage: { "harness.scenario": "welcome" },
+  });
+  await desktop.waitFor("text:What are we building?");
+
+  // Open Command Palette first, then press mod+/ — Palette closes and Shortcuts opens.
+  await desktop.keyboard.press("mod+k");
+  await desktop.waitFor("text:Current context");
+  await desktop.keyboard.press("mod+/");
+  await desktop.waitFor("id:shortcuts-search");
+  expect(desktop.count("text:Current context")).toBe(0);
+
+  // Pressing mod+/ again while on Shortcuts closes Settings.
+  await desktop.keyboard.press("mod+/");
+  await desktop.waitUntil(() => desktop.count("id:settings-nav-shortcuts") === 0);
+
+  // Narrow window: mod+/ bypasses the section nav list and lands straight on Shortcuts with no overflow.
+  const narrow = await open("./Harness.tsx", {
+    width: 390,
+    height: 844,
+    platform: "macos",
+    locale: "en-US",
+    reducedMotion: true,
+    storage: { "harness.scenario": "welcome" },
+  });
+  await narrow.waitFor("text:What are we building?");
+  await narrow.keyboard.press("mod+/");
+  await narrow.waitFor("id:shortcuts-search");
+  expect(narrow.shows("id:settings-nav-general")).toBe(false);
+  const searchBox = narrow.layout("id:shortcuts-search")!;
+  expect(searchBox).toBeTruthy();
+  expect(searchBox.x + searchBox.width).toBeLessThanOrEqual(390.5);
+  const tabRangeRow = narrow.layout("id:shortcut-row-switch-tab-number")!;
+  expect(tabRangeRow).toBeTruthy();
+  expect(tabRangeRow.x + tabRangeRow.width).toBeLessThanOrEqual(390.5);
+
+  // Pressing mod+/ again closes Settings cleanly.
+  await narrow.keyboard.press("mod+/");
+  await narrow.waitUntil(() => narrow.count("id:shortcuts-search") === 0);
+});
+
+test("opening Settings directly on a paged agent does not steal focus to settings-nav-search", async () => {
+  const app = await open("./Harness.tsx", {
+    width: 1180,
+    height: 780,
+    platform: "macos",
+    locale: "en-US",
+    reducedMotion: true,
+    storage: { "harness.scenario": "connect" },
+  });
+  await app.waitFor("text:Configure Pi");
+  await app.press("text:Configure Pi");
+  await app.waitFor("text:Anthropic");
+  await app.wait(40);
+  await app.keyboard.press("q");
+  await app.wait(40);
+  expect(app.value("id:settings-nav-search")).toBe("");
 });

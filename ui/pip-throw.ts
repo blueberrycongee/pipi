@@ -43,6 +43,7 @@ import {
 } from "nsh";
 import { chatStageWidth, smsUserBubbleMaxWidth } from "../lib/layout";
 import { estimateUserBubbleMetrics } from "../lib/user-lines";
+import { hasUserMarkdown } from "../lib/user-markdown";
 import { FONT_SIZES, readingSize } from "../store/prefs";
 import { bubbleLineHeight } from "./typography";
 
@@ -1122,7 +1123,7 @@ function estimateRestingBubbleBottom(state: SmsThrowSurfaceState, estimatedHeigh
 export function launchSmsThrow(rowId: string, text: string, opts?: { folded?: boolean; surface?: SmsThrowSurface }): boolean {
   if (untracked(reduceMotion)) return false;
   const state = surfaceState(opts?.surface);
-  if (!text.trim() || !state.layerRoot) return false;
+  if (!text.trim() || !state.layerRoot || hasUserMarkdown(text)) return false;
 
   const colW = smsColumnWidth(state);
   const colLeft = Math.max(state.horizontalPadding, (state.paneWidth - colW) / 2);

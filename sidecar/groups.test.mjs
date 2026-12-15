@@ -438,6 +438,18 @@ async function oneTurn(prompt, images = []) {
   } else if (prompt.includes("nest-group")) {
     reply = "group-tags:" + ((prompt.match(/<pipi-group\\b/g) || []).length);
   }
+  if (prompt.includes("spawn-group-child")) {
+    try {
+      const result = await callMcp("session_start", {
+        title: "scoped child",
+        agent: "pi",
+        message: "reply:group-child wait:group-child-release",
+      });
+      if (result?.error || result?.result?.isError) reply = "spawn-error";
+    } catch {
+      reply = "spawn-threw";
+    }
+  }
   if (waitToken && !didHandoff) await waitRelease(waitToken);
   const asst = { role: "assistant", content: [{ type: "text", text: reply }], stopReason: aborted ? "aborted" : "stop", timestamp: Date.now() };
   messages.push(asst);
@@ -486,6 +498,7 @@ function answer(cmd) {
   }
   if (cmd.type === "prompt" || cmd.type === "steer" || cmd.type === "follow_up") {
     const text = String(cmd.message ?? "");
+    if (/\\breject\\b/.test(text)) throw new Error("mock prompt rejected");
     if (streaming) {
       const steer = cmd.type === "steer" || cmd.streamingBehavior === "steer";
       (steer ? queued.steering : queued.followUp).push(text);
@@ -808,6 +821,94 @@ test("force-stopping a member clears its zombie group typing state", async (t) =
   await ctrl.waitUntil(() => latestGroupActivity(ctrl, group.id)?.respondingPersonaId === "alpha");
   await ctrl.call("stop", { sessionId: alpha.id, force: true });
   await ctrl.waitUntil(async () => !(await ctrl.readGroup(group.id)).respondingPersonaId);
+});
+
+test("group-scoped stop preserves unrelated queues and child sessions, and never interrupts a 1:1 turn", async (t) => {
+  const { ctrl, release, startPersona } = await setupGroupDaemon(t, "pipi-group-scoped-stop-");
+  const alpha = await startPersona("alpha", "Alpha");
+  await startPersona("beta", "Beta");
+  await startPersona("gamma", "Gamma");
+  const groupA = (await ctrl.call("group_create", { name: "Scope A", memberPersonaIds: ["alpha", "beta"], defaultPersonaId: "alpha" })).group;
+  const groupB = (await ctrl.call("group_create", { name: "Scope B", memberPersonaIds: ["alpha", "gamma"], defaultPersonaId: "alpha" })).group;
+  const row = async (id) => (await ctrl.listSessions()).find((session) => session.id === id);
+  const assistantWith = async (sessionId, text) => {
+    const rows = await ctrl.readMessages(sessionId);
+    return (rows.messages || []).filter((message) => message.role === "assistant" && sessionText(message).includes(text));
+  };
+
+  await ctrl.call("group_send", { groupId: groupA.id, mentions: ["alpha"], message: "reply:group-a-answer wait:group-a-release spawn-group-child" });
+  await ctrl.waitUntil(async () => {
+    const current = await row(alpha.id);
+    return current?.status === "working" && current.initiator === `group:${groupA.id}`;
+  });
+  const groupChild = await ctrl.waitUntil(async () => {
+    const child = (await ctrl.listSessions()).find((session) => session.parentId === alpha.id && session.originGroupId === groupA.id);
+    return child?.status === "working" ? child : undefined;
+  });
+  const unrelated = (await ctrl.call("start_session", { input: { parentId: alpha.id, title: "unrelated child", agentId: "pi", message: "reply:unrelated-child wait:unrelated-release" } })).session;
+  await ctrl.waitUntil(async () => (await row(unrelated.id))?.status === "working");
+
+  const queuedDirect = await ctrl.call("send", { sessionId: alpha.id, message: "reply:direct-after-stop wait:direct-after-release" });
+  assert.equal(queuedDirect.queued, true);
+  const queuedGroupB = await ctrl.call("group_send", { groupId: groupB.id, mentions: ["alpha"], message: "reply:group-b-answer" });
+  assert.equal(queuedGroupB.delivery, "queued");
+  await ctrl.waitUntil(async () => (await ctrl.readGroup(groupB.id)).respondingState === "queued");
+
+  await ctrl.call("stop", { sessionId: alpha.id, groupId: groupA.id });
+  await ctrl.waitUntil(async () => {
+    const current = await row(alpha.id);
+    return current?.status === "working" && current.initiator === "user";
+  });
+  await ctrl.waitUntil(async () => (await row(groupChild.id))?.status === "idle");
+  assert.equal((await row(unrelated.id))?.status, "working");
+  assert.equal((await ctrl.readGroup(groupB.id)).respondingState, "queued");
+  const stoppedGroup = await ctrl.readGroup(groupA.id);
+  assert.equal(stoppedGroup.respondingPersonaId, undefined);
+  assert.equal(stoppedGroup.messages.some((message) => message.role === "assistant" && message.text.includes("group-a-answer")), false);
+
+  release("direct-after-release");
+  await ctrl.waitUntil(async () => (await ctrl.readGroup(groupB.id)).messages.some((message) => message.role === "assistant" && message.text.includes("group-b-answer")));
+  assert.equal((await assistantWith(alpha.id, "direct-after-stop")).length > 0, true);
+  release("unrelated-release");
+  await ctrl.waitUntil(async () => (await assistantWith(unrelated.id, "unrelated-child")).length > 0);
+
+  await ctrl.call("send", { sessionId: alpha.id, message: "reply:direct-active wait:direct-active-release" });
+  await ctrl.waitUntil(async () => {
+    const current = await row(alpha.id);
+    return current?.status === "working" && current.initiator === "user";
+  });
+  await ctrl.call("group_send", { groupId: groupA.id, mentions: ["alpha"], message: "reply:must-not-start" });
+  await ctrl.waitUntil(async () => (await ctrl.readGroup(groupA.id)).respondingState === "queued");
+
+  await ctrl.call("stop", { sessionId: alpha.id, groupId: groupA.id });
+  const stillDirect = await row(alpha.id);
+  assert.equal(stillDirect?.status, "working");
+  assert.equal(stillDirect?.initiator, "user");
+  assert.equal((await ctrl.readGroup(groupA.id)).respondingPersonaId, undefined);
+  release("direct-active-release");
+  await ctrl.waitUntil(async () => (await assistantWith(alpha.id, "direct-active")).length > 0);
+  const finalGroup = await ctrl.readGroup(groupA.id);
+  assert.equal(finalGroup.messages.some((message) => message.role === "assistant" && message.text.includes("must-not-start")), false);
+});
+
+test("an immediately rejected group dispatch clears the member's typing state", async (t) => {
+  const { ctrl, startPersona } = await setupGroupDaemon(t, "pipi-group-reject-");
+  const alpha = await startPersona("alpha", "Alpha");
+  await startPersona("beta", "Beta");
+  const group = (await ctrl.call("group_create", { name: "Reject", memberPersonaIds: ["alpha", "beta"], defaultPersonaId: "alpha" })).group;
+  ctrl.events.length = 0;
+
+  await ctrl.call("group_send", { groupId: group.id, mentions: ["alpha"], message: "reject" });
+  await ctrl.waitUntil(() => ctrl.sessions.get(alpha.id)?.status === "failed");
+  await ctrl.waitUntil(async () => !(await ctrl.readGroup(group.id)).respondingPersonaId);
+  const read = await ctrl.readGroup(group.id);
+  assert.deepEqual(read.respondingPersonaIds ?? [], []);
+  // The optimistic typing state really appeared before the rejection, so the
+  // clearing above is the settle path's doing, not a state that never existed.
+  assert.equal(
+    groupActivityEvents(ctrl, group.id).some((event) => (event.group.respondingPersonaIds ?? []).includes("alpha")),
+    true,
+  );
 });
 
 const TINY_PNG_BASE64 =

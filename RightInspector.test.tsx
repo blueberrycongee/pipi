@@ -391,3 +391,86 @@ test("clicking the split button on a sub-session opens it in the right split pan
   expect(app.count("id:persona-header")).toBe(1);
   expect(app.accessibility("id:sidebar-pip")?.selected).toBe(true);
 });
+
+test("RightInspector overlay exposes dialog semantics, focuses panel root on open, restores focus on Escape, and yields to group rename", async () => {
+  const group = {
+    id: "g_overlay_focus",
+    name: "Focus Squad",
+    memberPersonaIds: ["default", "researcher"],
+    defaultPersonaId: "default",
+    createdAt: now - 60_000,
+    updatedAt: now - 30_000,
+    unreadCount: 0,
+    messages: [{ id: "gm_focus_1", role: "user", text: "Check focus loop", at: now - 20_000 }],
+  };
+
+  const app = await open("./Harness.tsx", {
+    width: 920,
+    height: 780,
+    platform: "macos",
+    locale: "en-US",
+    reducedMotion: true,
+    storage: {
+      "harness.scenario": "welcome",
+      "pipi.prefs.v1": "{}",
+      "harness.daemonSessions": JSON.stringify([persona("default", "Pip"), persona("researcher", "Researcher")]),
+      "harness.groups": JSON.stringify([group]),
+    },
+  });
+
+  // 1. Narrow Super Agent overlay: dialog role + label, moves focus off composer, Escape returns focus to composer.
+  await app.waitFor("id:sidebar-pip");
+  await app.press("id:sidebar-pip");
+  await app.waitFor("id:composer-input");
+  if (app.count("id:persona-welcome-avatar")) {
+    await app.type("id:composer-input", "Hello");
+    await app.submit("id:composer-input");
+  }
+  await app.waitFor("id:persona-header", { timeout: 10_000 });
+  await app.press("id:composer-input");
+  await app.keyboard.press("mod+shift+i");
+  await app.waitFor("id:right-inspector-overlay-host >> id:persona-inspector-overlay");
+
+  const personaDialog = app.accessibility("id:persona-inspector-overlay");
+  expect(personaDialog?.role).toBe("dialog");
+  expect(personaDialog?.label).toBe("Super Agent Details");
+
+  // Composer no longer holds focus while the overlay dialog root owns focus.
+  await app.wait(40);
+  const composerBefore = app.value("id:composer-input") ?? "";
+  await app.keyboard.press("z");
+  await app.wait(40);
+  expect(app.value("id:composer-input") ?? "").toBe(composerBefore);
+
+  // Closing overlay with Escape restores focus to the primary chat composer.
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => app.count("id:persona-inspector-overlay") === 0, { timeout: 2000 });
+  await app.wait(40);
+  await app.keyboard.press("m");
+  await app.waitUntil(() => (app.value("id:composer-input") ?? "").endsWith("m"), { timeout: 2000 });
+
+  // 2. Narrow GroupChat overlay: Rename… suppresses initial dialog-root focus so group-rename-input keeps focus.
+  await app.press(`id:sidebar-group-${group.id}`);
+  await app.waitFor("id:group-composer-input");
+  await app.rightClick("id:group-chat");
+  await app.chooseMenuItem("Rename…");
+  await app.waitFor("id:right-inspector-overlay-host >> id:group-info-drawer");
+  await app.waitFor("id:group-rename-input");
+
+  const groupDialog = app.accessibility("id:group-info-drawer");
+  expect(groupDialog?.role).toBe("dialog");
+  expect(groupDialog?.label).toBe("Group info");
+
+  await app.wait(50);
+  const renameBefore = app.value("id:group-rename-input") ?? "";
+  expect(renameBefore).toBe("Focus Squad");
+  await app.keyboard.press("x");
+  await app.waitUntil(() => (app.value("id:group-rename-input") ?? "") !== renameBefore, { timeout: 2000 });
+
+  // Closing GroupChat overlay with Escape restores focus back to group-composer-input.
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => app.count("id:group-info-drawer") === 0, { timeout: 2000 });
+  await app.wait(40);
+  await app.keyboard.press("q");
+  await app.waitUntil(() => (app.value("id:group-composer-input") ?? "").endsWith("q"), { timeout: 2000 });
+});

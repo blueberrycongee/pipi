@@ -2,7 +2,7 @@ import { expect, test } from "nsh/test";
 import type { DaemonSession } from "../pi/daemon";
 import type { Row, ToolRow } from "../pi/transcript";
 import { buildDisplayRows } from "../pi/turns";
-import { derivePipLiveStatus, formatElapsedCompact } from "./pip-status";
+import { derivePipLiveStatus, formatElapsedCompact, formatPipTurnSummary } from "./pip-status";
 
 function makeDaemon(overrides: Partial<DaemonSession> = {}): DaemonSession {
   return {
@@ -303,4 +303,16 @@ test("buildDisplayRows in persona mode never drops interrupted fallback text, no
   expect(projected.some((r) => r.kind === "text" && r.text === "I kicked off the build check.")).toBe(true);
   expect(projected.some((r) => r.kind === "notice" && r.text === "529 overloaded")).toBe(true);
   expect(projected.some((r) => r.kind === "delivery" && r.from === "s_child_1")).toBe(true);
+});
+
+test("formatPipTurnSummary formats duration and summary across languages without cyclic imports", () => {
+  expect(formatPipTurnSummary(undefined, "en")).toBe("");
+  expect(formatPipTurnSummary({ turnId: "t1", hasDetails: false }, "en")).toBe("");
+  expect(formatPipTurnSummary({ turnId: "t1", durationMs: 400, hasDetails: false }, "en")).toBe("Under 1s");
+  expect(formatPipTurnSummary({ turnId: "t1", durationMs: 400, hasDetails: false }, "zh")).toBe("不到 1 秒");
+  expect(formatPipTurnSummary({ turnId: "t1", durationMs: 12_000, summary: "Read package.json", hasDetails: true }, "en")).toBe(
+    "Finished in 12 seconds · Read package.json",
+  );
+  expect(formatPipTurnSummary({ turnId: "t1", durationMs: 12_000, hasDetails: false }, "zh")).toBe("用时 12 秒");
+  expect(formatPipTurnSummary({ turnId: "t1", durationMs: 400, hasDetails: false }, "ja")).toBe("1 秒未満");
 });

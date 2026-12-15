@@ -3,21 +3,18 @@ import type { AnimatedValue, CanvasRenderingContext2D, CompositeAnimation, JSX, 
 import { Button as BaseButton, Popover, TextView } from "nsh/base";
 import { Menu } from "nsh/desktop";
 import { conversationTime, validTimestamp } from "../lib/format";
-import { activeLanguage, tf, tr } from "../lib/i18n";
+import { activeLanguage, tr } from "../lib/i18n";
 import { chatStage, isTouchLayout, pipBubbleCaps } from "../lib/layout";
 import { glassDuringResize } from "../lib/resize";
 import { replyExcerpt } from "../lib/doc-wire";
 import { mendSettledStrongEmphasis, mendTableBlockBoundaries } from "../lib/mend";
 import { pipAnchor } from "../lib/pip-anchors";
 import { createPipLongPress } from "../lib/pip-long-press";
-import { derivePipLiveStatus, formatElapsedCompact, type PipLiveStatus, type PipPhase, samePipLiveStatus } from "../lib/pip-status";
+import { derivePipLiveStatus, formatElapsedCompact, formatPipTurnSummary, type PipLiveStatus, type PipPhase, samePipLiveStatus } from "../lib/pip-status";
 import { Pip } from "../mascot/Pip";
 import { openMobileBubbleSheet } from "../mobile/BubbleSheet";
 import type { CoatId, Mood } from "../mascot/geometry";
-import {
-  type PipTurnMeta,
-  spokenDuration,
-} from "../pi/turns";
+import type { PipTurnMeta } from "../pi/turns";
 import type { MessageVersion } from "../pi/protocol";
 import { stripRunawayProtocolShell, visibleEditVersions } from "../pi/transcript";
 import {
@@ -462,6 +459,8 @@ export interface PipPresenceScope {
   /** Group surfaces reuse the same avatar shell while keeping membership navigation as their own action. */
   onAvatarPress?: () => void;
   avatarAccessibilityLabel?: () => string;
+  /** Whether to render the 28px sender avatar column beside incoming bubbles (true in group chats; false in 1:1). */
+  showBubbleAvatar?: boolean;
 }
 
 const scopedStatus = (scope: PipPresenceScope | undefined) => () => scope?.status?.() ?? pipLiveStatus();
@@ -507,16 +506,7 @@ function PipStatusCard(props: {
   const idleTurnLine = () => {
     const meta = props.turnMeta?.();
     if (!meta || status().active) return "";
-    const parts: string[] = [];
-    if (meta.durationMs !== undefined) {
-      parts.push(
-        meta.durationMs < 1000
-          ? tr("Under 1s", "不到 1 秒")
-          : tf("Finished in {duration}", "用时 {duration}", { duration: spokenDuration(meta.durationMs, activeLanguage()) }),
-      );
-    }
-    if (meta.summary) parts.push(meta.summary);
-    return parts.join(" · ");
+    return formatPipTurnSummary(meta, activeLanguage());
   };
 
   const messageTime = () => {
@@ -678,7 +668,7 @@ export function PipAvatarBadge(props: {
         testID={props.testID ?? (avatarHidden() ? undefined : props.active ? "pip-active-avatar" : "pip-message-avatar")}
         accessibilityLabel={props.presence.avatarAccessibilityLabel?.() ?? label()}
         accessibilityState={{ busy: isBusy() }}
-        class={`shrink-0 flex-row items-center ${avatarHidden() ? "" : "gap-3.5"} rounded-full ${FOCUS_RING}`}
+        class={`shrink-0 flex-row items-center ${avatarHidden() ? `rounded-md ${PRESS} hover:opacity-80 active:opacity-65` : "gap-3.5 rounded-full"} ${FOCUS_RING}`}
         onPress={props.presence.onAvatarPress}
       >
         <If when={!avatarHidden()}>
@@ -714,7 +704,7 @@ export function PipAvatarBadge(props: {
           testID={props.testID ?? (avatarHidden() ? undefined : props.active ? "pip-active-avatar" : "pip-message-avatar")}
           accessibilityLabel={label()}
           accessibilityState={{ busy: isBusy(), expanded: open() }}
-          class={`shrink-0 flex-row items-center ${avatarHidden() ? "" : "gap-3.5"} rounded-full ${FOCUS_RING}`}
+          class={`shrink-0 flex-row items-center ${avatarHidden() ? `rounded-md ${PRESS} hover:opacity-80 active:opacity-65` : "gap-3.5 rounded-full"} ${FOCUS_RING}`}
         >
           <If when={!avatarHidden()}>
             <View
@@ -1084,8 +1074,8 @@ export function PipWorkingFooter(props: { anchor?: (node: ViewRef | undefined) =
       <View class="overflow-hidden" style={{ height: spaceOpen() ? 36 : 0 }}>
         <View class="h-9 w-full pt-2">
           <If when={shown() && liveWorkActive()}>
-            <View testID="pip-working-row" class="h-7 w-full flex-row items-center gap-3.5" style={{ opacity }}>
-              <PipAvatarBadge active presence={props.presence} hideAvatar={isTouchLayout} externalOpen={cardOpen} onExternalOpenChange={(open) => cardOpen.set(open)}>
+            <View testID="pip-working-row" class="h-7 w-full flex-row items-center" style={{ opacity }}>
+              <PipAvatarBadge active presence={props.presence} hideAvatar={() => true} externalOpen={cardOpen} onExternalOpenChange={(open) => cardOpen.set(open)}>
                 <View
                   testID="pip-working-label"
                   class="relative h-7 min-w-0 max-w-full justify-center items-start rounded-sm"
@@ -1158,8 +1148,8 @@ function PipCompanionAvatar(props: {
 export function PipBubbleView(props: {
   row: PipBubbleRow;
   presence?: PipPresenceScope;
-  processOpen?: () => boolean;
-  onToggleProcess?: () => void;
+  processOpen?: (turnId?: string) => boolean;
+  onToggleProcess?: (turnId?: string) => void;
   renderCopy?: (id: string, text: string, cls?: string) => JSX.Element;
 }) {
   const historyKey = () => `${conversationKey()}:${props.row.id}`;
@@ -1213,27 +1203,36 @@ export function PipBubbleView(props: {
   const personaInteractive = () => props.presence?.interactive?.() ?? props.presence?.isPersona?.() ?? isPersonaSession();
   const personaScope = () => `${props.presence?.personaId?.() ?? activePersonaId() ?? "default"}:${props.presence?.daemonId?.() ?? currentDaemonSession()?.id ?? "unattached"}`;
   const messageTarget = () => pipAnchor(transcriptRows(), props.row.rowId, props.row.bubbleIndex) ?? props.row.id;
-  const messageSnapshot = () => ({
-    scope: personaScope(),
-    target: messageTarget(),
-    rowId: props.row.rowId,
-    displayId: props.row.id,
-    side: "left" as const,
-    author: props.presence?.personaName?.() ?? personaDisplayName(),
-    excerpt: replyExcerpt(props.row.copyText || props.row.fullText || ""),
-    images: 0,
-    text: props.row.copyText,
-    copyText: props.row.copyText,
-    fullText: props.row.fullText,
-    blocks: props.row.blocks,
-    wide: props.row.wide,
-    mediaOnly: props.row.mediaOnly,
-    first: props.row.first,
-    last: props.row.last,
-    tail: props.row.pip.tail,
-    ...(validTimestamp(props.row.at) !== undefined ? { at: validTimestamp(props.row.at) } : {}),
-    ...(props.row.footnotes?.length ? { footnotes: props.row.footnotes } : {}),
-  });
+  const messageSnapshot = () => {
+    const turnMeta = props.row.pip.meta;
+    const turnId = turnMeta?.turnId;
+    const processOpen = turnId && props.processOpen ? () => props.processOpen!(turnId) : undefined;
+    const onToggleProcess = turnId && props.onToggleProcess ? () => props.onToggleProcess!(turnId) : undefined;
+    return {
+      scope: personaScope(),
+      target: messageTarget(),
+      rowId: props.row.rowId,
+      displayId: props.row.id,
+      side: "left" as const,
+      author: props.presence?.personaName?.() ?? personaDisplayName(),
+      excerpt: replyExcerpt(props.row.copyText || props.row.fullText || ""),
+      images: 0,
+      text: props.row.copyText,
+      copyText: props.row.copyText,
+      fullText: props.row.fullText,
+      blocks: props.row.blocks,
+      wide: props.row.wide,
+      mediaOnly: props.row.mediaOnly,
+      first: props.row.first,
+      last: props.row.last,
+      tail: props.row.pip.tail,
+      ...(validTimestamp(props.row.at) !== undefined ? { at: validTimestamp(props.row.at) } : {}),
+      ...(props.row.footnotes?.length ? { footnotes: props.row.footnotes } : {}),
+      ...(turnMeta ? { turnMeta } : {}),
+      ...(processOpen ? { processOpen } : {}),
+      ...(onToggleProcess ? { onToggleProcess } : {}),
+    };
+  };
   const surface = SurfaceActiveContext();
   const surfaceActive = surface.active;
   const bubbleNode = signal<ViewRef | undefined>(undefined);
@@ -1294,12 +1293,21 @@ export function PipBubbleView(props: {
       openPersonaMenuAtNode(e.pagePosition.x, e.pagePosition.y, pipMessageNode(props.row.id) ?? bubbleNode());
       return;
     }
+    const turnMeta = props.row.pip.meta;
+    const turnId = turnMeta?.turnId;
+    const canToggleProcess = Boolean(turnMeta?.hasDetails && turnId && props.onToggleProcess);
     const items = [
       ...(props.row.copyText
         ? [{ label: tr("Copy", "复制"), onSelect: () => void copyMessage(props.row.copyText) }]
         : []),
       ...(props.row.fullText && props.row.fullText !== props.row.copyText
         ? [{ label: tr("Copy Full Reply", "复制完整回复"), onSelect: () => void copyMessage(props.row.fullText) }]
+        : []),
+      ...(canToggleProcess
+        ? [{
+            label: (props.processOpen?.(turnId) ?? false) ? tr("Hide process", "收起过程") : tr("Show process", "查看过程"),
+            onSelect: () => props.onToggleProcess?.(turnId),
+          }]
         : []),
     ];
     if (items.length > 0) Menu.popup(items, e.pagePosition);
@@ -1543,9 +1551,11 @@ export function PipBubbleView(props: {
     );
   };
 
+  const showAvatar = () => Boolean(props.presence?.showBubbleAvatar);
+
   return (
-    <View class={`group flex-row items-end ${isTouchLayout() ? "" : "gap-3"}`}>
-      <If when={!isTouchLayout()}>
+    <View class={`group flex-row items-end ${showAvatar() ? "gap-3" : ""}`}>
+      <If when={showAvatar()}>
         <View class="w-7 shrink-0 pb-0.5">
           <If when={props.row.pip.tail}>
             <PipCompanionAvatar

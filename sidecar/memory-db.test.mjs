@@ -62,6 +62,36 @@ function appendLines(file, lines, mtimeSeconds) {
   fs.utimesSync(file, at, at);
 }
 
+function captureExcludedSourceStatements(db, run) {
+  const captured = [];
+  const proxy = new Proxy(db, {
+    get(target, property) {
+      if (property === "prepare") {
+        return (sql) => {
+          const statement = target.prepare(sql);
+          if (!sql.includes("excluded_sources")) return statement;
+          return new Proxy(statement, {
+            get(statementTarget, statementProperty) {
+              if (statementProperty === "all" || statementProperty === "get") {
+                return (...args) => {
+                  captured.push({ sql, args });
+                  return statementTarget[statementProperty](...args);
+                };
+              }
+              const value = statementTarget[statementProperty];
+              return typeof value === "function" ? value.bind(statementTarget) : value;
+            },
+          });
+        };
+      }
+      const value = target[property];
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  run(proxy);
+  return captured;
+}
+
 test("openMemoryDb creates an owner-only WAL database with the memory schema and triggers", (t) => {
   const { home, db } = openTestDb(t);
   const file = memoryDbPath(home);
@@ -1317,6 +1347,259 @@ test("group visibility isolation, persona-scoped SQL, and forget/exclude-source 
   // Explicit excludeMemorySource also works directly.
   excludeMemorySource(db, { personaId: "pip", sourceSessionId: "s-forget", text: "正常保留的其他对话内容 keepretainbeta" });
   assert.equal(searchMemory(db, "keepretainbeta", { personaId: "pip" }).results.length, 0);
+});
+
+test("split excluded-source predicates preserve persona, hash, session, group, and null/empty boundaries", (t) => {
+  const { db } = openTestDb(t);
+  const insertSession = db.prepare("INSERT INTO indexed_sessions (session_id, persona_id, cwd) VALUES (?, 'pip', '/repo/boundary')");
+  insertSession.run("s-a");
+  insertSession.run("s-b");
+  const insertMessage = db.prepare(
+    `INSERT INTO indexed_messages
+     (id, session_id, group_id, role, sender, sender_persona_id, source_kind, recipient_persona_id, visible_persona_ids, text_hash, text, at)
+     VALUES (?, ?, ?, 'user', 'boundary-user', 'pip', 'user', NULL, NULL, ?, ?, ?)`,
+  );
+  const messages = [
+    ["m-id", "s-a", null, "h-id", "boundarysourcealpha"],
+    ["m-cross", "s-a", null, "h-cross", "boundarycrossalpha"],
+    ["m-global", "s-a", null, "h-globalid", "boundaryglobalalpha"],
+    ["m-wild-a", "s-a", null, "h-wild", "boundarywildalpha alpha"],
+    ["m-wild-b", "s-b", null, "h-wild", "boundarywildalpha beta"],
+    ["m-session-a", "s-a", null, "h-session", "boundarysessionalpha alpha"],
+    ["m-session-b", "s-b", null, "h-session", "boundarysessionalpha beta"],
+    ["m-empty", "s-a", "", "h-empty", "boundaryemptyalpha empty"],
+    ["m-empty-null", "s-a", null, "h-empty", "boundaryemptyalpha null"],
+    ["m-empty-g1", "s-a", "g1", "h-empty", "boundaryemptyalpha g1"],
+    ["m-g1", "s-a", "g1", "h-group", "boundarygroupalpha g1"],
+    ["m-g2", "s-a", "g2", "h-group", "boundarygroupalpha g2"],
+    ["m-group-null", "s-a", null, "h-group", "boundarygroupalpha null"],
+    ["m-null-hash", "s-a", null, null, "boundarynullhashalpha"],
+    ["m-global-hash", "s-a", null, "h-globalhash", "boundaryglobalhashalpha"],
+    ["m-unrestricted", "s-a", null, "h-free", "boundaryfreealpha"],
+    ["m-both", "s-b", "g2", "h-other", "boundarybothalpha id"],
+    ["m-both-hash-ok", "s-a", "g1", "h-both", "boundarybothalpha ok"],
+    ["m-both-hash-wrong", "s-b", "g2", "h-both", "boundarybothalpha wrong"],
+  ];
+  messages.forEach(([id, sessionId, groupId, textHash, text], index) => insertMessage.run(id, sessionId, groupId, textHash, text, index + 1));
+  const insertExclusion = db.prepare(
+    `INSERT INTO excluded_sources
+     (id, persona_id, memory_id, source_message_id, source_session_id, source_group_id, text_hash, created_at)
+     VALUES (?, ?, NULL, ?, ?, ?, ?, 1)`,
+  );
+  for (const row of [
+    ["ex-id", "pip", "m-id", "wrong-session", "wrong-group", null],
+    ["ex-cross", "researcher", "m-cross", null, null, null],
+    ["ex-global", "global", "m-global", null, null, null],
+    ["ex-wild", "pip", null, null, null, "h-wild"],
+    ["ex-session", "pip", null, "s-a", null, "h-session"],
+    ["ex-empty", "pip", null, null, "", "h-empty"],
+    ["ex-group", "pip", null, null, "g1", "h-group"],
+    ["ex-null-hash", "pip", null, null, null, null],
+    ["ex-global-hash", "global", null, null, null, "h-globalhash"],
+    ["ex-both", "pip", "m-both", "s-a", "g1", "h-both"],
+  ]) {
+    insertExclusion.run(...row);
+  }
+
+  const legacyPersonaPredicate = `NOT EXISTS (
+    SELECT 1 FROM excluded_sources es
+    WHERE (es.persona_id = 'global' OR es.persona_id = ?)
+      AND (
+        (es.source_message_id IS NOT NULL AND es.source_message_id = im.id)
+        OR (es.text_hash IS NOT NULL AND im.text_hash IS NOT NULL AND es.text_hash = im.text_hash
+            AND (es.source_session_id IS NULL OR es.source_session_id = im.session_id)
+            AND (es.source_group_id IS NULL OR es.source_group_id = im.group_id))
+      )
+  )`;
+  const splitPersonaPredicate = `NOT EXISTS (
+    SELECT 1 FROM excluded_sources es
+    WHERE (es.persona_id = 'global' OR es.persona_id = ?)
+      AND (es.source_message_id IS NOT NULL AND es.source_message_id = im.id)
+  ) AND NOT EXISTS (
+    SELECT 1 FROM excluded_sources es
+    WHERE (es.persona_id = 'global' OR es.persona_id = ?)
+      AND (es.text_hash IS NOT NULL AND im.text_hash IS NOT NULL AND es.text_hash = im.text_hash
+          AND (es.source_session_id IS NULL OR es.source_session_id = im.session_id)
+          AND (es.source_group_id IS NULL OR es.source_group_id = im.group_id))
+  )`;
+  const legacyOpenPredicate = legacyPersonaPredicate.replace("WHERE (es.persona_id = 'global' OR es.persona_id = ?)\n      AND", "WHERE");
+  const splitOpenPredicate = splitPersonaPredicate
+    .replace("WHERE (es.persona_id = 'global' OR es.persona_id = ?)\n      AND", "WHERE")
+    .replace("WHERE (es.persona_id = 'global' OR es.persona_id = ?)\n      AND", "WHERE");
+  const visibleIds = (predicate, params = []) => db.prepare(`SELECT im.id FROM indexed_messages im WHERE ${predicate} ORDER BY im.id`).all(...params).map((row) => row.id);
+  for (const personaId of ["pip", "researcher", "global"]) {
+    assert.deepEqual(visibleIds(splitPersonaPredicate, [personaId, personaId]), visibleIds(legacyPersonaPredicate, [personaId]), `split predicates differ for ${personaId}`);
+  }
+  assert.deepEqual(visibleIds(splitOpenPredicate), visibleIds(legacyOpenPredicate), "split predicates differ without a persona filter");
+
+  const expectedPipVisible = [
+    "m-both-hash-wrong",
+    "m-cross",
+    "m-empty-g1",
+    "m-empty-null",
+    "m-g2",
+    "m-group-null",
+    "m-null-hash",
+    "m-session-b",
+    "m-unrestricted",
+  ].sort();
+  const scoped = queryMemorySql(db, "SELECT id FROM indexed_messages ORDER BY id", { scope: { personaId: "pip" } });
+  assert.deepEqual(scoped.rows.map((row) => row.id), expectedPipVisible);
+  const scopedExclusions = queryMemorySql(db, "SELECT DISTINCT persona_id FROM excluded_sources ORDER BY persona_id", { scope: { personaId: "pip" } });
+  assert.deepEqual(scopedExclusions.rows.map((row) => row.persona_id), ["global", "pip"], "the temp excluded_sources view keeps exact persona visibility");
+
+  const searchIds = (query, options = {}) => searchMemory(db, query, options).results.filter((hit) => hit.source === "message").map((hit) => hit.id).sort();
+  assert.deepEqual(searchIds("boundaryemptyalpha", { personaId: "pip" }), ["m-empty-g1", "m-empty-null"].sort());
+  assert.deepEqual(searchIds("boundarysessionalpha", { personaId: "pip" }), ["m-session-b"]);
+  assert.deepEqual(searchIds("boundarygroupalpha", { personaId: "pip" }), ["m-g2", "m-group-null"].sort());
+  assert.deepEqual(searchIds("boundarycrossalpha", { personaId: "pip" }), ["m-cross"], "another persona's exclusion must not hide pip's result");
+  assert.deepEqual(searchIds("boundarycrossalpha"), [], "the legacy unscoped predicate intentionally applies every persona's exclusions");
+  assert.deepEqual(searchIds("boundarysourcealpha", { personaId: "pip", includeExcluded: true }), ["m-id"]);
+});
+
+test("selectProjectRelayMemories preserves memory/source exclusion persona boundaries", (t) => {
+  const { db } = openTestDb(t);
+  const project = "/repo/relay-exclusions";
+  const memory = rememberMemory(db, {
+    title: "导出兼容性",
+    content: "调整 CSV 列顺序时第一列必须保留订单号。",
+    personaId: "pip",
+    scope: "project",
+    project,
+    kind: "decision",
+    sourceMessageId: "relay-source",
+  });
+  const options = { personaId: "pip", project, taskText: "调整 CSV 列顺序" };
+  const selectedIds = () => selectProjectRelayMemories(db, options).memories.map((row) => row.id);
+  assert.deepEqual(selectedIds(), [memory.id]);
+  const insert = db.prepare("INSERT INTO excluded_sources (id, persona_id, memory_id, source_message_id, created_at) VALUES (?, ?, ?, ?, 1)");
+  const reset = () => db.prepare("DELETE FROM excluded_sources").run();
+
+  insert.run("ex-relay-memory", "pip", memory.id, null);
+  assert.deepEqual(selectedIds(), [], "memory_id exclusion hides the relay memory");
+  reset();
+  insert.run("ex-relay-source", "pip", null, "relay-source");
+  assert.deepEqual(selectedIds(), [], "source_message_id exclusion hides the relay memory");
+  reset();
+  insert.run("ex-relay-cross", "researcher", null, "relay-source");
+  assert.deepEqual(selectedIds(), [memory.id], "another persona's exclusion never hides pip's relay memory");
+  reset();
+  insert.run("ex-relay-global", "global", null, "relay-source");
+  assert.deepEqual(selectedIds(), [], "global exclusion hides the relay memory");
+  reset();
+  insert.run("ex-relay-both-memory", "pip", memory.id, "other-source");
+  assert.deepEqual(selectedIds(), [], "a combined row still excludes through memory_id when its source id differs");
+  reset();
+  insert.run("ex-relay-both-source", "pip", "other-memory", "relay-source");
+  assert.deepEqual(selectedIds(), [], "a combined row still excludes through source_message_id when its memory id differs");
+  reset();
+  insert.run("ex-relay-both-miss", "pip", "other-memory", "other-source");
+  assert.deepEqual(selectedIds(), [memory.id], "a combined row with neither key matching never excludes");
+});
+
+test("split excluded-source subqueries use selective indexes and benchmark 500 forgotten rows", (t) => {
+  const { db } = openTestDb(t);
+  db.prepare("INSERT INTO indexed_sessions (session_id, persona_id, cwd) VALUES ('s-bench', 'pip', '/repo/bench')").run();
+  db.prepare("INSERT INTO indexed_sessions (session_id, persona_id, cwd) VALUES ('s-plan', 'pip', '/repo/bench')").run();
+  const insertMessage = db.prepare("INSERT INTO indexed_messages (id, session_id, role, text, text_hash, at) VALUES (?, ?, 'user', ?, ?, ?)");
+  const insertExclusion = db.prepare(
+    `INSERT INTO excluded_sources
+     (id, persona_id, memory_id, source_message_id, source_session_id, source_group_id, text_hash, created_at)
+     VALUES (?, 'pip', NULL, ?, NULL, NULL, ?, 1)`,
+  );
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    for (let index = 0; index < 500; index++) {
+      insertMessage.run(`m-bench-${index}`, "s-bench", `benchterm row ${index}`, `h-bench-${index}`, index + 1);
+      if (index % 2 === 0) insertExclusion.run(`ex-bench-${index}`, `missing-source-${index}`, null);
+      else insertExclusion.run(`ex-bench-${index}`, null, `missing-hash-${index}`);
+    }
+    insertMessage.run("m-plan-probe", "s-plan", "planprobe", "h-plan-probe", 501);
+    db.exec("COMMIT");
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
+  }
+  assert.equal(db.prepare("SELECT COUNT(*) AS count FROM excluded_sources").get().count, 500);
+
+  const searchCaptures = captureExcludedSourceStatements(db, (proxy) => {
+    assert.equal(searchMemory(proxy, "planprobe", { personaId: "pip" }).results.some((hit) => hit.id === "m-plan-probe"), true);
+  });
+  assert.equal(searchCaptures.length, 1);
+  const searchPlan = db.prepare(`EXPLAIN QUERY PLAN ${searchCaptures[0].sql}`).all(...searchCaptures[0].args).map((row) => row.detail);
+  assert.ok(searchPlan.includes("SEARCH es USING COVERING INDEX excluded_sources_persona_idx (persona_id=? AND source_message_id=?)"), searchPlan.join("\n"));
+  assert.ok(searchPlan.includes("SEARCH es USING INDEX excluded_sources_text_hash_idx (text_hash=?)"), searchPlan.join("\n"));
+  assert.equal(searchPlan.some((detail) => detail.startsWith("SCAN es")), false, searchPlan.join("\n"));
+
+  const scopedPlan = queryMemorySql(db, "EXPLAIN QUERY PLAN SELECT id FROM indexed_messages", { scope: { personaId: "pip" } }).rows.map((row) => row.detail);
+  assert.ok(scopedPlan.includes("SEARCH es USING COVERING INDEX excluded_sources_persona_idx (persona_id=? AND source_message_id=?)"), scopedPlan.join("\n"));
+  assert.ok(scopedPlan.includes("SEARCH es USING INDEX excluded_sources_text_hash_idx (text_hash=?)"), scopedPlan.join("\n"));
+  assert.equal(scopedPlan.some((detail) => detail.startsWith("SCAN es")), false, scopedPlan.join("\n"));
+
+  rememberMemory(db, {
+    id: "relay-plan-memory",
+    title: "导出兼容性",
+    content: "调整 CSV 列顺序时第一列必须保留订单号。",
+    personaId: "pip",
+    scope: "project",
+    project: "/repo/bench",
+    kind: "decision",
+    sourceMessageId: "relay-source",
+  });
+  const relayCaptures = captureExcludedSourceStatements(db, (proxy) => {
+    selectProjectRelayMemories(proxy, { personaId: "pip", project: "/repo/bench", taskText: "调整 CSV 列顺序" });
+  });
+  assert.equal(relayCaptures.length, 1);
+  const relayPlan = db.prepare(`EXPLAIN QUERY PLAN ${relayCaptures[0].sql}`).all(...relayCaptures[0].args).map((row) => row.detail);
+  assert.ok(relayPlan.includes("SEARCH es USING INDEX excluded_sources_memory_idx (memory_id=?)"), relayPlan.join("\n"));
+  assert.ok(relayPlan.includes("SEARCH es USING COVERING INDEX excluded_sources_persona_idx (persona_id=? AND source_message_id=?)"), relayPlan.join("\n"));
+  assert.equal(relayPlan.some((detail) => detail.startsWith("SCAN es")), false, relayPlan.join("\n"));
+
+  const filter = "im.session_id = 's-bench'";
+  const legacySql = `SELECT COUNT(*) AS count FROM indexed_messages im WHERE ${filter} AND NOT EXISTS (
+    SELECT 1 FROM excluded_sources es
+    WHERE (es.persona_id = 'global' OR es.persona_id = ?)
+      AND (
+        (es.source_message_id IS NOT NULL AND es.source_message_id = im.id)
+        OR (es.text_hash IS NOT NULL AND im.text_hash IS NOT NULL AND es.text_hash = im.text_hash
+            AND (es.source_session_id IS NULL OR es.source_session_id = im.session_id)
+            AND (es.source_group_id IS NULL OR es.source_group_id = im.group_id))
+      )
+  )`;
+  const currentSql = `SELECT COUNT(*) AS count FROM indexed_messages im WHERE ${filter} AND NOT EXISTS (
+    SELECT 1 FROM excluded_sources es
+    WHERE (es.persona_id = 'global' OR es.persona_id = ?)
+      AND (es.source_message_id IS NOT NULL AND es.source_message_id = im.id)
+  ) AND NOT EXISTS (
+    SELECT 1 FROM excluded_sources es
+    WHERE (es.persona_id = 'global' OR es.persona_id = ?)
+      AND (es.text_hash IS NOT NULL AND im.text_hash IS NOT NULL AND es.text_hash = im.text_hash
+          AND (es.source_session_id IS NULL OR es.source_session_id = im.session_id)
+          AND (es.source_group_id IS NULL OR es.source_group_id = im.group_id))
+  )`;
+  const measure = (sql) => {
+    const params = Array((sql.match(/\?/g) || []).length).fill("pip");
+    const statement = db.prepare(sql);
+    try {
+      assert.equal(statement.get(...params).count, 500);
+      for (let index = 0; index < 2; index++) statement.get(...params);
+      const samples = [];
+      for (let index = 0; index < 12; index++) {
+        const started = performance.now();
+        statement.get(...params);
+        samples.push(performance.now() - started);
+      }
+      samples.sort((left, right) => left - right);
+      return { p50: samples[Math.floor(samples.length * 0.5)], p95: samples[Math.floor(samples.length * 0.95)] };
+    } finally {
+      statement.close();
+    }
+  };
+  const legacy = measure(legacySql);
+  const current = measure(currentSql);
+  const speedup = legacy.p50 / Math.max(current.p50, 0.000001);
+  console.log(`[excluded-sources-bench] exclusions=500 messages=500 legacy p50=${legacy.p50.toFixed(3)}ms p95=${legacy.p95.toFixed(3)}ms current p50=${current.p50.toFixed(3)}ms p95=${current.p95.toFixed(3)}ms speedup=${speedup.toFixed(1)}x`);
+  assert.ok(Number.isFinite(speedup) && speedup > 1, "the indexed split predicates should outperform the legacy OR predicate");
 });
 
 test("selectProjectRelayMemories packs whole relevant decisions within budget, skips oversized items, and omits unrelated tasks", (t) => {

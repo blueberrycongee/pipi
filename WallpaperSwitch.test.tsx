@@ -6,7 +6,7 @@
 //
 //   nsh test WallpaperSwitch.test.tsx
 import { expect, open, test } from "nsh/test";
-import { WALLPAPER_PRESET_META, WALLPAPER_PRESETS } from "./lib/wallpaper";
+import { WALLPAPER_PRESET_META, WALLPAPER_PRESET_RENDER_SCALE, WALLPAPER_PRESETS } from "./lib/wallpaper";
 
 const VIDEO_WALLPAPER = {
   path: "/wallpapers/loop.mp4",
@@ -301,4 +301,166 @@ test("switching between all four built-in live presets updates preset and keeps 
   };
   expect(jellySaved.wallpaper?.name).toBe("Medusa");
   expect(jellySaved.wallpaper?.dominantColor).toBe("#3340c8");
+});
+
+type ShaderProbe = {
+  mounted: boolean;
+  preset: string;
+  renderScale: number;
+  paused: boolean;
+};
+
+function readShaderProbe(app: Awaited<ReturnType<typeof open>>): ShaderProbe | null {
+  const raw = app.storage()["harness.wallpaperShader"];
+  if (!raw) return null;
+  return JSON.parse(raw) as ShaderProbe;
+}
+
+test("live shader applies per-preset renderScale and pauses/resumes on background, hide, and reduceMotion", async () => {
+  const app = await open(
+    "./Harness.tsx",
+    opts({
+      "harness.scenario": "welcome",
+      "harness.wallpaperDebug": "1",
+      "pipi.prefs.v1": prefs({ wallpaper: PRESET_WALLPAPER, wallpaperPauseMode: "inactive" }),
+    }),
+  );
+  await app.waitFor("text:What are we building?");
+  await app.waitUntil(() => readShaderProbe(app)?.mounted === true);
+
+  // Initial preset (`aurora`) uses smooth 0.5 renderScale and plays while active.
+  expect(readShaderProbe(app)).toEqual({
+    mounted: true,
+    preset: "aurora",
+    renderScale: WALLPAPER_PRESET_RENDER_SCALE.aurora,
+    paused: false,
+  });
+
+  // Leaving foreground pauses the live shader; returning to active resumes seamlessly.
+  await app.setLifecycle("inactive");
+  await app.waitUntil(() => readShaderProbe(app)?.paused === true);
+  await app.setLifecycle("background");
+  await app.waitUntil(() => readShaderProbe(app)?.paused === true);
+  await app.setLifecycle("active");
+  await app.waitUntil(() => readShaderProbe(app)?.paused === false);
+
+  // Switching across all four presets updates renderScale per preset tier (`0.5` smooth, `0.75` crisp).
+  await app.press("label:Settings");
+  await app.waitFor("id:wallpaper-preset-jelly");
+  for (const preset of ["jelly", "pixel", "ascii", "aurora"] as const) {
+    await app.press(`id:wallpaper-preset-${preset}`);
+    await app.waitUntil(
+      () =>
+        readShaderProbe(app)?.preset === preset &&
+        readShaderProbe(app)?.renderScale === WALLPAPER_PRESET_RENDER_SCALE[preset],
+    );
+    expect(readShaderProbe(app)?.paused).toBe(false);
+  }
+
+  // Removing the wallpaper unmounts the <Shader> completely.
+  await app.press("text:Remove");
+  await app.waitUntil(() => readShaderProbe(app)?.mounted === false);
+});
+
+test("live shader pauses when macOS window hides (even under pauseMode=never) and under reduceMotion", async () => {
+  const hiddenApp = await open(
+    "./Harness.tsx",
+    opts({
+      "harness.scenario": "welcome",
+      "harness.wallpaperDebug": "1",
+      "pipi.prefs.v1": prefs({ wallpaper: PRESET_WALLPAPER, wallpaperPauseMode: "never" }),
+    }),
+  );
+  await hiddenApp.waitFor("text:What are we building?");
+  await hiddenApp.waitUntil(() => readShaderProbe(hiddenApp)?.mounted === true && readShaderProbe(hiddenApp)?.paused === false);
+
+  // Closing the macOS window hides it without quitting: shader pauses while off-screen and resumes on reopen.
+  await hiddenApp.window("main").pressClose();
+  await hiddenApp.waitUntil(() => readShaderProbe(hiddenApp)?.paused === true);
+  await hiddenApp.reopen();
+  await hiddenApp.waitUntil(() => readShaderProbe(hiddenApp)?.paused === false);
+
+  // System reduceMotion pauses live shader from boot.
+  const reducedApp = await open("./Harness.tsx", {
+    ...opts({
+      "harness.scenario": "welcome",
+      "harness.wallpaperDebug": "1",
+      "pipi.prefs.v1": prefs({ wallpaper: PRESET_WALLPAPER, wallpaperPauseMode: "never" }),
+    }),
+    reducedMotion: true,
+  });
+  await reducedApp.waitFor("text:What are we building?");
+  await reducedApp.waitUntil(() => readShaderProbe(reducedApp)?.mounted === true && readShaderProbe(reducedApp)?.paused === true);
+  expect(readShaderProbe(reducedApp)?.renderScale).toBe(WALLPAPER_PRESET_RENDER_SCALE.aurora);
+});
+
+test("video wallpaper click-to-pause toggles pause and resume, while background and reduceMotion still short-circuit", async () => {
+  const key = "pipi.prefs.v1";
+  const readClicks = (a: Awaited<ReturnType<typeof open>>) =>
+    JSON.parse(a.storage()["harness.wallpaperClickLog"] ?? "[]") as Array<{
+      before: boolean;
+      after: boolean;
+      lifecycle: string;
+    }>;
+
+  // 1. Active video wallpaper: first click pauses, second click resumes (never deadlocks on userPaused).
+  const app = await open(
+    "./Harness.tsx",
+    opts({
+      "harness.scenario": "welcome",
+      "harness.then": "150:wallpaperclick;350:wallpaperclick",
+      [key]: prefs({
+        wallpaper: VIDEO_WALLPAPER,
+        wallpaperInteractive: true,
+        wallpaperVideoClickAction: "pause",
+        wallpaperPauseMode: "inactive",
+        wallpaperPaused: false,
+      }),
+    }),
+  );
+  await app.waitFor("text:What are we building?");
+  await app.waitUntil(() => readClicks(app).length === 2, { timeout: 3000 });
+  expect(readClicks(app)).toEqual([
+    { before: false, after: true, lifecycle: "active" },
+    { before: true, after: false, lifecycle: "active" },
+  ]);
+
+  // 2. System-paused (background lifecycle): click interaction must short-circuit.
+  const bgApp = await open(
+    "./Harness.tsx",
+    opts({
+      "harness.scenario": "welcome",
+      "harness.then": "1800:wallpaperclick",
+      [key]: prefs({
+        wallpaper: VIDEO_WALLPAPER,
+        wallpaperInteractive: true,
+        wallpaperVideoClickAction: "pause",
+        wallpaperPauseMode: "background",
+        wallpaperPaused: false,
+      }),
+    }),
+  );
+  await bgApp.waitFor("text:What are we building?");
+  await bgApp.setLifecycle("background");
+  await bgApp.waitUntil(() => readClicks(bgApp).length === 1, { timeout: 4000 });
+  expect(readClicks(bgApp)).toEqual([{ before: false, after: false, lifecycle: "background" }]);
+
+  // 3. System-paused (reduceMotion): click interaction must short-circuit.
+  const reducedApp = await open("./Harness.tsx", {
+    ...opts({
+      "harness.scenario": "welcome",
+      "harness.then": "150:wallpaperclick",
+      [key]: prefs({
+        wallpaper: VIDEO_WALLPAPER,
+        wallpaperInteractive: true,
+        wallpaperVideoClickAction: "pause",
+        wallpaperPauseMode: "never",
+        wallpaperPaused: false,
+      }),
+    }),
+    reducedMotion: true,
+  });
+  await reducedApp.waitFor("text:What are we building?");
+  await reducedApp.waitUntil(() => readClicks(reducedApp).length === 1, { timeout: 3000 });
+  expect(readClicks(reducedApp)).toEqual([{ before: false, after: false, lifecycle: "active" }]);
 });

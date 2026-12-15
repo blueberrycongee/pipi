@@ -35,7 +35,7 @@ import type {
   ChannelSetupBubbleProps,
   ChannelUiAdapter,
 } from "./ChannelRegistry";
-import { BubbleTail, PipAvatarBadge, smsIncomingRadius } from "./PipPresence";
+import { BubbleTail, smsIncomingRadius } from "./PipPresence";
 
 export type IMessageBubbleMode = "unsupported" | "permissions" | "connect" | "pairing" | undefined;
 
@@ -850,18 +850,11 @@ export function IMessageSetupBubble(props: ChannelSetupBubbleProps) {
           lastMeasuredHeight = height;
         }}
       >
-        <View class={`flex-row items-end ${isTouchLayout() ? "" : "gap-3"}`} style={entrance}>
-          <If when={!isTouchLayout()}>
-            <View class="w-7 shrink-0 pb-0.5">
-              <PipAvatarBadge presence={props.presence} rowId={() => "imessage-setup"} testID="imessage-bubble-avatar" />
-            </View>
-          </If>
-          <View class="min-w-0 flex-1 items-start">
-            <If when={mode() === "unsupported"}>{unsupportedBubble()}</If>
-            <If when={mode() === "permissions"}>{permissionsBubble()}</If>
-            <If when={mode() === "connect"}>{connectBubble()}</If>
-            <If when={mode() === "pairing"}>{pairingBubble()}</If>
-          </View>
+        <View class="min-w-0 items-start" style={entrance}>
+          <If when={mode() === "unsupported"}>{unsupportedBubble()}</If>
+          <If when={mode() === "permissions"}>{permissionsBubble()}</If>
+          <If when={mode() === "connect"}>{connectBubble()}</If>
+          <If when={mode() === "pairing"}>{pairingBubble()}</If>
         </View>
       </View>
     </If>

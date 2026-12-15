@@ -116,11 +116,16 @@ test("a turn's reported usage is saved per turn, restored on reopen, and summed 
     const scanned = await scan(agentDir);
     assert.equal(scanned.totals.total, 20280);
     assert.equal(scanned.totals.cacheRead, 16000);
-    assert.equal(scanned.totals.cost, 0);
-    assert.equal(scanned.totals.unpriced, 20280);
+    // The engine named no cost, so nothing is reported; the scripted agent's
+    // deepseek-v4-flash has a public price (0.3 in / 1.2 out / 0.006 cache read),
+    // so the scanner adds only an estimate: 4200·0.3 + 80·1.2 + 16000·0.006 = $0.001452.
+    assert.equal(scanned.totals.reportedCost, 0);
+    assert.ok(Math.abs(scanned.totals.estimatedCost - 0.001452) < 1e-12, String(scanned.totals.estimatedCost));
+    assert.equal(scanned.totals.cost, scanned.totals.estimatedCost);
+    assert.equal(scanned.totals.unpriced, 0);
     assert.deepEqual(
-      scanned.agents.map((agent) => [agent.agentId, agent.sessions, agent.tokens.total, agent.unpriced]),
-      [["fake-acp", 1, 20280, 20280]],
+      scanned.agents.map((agent) => [agent.agentId, agent.sessions, agent.tokens.total, agent.reportedCost, agent.unpriced]),
+      [["fake-acp", 1, 20280, 0, 0]],
     );
   } finally {
     await bridge.stop();

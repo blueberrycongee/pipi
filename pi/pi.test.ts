@@ -1171,11 +1171,12 @@ test("adjacent same-day trigger events fold into one stable event-group across s
   expect(single[1]).toMatchObject({ kind: "event", id: "e0", afterTime: true });
 
   const noop: Row = { kind: "text", id: "t_noop", text: "<pipi-noop/>", streaming: false, final: true };
+  const invisibleNoop: Row = { kind: "text", id: "t_noop_invisible", text: "\u200b<pipi-noop>\ufeff", streaming: false, final: true };
   const rows: Row[] = [
     eventRow("e1", "t_watch", "Watch Super Agents", "Pip finished", { at: day1, summary: "Pip finished" }),
     noop,
     eventRow("e2", "t_watch", "Watch Super Agents", "Designer finished", { at: day1 + 5 * 60_000, summary: "Designer finished" }),
-    noop,
+    invisibleNoop,
     eventRow("e3", "t_watch", "Watch Super Agents", "Researcher finished", { at: day1 + 10 * 60_000, summary: "Researcher finished" }),
   ];
   const grouped = buildDisplayRows(rows, false, {}, undefined, { persona: true, lang: "en" });
@@ -4213,6 +4214,30 @@ test("a pure no-op background wake withholds <no-reply/> live and replays withou
   ]);
   expect(edited.rows()).toHaveLength(1);
   expect(edited.rows()[0].kind).toBe("delivery");
+
+  for (const [silentText, chunks] of [
+    ["<no-reply>", ["<", "no-", "reply", ">"]],
+    ["<pipi-noop>", ["<", "pipi-", "noop", ">"]],
+    ["\u200b<no-reply>\ufeff", ["\u200b<", "no-", "reply", ">\ufeff"]],
+    ["\u200b<no-\u200breply>\ufeff", ["\u200b<", "no-\u200b", "reply", ">\ufeff"]],
+  ] as const) {
+    const variantLive = new Transcript(() => "en", { persona: () => true });
+    const variantUpdate = (assistantMessageEvent: object) => variantLive.apply({ type: "message_update", assistantMessageEvent } as never);
+    variantLive.apply({ type: "agent_start" });
+    variantLive.apply({ type: "message_start", message: { role: "user", content: envelope, timestamp: 1 } as never });
+    variantLive.apply({ type: "message_start", message: { role: "assistant", content: [] } as never });
+    variantUpdate({ type: "text_start", contentIndex: 0 });
+    for (const delta of chunks) {
+      variantUpdate({ type: "text_delta", contentIndex: 0, delta });
+      expect(variantLive.rows().some((row) => row.kind === "text")).toBe(false);
+    }
+    variantUpdate({ type: "text_end", contentIndex: 0, content: silentText });
+    variantLive.apply({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: silentText }], stopReason: "stop", timestamp: 2 } as never });
+    variantLive.apply({ type: "agent_settled" });
+    expect(variantLive.rows().some((row) => row.kind === "text")).toBe(false);
+    expect(variantLive.rows()).toHaveLength(1);
+    expect(variantLive.rows()[0].kind).toBe("delivery");
+  }
 });
 
 test("stripSilentProtocol removes standalone protocol endings without touching inline or fenced discussion", () => {
@@ -4471,6 +4496,7 @@ test("a runaway prompt shell in a background relay is scrubbed without losing or
 });
 
 test("<no-reply/> is stripped in persona turns but survives in user, non-persona, and inline prose", () => {
+  const envelopeForSilentVariants = '<pipi-message from="s_child" title="Worker" agent="Pi" status="idle">\nfinished\n</pipi-message>';
   const genuine = new Transcript(() => "en", { persona: () => true });
   genuine.load([
     { role: "user", content: "what does <no-reply/> mean?", timestamp: 1 } as never,
@@ -4487,6 +4513,15 @@ test("<no-reply/> is stripped in persona turns but survives in user, non-persona
   ]);
   expect(genuine.rows().some((row) => row.kind === "text" && row.text === "<no-reply/>")).toBe(false);
   expect(genuine.rows().some((row) => row.kind === "tool" && row.name === "session_send")).toBe(true);
+
+  for (const silentText of ["<no-reply>", "<pipi-noop>", "<pipi-noop/>", "\u200b", "\u200b<no-reply>\ufeff"]) {
+    const silent = new Transcript(() => "en", { persona: () => true });
+    silent.load([
+      { role: "user", content: envelopeForSilentVariants, timestamp: 1 } as never,
+      { role: "assistant", content: [{ type: "text", text: silentText }], stopReason: "stop", timestamp: 2 } as never,
+    ]);
+    expect(silent.rows().some((row) => row.kind === "text" && String(row.text || "").trim())).toBe(false);
+  }
 
   const envelope = '<pipi-message from="s_child" title="Worker" agent="Pi" status="idle">\nfinished\n</pipi-message>';
   const sendResultSuccess = { role: "toolResult", toolCallId: "send1", toolName: "session_send", content: [{ type: "text", text: '{"id":"s_next"}' }], isError: false, timestamp: 3 };

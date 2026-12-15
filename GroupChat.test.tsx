@@ -1393,6 +1393,54 @@ test("active originGroupId subtask chips render in the group timeline and open t
   await app.waitFor("id:group-chat");
 }, 30000);
 
+test("a subtask chip refreshes live when its daemon session turns blocked and retitles", async () => {
+  const now = Date.now();
+  const group = groupSeed("g_subtasks_live", "Ops Room", now - 90_000, [
+    { id: "m1", role: "user", text: "Please inspect visual.rs", at: now - 40_000 },
+  ]);
+  const patch = encodeURIComponent(JSON.stringify({ status: "blocked", title: "Confirm visual.rs fix" }));
+  const subtask = {
+    id: "s_sub_live",
+    title: "Investigate visual.rs",
+    titleLocked: true,
+    cwd: "/Users/pip/src/nsh",
+    agentId: "pi",
+    agentName: "Pi",
+    driver: "pi",
+    parentId: "s_default",
+    initiator: "s_default",
+    originGroupId: group.id,
+    runtimeMode: "full-access",
+    status: "working",
+    unread: false,
+    unreadCount: 0,
+    loaded: true,
+    depth: 1,
+    createdAt: now - 20_000,
+    lastActive: now - 1_000,
+  };
+  const app = await launchSeededGroup(group, {
+    "harness.then": `2000:persona:s_sub_live:${patch}`,
+    "harness.daemonSessions": JSON.stringify([
+      personaSeed("default", "Pip", now - 80_000),
+      personaSeed("researcher", "Researcher", now - 70_000),
+      subtask,
+    ]),
+  });
+
+  await openSeededGroup(app, group.id);
+  await app.waitFor("id:group-subtask-chip-s_sub_live");
+  await app.waitFor("id:group-subtask-chip-s_sub_live >> text:nsh · Investigate visual.rs");
+  await app.waitFor("id:group-subtask-chip-s_sub_live >> text:running");
+  expect(app.count("id:group-subtask-chip-s_sub_live >> text:waiting")).toBe(0);
+
+  // The daemon pushes the blocked status and the retitle as one registry frame:
+  // the chip must re-render in place, not wait for the strip to be recreated.
+  await app.waitFor("id:group-subtask-chip-s_sub_live >> text:waiting", { timeout: 6000 });
+  await app.waitFor("id:group-subtask-chip-s_sub_live >> text:nsh · Confirm visual.rs fix");
+  expect(app.count("id:group-subtask-chip-s_sub_live >> text:running")).toBe(0);
+}, 30000);
+
 test("group @Member handoff bubble with a Markdown attachment renders concise bubble and native Markdown file card", async () => {
   const now = Date.now();
   const mdPath = "/tmp/login-visual-refactor.md";
@@ -1421,3 +1469,282 @@ test("group @Member handoff bubble with a Markdown attachment renders concise bu
   await app.waitFor("id:group-message-m2 >> id:media-file-card", { timeout: 4000 });
   await app.waitFor("text:login-visual-refactor.md");
 }, 30000);
+
+test("group chat stops active member turns on mod+. and closes docked group inspector on Escape", async () => {
+  const now = Date.now();
+  const group = groupSeed("g_shortcuts_esc", "Shortcut Room", now - 80_000);
+  const app = await launchSeededGroup(group, { "harness.runDelay": "60000" });
+  await openSeededGroup(app, group.id);
+  await app.waitFor("id:group-composer-input");
+
+  // 1. Docked right inspector closes on Escape when nothing higher-priority owns Escape.
+  await app.press("id:group-info-button");
+  await app.waitFor("id:group-info-drawer-docked", { timeout: 4000 });
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => app.count("id:group-info-drawer-docked") === 0, { timeout: 4000 });
+
+  // 2. Active member turns stop on mod+. (matching the composer stop tooltip).
+  await app.type("id:group-composer-input", "hold on for mod dot");
+  await app.submit("id:group-composer-input");
+  await app.waitFor("id:group-typing");
+  await app.waitFor("id:composer-stop");
+  await app.keyboard.press("mod+.");
+  await app.waitUntil(() => app.count("id:group-typing") === 0, { timeout: 4000 });
+  await app.waitUntil(() => app.count("id:composer-stop") === 0, { timeout: 4000 });
+}, 30000);
+
+test("group chat preserves member left avatars on desktop and compact viewports and clicking opens the member's 1:1 session", async () => {
+  const now = Date.now();
+  const group = groupSeed("g_member_avatars", "Avatar Room", now - 80_000, [
+    { id: "m1", role: "user", text: "Status update?", at: now - 50_000 },
+    { id: "m2", role: "assistant", senderPersonaId: "default", senderName: "Pip", text: "UI is ready.", at: now - 40_000 },
+    { id: "m3", role: "assistant", senderPersonaId: "researcher", senderName: "Researcher", text: "Benchmarks look clean.", at: now - 30_000 },
+  ]);
+
+  const app = await launchSeededGroup(group);
+  await openSeededGroup(app, group.id);
+  await app.waitFor("id:group-message-m2");
+  await app.waitFor("id:group-message-m3");
+
+  // Desktop viewport preserves every member's tail bubble avatar and 40px gutter.
+  expect(app.count("id:group-message-m2 >> id:pip-message-avatar")).toBe(1);
+  expect(app.count("id:group-message-m3 >> id:pip-message-avatar")).toBe(1);
+  const desktopAvatar = app.layout("id:group-message-m3 >> id:pip-message-avatar")!;
+  const desktopBubble = app.layout("id:group-message-m3 >> id:pip-sms-bubble")!;
+  expect(desktopAvatar.width).toBe(28);
+  expect(desktopAvatar.height).toBe(28);
+  expect(Math.abs(desktopBubble.x - desktopAvatar.x - 40)).toBeLessThanOrEqual(1);
+
+  // Compact viewport also keeps group member avatars intact.
+  await app.setViewport(390, 844);
+  await app.wait(100);
+  expect(app.count("id:group-message-m2 >> id:pip-message-avatar")).toBe(1);
+  expect(app.count("id:group-message-m3 >> id:pip-message-avatar")).toBe(1);
+  const compactAvatar = app.layout("id:group-message-m3 >> id:pip-message-avatar")!;
+  const compactBubble = app.layout("id:group-message-m3 >> id:pip-sms-bubble")!;
+  expect(compactAvatar.width).toBe(28);
+  expect(Math.abs(compactBubble.x - compactAvatar.x - 40)).toBeLessThanOrEqual(1);
+
+  // Clicking a member's avatar opens that member's 1:1 personal agent conversation.
+  await app.setViewport(1180, 780);
+  await app.waitFor("id:group-message-m3 >> id:pip-message-avatar");
+  await app.press("id:group-message-m3 >> id:pip-message-avatar");
+  await app.waitFor("text:Hey, I'm Researcher.", { timeout: 5000 });
+  expect(app.count("id:group-chat")).toBe(0);
+}, 30000);
+
+test("group mention popup exposes listbox/option semantics and mod+shift+i stays isolated across Settings and split quadrants", async () => {
+  const now = Date.now();
+  const group = groupSeed("g_a11y_quadrants", "Quadrant Room", now - 80_000, [
+    { id: "m1", role: "user", text: "Hello squad", at: now - 40_000 },
+  ]);
+  const app = await launchSeededGroup(group);
+  await openSeededGroup(app, group.id);
+  await app.waitFor("id:group-composer-input");
+
+  // 1. Mention popup uses role="listbox" and BaseButton role="option" with selected state.
+  await app.type("id:group-composer-input", "@");
+  await app.waitFor("id:group-mention-popup");
+  const popupNode = app.accessibility("id:group-mention-popup");
+  expect(popupNode?.role).toBe("listbox");
+  expect(popupNode?.label).toBe("Mention member");
+  const pipOpt = app.accessibility("id:group-mention-default");
+  const resOpt = app.accessibility("id:group-mention-researcher");
+  expect(pipOpt?.role).toBe("option");
+  expect(pipOpt?.selected).toBe(true);
+  expect(pipOpt?.label).toBe("Pip @default");
+  expect(resOpt?.role).toBe("option");
+  expect(resOpt?.selected).toBe(false);
+  expect(resOpt?.label).toBe("Researcher @researcher");
+
+  await app.keyboard.press("down");
+  await app.waitUntil(() => app.accessibility("id:group-mention-researcher")?.selected === true, { timeout: 2000 });
+  expect(app.accessibility("id:group-mention-default")?.selected).toBe(false);
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => app.count("id:group-mention-popup") === 0, { timeout: 2000 });
+  await app.clear("id:group-composer-input");
+
+  // 2. Settings open suppresses mod+shift+i completely (zero background bleed into GroupChat drawer).
+  await app.keyboard.press("mod+,");
+  await app.waitFor("id:settings-modal-panel");
+  await app.keyboard.press("mod+shift+i");
+  await app.wait(60);
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => app.count("id:settings-nav-general") === 0, { timeout: 2000 });
+  expect(app.count("id:group-info-drawer")).toBe(0);
+  expect(app.count("id:group-info-drawer-docked")).toBe(0);
+
+  // 3. Quadrant A: Primary GroupChat + Split Super Agent (Researcher).
+  await app.rightClick("id:sidebar-persona-researcher");
+  await app.chooseMenuItem("Split Right");
+  await app.waitFor("id:split-pane");
+  await app.waitFor("id:split-pane >> text:Hey, I'm Researcher.");
+
+  // Split Super Agent is focused: mod+shift+i toggles ONLY persona-inspector-overlay.
+  await app.keyboard.press("mod+shift+i");
+  await app.waitFor("id:persona-inspector-overlay", { timeout: 3000 });
+  expect(app.count("id:group-info-drawer")).toBe(0);
+  await app.keyboard.press("mod+shift+i");
+  await app.waitUntil(() => app.count("id:persona-inspector-overlay") === 0, { timeout: 3000 });
+
+  // Switch focus to left (primary GroupChat) via mod+alt+left: mod+shift+i toggles ONLY group-info-drawer.
+  await app.keyboard.press("mod+alt+left");
+  await app.wait(40);
+  await app.keyboard.press("mod+shift+i");
+  await app.waitFor("id:group-info-drawer", { timeout: 3000 });
+  expect(app.count("id:persona-inspector-overlay")).toBe(0);
+  await app.keyboard.press("mod+shift+i");
+  await app.waitUntil(() => app.count("id:group-info-drawer") === 0, { timeout: 3000 });
+
+  // 4. Quadrant B: Primary Super Agent (Pip) + Split GroupChat.
+  await app.press("id:sidebar-pip");
+  await app.waitFor("id:composer-input");
+  await app.rightClick(`id:sidebar-group-${group.id}`);
+  await app.chooseMenuItem("Split Right");
+  await app.waitFor("id:split-pane >> id:group-chat");
+
+  // Split GroupChat is focused: mod+shift+i toggles ONLY split group-info-drawer.
+  await app.keyboard.press("mod+shift+i");
+  await app.waitFor("id:group-info-drawer", { timeout: 3000 });
+  expect(app.count("id:persona-inspector-overlay")).toBe(0);
+  await app.keyboard.press("mod+shift+i");
+  await app.waitUntil(() => app.count("id:group-info-drawer") === 0, { timeout: 3000 });
+
+  // Switch focus to left (primary Pip) via mod+alt+left: mod+shift+i toggles ONLY persona-inspector-overlay.
+  await app.keyboard.press("mod+alt+left");
+  await app.wait(40);
+  await app.keyboard.press("mod+shift+i");
+  await app.waitFor("id:persona-inspector-overlay", { timeout: 3000 });
+  expect(app.count("id:group-info-drawer")).toBe(0);
+  await app.keyboard.press("mod+shift+i");
+  await app.waitUntil(() => app.count("id:persona-inspector-overlay") === 0, { timeout: 3000 });
+}, 40000);
+test("primary and split group chat maintain symmetric focus dot and peripheral opacity dimming", async () => {
+  const now = Date.now();
+  const group = groupSeed("g_focus_sym", "Focus Symmetry Room", now - 80_000, [
+    { id: "m1", role: "user", text: "Sync focus state", at: now - 40_000 },
+    { id: "m2", role: "assistant", senderPersonaId: "default", senderName: "Pip", text: "Focus ready.", at: now - 30_000 },
+  ]);
+
+  const app = await launchSeededGroup(group);
+  await openSeededGroup(app, group.id);
+  await app.waitFor("id:group-header-hitarea");
+
+  // Single-pane mode: never dimmed and no split focus dot.
+  expect(app.count("id:group-split-focus-dot")).toBe(0);
+  expect(app.viewStyle("id:group-header-hitarea")?.opacity).toBe(1);
+  expect(app.viewStyle("id:group-chat >> id:composer-message-bar-islands")?.opacity).toBe(1);
+
+  // Open a coding session in the right split pane -> split pane becomes focused, primary group dims.
+  await app.rightClick("id:sidebar-recents >> text:Refactor the transcript reducer");
+  await app.chooseMenuItem("Split Right");
+  await app.waitFor("id:split-pane");
+  await app.waitFor("id:split-session-pill");
+  await app.wait(200);
+
+  expect(app.count("id:group-split-focus-dot")).toBe(0);
+  expect(Math.abs((app.viewStyle("id:group-header-hitarea")?.opacity ?? 0) - 0.65)).toBeLessThan(0.05);
+  expect(Math.abs((app.viewStyle("id:group-chat >> id:composer-message-bar-islands")?.opacity ?? 0) - 0.65)).toBeLessThan(0.05);
+  expect(app.viewStyle("id:split-session-pill")?.opacity).toBe(1);
+  expect(app.viewStyle("id:split-pane >> id:composer-message-bar-islands")?.opacity).toBe(1);
+
+  // Clicking back into the primary group focuses primary and dims the split pane symmetrically.
+  await app.press("id:group-composer-input");
+  await app.wait(200);
+  expect(app.count("id:group-split-focus-dot")).toBe(1);
+  expect(app.viewStyle("id:group-header-hitarea")?.opacity).toBe(1);
+  expect(app.viewStyle("id:group-chat >> id:composer-message-bar-islands")?.opacity).toBe(1);
+  expect(Math.abs((app.viewStyle("id:split-session-pill")?.opacity ?? 0) - 0.65)).toBeLessThan(0.05);
+  expect(Math.abs((app.viewStyle("id:split-pane >> id:composer-message-bar-islands")?.opacity ?? 0) - 0.65)).toBeLessThan(0.05);
+}, 30000);
+
+test("unfocused split group chat never intercepts mod+. or Escape from the focused primary chat", async () => {
+  const now = Date.now();
+  const group = groupSeed("g_split_stop_iso", "Split Stop Room", now - 80_000, [
+    { id: "m1", role: "user", text: "Kickoff", at: now - 40_000 },
+  ]);
+  const app = await launchSeededGroup(group, { "harness.runDelay": "60000" });
+
+  // Primary pane holds a coding chat; open the group chat in the right split pane.
+  await app.waitFor("id:composer-input");
+  await app.rightClick(`id:sidebar-group-${group.id}`);
+  await app.chooseMenuItem("Split Right");
+  await app.waitFor("id:split-pane >> id:group-composer-input");
+
+  // Start an active turn in the split group chat.
+  await app.type("id:split-pane >> id:group-composer-input", "split run stays alive");
+  await app.submit("id:split-pane >> id:group-composer-input");
+  await app.waitFor("id:split-pane >> id:group-typing");
+  await app.waitFor("id:split-pane >> id:composer-stop");
+
+  // Move focus to the primary chat pane and start a wedged primary run.
+  await app.keyboard.press("mod+alt+left");
+  await app.wait(40);
+  await app.type("id:composer-input", "never settle");
+  await app.submit("id:composer-input");
+  await app.waitUntil(() => app.count("id:composer-stop") === 2, { timeout: 4000 });
+
+  // mod+. must stop ONLY the focused primary chat, leaving the unfocused split group chat running.
+  await app.keyboard.press("mod+.");
+  await app.waitFor("label:Force stop", { timeout: 4000 });
+  await app.keyboard.press("mod+.");
+  await app.waitUntil(() => app.count("id:composer-stop") === 1, { timeout: 4000 });
+  expect(app.count("id:split-pane >> id:composer-stop")).toBe(1);
+  expect(app.count("id:split-pane >> id:group-typing")).toBe(1);
+
+  // Start primary chat again: Escape must also stop ONLY the focused primary chat.
+  await app.type("id:composer-input", "never settle");
+  await app.submit("id:composer-input");
+  await app.waitUntil(() => app.count("id:composer-stop") === 2, { timeout: 4000 });
+  await app.keyboard.press("escape");
+  await app.waitFor("label:Force stop", { timeout: 4000 });
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => app.count("id:composer-stop") === 1, { timeout: 4000 });
+  expect(app.count("id:split-pane >> id:composer-stop")).toBe(1);
+  expect(app.count("id:split-pane >> id:group-typing")).toBe(1);
+
+  // Focusing the split group chat restores mod+. ownership to the split group chat.
+  await app.keyboard.press("mod+alt+right");
+  await app.wait(40);
+  await app.keyboard.press("mod+.");
+  await app.waitUntil(() => app.count("id:split-pane >> id:group-typing") === 0, { timeout: 4000 });
+  expect(app.count("id:split-pane >> id:composer-stop")).toBe(0);
+}, 40000);
+
+test("group chat stop ignores members that are only queued and never kills their unrelated 1:1 session", async () => {
+  const now = Date.now();
+  const group: GroupRecord = {
+    ...groupSeed("g_queued_guard", "Queued Guard Room", now - 80_000, [
+      { id: "m1", role: "user", text: "@Researcher take a look when free", at: now - 5_000 },
+    ]),
+    respondingPersonaId: "researcher",
+    respondingState: "queued",
+    respondingPersonaIds: ["researcher"],
+    respondingStates: { researcher: "queued" },
+  };
+  const app = await launchSeededGroup(group);
+  await openSeededGroup(app, group.id);
+  await app.waitFor("id:group-composer-input");
+
+  // Open Researcher's 1:1 conversation in the right split pane and start a 1:1 run.
+  await app.rightClick("id:sidebar-persona-researcher");
+  await app.chooseMenuItem("Split Right");
+  await app.waitFor("id:split-pane >> id:split-composer-input");
+  await app.type("id:split-pane >> id:split-composer-input", "never settle");
+  await app.submit("id:split-pane >> id:split-composer-input");
+  await app.waitFor("id:split-stop", { timeout: 4000 });
+
+  // Focus back on the primary group chat where Researcher is ONLY queued.
+  await app.keyboard.press("mod+alt+left");
+  await app.wait(40);
+  expect(app.count("id:group-chat >> id:group-typing")).toBe(1);
+  // Queued-only group members must NOT expose a Stop button in the group composer.
+  expect(app.count("id:group-chat >> id:composer-stop")).toBe(0);
+
+  // Pressing mod+. or Escape in the group chat must NOT kill Researcher's 1:1 session.
+  await app.keyboard.press("mod+.");
+  await app.keyboard.press("escape");
+  await app.wait(100);
+  expect(app.count("id:split-stop")).toBe(1);
+  expect(app.count("id:split-pane >> label:Force stop")).toBe(0);
+}, 40000);

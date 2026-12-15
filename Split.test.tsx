@@ -1355,3 +1355,145 @@ test("moving an already-running coding session into right split keeps tool calls
   await app.press("id:split-pane >> text:Working");
   await app.waitUntil(() => app.count(`label:Split conversation >> text:${secondStep}`) === 0);
 }, 60000);
+
+test("mod+alt+left and mod+alt+right switch pane focus even while an Input or DocEditor is focused", async () => {
+  const dir = tempDir("pipi-split-focus-shortcuts");
+  const docPath = `${dir}/docs/focus-note.md`;
+  const app = await launch("welcome", {
+    "harness.dataDir": dir,
+    "harness.files": JSON.stringify({ [docPath]: "# Focus Note\n\nBody text.\n" }),
+  });
+  await app.waitFor("text:What are we building?");
+  await app.press(row(REFACTOR));
+  await app.waitFor(`label:Conversation >> text:${REFACTOR}`);
+
+  // 1. Primary Chat + Right Split Chat: switching panes while inputs are focused routes typing directly.
+  await app.rightClick(row(NOTES));
+  await app.chooseMenuItem("Split Right");
+  await app.waitFor("id:split-pane");
+  await app.waitFor("id:split-composer-input");
+
+  // Focus split input first, verify typing lands in split, then mod+alt+left jumps to primary input.
+  await app.press("id:split-composer-input");
+  await app.keyboard.press("r");
+  await app.waitUntil(() => app.value("id:split-composer-input") === "r", { timeout: 2000 });
+
+  await app.keyboard.press("mod+alt+left");
+  await app.wait(40);
+  await app.keyboard.press("l");
+  await app.waitUntil(() => app.value("id:composer-input") === "l", { timeout: 2000 });
+  expect(app.value("id:split-composer-input")).toBe("r");
+
+  // From focused primary input, mod+alt+right jumps straight back to split input.
+  await app.keyboard.press("mod+alt+right");
+  await app.wait(40);
+  await app.keyboard.press("x");
+  await app.waitUntil(() => app.value("id:split-composer-input") === "rx", { timeout: 2000 });
+  expect(app.value("id:composer-input")).toBe("l");
+
+  // Command Palette exposes Focus Left Pane / Focus Right Pane while split is open.
+  await app.keyboard.press("mod+k");
+  await app.waitFor("label:Commands");
+  await app.type("label:Commands", "Focus Left Pane");
+  await app.waitFor("text:Focus Left Pane");
+  await app.keyboard.press("enter");
+  await app.waitUntil(() => app.count("label:Commands") === 0, { timeout: 2000 });
+  await app.wait(40);
+  await app.keyboard.press("p");
+  await app.waitUntil(() => app.value("id:composer-input") === "lp", { timeout: 2000 });
+
+  // 2. Primary Chat + Right Split DocEditor: mod+alt+right focuses DocEditor, mod+alt+left returns from RichEditor to Chat.
+  await app.waitFor("id:sidebar-docs >> text:Focus Note");
+  await app.rightClick("id:sidebar-docs >> text:Focus Note");
+  await app.chooseMenuItem("Split Right");
+  await app.waitFor("id:split-pane >> id:doc-editor");
+
+  await app.keyboard.press("mod+alt+left");
+  await app.wait(40);
+  await app.keyboard.press("a");
+  await app.waitUntil(() => app.value("id:composer-input") === "lpa", { timeout: 2000 });
+
+  await app.keyboard.press("mod+alt+right");
+  await app.wait(40);
+  // While split DocEditor owns focus, typing must NOT land in primary composer, and mod+alt+left still breaks out back to primary!
+  await app.keyboard.press("b");
+  await app.wait(40);
+  expect(app.value("id:composer-input")).toBe("lpa");
+
+  await app.keyboard.press("mod+alt+left");
+  await app.wait(40);
+  await app.keyboard.press("c");
+  await app.waitUntil(() => app.value("id:composer-input") === "lpac", { timeout: 2000 });
+}, 40000);
+
+test("split peripheral dimming tones down unfocused pills and three-island composers without dimming single-pane PersonaHeader", async () => {
+  const app = await open("./Harness.tsx", {
+    width: 1220,
+    height: 820,
+    platform: "macos",
+    locale: "en-US",
+    clock: {},
+    storage: { "harness.scenario": "welcome", "harness.distinct": "1", "pipi.prefs.v1": "{}" },
+  });
+  await app.waitFor("text:What are we building?");
+
+  // Single-pane Super Agent must never be dimmed even though its `focused()` prop is false outside split.
+  await app.press("id:sidebar-pip");
+  await app.waitFor("text:Hey, I'm Pip.");
+  await app.type("label:Message", "hello Pip");
+  await app.submit("label:Message");
+  await app.waitFor("id:persona-header-capsule", { timeout: 10_000 });
+  expect(app.viewStyle("id:persona-header-capsule")?.opacity).toBe(1);
+  expect(app.viewStyle("id:composer-message-bar-islands")?.opacity).toBe(1);
+
+  // Open a coding session in split right -> split pane is focused, primary PersonaHeader & composer dim to 0.65.
+  await app.rightClick(row(REFACTOR));
+  await app.chooseMenuItem("Split Right");
+  await app.waitFor("id:split-pane");
+  await app.waitFor("id:split-session-pill");
+  await app.wait(220);
+
+  expect(Math.abs((app.viewStyle("id:persona-header-capsule")?.opacity ?? 0) - 0.65)).toBeLessThan(0.05);
+  expect(app.viewStyle("id:split-session-pill")?.opacity).toBe(1);
+  expect(app.viewStyle("id:split-pane >> id:composer-message-bar-islands")?.opacity).toBe(1);
+
+  // Focusing the primary pane restores primary opacity to 1 and dims the split pane to 0.65.
+  await app.press("label:Message");
+  await app.wait(220);
+  expect(app.viewStyle("id:persona-header-capsule")?.opacity).toBe(1);
+  expect(Math.abs((app.viewStyle("id:split-session-pill")?.opacity ?? 0) - 0.65)).toBeLessThan(0.05);
+  expect(Math.abs((app.viewStyle("id:split-pane >> id:composer-message-bar-islands")?.opacity ?? 0) - 0.65)).toBeLessThan(0.05);
+}, 40000);
+
+test("closing Settings with Escape keeps keyboard focus on primary Chat instead of stealing it to an unfocused split DocEditor", async () => {
+  const dir = tempDir("pipi-split-settings-doc-focus");
+  const docPath = `${dir}/docs/sidebar-note.md`;
+  const app = await launch("welcome", {
+    "harness.dataDir": dir,
+    "harness.files": JSON.stringify({ [docPath]: "# Sidebar Note\n\nBackground draft.\n" }),
+  });
+  await app.waitFor("text:What are we building?");
+  await app.press(row(REFACTOR));
+  await app.waitFor(`label:Conversation >> text:${REFACTOR}`);
+
+  // Open DocEditor in the right split pane, then return focus to primary Chat.
+  await app.waitFor("id:sidebar-docs >> text:Sidebar Note");
+  await app.rightClick("id:sidebar-docs >> text:Sidebar Note");
+  await app.chooseMenuItem("Split Right");
+  await app.waitFor("id:split-pane >> id:doc-editor");
+
+  await app.keyboard.press("mod+alt+left");
+  await app.wait(40);
+  await app.keyboard.press("x");
+  await app.waitUntil(() => app.value("id:composer-input") === "x", { timeout: 2000 });
+
+  // Open Settings and dismiss with Escape: primary Chat must retain focus past setTimeout(..., 0).
+  await app.keyboard.press("mod+,");
+  await app.waitFor("id:settings-modal-panel");
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => app.count("id:settings-nav-general") === 0, { timeout: 2000 });
+  await app.wait(80);
+
+  await app.keyboard.press("y");
+  await app.waitUntil(() => app.value("id:composer-input") === "xy", { timeout: 2000 });
+}, 40000);

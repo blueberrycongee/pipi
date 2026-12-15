@@ -18,11 +18,13 @@ import {
   onStoreTeardown,
   openGroupChat,
   personalAgents,
+  registerSplitVisibilityReader,
   sessionState,
   setDraft,
   workspacePath,
 } from "./app";
 import { ensureDoc } from "./docs";
+import { closeDesktopNotificationForTarget } from "./notifications";
 import {
   activeTabId,
   chatTabSession,
@@ -140,6 +142,10 @@ const focused = signal<FocusedPane>("primary");
 const drag = signal<SplitDragState | null>(null);
 const bounds = signal<WorkspaceBounds | null>(null);
 const liveSession = signal<SplitLiveSessionReader | undefined>(undefined);
+const paneFocusHandlers: Record<FocusedPane, (() => void) | undefined> = {
+  primary: undefined,
+  split: undefined,
+};
 let splitDraftSeq = 0;
 let measureWorkspaceFn: (() => Promise<WorkspaceBounds | null>) | undefined;
 let onDragEndHook: (() => void) | undefined;
@@ -159,6 +165,22 @@ export const splitDrag = () => drag();
 export const workspaceBounds = () => bounds();
 export const splitLiveSession = () => liveSession();
 
+registerSplitVisibilityReader(() =>
+  untracked(() => {
+    const target = splitTarget();
+    if (!target) return undefined;
+    if (target.kind === "group") return { groupId: target.groupId };
+    if (target.kind !== "chat") return {};
+    const live = liveSession();
+    const key = target.file || target.ref;
+    const liveMatches = live !== undefined && live.key === key;
+    const daemonId = target.daemonId ?? (liveMatches ? live.daemonId() : undefined);
+    const held = daemonId ? daemonSessionOfId(daemonId) : undefined;
+    const personaId = target.personaId ?? (held?.persona === true ? (held.personaId ?? "default") : undefined);
+    return { chatDaemonId: daemonId, chatPersonaId: personaId };
+  }),
+);
+
 /** Publishes the live session reader owned by the mounted split pane; the top strip reads but never owns it. */
 export function setSplitLiveSession(reader: SplitLiveSessionReader | undefined) {
   if (untracked(liveSession) !== reader) liveSession.set(reader);
@@ -173,6 +195,20 @@ export function splitTargetKey(target: SplitTarget): string {
 export function focusPane(pane: FocusedPane) {
   if (pane === "split" && !untracked(split)) return;
   if (untracked(focused) !== pane) focused.set(pane);
+}
+
+/** Registers the active focus callback for a workspace pane, removing it only if still current. */
+export function registerPaneFocus(pane: FocusedPane, fn: () => void): () => void {
+  paneFocusHandlers[pane] = fn;
+  return () => {
+    if (paneFocusHandlers[pane] === fn) paneFocusHandlers[pane] = undefined;
+  };
+}
+
+/** Moves keyboard focus into the registered surface for `pane` (Chat, GroupChat, or DocEditor). */
+export function focusPaneSurface(pane: FocusedPane): void {
+  if (pane === "split" && !untracked(split)) return;
+  paneFocusHandlers[pane]?.();
 }
 
 export function setWorkspaceBounds(next: WorkspaceBounds | null) {
@@ -265,6 +301,22 @@ export function isTabInSplit(tab: OpenTab): boolean {
   return false;
 }
 
+function closeNotificationForSplitTarget(target: SplitTarget) {
+  if (target.kind === "group") {
+    closeDesktopNotificationForTarget({ kind: "group", groupId: target.groupId });
+    return;
+  }
+  if (target.kind !== "chat") return;
+  const held = target.daemonId ? daemonSessionOfId(target.daemonId) : target.file ? daemonSessionByFile(target.file) : undefined;
+  const persona = held?.persona === true
+    ? held
+    : target.personaId
+      ? personalAgents().find((item) => item.persona === true && (item.personaId ?? "default") === target.personaId)
+      : undefined;
+  const sessionId = held?.id ?? persona?.id;
+  if ((held?.persona === true || target.personaId) && sessionId) closeDesktopNotificationForTarget({ kind: "persona", sessionId });
+}
+
 /**
  * Opens `target` in the split pane on `side` (`"left"` or `"right"`).
  *
@@ -293,6 +345,7 @@ export function openSplit(target: SplitTarget, side: SplitSide = "right") {
     split.set({ side, target: effective, ratio: prevRatio });
     focused.set("split");
   });
+  closeNotificationForSplitTarget(effective);
 }
 
 /** Opens a fresh chat session in the split pane, or toggles split closed if already open when `toggle` is set. */
@@ -517,5 +570,7 @@ onStoreTeardown(() => {
   drag.set(null);
   bounds.set(null);
   liveSession.set(undefined);
+  paneFocusHandlers.primary = undefined;
+  paneFocusHandlers.split = undefined;
   onDragEndHook = undefined;
 });

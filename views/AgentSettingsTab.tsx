@@ -4,7 +4,8 @@ import { Button as BaseButton, Popover } from "nsh/base";
 import { runsSummary, standing, triggersForPersona } from "../lib/automation";
 import { basename } from "../lib/format";
 import { thinkingText, tr, tf } from "../lib/i18n";
-import { paneTopInset } from "../lib/layout";
+import { paneTopInset, TITLE_BAR_HEIGHT, titleBarArea, titleBarRightPadding } from "../lib/layout";
+import { effectiveTitleBarBottom } from "../lib/platform-chrome";
 import type { CoatId } from "../mascot/geometry";
 import { daemonSessionHasLiveWork, type DaemonSession } from "../pi/daemon";
 import type { ThinkingLevel } from "../pi/protocol";
@@ -418,32 +419,42 @@ export function AgentSettingsTab(props: {
   };
 
   const showEditBadge = () => avatarHovered() || editing() || avatarPopoverOpen();
+  const rightCaptions = () => (platform.desktop ? titleBarArea().right : 0);
+  const compactRightChrome = () => rightCaptions() > 0;
+  const headerHeight = () => (platform.desktop ? effectiveTitleBarBottom() : 44);
+  const headerPaddingTop = () => (platform.desktop ? paneTopInset() : 0);
+  const headerPaddingBottom = () => (platform.desktop ? Math.max(0, effectiveTitleBarBottom() - TITLE_BAR_HEIGHT - paneTopInset()) : 0);
 
   return (
     <View testID="persona-inspector" class="min-h-0 flex-1 flex-col">
       <If when={isActive() && editing()}>
         <Overlay onCancel={cancelEditing} class="pointer-events-none" />
       </If>
-      {/* Top chrome row: circular × on the left, calm Edit/Done pill on the right, aligned with TopChrome's stripLine (29pt). */}
+      {/* Top chrome row: symmetric × / Edit on macOS & SSD, left-clustered × + Edit clearing native − □ × on Win11 & Linux CSD right, aligned to stripLine (29pt). */}
       <View
+        testID="persona-inspector-header"
         desktop={{ windowDrag: true }}
-        class="shrink-0 flex-row items-center justify-between px-3"
+        class={`shrink-0 flex-row items-center ${compactRightChrome() ? "justify-start gap-2" : "justify-between"}`}
         style={{
-          height: 44 + (platform.desktop ? paneTopInset() : 0),
-          paddingTop: platform.desktop ? paneTopInset() : 0,
+          height: headerHeight(),
+          paddingTop: headerPaddingTop(),
+          paddingBottom: headerPaddingBottom(),
+          paddingLeft: 12,
+          paddingRight: compactRightChrome() ? titleBarRightPadding(rightCaptions(), 8) : 12,
         }}
       >
-        <View desktop={{ windowDrag: false }}>
+        <View desktop={{ windowDrag: false }} class="shrink-0">
           <BaseButton
             testID="persona-inspector-close"
             accessibilityLabel={tr("Close", "关闭")}
+            tooltip={platform.desktop ? tip(tr("Close", "关闭"), "escape", "bottom") : undefined}
             onPress={() => props.onClose?.()}
             class={`size-[30px] items-center justify-center rounded-full border-[0.5px] border-hairline bg-card/85 shadow-sidebar-row dark:bg-card/80 dark:shadow-none ${PRESS} ${PRESS_SCALE} ${FOCUS_RING} hover:bg-card`}
           >
             <Icon name="x" size={14} tone="muted-foreground" />
           </BaseButton>
         </View>
-        <View desktop={{ windowDrag: false }}>
+        <View desktop={{ windowDrag: false }} class="min-w-0 shrink">
           <BaseButton
             testID="agent-settings-edit-toggle"
             accessibilityLabel={editing() ? tr("Done", "完成") : tr("Edit", "编辑")}
@@ -451,9 +462,9 @@ export function AgentSettingsTab(props: {
               if (editing()) finishEditing();
               else startEditing();
             }}
-            class={`h-[30px] items-center justify-center rounded-full border-[0.5px] border-hairline bg-card/85 px-3 shadow-sidebar-row dark:bg-card/80 dark:shadow-none ${PRESS} ${PRESS_SCALE} ${FOCUS_RING} hover:bg-card`}
+            class={`h-[30px] max-w-full items-center justify-center rounded-full border-[0.5px] border-hairline bg-card/85 px-3 shadow-sidebar-row dark:bg-card/80 dark:shadow-none ${PRESS} ${PRESS_SCALE} ${FOCUS_RING} hover:bg-card`}
           >
-            <Text class="text-[13px] font-medium text-foreground">
+            <Text class="truncate text-[13px] font-medium text-foreground">
               {editing() ? tr("Done", "完成") : tr("Edit", "编辑")}
             </Text>
           </BaseButton>

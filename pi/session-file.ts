@@ -322,7 +322,11 @@ function branchMessages(entries: PiTreeEntry[]): AgentMessage[] {
       case "message": {
         if (!entry.message || typeof entry.message !== "object") break;
         const raw = normalizePiMessage(entry.message as AgentMessage);
-        if (raw.role !== "system") messages.push(raw);
+        if (raw.role === "user" && typeof entry.id === "string" && entry.id) {
+          messages.push({ ...raw, entryId: entry.id });
+        } else if (raw.role !== "system") {
+          messages.push(raw);
+        }
         break;
       }
     }

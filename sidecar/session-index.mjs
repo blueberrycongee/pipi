@@ -33,6 +33,7 @@ import { editSnapshot, readEdits } from "./message-edits.mjs";
 
 const INDEX_VERSION = 5;
 const SCAN_FORMAT = 2;
+export const USAGE_FOLD = 1;
 const READ_INDEX_FORMAT = 1;
 // Below this size a full read is already cheaper than the ring's bookkeeping.
 // The hybrid the audit recommends: a full read up to 256 KB is cheaper than
@@ -293,6 +294,7 @@ function cloneEntry(entry) {
           ...part,
           tokenTotals: { ...(part.tokenTotals ?? ZERO()) },
           models: cloneModels(part.models),
+          hours: Object.fromEntries(Object.entries(part.hours ?? {}).map(([h, v]) => [h, [...v]])),
         },
       ]),
     ),
@@ -310,10 +312,16 @@ function cloneEntry(entry) {
 function ensureDaily(entry, day) {
   let d = entry.daily[day];
   if (!d) {
-    d = { tokens: 0, cost: 0, unpriced: 0, user: 0, assistant: 0, toolCalls: 0, tokenTotals: ZERO(), models: {} };
+    d = { tokens: 0, cost: 0, unpriced: 0, user: 0, assistant: 0, toolCalls: 0, tokenTotals: ZERO(), models: {}, hours: {} };
     entry.daily[day] = d;
   }
   return d;
+}
+
+function markHour(d, hour) {
+  if (hour === undefined) return undefined;
+  const hours = (d.hours ??= {});
+  return (hours[hour] ??= [0, 0, 0]);
 }
 
 function foldModelPart(models, provider, model, usage, forceUnpriced) {
@@ -339,7 +347,7 @@ function foldModelPart(models, provider, model, usage, forceUnpriced) {
   bucket.messages++;
 }
 
-function touchUsage(entry, usage, provider, model, unread, day) {
+function touchUsage(entry, usage, provider, model, unread, day, hour) {
   if (!usage || typeof usage !== "object" || unread) return;
   entry.counted = true;
   const cost = addUsage(entry.tokens, usage);
@@ -361,6 +369,12 @@ function touchUsage(entry, usage, provider, model, unread, day) {
     d.tokens += totalTokens;
     d.cost += cost;
     d.unpriced += usageUnpriced;
+    if ((totalTokens > 0 || cost > 0) && hour !== undefined) {
+      const bucket = markHour(d, hour);
+      bucket[0] += totalTokens;
+      bucket[1] += cost;
+      bucket[2] += usageUnpriced;
+    }
     for (const part of parts) {
       foldModelPart(d.models, provider, part.model, part.usage, forceUnpriced);
     }
@@ -391,33 +405,40 @@ function foldRecord(entry, record, isPi, unread) {
     if (typeof at === "number" && at > entry.modified) entry.modified = at;
   }
   // The usage view, exactly `usage-stats.mjs`'s fold.
-  const day = dayKey(entryMs(record));
+  const ms = entryMs(record);
+  const day = dayKey(ms);
+  const hour = ms > 0 ? new Date(ms).getHours() : undefined;
   switch (record.type) {
     case "message": {
       const message = record.message;
       if (message?.role === "user") {
         entry.user++;
         entry.counted = true;
-        if (day) ensureDaily(entry, day).user++;
+        if (day) {
+          const d = ensureDaily(entry, day);
+          d.user++;
+          markHour(d, hour);
+        }
       } else if (message?.role === "assistant") {
         entry.assistant++;
         const calls = Array.isArray(message.content) ? message.content.filter((b) => b?.type === "toolCall").length : 0;
-        touchUsage(entry, message.usage, message.provider, message.model, unread, day);
+        touchUsage(entry, message.usage, message.provider, message.model, unread, day, hour);
         entry.toolCalls += calls;
         if (day) {
           const d = ensureDaily(entry, day);
           d.assistant++;
           d.toolCalls += calls;
+          markHour(d, hour);
         }
       } else if (message?.role === "toolResult" && message.usage) {
-        touchUsage(entry, message.usage, message.provider, message.model, unread, day);
+        touchUsage(entry, message.usage, message.provider, message.model, unread, day, hour);
       }
       break;
     }
     case "usage":
     case "compaction":
     case "branch_summary":
-      touchUsage(entry, record.usage, record.provider, record.model, unread, day);
+      touchUsage(entry, record.usage, record.provider, record.model, unread, day, hour);
       break;
   }
 }
@@ -726,6 +747,7 @@ export async function scanSessionFile(full, stat) {
   entry.size = stat.size;
   entry.mtimeMs = stat.mtimeMs;
   entry.scan = "full";
+  entry.usageFold = USAGE_FOLD;
   const facts = newScanFacts();
   let header;
   let headerSeen = false;
@@ -1392,7 +1414,7 @@ export async function indexEntries(index, files, options = {}) {
     }
     const hit = index.files[file];
     const current = hit && hit.size === stat.size && hit.mtimeMs === stat.mtimeMs;
-    const hitFull = hit && (hit.scan ?? "full") === "full";
+    const hitFull = hit && (hit.scan ?? "full") === "full" && hit.usageFold === USAGE_FOLD;
     if (current && (hitFull || !wantFull)) {
       found.set(file, hit);
       continue;
@@ -1436,13 +1458,18 @@ if (!isMainThread && workerData?.pipiSessionScanWorker === true) {
 
 // ── Persistence: snapshot + append-only delta journal ───────────────────────
 
-const compareEntries = (a, b) => {
+export const compareEntries = (a, b) => {
   const am = Number(a?.mtimeMs) || 0;
   const bm = Number(b?.mtimeMs) || 0;
   if (am !== bm) return am - bm;
   const af = (a?.scan ?? "full") === "full";
   const bf = (b?.scan ?? "full") === "full";
   if (af !== bf) return af ? 1 : -1;
+  if (af && bf) {
+    const au = a?.usageFold === USAGE_FOLD;
+    const bu = b?.usageFold === USAGE_FOLD;
+    if (au !== bu) return au ? 1 : -1;
+  }
   return 0;
 };
 
@@ -1521,7 +1548,7 @@ export async function indexEntry(index, full, options = {}) {
   if (!stat || !stat.isFile()) return undefined;
   const hit = index.files[full];
   const current = hit && hit.size === stat.size && hit.mtimeMs === stat.mtimeMs;
-  const hitFull = hit && (hit.scan ?? "full") === "full";
+  const hitFull = hit && (hit.scan ?? "full") === "full" && hit.usageFold === USAGE_FOLD;
   if (current && (hitFull || !wantFull)) return hit;
   let entry;
   const appendable = hit && (hitFull || !wantFull) && stat.size > hit.scannedSize && stat.mtimeMs !== hit.mtimeMs;

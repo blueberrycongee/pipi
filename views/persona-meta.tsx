@@ -132,8 +132,8 @@ export function standingText(trigger: Trigger, pausedAll: boolean): { text: stri
     case "completed":
       return { text: tr("Completed", "已完成"), tone: "text-subtle" };
     case "stopped":
-      return { text: tr("Stopped", "已停止"), tone: "text-destructive" };
+      return { text: tr("Stopped", "已停止"), tone: "text-muted-foreground" };
     default:
-      return { text: tr("Error", "出错"), tone: "text-destructive" };
+      return { text: tr("Error", "出错"), tone: "text-muted-foreground" };
   }
 }

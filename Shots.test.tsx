@@ -77,3 +77,48 @@ test("states", async () => {
     await shot(app, `queued-${scheme}`);
   }
 }, 120000);
+
+test("usage rhythm", async () => {
+  let app = await open("./Harness.tsx", {
+    width: 1180,
+    height: 780,
+    platform: "macos",
+    locale: "en-US",
+    colorScheme: "light",
+    storage: { "harness.scenario": "welcome", "harness.settings": "usage" },
+  });
+  await app.waitFor("text:By agent");
+  await app.press("text:Today");
+  await app.waitFor("text:Today by hour");
+  await app.hover("id:usage-hour-10");
+  await app.wait(800);
+  await app.waitFor("text:10:00–11:00 · 3 sessions · 160k tokens · $0.55");
+  await shot(app, "usage-today-light");
+
+  app = await open("./Harness.tsx", {
+    width: 1180,
+    height: 780,
+    platform: "macos",
+    locale: "zh-CN",
+    colorScheme: "dark",
+    storage: { "harness.scenario": "welcome", "harness.settings": "usage" },
+  });
+  await app.waitFor("text:按智能体");
+  await app.press("text:30 天");
+  await app.waitFor("text:本月 27");
+  await shot(app, "usage-d30-dark");
+
+  app = await open("./Harness.tsx", {
+    width: 680,
+    height: 900,
+    platform: "macos",
+    locale: "de-DE",
+    colorScheme: "light",
+    storage: { "harness.scenario": "welcome", "harness.settings": "usage" },
+  });
+  await app.setViewport(680, 900);
+  await app.waitFor("id:usage-stat-sessions");
+  await app.press("text:Heute");
+  await app.waitFor("text:Heute nach Stunde");
+  await shot(app, "usage-narrow-de");
+}, 60000);

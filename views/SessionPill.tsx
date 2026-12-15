@@ -559,7 +559,7 @@ export function SessionPill(props: {
         role="button"
         accessibilityLabel={title()}
         onLayout={(e) => props.onWidth?.(e.bounds.size.width)}
-        class={`pointer-events-auto h-9 min-w-0 max-w-full flex-row items-center gap-1.5 rounded-full pl-3 pr-2.5 transition-colors duration-150 ease-out-quint motion-reduce:transition-none ${GLASS_ISLAND_SURFACE} ${GLASS_ISLAND_INTERACTIVE} ${FOCUS_RING}`}
+        class={`pointer-events-auto h-9 min-w-0 max-w-full flex-row items-center gap-1.5 rounded-full pl-3 pr-2.5 transition duration-150 ease-out-quint motion-reduce:transition-none ${GLASS_ISLAND_SURFACE} ${GLASS_ISLAND_INTERACTIVE} ${FOCUS_RING} ${isSplitOpen() && !isFocused() ? "opacity-65" : "opacity-100"}`}
         style={pillGlass()}
         onPressDown={(e) => {
           if (isSplit) {

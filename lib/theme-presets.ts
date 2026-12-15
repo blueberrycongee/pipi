@@ -91,9 +91,11 @@ type AccentModeSpec = {
   brandSoft: string;
   ring: string;
   sidebarRing: string;
+  smsOutgoingCode: string;
+  smsOutgoingCodeBlock: string;
 };
 
-/** Expands one accent mode into the ten tokens whose polarity must follow the active appearance. */
+/** Expands one accent mode into the twelve tokens whose polarity must follow the active appearance. */
 function accentMode(spec: AccentModeSpec): ThemeVars {
   return {
     brand: spec.brand,
@@ -106,6 +108,8 @@ function accentMode(spec: AccentModeSpec): ThemeVars {
     "sidebar-ring": spec.sidebarRing,
     "brand-soft": spec.brandSoft,
     "brand-text": spec.brandText,
+    "sms-outgoing-code": spec.smsOutgoingCode,
+    "sms-outgoing-code-block": spec.smsOutgoingCodeBlock,
   };
 }
 
@@ -377,6 +381,8 @@ export const ACCENT_COLOR_DEFS: Record<AccentColor, AccentColorDef> = {
         brandSoft: "oklch(0.6 0.21 268 / 10%)",
         ring: "oklch(0.6 0.21 268 / 50%)",
         sidebarRing: "oklch(0.6 0.21 268 / 55%)",
+        smsOutgoingCode: "oklch(0 0 0 / 18%)",
+        smsOutgoingCodeBlock: "oklch(0 0 0 / 24%)",
       },
       {
         brand: "oklch(0.605 0.195 266)",
@@ -385,6 +391,8 @@ export const ACCENT_COLOR_DEFS: Record<AccentColor, AccentColorDef> = {
         brandSoft: "oklch(0.6 0.21 268 / 14%)",
         ring: "oklch(0.6 0.21 268 / 55%)",
         sidebarRing: "oklch(0.6 0.21 268 / 60%)",
+        smsOutgoingCode: "oklch(0 0 0 / 18%)",
+        smsOutgoingCodeBlock: "oklch(0 0 0 / 24%)",
       },
     ),
   },
@@ -399,6 +407,8 @@ export const ACCENT_COLOR_DEFS: Record<AccentColor, AccentColorDef> = {
         brandSoft: "oklch(0.58 0.115 236 / 11%)",
         ring: "oklch(0.58 0.115 236 / 50%)",
         sidebarRing: "oklch(0.58 0.115 236 / 55%)",
+        smsOutgoingCode: "oklch(0 0 0 / 18%)",
+        smsOutgoingCodeBlock: "oklch(0 0 0 / 24%)",
       },
       {
         brand: "oklch(0.64 0.115 232)",
@@ -407,6 +417,8 @@ export const ACCENT_COLOR_DEFS: Record<AccentColor, AccentColorDef> = {
         brandSoft: "oklch(0.64 0.115 232 / 15%)",
         ring: "oklch(0.64 0.115 232 / 55%)",
         sidebarRing: "oklch(0.64 0.115 232 / 60%)",
+        smsOutgoingCode: "oklch(1 0 0 / 22%)",
+        smsOutgoingCodeBlock: "oklch(1 0 0 / 28%)",
       },
     ),
   },
@@ -421,6 +433,8 @@ export const ACCENT_COLOR_DEFS: Record<AccentColor, AccentColorDef> = {
         brandSoft: "oklch(0.6 0.18 286 / 10%)",
         ring: "oklch(0.6 0.18 286 / 50%)",
         sidebarRing: "oklch(0.6 0.18 286 / 55%)",
+        smsOutgoingCode: "oklch(0 0 0 / 18%)",
+        smsOutgoingCodeBlock: "oklch(0 0 0 / 24%)",
       },
       {
         brand: "oklch(0.64 0.165 286)",
@@ -429,6 +443,8 @@ export const ACCENT_COLOR_DEFS: Record<AccentColor, AccentColorDef> = {
         brandSoft: "oklch(0.64 0.165 286 / 15%)",
         ring: "oklch(0.64 0.165 286 / 55%)",
         sidebarRing: "oklch(0.64 0.165 286 / 60%)",
+        smsOutgoingCode: "oklch(0 0 0 / 18%)",
+        smsOutgoingCodeBlock: "oklch(0 0 0 / 24%)",
       },
     ),
   },
@@ -443,6 +459,8 @@ export const ACCENT_COLOR_DEFS: Record<AccentColor, AccentColorDef> = {
         brandSoft: "oklch(0.6 0.145 358 / 10%)",
         ring: "oklch(0.6 0.145 358 / 50%)",
         sidebarRing: "oklch(0.6 0.145 358 / 55%)",
+        smsOutgoingCode: "oklch(0 0 0 / 18%)",
+        smsOutgoingCodeBlock: "oklch(0 0 0 / 24%)",
       },
       {
         brand: "oklch(0.665 0.135 356)",
@@ -451,6 +469,8 @@ export const ACCENT_COLOR_DEFS: Record<AccentColor, AccentColorDef> = {
         brandSoft: "oklch(0.665 0.135 356 / 15%)",
         ring: "oklch(0.665 0.135 356 / 55%)",
         sidebarRing: "oklch(0.665 0.135 356 / 60%)",
+        smsOutgoingCode: "oklch(1 0 0 / 22%)",
+        smsOutgoingCodeBlock: "oklch(1 0 0 / 28%)",
       },
     ),
   },
@@ -465,6 +485,8 @@ export const ACCENT_COLOR_DEFS: Record<AccentColor, AccentColorDef> = {
         brandSoft: "oklch(0.62 0.135 38 / 11%)",
         ring: "oklch(0.62 0.135 38 / 50%)",
         sidebarRing: "oklch(0.62 0.135 38 / 55%)",
+        smsOutgoingCode: "oklch(0 0 0 / 18%)",
+        smsOutgoingCodeBlock: "oklch(0 0 0 / 24%)",
       },
       {
         brand: "oklch(0.675 0.13 40)",
@@ -473,6 +495,8 @@ export const ACCENT_COLOR_DEFS: Record<AccentColor, AccentColorDef> = {
         brandSoft: "oklch(0.675 0.13 40 / 15%)",
         ring: "oklch(0.675 0.13 40 / 55%)",
         sidebarRing: "oklch(0.675 0.13 40 / 60%)",
+        smsOutgoingCode: "oklch(1 0 0 / 22%)",
+        smsOutgoingCodeBlock: "oklch(1 0 0 / 28%)",
       },
     ),
   },
@@ -487,6 +511,8 @@ export const ACCENT_COLOR_DEFS: Record<AccentColor, AccentColorDef> = {
         brandSoft: "oklch(0.58 0.125 162 / 10%)",
         ring: "oklch(0.58 0.125 162 / 50%)",
         sidebarRing: "oklch(0.58 0.125 162 / 55%)",
+        smsOutgoingCode: "oklch(0 0 0 / 18%)",
+        smsOutgoingCodeBlock: "oklch(0 0 0 / 24%)",
       },
       {
         brand: "oklch(0.655 0.125 162)",
@@ -495,6 +521,8 @@ export const ACCENT_COLOR_DEFS: Record<AccentColor, AccentColorDef> = {
         brandSoft: "oklch(0.655 0.125 162 / 15%)",
         ring: "oklch(0.655 0.125 162 / 55%)",
         sidebarRing: "oklch(0.655 0.125 162 / 60%)",
+        smsOutgoingCode: "oklch(1 0 0 / 22%)",
+        smsOutgoingCodeBlock: "oklch(1 0 0 / 28%)",
       },
     ),
   },
@@ -509,6 +537,8 @@ export const ACCENT_COLOR_DEFS: Record<AccentColor, AccentColorDef> = {
         brandSoft: "oklch(0.22 0 0 / 8%)",
         ring: "oklch(0.25 0 0 / 35%)",
         sidebarRing: "oklch(0.25 0 0 / 40%)",
+        smsOutgoingCode: "oklch(1 0 0 / 11%)",
+        smsOutgoingCodeBlock: "oklch(1 0 0 / 11%)",
       },
       {
         brand: "oklch(0.92 0 0)",
@@ -517,6 +547,8 @@ export const ACCENT_COLOR_DEFS: Record<AccentColor, AccentColorDef> = {
         brandSoft: "oklch(1 0 0 / 12%)",
         ring: "oklch(1 0 0 / 40%)",
         sidebarRing: "oklch(1 0 0 / 45%)",
+        smsOutgoingCode: "oklch(0 0 0 / 8%)",
+        smsOutgoingCodeBlock: "oklch(0 0 0 / 8%)",
       },
     ),
   },

@@ -1169,7 +1169,7 @@ export function InlineVideoCard(props: { item: MediaItem; compact?: boolean }) {
                 togglePlay();
               }}
               accessibilityLabel={paused() ? tr("Play", "播放") : tr("Pause", "暂停")}
-              tooltip={platform.desktop ? tip(paused() ? tr("Play", "播放") : tr("Pause", "暂停")) : undefined}
+              tooltip={platform.desktop ? tip(paused() ? tr("Play", "播放") : tr("Pause", "暂停"), undefined, "top") : undefined}
               class={`size-6 shrink-0 items-center justify-center rounded-full ${PRESS} active:scale-[0.94] motion-reduce:active:scale-100 ${FOCUS_RING} ${LIGHTBOX_HUD_INTERACTIVE}`}
             >
               <Icon name={paused() ? "play" : "pause"} size={12} tone="lightbox-ink" class={paused() ? "ml-0.5" : undefined} />
@@ -1238,7 +1238,7 @@ export function InlineVideoCard(props: { item: MediaItem; compact?: boolean }) {
                 if (!untracked(paused)) wakeHud(platform.desktop ? 1800 : 2500);
               }}
               accessibilityLabel={muted() ? tr("Unmute", "取消静音") : tr("Mute", "静音")}
-              tooltip={platform.desktop ? tip(muted() ? tr("Unmute", "取消静音") : tr("Mute", "静音")) : undefined}
+              tooltip={platform.desktop ? tip(muted() ? tr("Unmute", "取消静音") : tr("Mute", "静音"), undefined, "top") : undefined}
               class={`size-6 shrink-0 items-center justify-center rounded-full ${PRESS} active:scale-[0.94] motion-reduce:active:scale-100 ${FOCUS_RING} ${LIGHTBOX_HUD_INTERACTIVE}`}
             >
               <Icon name={muted() ? "volumeOff" : "volume"} size={13} tone="lightbox-ink" />

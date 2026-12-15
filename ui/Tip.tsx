@@ -1,8 +1,9 @@
-import { computed, keymap, signal, Text } from "nsh";
+import { computed, signal, Text, View } from "nsh";
 import { Tooltip } from "nsh/base";
 import { glassDuringResize } from "../lib/resize";
+import { splitKeystrokeTokens } from "./kbd";
 import { PLATFORM_GLASS_REGULAR, TIP_SURFACE } from "./styles";
-import { uiType } from "./typography";
+import { uiScale, uiType } from "./typography";
 
 const suppressors = new Set<() => boolean>();
 const suppressorVersion = signal(0);
@@ -42,12 +43,20 @@ export function tipTransformOrigin(placement: "top" | "bottom" | "left" | "right
   }[placement];
 }
 
-export function tip(label: string, shortcut?: string, placement: "top" | "bottom" | "left" | "right" = "bottom") {
+export function tip(
+  label: string,
+  shortcut?: string,
+  placement: "top" | "bottom" | "left" | "right" = "bottom",
+  align?: "start" | "center" | "end",
+) {
+  const tokens = shortcut ? splitKeystrokeTokens(shortcut) : [];
   return (
     <Tooltip
       placement={placement}
+      align={align}
       offset={6}
-      delay={700}
+      margin={8}
+      delay={420}
       disabled={tooltipsSuppressed()}
       style={{ ...glassDuringResize(PLATFORM_GLASS_REGULAR), transformOrigin: tipTransformOrigin(placement) }}
       class={`max-w-72 flex-row items-center gap-1.5 ${TIP_SURFACE} px-2 py-1 ${TIP_MOTION_CLASS}`}
@@ -55,7 +64,15 @@ export function tip(label: string, shortcut?: string, placement: "top" | "bottom
       endingClass="opacity-0 scale-[0.97]"
     >
       <Text class={`min-w-0 shrink line-clamp-2 ${uiType("xs")} text-popover-foreground`}>{label}</Text>
-      {shortcut ? <Text class={`shrink-0 ${uiType("xs")} text-subtle`}>{keymap.label(shortcut)}</Text> : null}
+      {tokens.length > 0 ? (
+        <View class="shrink-0 flex-row items-center gap-0.5">
+          {tokens.map((token) => (
+            <View class={`${uiScale() > 1 ? "min-w-[18px]" : "min-w-[16px]"} items-center justify-center rounded-[4px] corner-squircle bg-foreground/8 px-1 py-[1px] dark:bg-foreground/12`}>
+              <Text class={`${uiType("2xs")} font-medium text-muted-foreground whitespace-nowrap`}>{token}</Text>
+            </View>
+          ))}
+        </View>
+      ) : null}
     </Tooltip>
   );
 }

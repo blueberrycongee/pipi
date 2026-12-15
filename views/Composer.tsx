@@ -56,12 +56,13 @@ import {
   toast,
   trackAttachmentRead,
   transcriptRows,
+  underlyingView,
 } from "../store/app";
 import { backend } from "../store/backend";
 import { docAt } from "../store/docs";
 import { clearPipReply, pipReplyTarget, type PipReplyTarget } from "../store/pip-interactions";
 import { readingSize, FONT_SIZES, sendMode } from "../store/prefs";
-import { focusedPane, focusPane, isSplitOpen } from "../store/split";
+import { focusedPane, focusPane, isSplitOpen, registerPaneFocus } from "../store/split";
 import { attachDocToCurrentComposer, draftToDoc, mentionableDocs, openDocTab } from "../store/tabs";
 import { AgentLogo } from "../ui/AgentLogo";
 import { IconButton } from "../ui/Button";
@@ -1465,6 +1466,11 @@ export function Composer(props?: {
   });
 
   effect(() => {
+    if (!isPrimary || underlyingView().name !== "chat") return;
+    cleanup(registerPaneFocus("primary", focusComposer));
+  });
+
+  effect(() => {
     s.focusTick();
     // The keyboard is the composer's only while this surface is active & focused
     // and no question card currently owns the bottom dock.
@@ -1913,7 +1919,7 @@ export function Composer(props?: {
                 void s.stop();
               }}
               accessibilityLabel={s.stopping?.() ? tr("Force stop", "强制终止") : tr("Stop", "停止")}
-              tooltip={s.stopping?.() ? tip(tr("Force stop", "再次点击强制终止"), "escape", "top") : tip(tr("Stop", "停止"), "escape", "top")}
+              tooltip={s.stopping?.() ? tip(tr("Force stop", "再次点击强制终止"), "mod+.", "top", "end") : tip(tr("Stop", "停止"), "mod+.", "top", "end")}
               class={`size-9 shrink-0 items-center justify-center rounded-full shadow-glass transition-colors duration-150 ease-out-quint motion-reduce:transition-none dark:shadow-glass-dark ${
                 s.stopping?.() ? "bg-destructive hover:bg-destructive/85" : "bg-foreground hover:bg-foreground/85"
               } ${PRESS} ${FOCUS_RING} active:scale-92 motion-reduce:active:scale-100`}
@@ -2149,7 +2155,11 @@ export function Composer(props?: {
                 <ExtensionLines store={s} below={false} />
                 <View
                   testID={desktopUnified() ? "composer-message-bar-islands" : undefined}
-                  class={desktopUnified() ? "flex-row items-end gap-2" : undefined}
+                  class={
+                    desktopUnified()
+                      ? `flex-row items-end gap-2 transition-opacity duration-150 motion-reduce:transition-none ${isSplitOpen() && s.isActive() && !s.isFocused() ? "opacity-65" : "opacity-100"}`
+                      : undefined
+                  }
                 >
             <If when={desktopUnified()}>
               {renderDesktopAttach()}

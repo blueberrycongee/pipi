@@ -1,7 +1,7 @@
-import { platform, Text, View } from "nsh";
+import { computed, platform, signal, Text, untracked, View } from "nsh";
 import type { JSX, ViewStyle } from "nsh";
 import { Button as BaseButton } from "nsh/base";
-import { compactLayout, paneTopInset, titleBarArea, titleBarRightPadding } from "../lib/layout";
+import { centeredBoxLeftInSafeSpan, compactLayout, paneTopInset, titleBarArea, titleBarRightPadding } from "../lib/layout";
 import { glassDuringResize } from "../lib/resize";
 import { tr } from "../lib/i18n";
 import { sidebarOpen, wallpaper } from "../store/prefs";
@@ -76,6 +76,8 @@ export function StageBackButton(props: { label?: string; shortcutHint?: string; 
  * Shared stage header: a 52pt content row below the standard pane inset, window-drag
  * everywhere except inside its interactive slots, with platform caption buttons avoided.
  */
+const STAGE_CENTER_SAFE_GAP = 8;
+
 export function StageHeader(props: {
   backLabel?: string;
   backTestID?: string;
@@ -89,12 +91,64 @@ export function StageHeader(props: {
   const leftInset = () =>
     props.avoidTrafficLights !== false && (!sidebarOpen() || compactLayout()) && titleBarArea().left > 0 ? titleBarArea().left + 12 : 16;
   const rightInset = () => titleBarRightPadding(titleBarArea().right, 16);
+
+  const headerWidth = signal(0);
+  const leftWidth = signal(0);
+  const rightWidth = signal(0);
+  const centerMeasuredWidth = signal(0);
+
+  const safeLeft = computed(() => {
+    const w = headerWidth();
+    if (!w) return 0;
+    return Math.min(w, leftWidth() + STAGE_CENTER_SAFE_GAP);
+  });
+  const safeRight = computed(() => {
+    const w = headerWidth();
+    if (!w) return 0;
+    return Math.max(safeLeft(), w - rightWidth() - STAGE_CENTER_SAFE_GAP);
+  });
+  const safeWidth = computed(() => Math.max(0, safeRight() - safeLeft()));
+  const effectiveCenterWidth = computed(() => {
+    const max = safeWidth();
+    if (!headerWidth()) return centerMeasuredWidth();
+    if (max <= 0) return 0;
+    const measured = centerMeasuredWidth();
+    return Math.min(measured > 0 ? measured : max, max);
+  });
+  const centerClamped = computed(() => {
+    const w = headerWidth();
+    const cw = effectiveCenterWidth();
+    if (!w || safeRight() <= safeLeft() || cw <= 0) return false;
+    const idealLeft = (w - cw) / 2;
+    const idealRight = idealLeft + cw;
+    return idealLeft < safeLeft() || idealRight > safeRight();
+  });
+  const centerLeft = computed(() => {
+    const w = headerWidth();
+    const cw = effectiveCenterWidth();
+    if (!w || safeRight() <= safeLeft()) return (w - cw) / 2;
+    return centeredBoxLeftInSafeSpan(w, cw, safeLeft(), safeRight());
+  });
+
   return (
-    <View testID={props.testID} desktop={{ windowDrag: true }} class="relative shrink-0 border-b-[0.5px] border-hairline" style={{ height: 52 + paneTopInset() }}>
+    <View
+      testID={props.testID}
+      desktop={{ windowDrag: true }}
+      class="relative shrink-0 border-b-[0.5px] border-hairline"
+      style={{ height: 52 + paneTopInset() }}
+      onLayout={(e) => {
+        const next = Math.round(e.bounds.size.width);
+        if (next !== untracked(headerWidth)) headerWidth.set(next);
+      }}
+    >
       <View
         desktop={{ windowDrag: false }}
         class="absolute bottom-0 left-0 top-0 z-10 flex-row items-center gap-2"
         style={{ paddingTop: paneTopInset(), paddingLeft: leftInset() }}
+        onLayout={(e) => {
+          const next = Math.round(e.bounds.size.width);
+          if (next !== untracked(leftWidth)) leftWidth.set(next);
+        }}
       >
         <StageBackButton testID={props.backTestID} label={props.backLabel} shortcutHint="escape" onPress={props.onBack} />
         <If when={props.left}>
@@ -103,16 +157,40 @@ export function StageHeader(props: {
         {props.left}
       </View>
 
-      <View class="pointer-events-none absolute bottom-0 inset-x-0 top-0 items-center justify-center" style={{ paddingTop: paneTopInset() }}>
-        <View desktop={{ windowDrag: false }} class="pointer-events-auto max-w-full min-w-0">
-          {props.center}
+      <If when={props.center}>
+        <View
+          class={
+            centerClamped()
+              ? "pointer-events-none absolute bottom-0 top-0 justify-center"
+              : "pointer-events-none absolute bottom-0 inset-x-0 top-0 items-center justify-center"
+          }
+          style={{
+            paddingTop: paneTopInset(),
+            ...(centerClamped() ? { left: centerLeft() } : undefined),
+          }}
+        >
+          <View
+            desktop={{ windowDrag: false }}
+            class="pointer-events-auto max-w-full min-w-0"
+            style={headerWidth() > 0 ? { maxWidth: safeWidth() } : undefined}
+            onLayout={(e) => {
+              const next = Math.round(e.bounds.size.width);
+              if (next !== untracked(centerMeasuredWidth)) centerMeasuredWidth.set(next);
+            }}
+          >
+            {props.center}
+          </View>
         </View>
-      </View>
+      </If>
 
       <View
         desktop={{ windowDrag: false }}
         class="absolute bottom-0 right-0 top-0 z-10 flex-row items-center gap-2"
         style={{ paddingTop: paneTopInset(), paddingRight: rightInset() }}
+        onLayout={(e) => {
+          const next = Math.round(e.bounds.size.width);
+          if (next !== untracked(rightWidth)) rightWidth.set(next);
+        }}
       >
         {props.right}
       </View>

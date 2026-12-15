@@ -39,6 +39,8 @@ const ACCENT_TOKEN_KEYS = [
   "sidebar-ring",
   "brand-soft",
   "brand-text",
+  "sms-outgoing-code",
+  "sms-outgoing-code-block",
 ] as const;
 
 const NEUTRAL_TOKEN_KEYS = [
@@ -128,6 +130,8 @@ type AccentSpec = {
   brandSoft: string;
   ring: string;
   sidebarRing: string;
+  smsOutgoingCode: string;
+  smsOutgoingCodeBlock: string;
 };
 
 function expandAccent(spec: AccentSpec): Record<(typeof ACCENT_TOKEN_KEYS)[number], string> {
@@ -142,6 +146,8 @@ function expandAccent(spec: AccentSpec): Record<(typeof ACCENT_TOKEN_KEYS)[numbe
     "sidebar-ring": spec.sidebarRing,
     "brand-soft": spec.brandSoft,
     "brand-text": spec.brandText,
+    "sms-outgoing-code": spec.smsOutgoingCode,
+    "sms-outgoing-code-block": spec.smsOutgoingCodeBlock,
   };
 }
 
@@ -347,6 +353,8 @@ const ACCENTS: Record<AccentColor, Record<Mode, AccentSpec>> = {
       brandSoft: "oklch(0.6 0.21 268 / 10%)",
       ring: "oklch(0.6 0.21 268 / 50%)",
       sidebarRing: "oklch(0.6 0.21 268 / 55%)",
+      smsOutgoingCode: "oklch(0 0 0 / 18%)",
+      smsOutgoingCodeBlock: "oklch(0 0 0 / 24%)",
     },
     dark: {
       brand: "oklch(0.605 0.195 266)",
@@ -355,6 +363,8 @@ const ACCENTS: Record<AccentColor, Record<Mode, AccentSpec>> = {
       brandSoft: "oklch(0.6 0.21 268 / 14%)",
       ring: "oklch(0.6 0.21 268 / 55%)",
       sidebarRing: "oklch(0.6 0.21 268 / 60%)",
+      smsOutgoingCode: "oklch(0 0 0 / 18%)",
+      smsOutgoingCodeBlock: "oklch(0 0 0 / 24%)",
     },
   },
   frost: {
@@ -365,6 +375,8 @@ const ACCENTS: Record<AccentColor, Record<Mode, AccentSpec>> = {
       brandSoft: "oklch(0.58 0.115 236 / 11%)",
       ring: "oklch(0.58 0.115 236 / 50%)",
       sidebarRing: "oklch(0.58 0.115 236 / 55%)",
+      smsOutgoingCode: "oklch(0 0 0 / 18%)",
+      smsOutgoingCodeBlock: "oklch(0 0 0 / 24%)",
     },
     dark: {
       brand: "oklch(0.64 0.115 232)",
@@ -373,6 +385,8 @@ const ACCENTS: Record<AccentColor, Record<Mode, AccentSpec>> = {
       brandSoft: "oklch(0.64 0.115 232 / 15%)",
       ring: "oklch(0.64 0.115 232 / 55%)",
       sidebarRing: "oklch(0.64 0.115 232 / 60%)",
+      smsOutgoingCode: "oklch(1 0 0 / 22%)",
+      smsOutgoingCodeBlock: "oklch(1 0 0 / 28%)",
     },
   },
   violet: {
@@ -383,6 +397,8 @@ const ACCENTS: Record<AccentColor, Record<Mode, AccentSpec>> = {
       brandSoft: "oklch(0.6 0.18 286 / 10%)",
       ring: "oklch(0.6 0.18 286 / 50%)",
       sidebarRing: "oklch(0.6 0.18 286 / 55%)",
+      smsOutgoingCode: "oklch(0 0 0 / 18%)",
+      smsOutgoingCodeBlock: "oklch(0 0 0 / 24%)",
     },
     dark: {
       brand: "oklch(0.64 0.165 286)",
@@ -391,6 +407,8 @@ const ACCENTS: Record<AccentColor, Record<Mode, AccentSpec>> = {
       brandSoft: "oklch(0.64 0.165 286 / 15%)",
       ring: "oklch(0.64 0.165 286 / 55%)",
       sidebarRing: "oklch(0.64 0.165 286 / 60%)",
+      smsOutgoingCode: "oklch(0 0 0 / 18%)",
+      smsOutgoingCodeBlock: "oklch(0 0 0 / 24%)",
     },
   },
   rose: {
@@ -401,6 +419,8 @@ const ACCENTS: Record<AccentColor, Record<Mode, AccentSpec>> = {
       brandSoft: "oklch(0.6 0.145 358 / 10%)",
       ring: "oklch(0.6 0.145 358 / 50%)",
       sidebarRing: "oklch(0.6 0.145 358 / 55%)",
+      smsOutgoingCode: "oklch(0 0 0 / 18%)",
+      smsOutgoingCodeBlock: "oklch(0 0 0 / 24%)",
     },
     dark: {
       brand: "oklch(0.665 0.135 356)",
@@ -409,6 +429,8 @@ const ACCENTS: Record<AccentColor, Record<Mode, AccentSpec>> = {
       brandSoft: "oklch(0.665 0.135 356 / 15%)",
       ring: "oklch(0.665 0.135 356 / 55%)",
       sidebarRing: "oklch(0.665 0.135 356 / 60%)",
+      smsOutgoingCode: "oklch(1 0 0 / 22%)",
+      smsOutgoingCodeBlock: "oklch(1 0 0 / 28%)",
     },
   },
   terracotta: {
@@ -419,6 +441,8 @@ const ACCENTS: Record<AccentColor, Record<Mode, AccentSpec>> = {
       brandSoft: "oklch(0.62 0.135 38 / 11%)",
       ring: "oklch(0.62 0.135 38 / 50%)",
       sidebarRing: "oklch(0.62 0.135 38 / 55%)",
+      smsOutgoingCode: "oklch(0 0 0 / 18%)",
+      smsOutgoingCodeBlock: "oklch(0 0 0 / 24%)",
     },
     dark: {
       brand: "oklch(0.675 0.13 40)",
@@ -427,6 +451,8 @@ const ACCENTS: Record<AccentColor, Record<Mode, AccentSpec>> = {
       brandSoft: "oklch(0.675 0.13 40 / 15%)",
       ring: "oklch(0.675 0.13 40 / 55%)",
       sidebarRing: "oklch(0.675 0.13 40 / 60%)",
+      smsOutgoingCode: "oklch(1 0 0 / 22%)",
+      smsOutgoingCodeBlock: "oklch(1 0 0 / 28%)",
     },
   },
   emerald: {
@@ -437,6 +463,8 @@ const ACCENTS: Record<AccentColor, Record<Mode, AccentSpec>> = {
       brandSoft: "oklch(0.58 0.125 162 / 10%)",
       ring: "oklch(0.58 0.125 162 / 50%)",
       sidebarRing: "oklch(0.58 0.125 162 / 55%)",
+      smsOutgoingCode: "oklch(0 0 0 / 18%)",
+      smsOutgoingCodeBlock: "oklch(0 0 0 / 24%)",
     },
     dark: {
       brand: "oklch(0.655 0.125 162)",
@@ -445,6 +473,8 @@ const ACCENTS: Record<AccentColor, Record<Mode, AccentSpec>> = {
       brandSoft: "oklch(0.655 0.125 162 / 15%)",
       ring: "oklch(0.655 0.125 162 / 55%)",
       sidebarRing: "oklch(0.655 0.125 162 / 60%)",
+      smsOutgoingCode: "oklch(1 0 0 / 22%)",
+      smsOutgoingCodeBlock: "oklch(1 0 0 / 28%)",
     },
   },
   graphite: {
@@ -455,6 +485,8 @@ const ACCENTS: Record<AccentColor, Record<Mode, AccentSpec>> = {
       brandSoft: "oklch(0.22 0 0 / 8%)",
       ring: "oklch(0.25 0 0 / 35%)",
       sidebarRing: "oklch(0.25 0 0 / 40%)",
+      smsOutgoingCode: "oklch(1 0 0 / 11%)",
+      smsOutgoingCodeBlock: "oklch(1 0 0 / 11%)",
     },
     dark: {
       brand: "oklch(0.92 0 0)",
@@ -463,6 +495,8 @@ const ACCENTS: Record<AccentColor, Record<Mode, AccentSpec>> = {
       brandSoft: "oklch(1 0 0 / 12%)",
       ring: "oklch(1 0 0 / 40%)",
       sidebarRing: "oklch(1 0 0 / 45%)",
+      smsOutgoingCode: "oklch(0 0 0 / 8%)",
+      smsOutgoingCodeBlock: "oklch(0 0 0 / 8%)",
     },
   },
 };
@@ -524,7 +558,7 @@ test("palette defaults resolve to the designed accent and explicit accents overr
   expect(resolveAccentColor("paper", "cobalt")).toBe("cobalt");
 });
 
-test("every accent writes all ten brand tokens in both appearances with the specified polarity", () => {
+test("every accent writes all twelve brand tokens in both appearances with the specified polarity", () => {
   for (const accent of ACCENT_COLORS) {
     const theme = mustTheme(resolveActiveTheme("default", accent));
     for (const mode of ["light", "dark"] as const) {
@@ -542,6 +576,102 @@ test("every accent writes all ten brand tokens in both appearances with the spec
   expect(graphite.cssVars.light?.["brand-foreground"]).toBe("oklch(0.99 0 0)");
   expect(graphite.cssVars.dark?.brand).toBe("oklch(0.92 0 0)");
   expect(graphite.cssVars.dark?.["brand-foreground"]).toBe("oklch(0.15 0 0)");
+});
+
+function parseOklchColor(value: string): { L: number; C: number; H: number; A: number } {
+  const m = /^oklch\(\s*([\d.]+)\s+([\d.]+)\s+([\d.]+)(?:\s*\/\s*([\d.]+)(%?))?\s*\)$/.exec(value.trim());
+  if (!m) throw new Error(`Expected oklch() color, got: ${value}`);
+  const A = m[4] === undefined ? 1 : m[5] === "%" ? Number(m[4]) / 100 : Number(m[4]);
+  return { L: Number(m[1]), C: Number(m[2]), H: Number(m[3]), A };
+}
+
+function oklchToLinearSrgb(c: { L: number; C: number; H: number }): [number, number, number] {
+  const hr = (c.H * Math.PI) / 180;
+  const a = c.C * Math.cos(hr);
+  const b = c.C * Math.sin(hr);
+  const l_ = c.L + 0.3963377774 * a + 0.2158037573 * b;
+  const m_ = c.L - 0.1055613458 * a - 0.0638541728 * b;
+  const s_ = c.L - 0.0894841775 * a - 1.291485548 * b;
+  const l = l_ * l_ * l_;
+  const m = m_ * m_ * m_;
+  const s = s_ * s_ * s_;
+  const clamp = (v: number) => Math.min(1, Math.max(0, v));
+  return [
+    clamp(4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s),
+    clamp(-1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s),
+    clamp(-0.0041960863 * l - 0.7034186147 * m + 1.707614701 * s),
+  ];
+}
+
+function linearToGammaSrgb(v: number): number {
+  return v <= 0.0031308 ? 12.92 * v : 1.055 * Math.pow(v, 1 / 2.4) - 0.055;
+}
+
+function gammaToLinearSrgb(v: number): number {
+  return v <= 0.04045 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4);
+}
+
+function hexToLinearSrgb(hex: string): [number, number, number] {
+  const clean = hex.replace(/^#/, "");
+  const r = parseInt(clean.slice(0, 2), 16) / 255;
+  const g = parseInt(clean.slice(2, 4), 16) / 255;
+  const b = parseInt(clean.slice(4, 6), 16) / 255;
+  return [gammaToLinearSrgb(r), gammaToLinearSrgb(g), gammaToLinearSrgb(b)];
+}
+
+function blendOverLinear(overlay: { L: number; C: number; H: number; A: number }, baseLinear: [number, number, number]): [number, number, number] {
+  const fgLin = oklchToLinearSrgb(overlay);
+  const a = overlay.A;
+  const out: [number, number, number] = [0, 0, 0];
+  for (let i = 0; i < 3; i++) {
+    const comp = linearToGammaSrgb(fgLin[i]!) * a + linearToGammaSrgb(baseLinear[i]!) * (1 - a);
+    out[i] = gammaToLinearSrgb(comp);
+  }
+  return out;
+}
+
+function relativeLuminance(rgb: [number, number, number]): number {
+  return 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
+}
+
+function wcagContrast(fg: [number, number, number], bg: [number, number, number]): number {
+  const l1 = relativeLuminance(fg);
+  const l2 = relativeLuminance(bg);
+  const hi = Math.max(l1, l2);
+  const lo = Math.min(l1, l2);
+  return (hi + 0.05) / (lo + 0.05);
+}
+
+test("sms-outgoing-code and sms-outgoing-code-block meet WCAG AA (>= 4.5:1) across all 14 accent/mode combinations and default theme.json", () => {
+  // Base theme.json default (cobalt hex brand + white brand-foreground)
+  const baseBrand = hexToLinearSrgb(themeJson.cssVars.theme.brand);
+  const baseFg = hexToLinearSrgb(themeJson.cssVars.theme["brand-foreground"]);
+  for (const mode of ["light", "dark"] as const) {
+    const vars = themeJson.cssVars[mode] as Record<string, string>;
+    expect(vars["sms-outgoing-code"]).toBeDefined();
+    expect(vars["sms-outgoing-code-block"]).toBeDefined();
+    const codeBg = blendOverLinear(parseOklchColor(vars["sms-outgoing-code"]!), baseBrand);
+    const blockBg = blendOverLinear(parseOklchColor(vars["sms-outgoing-code-block"]!), baseBrand);
+    expect(wcagContrast(baseFg, codeBg)).toBeGreaterThanOrEqual(4.5);
+    expect(wcagContrast(baseFg, blockBg)).toBeGreaterThanOrEqual(4.5);
+  }
+
+  // All 7 accents × 2 modes = 14 combinations
+  let checked = 0;
+  for (const accent of ACCENT_COLORS) {
+    const theme = mustTheme(resolveActiveTheme("default", accent));
+    for (const mode of ["light", "dark"] as const) {
+      checked++;
+      const vars = theme.cssVars[mode]!;
+      const brand = oklchToLinearSrgb(parseOklchColor(String(vars.brand)));
+      const fg = oklchToLinearSrgb(parseOklchColor(String(vars["brand-foreground"])));
+      const inlineBg = blendOverLinear(parseOklchColor(String(vars["sms-outgoing-code"])), brand);
+      const blockBg = blendOverLinear(parseOklchColor(String(vars["sms-outgoing-code-block"])), brand);
+      expect(wcagContrast(fg, inlineBg)).toBeGreaterThanOrEqual(4.5);
+      expect(wcagContrast(fg, blockBg)).toBeGreaterThanOrEqual(4.5);
+    }
+  }
+  expect(checked).toBe(14);
 });
 
 test("every generated palette and accent combination is accepted by the native theme runtime", () => {

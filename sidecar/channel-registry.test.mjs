@@ -236,6 +236,8 @@ test("ChannelRegistry inbound delivery builds attachment plan and routes to boun
 
 test("ChannelRegistry sanitizes replies and isolates multi-channel outbound hooks without cross-talk", async () => {
   assert.equal(sanitizeChannelReply("<pipi-noop/>"), "");
+  assert.equal(sanitizeChannelReply("<pipi-noop>"), "");
+  assert.equal(sanitizeChannelReply("\u200b<pipi-noop>\ufeff"), "");
   assert.equal(sanitizeChannelReply("<pipi-message>internal</pipi-message>"), "");
   assert.equal(sanitizeChannelReply("<USER_REQUEST>foo</USER_REQUEST>"), "");
   assert.equal(sanitizeChannelReply("<pipi-event>bar</pipi-event>"), "");

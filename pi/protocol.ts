@@ -149,6 +149,8 @@ export interface UserMessage {
   role: "user";
   content: string | (TextContent | ImageContent)[];
   timestamp: number;
+  /** Stable Pi session tree entry ID when loaded from `get_entries` or a `.jsonl` session file. */
+  entryId?: string;
 }
 
 export type StopReason = "pending" | "stop" | "length" | "toolUse" | "error" | "aborted" | "deferred";

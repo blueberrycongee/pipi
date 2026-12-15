@@ -69,7 +69,7 @@ import { createIMessageChannel } from "./imessage-local.mjs";
 import { createWeixinChannel } from "./weixin-ilink.mjs";
 import { createSlackChannel } from "./slack-socket.mjs";
 import { createTriggerEngine, DEFAULT_SPAWN_MODE, isNoopReply, proxiedFetch, resolvePersonaTarget, WEBHOOK_BODY_LIMIT } from "./triggers.mjs";
-import { appendEdit, backgroundDelivery, editableMessage, editedMessage, editSnapshot, messageText, readEdits, silentEditReply } from "./message-edits.mjs";
+import { appendEdit, backgroundDelivery, editableMessage, editedMessage, editSnapshot, hasVisibleText, messageText, readEdits, silentEditReply, strictSilentProtocolReply } from "./message-edits.mjs";
 import { formContent } from "./acp-form.mjs";
 import { SyncLog, SYNC_LOG_CAPACITY as DEFAULT_SYNC_LOG_CAPACITY } from "./sync-log.mjs";
 import { CLIENT_SCOPE_FULL_CONTROL, CLIENT_SCOPE_READ_ONLY, controlOpAllowed, controlScopeErrorMessage, parseClientScope } from "./remote-scope.mjs";
@@ -998,24 +998,6 @@ const now = () => Date.now();
 const clip = (text, at = 600) => (text.length > at ? `${detachString(text.slice(0, at))}…` : text);
 const LAST_PREVIEW_MAX_CHARS = 120;
 
-function strictSilentProtocolReply(raw) {
-  if (typeof raw !== "string") return false;
-  const trimmed = raw.trim();
-  if (!trimmed) return false;
-  if (isNoopReply(trimmed)) return true;
-  const lines = trimmed.split(/\r?\n/);
-  if (lines.some((line) => /^ {0,3}(?:`{3,}|~{3,})/.test(line))) return false;
-  let marker = false;
-  for (const line of lines) {
-    const rawLine = line.trim();
-    if (!rawLine) continue;
-    const unwrapped = rawLine.replace(/^`+/, "").replace(/`+$/, "").trim();
-    if (!unwrapped || !/^(?:\[edited\]|<no-reply\s*\/>|<pipi-noop\s*\/>)$/i.test(unwrapped)) return false;
-    marker = true;
-  }
-  return marker;
-}
-
 /** Extracts a short, safe, human-readable reply preview (never protocol envelopes or silent acks). */
 function safeLastPreview(raw, maxChars = LAST_PREVIEW_MAX_CHARS) {
   if (typeof raw !== "string" || !raw.trim()) return "";
@@ -1023,6 +1005,15 @@ function safeLastPreview(raw, maxChars = LAST_PREVIEW_MAX_CHARS) {
   const cleaned = clipPreviewMarkdown(raw, maxChars);
   if (!cleaned || strictSilentProtocolReply(cleaned) || silentEditReply(cleaned)) return "";
   return raw.length >= 4096 ? detachString(cleaned) : cleaned;
+}
+
+/** Advances the volatile desktop-notification cursor for a genuinely visible 1:1 Super Agent surface. */
+function noteVisibleReply(session, kind, preview = "") {
+  if (!session?.persona) return;
+  const current = Number.isSafeInteger(session.visibleReplySeq) && session.visibleReplySeq >= 0 ? session.visibleReplySeq : 0;
+  session.visibleReplySeq = current + 1;
+  session.visibleReplyKind = kind;
+  session.lastVisibleReplyPreview = typeof preview === "string" ? preview : "";
 }
 
 function isRootPersonaSession(session) {
@@ -1338,6 +1329,13 @@ function sessionInfo(session) {
             : {}),
         }
       : {}),
+    visibleReplySeq: Number.isSafeInteger(session.visibleReplySeq) && session.visibleReplySeq >= 0 ? Math.floor(session.visibleReplySeq) : 0,
+    ...(session.visibleReplyKind
+      ? {
+          visibleReplyKind: session.visibleReplyKind,
+          lastVisibleReplyPreview: typeof session.lastVisibleReplyPreview === "string" ? session.lastVisibleReplyPreview : "",
+        }
+      : {}),
     status: session.status,
     ...(session.activity && (session.status === "working" || session.status === "blocked") ? { activity: session.activity } : {}),
     ...(session.stopping ? { stopping: true } : {}),
@@ -1400,30 +1398,162 @@ function resetTurnCounting(session) {
   session.toolCallArgs?.clear();
 }
 
-function visibleAssistantReply(message) {
+function visibleAssistantSurface(message) {
+  if (message?.role !== "assistant") return false;
   const text = messageText(message);
-  if (text.trim() && !silentEditReply(text)) return true;
+  if (hasVisibleText(text) && !silentEditReply(text)) return true;
   const content = message?.content;
   if (!Array.isArray(content)) return false;
   return content.some((block) => visibleMediaBlock(block));
 }
 
+function visibleAssistantReply(message) {
+  if (message?.stopReason === "error" || message?.stopReason === "aborted" || message?.silentEdit === true) return false;
+  return visibleAssistantSurface(message);
+}
+
+function visibleReplyText(text) {
+  // Delivery keeps non-pure noisy protocol openings: exact standalone markers
+  // are silent, but trailing prose is still a reply an initiator must receive.
+  return hasVisibleText(text) && !strictSilentProtocolReply(text);
+}
+
 function presentedEntryHasTarget(entry) {
-  if (typeof entry === "string") return entry.trim().length > 0;
+  if (typeof entry === "string") return mediaTargetResolvable(entry);
   if (!entry || typeof entry !== "object") return false;
-  return [entry.path, entry.url, entry.uri, entry.remoteUrl].some((value) => typeof value === "string" && value.trim());
+  const target =
+    typeof entry.remoteUrl === "string" && entry.remoteUrl ? entry.remoteUrl
+      : typeof entry.path === "string" && entry.path ? entry.path
+        : typeof entry.url === "string" && entry.url ? entry.url
+          : typeof entry.uri === "string" && entry.uri ? entry.uri
+            : "";
+  return Boolean(target) && mediaTargetResolvable(target);
+}
+
+const IMAGE_EXTS = new Set(["png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "tiff", "tif", "heic", "heif", "avif"]);
+const VIDEO_EXTS = new Set(["mp4", "mov", "m4v", "webm", "mkv", "avi", "ogv"]);
+const AUDIO_EXTS = new Set(["mp3", "wav", "m4a", "aac", "ogg", "flac", "opus", "caf", "aiff"]);
+const DOCUMENT_EXTS = new Set(["pdf", "md", "markdown", "mdown", "txt", "rtf", "csv", "tsv", "json", "yaml", "yml", "xml", "html", "htm", "svg", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "pages", "numbers", "key"]);
+const ARCHIVE_EXTS = new Set(["zip", "tar", "gz", "tgz", "bz2", "xz", "7z", "rar", "dmg", "pkg"]);
+
+function mediaFileExtension(pathOrName) {
+  if (typeof pathOrName !== "string" || !pathOrName) return "";
+  let clean = pathOrName;
+  if (/^[A-Za-z][A-Za-z0-9+.-]+:\/\//.test(clean)) {
+    const suffix = clean.search(/[?#]/);
+    if (suffix >= 0) clean = clean.slice(0, suffix);
+  }
+  clean = clean.replace(/\\/g, "/");
+  const name = clean.slice(clean.lastIndexOf("/") + 1);
+  const dot = name.lastIndexOf(".");
+  if (dot <= 0 || dot === name.length - 1) return "";
+  return name.slice(dot + 1).toLowerCase();
+}
+
+/** Mirrors lib/media.ts classifyMediaKind: the persona timeline only auto-surfaces image/video/audio resources. */
+function classifyToolMediaKind(pathOrName, mimeType) {
+  const ext = mediaFileExtension(pathOrName);
+  if (ext) {
+    if (IMAGE_EXTS.has(ext)) return "image";
+    if (VIDEO_EXTS.has(ext)) return "video";
+    if (AUDIO_EXTS.has(ext)) return "audio";
+    if (DOCUMENT_EXTS.has(ext)) return "document";
+    if (ARCHIVE_EXTS.has(ext)) return "archive";
+  }
+  const mime = String(mimeType || "").split(";")[0].trim().toLowerCase();
+  if (mime === "image/svg+xml") return "document";
+  if (mime.startsWith("image/")) return "image";
+  if (mime.startsWith("video/")) return "video";
+  if (mime.startsWith("audio/")) return "audio";
+  if (mime === "application/pdf" || mime === "text/markdown" || mime === "text/csv") return "document";
+  if (mime.includes("zip") || mime.includes("tar") || mime.includes("gzip") || mime.includes("compressed")) return "archive";
+  return "file";
+}
+
+function mediaTargetResolvable(raw) {
+  const trimmed = String(raw || "").trim();
+  if (!trimmed || trimmed === "pipi:pending-link" || trimmed.startsWith("#")) return false;
+  if (/^(?:javascript|vbscript|about|blob|attachment|mailto|tel):/i.test(trimmed)) return false;
+  if (/^data:/i.test(trimmed)) return /^data:([^;,]+)?(?:;charset=[^;,]+)?;base64,([A-Za-z0-9+/=\s]+)$/i.test(trimmed);
+  if (/^https?:\/\//i.test(trimmed)) return true;
+  if (/^file:\/\//i.test(trimmed)) {
+    let rest = trimmed.slice("file://".length);
+    const suffix = rest.search(/[?#]/);
+    if (suffix >= 0) rest = rest.slice(0, suffix);
+    const slash = rest.indexOf("/");
+    if (slash < 0 || !rest.slice(slash)) return false;
+    try {
+      decodeURIComponent(rest.slice(0, slash));
+      decodeURIComponent(rest.slice(slash));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
+
+function stringField(value) {
+  return typeof value === "string" && value.trim() ? value.trim() : undefined;
+}
+
+function validCreatedPersonaPayload(raw) {
+  if (!raw || typeof raw !== "object") return false;
+  if (raw.pipiPersona !== true && raw.type !== "created_persona") return false;
+  return Boolean(stringField(raw.eventId) && stringField(raw.sessionId) && stringField(raw.personaId) && stringField(raw.name) && stringField(raw.agentId) && stringField(raw.agentName));
+}
+
+const AUTOMATION_SOURCE_TYPES = new Set(["http", "fs", "webhook", "topic", "command", "schedule", "session"]);
+function validAutomationReceiptPayload(raw) {
+  if (!raw || typeof raw !== "object") return false;
+  const nested = raw.pipiAutomation && typeof raw.pipiAutomation === "object" ? raw.pipiAutomation : undefined;
+  const rec = nested ?? raw;
+  if (!nested && raw.pipiAutomation !== true && raw.type !== "automation_receipt") return false;
+  const action = rec.action === "create" ? "created" : rec.action === "update" ? "updated" : rec.action;
+  return Boolean(
+    stringField(rec.eventId) &&
+      (action === "created" || action === "updated") &&
+      stringField(rec.triggerId) &&
+      stringField(rec.name) &&
+      AUTOMATION_SOURCE_TYPES.has(rec.sourceType),
+  );
+}
+
+function visibleOrdinaryMediaBlock(block) {
+  if (!block || typeof block !== "object") return false;
+  if (block.type === "image") {
+    if (typeof block.data === "string" && block.data.length > 0) return true;
+    const local = typeof block.cachePath === "string" && block.cachePath ? block.cachePath : block.path;
+    return typeof local === "string" && mediaTargetResolvable(local);
+  }
+  if (block.type === "audio") return typeof block.data === "string" && block.data.length > 0;
+  if (block.type !== "resource") return false;
+  const uri = typeof block.uri === "string" ? block.uri : typeof block.resource?.uri === "string" ? block.resource.uri : "";
+  const mimeType = typeof block.mimeType === "string" ? block.mimeType : typeof block.resource?.mimeType === "string" ? block.resource.mimeType : undefined;
+  const name = typeof block.name === "string" ? block.name : typeof block.resource?.name === "string" ? block.resource.name : undefined;
+  const locallyResolved = uri && !/^(?:https?|data):/i.test(uri) ? uri : undefined;
+  const kind = classifyToolMediaKind(locallyResolved ?? name ?? uri, mimeType);
+  if (kind !== "image" && kind !== "video" && kind !== "audio") return false;
+  if (typeof block.data === "string" && block.data.length > 0 && mimeType) return true;
+  return mediaTargetResolvable(uri);
+}
+
+function visibleProtocolResourceBlock(block) {
+  const uri = typeof block.uri === "string" ? block.uri : typeof block.resource?.uri === "string" ? block.resource.uri : "";
+  const mimeType = typeof block.mimeType === "string" ? block.mimeType : typeof block.resource?.mimeType === "string" ? block.resource.mimeType : undefined;
+  if (typeof block.data === "string" && block.data.length > 0 && mimeType) return true;
+  return mediaTargetResolvable(uri);
 }
 
 function visibleMediaBlock(block) {
   if (!block || typeof block !== "object") return false;
-  if (block.type === "image" || block.type === "audio") return typeof block.data === "string" && block.data.length > 0;
-  if (block.type === "resource") {
-    const uri = typeof block.uri === "string" ? block.uri : typeof block.resource?.uri === "string" ? block.resource.uri : "";
-    return Boolean(uri.trim()) || (typeof block.data === "string" && block.data.length > 0);
-  }
+  if (block.type === "image" || block.type === "audio") return visibleOrdinaryMediaBlock(block);
+  // A first-class protocol resource is a direct chat surface whatever document
+  // kind it has; the image/video/audio narrowing applies only to tool echoes.
+  if (block.type === "resource") return visibleProtocolResourceBlock(block);
   if (block.type === "presented_media") return Array.isArray(block.items) && block.items.some((entry) => presentedEntryHasTarget(entry));
-  if (block.type === "automation_receipt") return typeof block.triggerId === "string" && block.triggerId.length > 0;
-  return block.type === "created_persona" && typeof block.sessionId === "string" && block.sessionId.length > 0;
+  if (block.type === "automation_receipt") return validAutomationReceiptPayload(block);
+  return block.type === "created_persona" && validCreatedPersonaPayload(block);
 }
 
 const ACP_TOOL_VERB_PREFIX = /^(?:running|run|calling|call|using|use|invoking|invoke|executing|execute|tool)\s*:?\s+/i;
@@ -1496,27 +1626,71 @@ function toolOutputText(result) {
     .trim();
 }
 
+function parsedToolOutput(result) {
+  const output = toolOutputText(result);
+  if (!output) return undefined;
+  try {
+    return JSON.parse(output);
+  } catch {
+    return undefined;
+  }
+}
+
 function presentedArgsHaveFiles(args) {
   const list = Array.isArray(args?.files) ? args.files : typeof args?.path === "string" ? [args.path] : undefined;
   return Array.isArray(list) && list.some((entry) => presentedEntryHasTarget(entry));
 }
 
-/** True when a completed tool result surfaces media in the conversation the way the UI projects it. */
+const AUTOMATION_TOOL_NAMES = new Set(["automations", "trigger_create", "trigger_update", "triggers_list", "events_recent", "trigger_delete", "trigger_test"]);
+function isAutomationTool(rawName) {
+  if (AUTOMATION_TOOL_NAMES.has(normalizeToolName(rawName))) return true;
+  const bare = String(rawName || "").trim().replace(/\?+$/, "");
+  return bare !== String(rawName || "").trim() && AUTOMATION_TOOL_NAMES.has(normalizeToolName(bare));
+}
+
+function visibleCreatedPersonaResult(toolName, result) {
+  const byName = isPersonaCreateTool(toolName);
+  const details = result?.details;
+  if (validCreatedPersonaPayload(details) && (byName || details?.pipiPersona === true)) return true;
+  const output = toolOutputText(result);
+  if (!output || (!byName && !output.includes('"pipiPersona"'))) return false;
+  return validCreatedPersonaPayload(parsedToolOutput(result));
+}
+
+function visibleAutomationReceiptResult(toolName, result, args) {
+  const byName = isAutomationTool(toolName);
+  const details = result?.details;
+  if ((byName || details?.pipiAutomation === true || details?.type === "automation_receipt") && validAutomationReceiptPayload(details)) return true;
+  const output = toolOutputText(result);
+  const parsed = parsedToolOutput(result);
+  if (output && (byName || output.includes('"pipiAutomation"')) && validAutomationReceiptPayload(parsed)) return true;
+  if (!byName) return false;
+
+  // Conversations recorded before first-class receipts existed surface a
+  // synthesized legacy receipt from the trigger payload; mirror that visibility.
+  const normalized = normalizeToolName(toolName);
+  const action =
+    normalized === "trigger_create" ? "created" : normalized === "trigger_update" ? "updated" : args?.action === "create" ? "created" : args?.action === "update" ? "updated" : undefined;
+  if (!action) return false;
+  const trigger = details?.trigger && typeof details.trigger === "object" ? details.trigger : parsed?.trigger && typeof parsed.trigger === "object" ? parsed.trigger : undefined;
+  return Boolean(trigger && stringField(trigger.id) && stringField(trigger.name) && AUTOMATION_SOURCE_TYPES.has(trigger.source?.type));
+}
+
+/** True when a successful tool result creates a row the persona transcript genuinely shows. */
 function visibleToolMedia(toolName, result, isError, args) {
-  if (isError) return false;
-  if (isPersonaCreateTool(toolName) && result?.details?.pipiPersona === true) return true;
+  if (isError || result?.isError === true) return false;
+  if (visibleCreatedPersonaResult(toolName, result)) return true;
+  if (visibleAutomationReceiptResult(toolName, result, args)) return true;
   const byName = isPresentFilesTool(toolName);
   if (presentedPayloadHasItems(result?.details, !byName)) return true;
   const output = toolOutputText(result);
   if (output && (byName || output.includes('"pipiMedia"'))) {
-    try {
-      if (presentedPayloadHasItems(JSON.parse(output), !byName)) return true;
-    } catch {}
+    if (presentedPayloadHasItems(parsedToolOutput(result), !byName)) return true;
   }
   if (byName) return presentedArgsHaveFiles(args);
   if (READ_TOOL_NAMES.has(normalizeToolName(toolName))) return false;
   const content = result?.content;
-  return Array.isArray(content) && content.some((block) => visibleMediaBlock(block));
+  return Array.isArray(content) && content.some((block) => visibleOrdinaryMediaBlock(block));
 }
 
 /** A session is seen only through an attached control client currently declaring it visible. */
@@ -1548,6 +1722,9 @@ function persistedSessionInfo(session, info = sessionInfo(session), options = {}
   // carries the intentional-stop fact (`stopRequested`), never a transient phase.
   delete persisted.stopping;
   delete persisted.starting;
+  delete persisted.visibleReplySeq;
+  delete persisted.visibleReplyKind;
+  delete persisted.lastVisibleReplyPreview;
   // `activity` and the `lastActive` clock change while a turn streams; they are
   // live-client fields, not registry facts.  A boot/shutdown snapshot keeps the
   // coarse clock (so restart ordering survives) but never the streaming churn.
@@ -2318,7 +2495,13 @@ function setGroupResponding(groupId, personaId, state) {
     members = new Map();
     groupResponding.set(groupId, members);
   }
-  members.set(personaId, { state: state === "queued" ? "queued" : "working", at: Date.now() });
+  const nextState =
+    state === "queued" && members.get(personaId)?.state === "working"
+      ? "working"
+      : state === "queued"
+        ? "queued"
+        : "working";
+  members.set(personaId, { state: nextState, at: Date.now() });
   broadcastGroupActivity(getGroup(groupStore, groupId));
 }
 
@@ -2366,6 +2549,13 @@ function activeGroupTurn(session) {
   // settle the reply into the group instead of dropping it or leaking it into
   // the member's 1:1 conversation.
   return { groupId, personaId: session?.personaId || DEFAULT_PERSONA_ID, hop: 0, key };
+}
+
+/** A group wake still sitting in the delivery queue when its process never got as far as writePrompt. */
+function queuedGroupWake(session) {
+  if (!session || session.turnCountingActive) return undefined;
+  const groupId = groupInitiatorId(session.deliverQueue?.[0]?.initiator);
+  return groupId ? { groupId, personaId: session.personaId || DEFAULT_PERSONA_ID, hop: 0 } : undefined;
 }
 
 function steeringContextMatches(session, initiator) {
@@ -2607,6 +2797,9 @@ function buildSession(spec) {
     activity: undefined,
     unread: false,
     unreadCount: 0,
+    visibleReplySeq: 0,
+    visibleReplyKind: undefined,
+    lastVisibleReplyPreview: "",
     loaded: false,
     depth: parent ? parent.depth + 1 : 0,
     createdAt: now(),
@@ -2643,7 +2836,7 @@ function buildSession(spec) {
     lastAnswer: "",
     pendingAnswer: "",
     turnRelaySeen: false,
-    turnPresentedFiles: false,
+    turnVisibleSurface: false,
     turnUnseenReply: false,
     unseenTurns: 0,
     turnsCompleted: 0,
@@ -3788,7 +3981,7 @@ function writePrompt(session, text, initiator, images = [], causes, options = {}
   session.turnFailed = false;
   session.turnErrorMessage = "";
   session.turnRelaySeen = false;
-  session.turnPresentedFiles = false;
+  session.turnVisibleSurface = false;
   session.turnPresentedMedia = undefined;
   session.turnPresentedGroupUrls = undefined;
   session.turnGroupPublishedAttachments = undefined;
@@ -4599,16 +4792,27 @@ function reportTriggerTurnOutcome(session, { failed, reason } = {}) {
   });
 }
 
+function directPersonaFailureVisible(session, initiator, groupTurn) {
+  return (
+    session.persona === true &&
+    !groupTurn &&
+    !channelRegistry.parseInitiator(initiator) &&
+    !isSessionInitiator(initiator, session.id)
+  );
+}
+
 function failSession(session, reason) {
   reportTriggerTurnOutcome(session, { failed: true, reason });
   session.lastError = reason;
   const suppress = session.suppressStopDelivery;
   session.suppressStopDelivery = false;
+  const groupTurn = Boolean(activeGroupTurn(session) || queuedGroupWake(session) || groupInitiatorId(session.initiator));
   if (isSessionInitiator(session.initiator, session.id)) {
     if (!suppress) deliverToInitiator(session, `${session.title} (${session.agentName}) failed: ${clip(reason, 300)}`, "failed");
-  } else if (sessionUnseen(session)) {
+  } else if (!groupTurn && sessionUnseen(session)) {
     ensureUnread(session);
   }
+  if (directPersonaFailureVisible(session, session.initiator, groupTurn)) noteVisibleReply(session, "failed", safeLastPreview(reason));
   setStatus(session, "failed");
   pushSession(session);
   emitLifecycle("failed", session);
@@ -4662,11 +4866,13 @@ function onSessionExit(session, code, signal, expected) {
       if (channelRegistry.parseInitiator(initiator)) {
         channelRegistry.forwardSettledReply({ ...session, initiator }, `${session.title} (${session.agentName}) stopped mid-run: ${clip(why, 300)}`, true);
       }
+      const groupTurn = Boolean(activeGroupTurn(session) || queuedGroupWake(session) || groupInitiatorId(initiator));
       if (isSessionInitiator(initiator, session.id)) {
         if (!suppress) deliverToInitiator(session, `${session.title} (${session.agentName}) stopped mid-run: ${clip(why, 300)}`, "failed", initiator);
-      } else if (sessionUnseen(session)) {
+      } else if (!groupTurn && sessionUnseen(session)) {
         ensureUnread(session);
       }
+      if (directPersonaFailureVisible(session, initiator, groupTurn)) noteVisibleReply(session, "failed", safeLastPreview(why));
       session.status = "failed";
     }
     pushSession(session);
@@ -5227,17 +5433,17 @@ function handleChildRecord(session, line) {
       if (!session.turnCountingActive && session.status === "working") {
         const nextStatus = record.success === false ? "failed" : "idle";
         const initiator = session.initiator ?? session.upstreamInitiator;
-        session.initiator = undefined;
         if (nextStatus === "failed") {
           const errorText = record.error || "agent prompt rejected";
           settleGroupTurn(session, errorText, { failed: true });
+          session.initiator = undefined;
           session.lastError = errorText;
           reportTriggerTurnOutcome(session, { failed: true, reason: errorText });
           setStatus(session, nextStatus);
-          const forwarded = forwardSettledWechatReply({ ...session, initiator }, errorText, true);
+          const forwarded = channelRegistry.forwardSettledReply({ ...session, initiator }, errorText, true);
           if (!forwarded && isSessionInitiator(initiator, session.id)) {
             deliverToInitiator(session, errorText, "failed", initiator);
-          } else if (!forwarded && sessionUnseen(session)) {
+          } else if (!forwarded && !groupInitiatorId(initiator) && sessionUnseen(session)) {
             ensureUnread(session);
             pushSession(session);
           }
@@ -5245,6 +5451,7 @@ function handleChildRecord(session, line) {
           emitLifecycle("failed", session);
         } else {
           settleGroupTurn(session, "", {});
+          session.initiator = undefined;
           setStatus(session, nextStatus);
           clearIdleSessionTurnBuffers(session);
         }
@@ -5337,7 +5544,8 @@ function handleChildRecord(session, line) {
       if (session.editingMessage) {
         record.message = { ...record.message, content: record.message.content.map((block) => block.type === "text" && silentEditReply(block.text) ? { ...block, text: "" } : block) };
       }
-      record.message = { ...editedMessage(record.message, readEdits(session.file)), ...(session.editingMessage ? { silentEdit: true } : {}) };
+      const edited = editedMessage(record.message, readEdits(session.file));
+      record.message = { ...edited, ...(session.editingMessage && !visibleAssistantSurface(edited) ? { silentEdit: true } : {}) };
       lineRewritten = true;
     }
     if (record.type === "response" && record.command === "get_messages" && Array.isArray(record.data?.messages)) {
@@ -5543,7 +5751,7 @@ function observeRecord(session, record) {
       session.turnErrorMessage = "";
       session.turnUserEchoed = false;
       session.turnRelaySeen = false;
-      session.turnPresentedFiles = false;
+      session.turnVisibleSurface = false;
       session.turnPresentedMedia = undefined;
       session.turnPresentedGroupUrls = undefined;
       session.turnGroupPublishedAttachments = undefined;
@@ -5594,14 +5802,13 @@ function observeRecord(session, record) {
       setActivity(session, "tool");
       break;
     case "tool_execution_end": {
-      // The wire outcome includes relay calls blocked before they ever reached
-      // pipi's MCP endpoint; those failures must keep the turn visible just as
-      // the transcript keeps them visible.
-      if (ORCHESTRATION_ACTION_TOOLS.has(normalizeToolName(record.toolName))) {
+      if (ORCHESTRATION_ACTION_TOOLS.has(normalizeToolName(record.toolName)) && record.isError !== true) {
         session.turnRelaySeen = true;
       }
-      if (isPresentFilesTool(record.toolName) || isPersonaCreateTool(record.toolName)) session.turnPresentedFiles = true;
-      if (visibleToolMedia(record.toolName, record.result, record.isError === true, session.toolCallArgs.get(record.toolCallId))) noteVisibleTurnOutput(session);
+      if (visibleToolMedia(record.toolName, record.result, record.isError === true, session.toolCallArgs.get(record.toolCallId))) {
+        session.turnVisibleSurface = true;
+        noteVisibleTurnOutput(session);
+      }
       break;
     }
     case "message_end": {
@@ -5649,7 +5856,10 @@ function observeRecord(session, record) {
       }
       if (message?.role === "assistant") {
         const text = messageText(message);
-        if (visibleAssistantReply(message)) noteVisibleTurnOutput(session);
+        if (visibleAssistantReply(message)) {
+          session.turnVisibleSurface = true;
+          noteVisibleTurnOutput(session);
+        }
         if (message.stopReason === "stop" && text.trim()) {
           session.pendingAnswer = text;
           if (session.editUserEchoed && session.editBlocked) {
@@ -5659,6 +5869,7 @@ function observeRecord(session, record) {
         }
       }
       if (message?.role === "toolResult" && visibleToolMedia(message.toolName, message, message.isError === true, session.toolCallArgs.get(message.toolCallId))) {
+        session.turnVisibleSurface = true;
         noteVisibleTurnOutput(session);
       }
       break;
@@ -6364,15 +6575,15 @@ function observeWrite(session, line, writer) {
 const ORCHESTRATION_ACTION_TOOLS = new Set(["message_edit", "session_send", "session_start", "session_stop"]);
 
 /**
- * A persona background wake whose whole answer is a protocol-only ending has no
- * bubble to unread — provided it neither presented files nor called a relay.
- * Those turns leave a visible delivery or delegation surface in the transcript,
- * so the sidebar's unread state agrees with what the conversation shows.
+ * A persona background wake whose whole answer is a protocol-only ending is a
+ * silent acknowledgement for channel delivery when it neither surfaced a
+ * visible row nor successfully relayed work. Unread counting is stricter and
+ * lives solely in visible turn output; relay-only orchestration never qualifies.
  */
 function silentBackgroundAck(session, answer) {
   if (!session.persona || !silentEditReply(answer)) return false;
   if (!backgroundDelivery({ content: session.lastPromptText || "" })) return false;
-  if (session.turnPresentedFiles) return false;
+  if (session.turnVisibleSurface) return false;
   return !session.turnRelaySeen;
 }
 
@@ -6413,6 +6624,8 @@ function onSettled(session, record) {
   const presentedMedia = Array.isArray(session.turnPresentedMedia) ? session.turnPresentedMedia.slice() : [];
   const unseenVisibleTurns = (session.unseenTurns || 0) + (session.turnUnseenReply === true ? 1 : 0);
   const turnsCompleted = Math.max(1, session.turnsCompleted || 0);
+  const turnVisibleSurface = session.turnVisibleSurface === true;
+  const noop = eventNoop(session, answer);
   resetTurnCounting(session);
   if (aborted) {
     setStatus(session, "idle");
@@ -6426,8 +6639,11 @@ function onSettled(session, record) {
   }
   if (failed) {
     reportTriggerTurnOutcome(session, { failed: true, reason: record.errorMessage || answer || "the woken turn failed" });
-    setStatus(session, "failed");
     const failureAnswer = answer || `${session.title} (${session.agentName}) failed.`;
+    if (!groupTurn && session.persona === true && !channelRegistry.parseInitiator(initiator) && !isSessionInitiator(initiator, session.id) && initiator !== session.id) {
+      noteVisibleReply(session, "failed", safeLastPreview(failureAnswer));
+    }
+    setStatus(session, "failed");
     if (!groupTurn && !channelRegistry.parseInitiator(initiator)) {
       channelRegistry.forwardBoundAsyncReply(session, failureAnswer, { initiator, failed: true, isAsyncWake });
     }
@@ -6447,12 +6663,14 @@ function onSettled(session, record) {
     return;
   }
   reportTriggerTurnOutcome(session, { failed: false });
+  if (turnVisibleSurface && !noop && session.persona === true && !groupTurn && !channelRegistry.parseInitiator(initiator) && !isSessionInitiator(initiator, session.id) && initiator !== session.id) {
+    const preview = safeLastPreview(answer);
+    noteVisibleReply(session, preview ? "reply" : "card", preview);
+  }
   setStatus(session, "idle");
   // An event the agent found nothing in for the person is not news: no unread mark.
-  const noop = eventNoop(session, answer);
   if (noop) triggerEngine.markNoop(session.turnEvents);
   const silentAck = silentBackgroundAck(session, answer);
-  const silentBackgroundWake = session.persona && silentEditReply(answer) && backgroundDelivery({ content: session.lastPromptText || "" });
   const protocolSilentReply = strictSilentProtocolReply(deliveryAnswer) || session.turnProtocolSilent === true;
   const channelMedia = !groupTurn && !noop && !protocolSilentReply ? presentedMedia : [];
   if (!groupTurn && !channelRegistry.parseInitiator(initiator)) {
@@ -6464,15 +6682,11 @@ function onSettled(session, record) {
       // A channel-originated turn belongs to the external conversation, not the desktop unread pile.
     } else if (!isSessionInitiator(initiator, session.id)) {
       if (initiator !== session.id && sessionUnseen(session) && !noop) {
-        // Personal agents count visible conversational turns. A silent edit-only
-        // turn never inflates the count beyond the edit notice itself, and a pure
-        // protocol-only background acknowledgement has no visible turn to count.
-        // A non-pure silent wake (a relay or user-facing file delivery) still has
-        // an orchestration surface; ensure one notice without double-counting the
-        // edit that already raised it.
+        // Personal agents count only genuinely visible conversational turns:
+        // a silent edit, relay-only orchestration, hidden tool output, or a
+        // protocol-only acknowledgement has no unread surface of its own.
         if (!session.persona) incrementUnread(session, turnsCompleted);
         else if (unseenVisibleTurns > 0) incrementUnread(session, unseenVisibleTurns);
-        else if (silentBackgroundWake && !silentAck) ensureUnread(session);
         if (session.unread) pushSession(session);
       }
     } else if (!protocolSilentReply) {
@@ -6685,11 +6899,11 @@ async function deferClientPromptBehindGroup(session, conn, line, streamId) {
 
 /** Sends `from`'s finished answer back to the session (or marks unread for the user). */
 function deliverToInitiator(from, text, status, explicitTarget) {
+  if (!visibleReplyText(text)) return;
   const targetId = explicitTarget ?? from.initiator;
   if (!targetId || targetId === "user" || targetId === "external") {
     if (!explicitTarget && sessionUnseen(from)) {
-      if (text.trim()) incrementUnread(from);
-      else ensureUnread(from);
+      incrementUnread(from);
       pushSession(from);
     }
     return;
@@ -6841,7 +7055,15 @@ function notifyBlocked(session, method) {
   if (session.blockedNotified) return;
   session.blockedNotified = true;
   const initiator = session.initiator;
+  const noteDesktopBlocked = () => {
+    if (session.persona !== true || activeGroupTurn(session)) return;
+    noteVisibleReply(session, "blocked", "");
+    // The blocked status push usually left before the dialog routing decision was
+    // known; the cursor is the one new fact clients still need from here.
+    pushSession(session);
+  };
   if (!initiator || initiator === "user" || initiator === session.id) {
+    noteDesktopBlocked();
     // Blocked turns for the user surface on the session row itself when unattached.
     if (sessionUnseen(session)) {
       ensureUnread(session);
@@ -6850,6 +7072,7 @@ function notifyBlocked(session, method) {
     return;
   }
   if (channelRegistry.parseInitiator(initiator)) {
+    noteDesktopBlocked();
     if (sessionUnseen(session)) {
       ensureUnread(session);
       pushSession(session);
@@ -6876,7 +7099,9 @@ function notifyBlocked(session, method) {
         returnInitiatorFor(target, session.id),
       );
     }
+    return;
   }
+  noteDesktopBlocked();
 }
 
 // ── Triggers: events that wake sessions ──────────────────────────────────────
@@ -6923,7 +7148,7 @@ function emitLifecycle(kind, session) {
 function eventNoop(session, answer) {
   if (!session.turnEvents?.length || !(session.turnNoop || isNoopReply(answer))) return false;
   if ((session.lastPromptText || "").includes('<pipi-message from="user"')) return false;
-  return !session.turnPresentedFiles && !session.turnRelaySeen;
+  return !session.turnVisibleSurface && !session.turnRelaySeen;
 }
 
 let webhookServer;
@@ -7385,7 +7610,7 @@ function automationReceiptPayload(trigger, action) {
 function presentAutomation(caller, payload) {
   if (!caller) return;
   // The chip is a surface in the transcript: this turn is not a silent background ack.
-  caller.turnPresentedFiles = true;
+  caller.turnVisibleSurface = true;
   if (caller.driver === "pi") return;
   writeLine(caller, JSON.stringify({ type: "present_automation", payload }));
 }
@@ -9176,7 +9401,6 @@ async function callSessionTool(caller, name, args = {}, options = {}) {
       caller.lastAnswer = retainLastAnswer(args.content);
       const editedPreview = safeLastPreview(args.content);
       if (editedPreview) caller.lastPreview = editedPreview;
-      if (sessionUnseen(caller)) ensureUnread(caller);
       touch(caller);
       pushSession(caller);
       const updated = editedMessage(message, readEdits(file));
@@ -9242,7 +9466,7 @@ async function callSessionTool(caller, name, args = {}, options = {}) {
         createdAt: session.createdAt,
       };
       if (caller && caller.driver !== "pi") {
-        caller.turnPresentedFiles = true;
+        caller.turnVisibleSurface = true;
         writeLine(caller, JSON.stringify({ type: "present_persona", payload }));
       }
       return payload;
@@ -9362,21 +9586,38 @@ function hardStopTarget(target) {
   killProcess(target, { force: true });
 }
 
+function clearDeliveriesForStop(target, groupId) {
+  if (groupId && target.originGroupId !== groupId) {
+    const kept = target.deliverQueue.filter((item) => groupInitiatorId(item.initiator) !== groupId);
+    if (kept.length === target.deliverQueue.length) return 0;
+    const removed = target.deliverQueue.length - kept.length;
+    target.deliverQueue.splice(0, target.deliverQueue.length, ...kept);
+    persistDeliveries(target);
+    return removed;
+  }
+  const removed = target.deliverQueue.length;
+  if (removed) target.deliverQueue.length = 0;
+  persistDeliveries(target);
+  return removed;
+}
+
 async function stopTree(session, options = {}) {
-  const targets = [session, ...descendantsOf(session)];
+  const groupId = typeof options.groupId === "string" && options.groupId ? options.groupId : undefined;
+  const descendants = descendantsOf(session).filter((target) => !groupId || target.originGroupId === groupId);
+  const stopSession = !groupId || activeGroupTurn(session)?.groupId === groupId || session.originGroupId === groupId;
+  const targets = [...(stopSession ? [session] : []), ...descendants];
   const targetIds = new Set(targets.map((t) => t.id));
   // A second stop while the first is still owed is itself the force press.
   const force = options.force === true || targets.some((target) => target.stopping);
-  for (const target of targets) {
+  for (const target of [session, ...descendants]) {
+    const removed = clearDeliveriesForStop(target, groupId);
+    if (groupId && target.id === session.id && removed && !stopSession && session.persona) {
+      clearGroupResponding(groupId, session.personaId || DEFAULT_PERSONA_ID);
+    }
+    if (!targetIds.has(target.id)) continue;
     target.stopGeneration = (target.stopGeneration || 0) + 1;
     target.stopRequested = true;
-    if (target.deliverQueue.length) {
-      target.deliverQueue.length = 0;
-      persistDeliveries(target);
-    } else {
-      persistDeliveries(target);
-    }
-    if (target.initiator && targetIds.has(target.initiator)) {
+    if (target.initiator && (targetIds.has(target.initiator) || (groupId && target.originGroupId === groupId))) {
       // Stopping a tree together must not wake an ancestor in that same stopped tree.
       target.suppressStopDelivery = true;
     }
@@ -11422,7 +11663,7 @@ async function controlOp(conn, msg) {
     }
     case "stop": {
       const session = sessions.get(msg.sessionId);
-      if (session) await stopTree(session, { force: msg.force === true });
+      if (session) await stopTree(session, { force: msg.force === true, groupId: typeof msg.groupId === "string" ? msg.groupId : undefined });
       respond(conn, id, "ok", {});
       return;
     }
@@ -12746,13 +12987,24 @@ async function mcpHandle(req, res) {
         if (caller.pooled) throw new Error("pooled standby session is not allocated yet");
         const name = msg.params?.name;
         const owner = caller.session ?? undefined;
-        const relayTool = ORCHESTRATION_ACTION_TOOLS.has(name);
-        if (owner && (name === "present_files" || name === "persona_create")) owner.turnPresentedFiles = true;
+        const relayTool = ORCHESTRATION_ACTION_TOOLS.has(normalizeToolName(name));
+        const toolArgs = msg.params?.arguments ?? {};
         try {
           if (!config.allowAgentTools) throw new Error("session tools are disabled in Settings → Sessions");
           // Identity comes strictly from the bearer token, never from request arguments.
-          const result = await callSessionTool(owner, name, msg.params?.arguments ?? {}, { external: Boolean(caller.external) });
+          const result = await callSessionTool(owner, name, toolArgs, { external: Boolean(caller.external) });
           if (owner && relayTool) owner.turnRelaySeen = true;
+          if (owner) {
+            const echoed = JSON.stringify(result ?? {});
+            const visibilityResult = {
+              content: [{ type: "text", text: echoed }],
+              ...(result && typeof result === "object" ? { details: result } : {}),
+            };
+            if (visibleToolMedia(name, visibilityResult, false, toolArgs)) {
+              owner.turnVisibleSurface = true;
+              noteVisibleTurnOutput(owner);
+            }
+          }
           reply({
             result: {
               content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
@@ -12760,7 +13012,6 @@ async function mcpHandle(req, res) {
             },
           });
         } catch (toolError) {
-          if (owner && relayTool) owner.turnRelaySeen = true;
           reply({
             result: {
               content: [{ type: "text", text: toolError instanceof Error ? toolError.message : String(toolError) }],
@@ -13030,12 +13281,15 @@ async function loadRegistry() {
           lastAnswer: "",
           pendingAnswer: "",
           turnRelaySeen: false,
-          turnPresentedFiles: false,
+          turnVisibleSurface: false,
           turnUnseenReply: false,
           unseenTurns: 0,
           turnsCompleted: 0,
           turnCountingActive: false,
           toolCallArgs: new Map(),
+          visibleReplySeq: 0,
+          visibleReplyKind: undefined,
+          lastVisibleReplyPreview: "",
           blockedNotified: false,
           suppressStopDelivery: false,
           exitExpected: false,
@@ -13153,7 +13407,7 @@ async function loadRegistry() {
             });
           }
         }
-      } else if (wasRunning) {
+      } else if (wasRunning && !activeGroupTurn(session) && !queuedGroupWake(session)) {
         // A registry still saying working/blocked means the daemon itself died
         // uncleanly (a clean shutdown already snapshots the run as interrupted).
         // The interruption is a failure notice the person has not seen yet.

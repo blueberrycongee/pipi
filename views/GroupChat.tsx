@@ -1,14 +1,17 @@
-import { cleanup, computed, effect, keymap, Overlay, platform, Scroll, signal, Text, untracked, View, type Signal } from "nsh";
-import type { InputRef, ScrollEvent, ScrollRef } from "nsh";
+import { cleanup, computed, effect, keymap, Overlay, platform, reduceMotion, Scroll, signal, Text, untracked, View, type Signal } from "nsh";
+import type { InputRef, ScrollEvent, ScrollRef, ViewRef } from "nsh";
 import * as fs from "fs/promises";
 import { Button as BaseButton, Input } from "nsh/base";
 import { Menu, type MenuItem } from "nsh/desktop";
 import { activeLanguage, tf, tr } from "../lib/i18n";
-import { chatStage, compactLayout, paneTopInset, pipBubbleCaps, SMS_USER_BUBBLE_CAPS, TITLE_BAR_HEIGHT, titleBarArea, titleBarRightPadding, topVeilHeight } from "../lib/layout";
+import { centeredBoxLeftInSafeSpan, chatStage, compactLayout, paneTopInset, pipBubbleCaps, SMS_USER_BUBBLE_CAPS, TITLE_BAR_HEIGHT, titleBarArea, titleBarRightPadding, topVeilHeight, type TopChromeSafeSpan } from "../lib/layout";
+import { effectiveTitleBarBottom } from "../lib/platform-chrome";
+import { findInGroupMessages, type FindMatchState, type GroupFindMatch } from "../lib/find-in-chat";
 import { basename, conversationTime, isSameLocalDay, validTimestamp } from "../lib/format";
 import { classifyMediaKind, fileUriToPath, mimeTypeForPath, resolveMediaTarget, type FileAttachment, type MediaItem } from "../lib/media";
 import { glassDuringResize, resizeBurstActive } from "../lib/resize";
 import { transcriptMask } from "../lib/scroll-mask";
+import { hasUserMarkdown } from "../lib/user-markdown";
 import type { DaemonSession, GroupMessage, GroupRecord } from "../pi/daemon";
 import type { ImageContent } from "../pi/protocol";
 import {
@@ -19,9 +22,12 @@ import {
   daemonSessions,
   ensurePersonalAgent,
   isChatFolder,
+  isCompareOpen,
+  isPaletteOpen,
   isPersonaFolder,
   isStageView,
   markGroupReadAction,
+  pendingDialog,
   personalAgents,
   sendGroupMessageAction,
   sessionState,
@@ -33,7 +39,9 @@ import {
 } from "../store/app";
 import { backend } from "../store/backend";
 import { groupById, loadGroupComposerDraft, saveGroupComposerDraft } from "../store/groups";
-import { closeSplit, focusedPane, isSplitOpen, openSplit, splitSide, toggleSplitView } from "../store/split";
+import { isOnboardingOpen } from "../store/onboarding";
+import { appUpdateVisible } from "../store/update";
+import { closeSplit, focusedPane, focusPane, focusPaneSurface, isSplitOpen, openSplit, registerPaneFocus, splitDrag, splitSide, toggleSplitView } from "../store/split";
 import { setSidebarOpen, setSidebarRail, sidebarOpen, sidebarRail, storedPersonaAgentChoice, storedSessionChoice } from "../store/prefs";
 import { appForeground, enableLiveRowEntrance, LayerActive, seedRowsSeen } from "../ui/motion";
 import { AgentLogo } from "../ui/AgentLogo";
@@ -43,13 +51,16 @@ import { Icon, type IconName } from "../ui/Icon";
 import { POPUP, PLATFORM_GLASS_REGULAR, GLASS_ISLAND_SURFACE, GLASS_ISLAND_STYLE, GLASS_ISLAND_INTERACTIVE, GLASS_REGULAR, WALLPAPER_FROST, PRESS, PRESS_SCALE, FOCUS_RING, SETTING_CARD_SURFACE } from "../ui/styles";
 import { uiHeight, uiType, bubbleType, bubbleLeading } from "../ui/typography";
 import { tip } from "../ui/Tip";
-import { HEADER_BAND, HeaderBand } from "./Wallpaper";
-import { footOf, ScrollToBottomPill } from "./chat-scroll";
+import { HEADER_BAND, HeaderBand, isWallpaperAdjustOpen } from "./Wallpaper";
+import { createTailAnchorCounter, footOf, ScrollToBottomPill } from "./chat-scroll";
 import { Composer, type ComposerStore } from "./Composer";
+import { createSheetOpen } from "./create-sheet";
+import { createFindController, FindBar, findBarTop } from "./FindBar";
 import { GroupAvatar, type GroupMemberRef } from "./GroupAvatar";
 import { PersonaAvatar } from "./PersonaAvatar";
 import { pickInitialModel } from "./PersonaEnginePanel";
-import { RightInspector } from "./RightInspector";
+import { isRightInspectorOverlayOpen, RightInspector, RightInspectorFrameContext } from "./RightInspector";
+import { isZoomOpen } from "../ui/Zoom";
 import { MediaGallery } from "./Media";
 import { confirmDeleteGroup } from "./GroupDelete";
 import { openDaemonSessionTab } from "../store/tabs";
@@ -57,6 +68,7 @@ import { SurfaceActiveContext } from "./PipAdornments";
 import { PipAvatarBadge, PipBubbleView, PipTypingBubbleHandoff, SmsOutgoingBubble, type PipPresenceScope } from "./PipPresence";
 import { PipThrowLayer } from "./PipThrowLayer";
 import { allocateProseConversation, evictProseConversation, pipBubbleRows } from "./Prose";
+import { UserMarkdown } from "./UserMarkdown";
 import { pushWave, useBubbleLag } from "../ui/bubble-lag";
 import { createSmsThrowSurface, launchSmsThrow, noteThrowFootEnd, noteThrowScrollMetrics, noteThrowScrollState, resetSmsThrows, setThrowPaneSize, smsThrowNetDisplacement } from "../ui/pip-throw";
 
@@ -68,10 +80,15 @@ const MAX_WIRE_IMAGE_BYTES = 20 * 1024 * 1024;
 const IMAGE_TRANSPORT_DRIVERS = new Set(["pi", "claude", "acp", "codex"]);
 
 export const groupDrawerOpen = signal(false);
+let splitGroupDrawerToggler: (() => void) | undefined;
 
 export function toggleGroupDrawerHere() {
   if (currentView().name !== "group") return;
   groupDrawerOpen.set(!untracked(groupDrawerOpen));
+}
+
+export function toggleSplitGroupDrawerHere() {
+  splitGroupDrawerToggler?.();
 }
 
 type PersonaLike = DaemonSession & { personaId: string };
@@ -176,7 +193,7 @@ function sameCluster(a: GroupMessage | undefined, b: GroupMessage | undefined) {
 }
 
 
-function GlassCircle(props: { testID?: string; icon: IconName; label: string; shortcut?: string; active?: boolean; onPress: () => void }) {
+function GlassCircle(props: { testID?: string; icon: IconName; label: string; shortcut?: string; tipAlign?: "start" | "center" | "end"; active?: boolean; onPress: () => void }) {
   return (
     <View
       testID={props.testID}
@@ -185,7 +202,7 @@ function GlassCircle(props: { testID?: string; icon: IconName; label: string; sh
       desktop={{ windowDrag: false }}
       class={`pointer-events-auto size-9 items-center justify-center overflow-hidden rounded-full ${GLASS_ISLAND_SURFACE} ${PRESS} ${PRESS_SCALE} ${FOCUS_RING} ${GLASS_ISLAND_INTERACTIVE}`}
       style={glassDuringResize(GLASS_ISLAND_STYLE)}
-      tooltip={tip(props.label, props.shortcut, "bottom")}
+      tooltip={tip(props.label, props.shortcut, "bottom", props.tipAlign)}
       onPress={props.onPress}
     >
       <Icon name={props.icon} size={18} tone={props.active ? "brand-text" : "foreground"} />
@@ -193,35 +210,208 @@ function GlassCircle(props: { testID?: string; icon: IconName; label: string; sh
   );
 }
 
-function GroupHeaderIdentity(props: { groupId: string; isSplit?: boolean; onPress: () => void; onHoverChange?: (hovered: boolean) => void }) {
+const GROUP_IDENTITY_HEIGHT = 84;
+const GROUP_IDENTITY_MAX_WIDTH = 268;
+const GROUP_HEADER_SAFE_GAP = 8;
+
+function GroupHeaderIdentity(props: {
+  groupId: string;
+  isSplit?: boolean;
+  safeSpan: () => TopChromeSafeSpan;
+  onPress: () => void;
+  onHoverChange?: (hovered: boolean) => void;
+}) {
   const group = () => groupById(props.groupId);
-  const focused = () => focusedPane() === "split";
+  const focused = () => focusedPane() === (props.isSplit ? "split" : "primary");
+  const hitWidth = signal(0);
+  const paneWidth = computed(() => props.safeSpan().width);
+  const clearWidth = computed(() => Math.max(0, props.safeSpan().right - props.safeSpan().left));
+  const maxIdentityWidth = computed(() => {
+    const span = props.safeSpan();
+    if (!span.width) return GROUP_IDENTITY_MAX_WIDTH;
+    return Math.min(GROUP_IDENTITY_MAX_WIDTH, clearWidth());
+  });
+  const identityWidth = computed(() => {
+    const max = maxIdentityWidth();
+    if (max <= 0) return 0;
+    const measured = hitWidth();
+    return Math.min(measured > 0 ? measured : 52, max);
+  });
+  const clamped = computed(() => {
+    const span = props.safeSpan();
+    const width = identityWidth();
+    if (!span.width || span.right <= span.left || width <= 0) return false;
+    const idealLeft = (span.width - width) / 2;
+    const idealRight = idealLeft + width;
+    return idealLeft < span.left || idealRight > span.right;
+  });
+  const headerLeft = computed(() => {
+    const span = props.safeSpan();
+    const width = identityWidth();
+    if (!span.width || span.right <= span.left) return (paneWidth() - width) / 2;
+    return centeredBoxLeftInSafeSpan(paneWidth(), width, span.left, span.right);
+  });
+
   return (
-    <View class="pointer-events-none absolute inset-x-0 z-40 items-center" style={{ top: paneTopInset() + 4 }}>
+    <View class="pointer-events-none absolute inset-x-0 z-40" style={{ top: paneTopInset() + 4, height: GROUP_IDENTITY_HEIGHT }}>
       <View
-        class="pointer-events-auto items-center gap-1.5"
-        desktop={{ windowDrag: false }}
-        onMouseEnter={() => props.onHoverChange?.(true)}
-        onMouseLeave={() => props.onHoverChange?.(false)}
+        class={clamped() ? "pointer-events-none absolute top-0" : "pointer-events-none absolute inset-x-0 top-0 items-center"}
+        style={clamped() ? { left: headerLeft() } : undefined}
       >
-        <View class="size-[52px] items-center justify-center overflow-hidden">
-          <GroupAvatar testID="group-avatar" members={memberRefs(groupMembers(group()))} size={52} />
-        </View>
         <View
-          testID="group-manage-button"
-          role="button"
-          accessibilityLabel={tr("Group info", "群聊信息")}
-          class={`h-[26px] flex-row items-center gap-1 rounded-full px-2.5 ${GLASS_ISLAND_SURFACE} ${PRESS} ${FOCUS_RING} ${GLASS_ISLAND_INTERACTIVE}`}
-          style={glassDuringResize(GLASS_ISLAND_STYLE)}
-          onPress={props.onPress}
+          testID="group-header-hitarea"
+          class={`pointer-events-auto items-center gap-1.5 transition-opacity duration-150 motion-reduce:transition-none ${isSplitOpen() && !focused() ? "opacity-65" : "opacity-100"}`}
+          style={{ maxWidth: maxIdentityWidth() }}
+          desktop={{ windowDrag: false }}
+          onLayout={(e) => {
+            const next = Math.round(e.bounds.size.width);
+            if (next !== untracked(hitWidth)) hitWidth.set(next);
+          }}
+          onMouseEnter={() => props.onHoverChange?.(true)}
+          onMouseLeave={() => props.onHoverChange?.(false)}
         >
-          <If when={props.isSplit && focused()}>
-            <View testID="group-split-focus-dot" class="size-1.5 rounded-full bg-brand" />
-          </If>
-          <Text testID="group-title" class={`max-w-56 truncate ${uiType("sm")} font-medium text-foreground`}>{group()?.name ?? tr("Group", "群聊")}</Text>
-          <Icon name="chevronRight" size={10} tone="muted-foreground" />
+          <View class="size-[52px] items-center justify-center overflow-hidden">
+            <GroupAvatar testID="group-avatar" members={memberRefs(groupMembers(group()))} size={52} />
+          </View>
+          <View
+            testID="group-manage-button"
+            role="button"
+            accessibilityLabel={tr("Group info", "群聊信息")}
+            class={`h-[26px] max-w-full min-w-0 flex-row items-center gap-1 rounded-full px-2.5 ${GLASS_ISLAND_SURFACE} ${PRESS} ${FOCUS_RING} ${GLASS_ISLAND_INTERACTIVE}`}
+            style={glassDuringResize(GLASS_ISLAND_STYLE)}
+            onPress={props.onPress}
+          >
+            <If when={isSplitOpen() && focused()}>
+              <View testID="group-split-focus-dot" class="size-1.5 shrink-0 rounded-full bg-brand" />
+            </If>
+            <Text testID="group-title" class={`min-w-0 shrink max-w-56 truncate ${uiType("sm")} font-medium text-foreground`}>{group()?.name ?? tr("Group", "群聊")}</Text>
+            <Icon name="chevronRight" size={10} tone="muted-foreground" class="shrink-0" />
+          </View>
         </View>
       </View>
+    </View>
+  );
+}
+
+function GroupTopChrome(props: {
+  groupId: string;
+  splitPane: boolean;
+  drawerOpen: () => boolean;
+  expandSidebar: () => void;
+  toggleDrawer: () => void;
+}) {
+  const inspectorFrame = RightInspectorFrameContext();
+  const isLeftmostPane = computed(() => {
+    if (!isSplitOpen()) return !props.splitPane;
+    return splitSide() === "left" ? props.splitPane : !props.splitPane;
+  });
+  const isRightmostPane = computed(() => {
+    if (!isSplitOpen()) return !props.splitPane;
+    return splitSide() === "right" ? props.splitPane : !props.splitPane;
+  });
+  const leftInset = computed(() => {
+    if (!isLeftmostPane()) return 12;
+    if (!sidebarOpen() || compactLayout()) {
+      const lights = titleBarArea().left;
+      return lights ? lights + 12 : 12;
+    }
+    return 12;
+  });
+  const rightInset = computed(() =>
+    isRightmostPane() ? titleBarRightPadding(titleBarArea().right, 12, inspectorFrame.dockedRightInset()) : 12,
+  );
+
+  const stripWidth = signal(0);
+  const leftClusterWidth = signal(0);
+  const rightClusterWidth = signal(0);
+  const safeLeft = computed(() => {
+    const width = stripWidth();
+    if (!width) return 0;
+    return Math.min(width, leftClusterWidth() + GROUP_HEADER_SAFE_GAP);
+  });
+  const safeRight = computed(() => {
+    const width = stripWidth();
+    if (!width) return 0;
+    return Math.max(safeLeft(), width - rightClusterWidth() - GROUP_HEADER_SAFE_GAP);
+  });
+  const safeSpan = computed<TopChromeSafeSpan>(() => ({
+    width: stripWidth(),
+    left: safeLeft(),
+    right: safeRight(),
+  }));
+
+  const stripHovered = signal(false);
+  const identityHovered = signal(false);
+  const chromeHovered = computed(() => stripHovered() || identityHovered());
+  const framedByHeaderBand = computed(() => HEADER_BAND && Boolean(wallpaper()));
+  const hoverBarSurface = computed(() => {
+    if (!wallpaper()) return "bg-background/72 dark:bg-background/68";
+    return WALLPAPER_FROST ? "bg-background/52 dark:bg-background/46" : "bg-background";
+  });
+
+  return (
+    <View testID="group-top-chrome" desktop={{ windowDrag: true }} class="pointer-events-none absolute inset-x-0 top-0 z-40" style={{ height: topVeilHeight(true) }}>
+      <If when={!framedByHeaderBand()}>
+        <View
+          testID={chromeHovered() ? "group-top-chrome-hover-bar-active" : "group-top-chrome-hover-bar"}
+          class={`pointer-events-none absolute inset-x-0 top-0 border-b-[0.5px] border-hairline transition-opacity duration-180 ease-out-quint motion-reduce:transition-none ${hoverBarSurface()}`}
+          style={{
+            height: TITLE_BAR_HEIGHT + paneTopInset(),
+            opacity: chromeHovered() ? 1 : 0,
+            ...(wallpaper() && WALLPAPER_FROST ? glassDuringResize(GLASS_REGULAR) : undefined),
+          }}
+        />
+      </If>
+      <HeaderBand show={Boolean(wallpaper())} height={topVeilHeight(true)} />
+      <View
+        testID="group-top-chrome-strip"
+        desktop={{ windowDrag: true }}
+        class="pointer-events-auto relative inset-x-0 top-0"
+        style={{ height: TITLE_BAR_HEIGHT + paneTopInset() }}
+        onLayout={(e) => {
+          const next = Math.round(e.bounds.size.width);
+          if (next !== untracked(stripWidth)) stripWidth.set(next);
+        }}
+        onMouseEnter={() => stripHovered.set(true)}
+        onMouseLeave={() => stripHovered.set(false)}
+      >
+        <View
+          class="pointer-events-none absolute bottom-0 left-0 top-0 z-10 flex-row items-center gap-2"
+          style={{ paddingTop: paneTopInset(), paddingLeft: leftInset() }}
+          onLayout={(e) => {
+            const next = Math.round(e.bounds.size.width);
+            if (next !== untracked(leftClusterWidth)) leftClusterWidth.set(next);
+          }}
+        >
+          <If when={!props.splitPane && isLeftmostPane() && (!sidebarOpen() || sidebarRail() || compactLayout())}>
+            <GlassCircle testID="group-sidebar-open" icon="sidebar" label={tr("Show Sidebar", "显示侧边栏")} shortcut="mod+b" onPress={props.expandSidebar} />
+          </If>
+        </View>
+        <View
+          class="pointer-events-none absolute bottom-0 right-0 top-0 z-10 flex-row items-center gap-2"
+          style={{ paddingTop: paneTopInset(), paddingRight: rightInset() }}
+          onLayout={(e) => {
+            const next = Math.round(e.bounds.size.width);
+            if (next !== untracked(rightClusterWidth)) rightClusterWidth.set(next);
+          }}
+        >
+          <If when={!props.splitPane}>
+            <GlassCircle
+              testID="group-split-toggle"
+              icon="split"
+              label={isSplitOpen() ? tr("Close Split View", "关闭分屏") : tr("Split View", "分屏对话")}
+              shortcut={"mod+\\"}
+              active={isSplitOpen()}
+              onPress={() => toggleSplitView("right")}
+            />
+          </If>
+          <GlassCircle testID="group-info-button" icon="info" label={tr("Group info", "群聊信息")} shortcut="mod+shift+i" tipAlign="end" active={props.drawerOpen()} onPress={props.toggleDrawer} />
+          <If when={props.splitPane}>
+            <GlassCircle testID="group-split-close" icon="x" label={tr("Close Split", "关闭分屏")} tipAlign="end" onPress={() => closeSplit()} />
+          </If>
+        </View>
+      </View>
+      <GroupHeaderIdentity groupId={props.groupId} isSplit={props.splitPane} safeSpan={safeSpan} onPress={props.toggleDrawer} onHoverChange={(hovered) => identityHovered.set(hovered)} />
     </View>
   );
 }
@@ -281,7 +471,9 @@ function GroupUserBubble(props: {
   throwSurface: ReturnType<typeof createSmsThrowSurface>;
 }) {
   const [outer, inner] = SMS_USER_BUBBLE_CAPS;
-  const segments = computed(() => splitMentionSegments(props.message.text, props.members(), props.message.mentions));
+  const rich = computed(() => hasUserMarkdown(props.message.text));
+  const splitMentions = (text: string) => splitMentionSegments(text, props.members(), props.message.mentions);
+  const segments = computed(() => (rich() ? [] : splitMentionSegments(props.message.text, props.members(), props.message.mentions)));
   return (
     <View class={`${outer} justify-end`}>
       <View class={`${inner} items-end`}>
@@ -295,12 +487,24 @@ function GroupUserBubble(props: {
         >
           <View>
             <If
-              when={segments().some((part) => part.mention)}
-              else={<Text class={`${bubbleType()} text-brand-foreground`}>{props.message.text}</Text>}
+              when={rich()}
+              else={
+                <If
+                  when={segments().some((part) => part.mention)}
+                  else={<Text class={`${bubbleType()} text-brand-foreground`}>{props.message.text}</Text>}
+                >
+                  <Text class={`${bubbleType()} text-brand-foreground`}>
+                    {segments().map((part) => (part.mention ? <Text class="font-semibold">{part.text}</Text> : part.text))}
+                  </Text>
+                </If>
+              }
             >
-              <Text class={`${bubbleType()} text-brand-foreground`}>
-                {segments().map((part) => (part.mention ? <Text class="font-semibold">{part.text}</Text> : part.text))}
-              </Text>
+              <UserMarkdown
+                text={props.message.text}
+                tone="brand"
+                rowId={props.message.id}
+                splitMentions={splitMentions}
+              />
             </If>
           </View>
         </SmsOutgoingBubble>
@@ -316,6 +520,8 @@ function GroupTimelineMessage(props: {
   prose: number;
   throwSurface: ReturnType<typeof createSmsThrowSurface>;
   surfaceActive: () => boolean;
+  registerNode?: (id: string, node: ViewRef | undefined) => void;
+  findMatchOf?: (rowId: string) => FindMatchState;
 }) {
   const msg = props.message;
   const index = computed(() => props.messages().findIndex((row) => row.id === msg.id));
@@ -355,6 +561,7 @@ function GroupTimelineMessage(props: {
     throwSurface: props.throwSurface,
     onAvatarPress: openSender,
     avatarAccessibilityLabel: () => tf("Open {name}", "打开{name}", { name: sender() }),
+    showBubbleAvatar: true,
   };
 
   const bubbleRows = computed(() => {
@@ -371,43 +578,58 @@ function GroupTimelineMessage(props: {
     }));
   });
 
+  const findMatch = (): FindMatchState => props.findMatchOf?.(msg.id) ?? "none";
+  const findHighlightClass = () => {
+    const match = findMatch();
+    if (match === "current") return "rounded-xl bg-brand/[0.08] inset-ring-1 inset-ring-brand/30";
+    if (match === "match") return "rounded-xl bg-brand/[0.03]";
+    return "";
+  };
+  cleanup(() => props.registerNode?.(msg.id, undefined));
+
   return (
     <View
+      ref={(node: ViewRef | undefined) => props.registerNode?.(msg.id, node)}
       testID={`group-message-${msg.id}`}
-      class={`${first() ? "pt-3.5" : "pt-[3px]"} ${incoming ? "" : "items-end"}`}
+      class={`${first() ? "pt-3.5" : "pt-[3px]"}`}
       style={{ transform: [{ translateY: lag }] }}
     >
-      <If when={!incoming && media.length > 0}>
-        <View class="w-full pb-1.5">
-          <MediaGallery items={media} compact={media.length > 1} align="end" />
-        </View>
-      </If>
-      <If
-        when={incoming}
-        else={
-          <If when={Boolean(msg.text.trim()) || media.length === 0}>
-            <GroupUserBubble message={msg} members={props.members} first={first} last={last} throwSurface={props.throwSurface} />
-          </If>
-        }
+      <View
+        testID={props.surfaceActive() && findMatch() === "current" ? "find-current-match" : undefined}
+        class={`w-full ${incoming ? "" : "items-end"}${findHighlightClass() ? ` ${findHighlightClass()}` : ""}`}
       >
-        <View class="w-full">
-          <If when={first()}>
-            <Text class={`pb-[3px] pl-11 ${uiType("xs")} text-muted-foreground`}>{sender()}</Text>
-          </If>
-          <Each of={bubbleRows()} key={(row) => row.id}>
-            {(rowRef) => (
-              <View class="w-full py-[1.5px]">
-                <PipBubbleView row={rowRef()} presence={presence} />
+        <If when={!incoming && media.length > 0}>
+          <View class="w-full pb-1.5">
+            <MediaGallery items={media} compact={media.length > 1} align="end" />
+          </View>
+        </If>
+        <If
+          when={incoming}
+          else={
+            <If when={Boolean(msg.text.trim()) || media.length === 0}>
+              <GroupUserBubble message={msg} members={props.members} first={first} last={last} throwSurface={props.throwSurface} />
+            </If>
+          }
+        >
+          <View class="w-full">
+            <If when={first()}>
+              <Text class={`pb-[3px] pl-11 ${uiType("xs")} text-muted-foreground`}>{sender()}</Text>
+            </If>
+            <Each of={bubbleRows()} key={(row) => row.id}>
+              {(rowRef) => (
+                <View class="w-full py-[1.5px]">
+                  <PipBubbleView row={rowRef()} presence={presence} />
+                </View>
+              )}
+            </Each>
+            <If when={media.length > 0}>
+              <View class={`pl-10 ${bubbleRows().length > 0 ? "pt-1.5" : "pt-0.5"}`}>
+                <MediaGallery items={media} compact={media.length > 1} align="start" />
               </View>
-            )}
-          </Each>
-          <If when={media.length > 0}>
-            <View class={`pl-10 ${bubbleRows().length > 0 ? "pt-1.5" : "pt-0.5"}`}>
-              <MediaGallery items={media} compact={media.length > 1} align="start" />
-            </View>
-          </If>
-        </View>
-      </If>
+            </If>
+          </View>
+        </If>
+      </View>
     </View>
   );
 }
@@ -470,24 +692,27 @@ function GroupSubtaskStrip(props: { subtasks: () => readonly DaemonSession[] }) 
     <View testID="group-subtask-strip" class="flex-row flex-wrap items-center gap-1.5 pl-10 pt-2">
       <Each of={props.subtasks()} key={(session) => session.id}>
         {(sessionRef) => {
-          const session = sessionRef();
-          const folder = session.cwd && !isChatFolder(session.cwd) && !isPersonaFolder(session.cwd) ? basename(session.cwd) : "";
-          const label = [folder, session.title].filter(Boolean).join(" · ") || session.agentName || session.agentId;
-          const blocked = session.status === "blocked";
-          const statusText = blocked ? tr("waiting", "等待确认") : tr("running", "运行中");
+          const session = () => sessionRef();
+          const folder = () => {
+            const cwd = session().cwd;
+            return cwd && !isChatFolder(cwd) && !isPersonaFolder(cwd) ? basename(cwd) : "";
+          };
+          const label = () => [folder(), session().title].filter(Boolean).join(" · ") || session().agentName || session().agentId;
+          const blocked = () => session().status === "blocked";
+          const statusText = () => (blocked() ? tr("waiting", "等待确认") : tr("running", "运行中"));
           return (
             <View
-              testID={`group-subtask-chip-${session.id}`}
+              testID={`group-subtask-chip-${session().id}`}
               role="button"
-              accessibilityLabel={`${label} · ${statusText}`}
-              tooltip={tip(tr("Open in Split", "在分屏中打开"))}
-              onPress={() => openSubtask(session)}
+              accessibilityLabel={`${label()} · ${statusText()}`}
+              tooltip={tip(tr("Open in Split", "在分屏中打开"), undefined, "top")}
+              onPress={() => openSubtask(session())}
               class={`max-w-full flex-row items-center gap-1.5 rounded-full border-[0.5px] border-hairline bg-card/85 px-2.5 py-1 dark:bg-card/75 ${PRESS} ${PRESS_SCALE} ${FOCUS_RING} hover:bg-accent/70`}
             >
-              <AgentLogo id={session.agentId} size={12} tone="muted-foreground" />
-              <Text class={`max-w-64 truncate ${uiType("xs")} text-foreground`}>{label}</Text>
-              <Text class={`shrink-0 ${uiType("xs")} ${blocked ? "text-warning" : "text-muted-foreground"}`}>{statusText}</Text>
-              <If when={!blocked}>
+              <AgentLogo id={session().agentId} size={12} tone="muted-foreground" />
+              <Text class={`max-w-64 truncate ${uiType("xs")} text-foreground`}>{label()}</Text>
+              <Text class={`shrink-0 ${uiType("xs")} ${blocked() ? "text-warning" : "text-muted-foreground"}`}>{statusText()}</Text>
+              <If when={!blocked()}>
                 <DotMatrixSpinner size={10} />
               </If>
             </View>
@@ -557,28 +782,46 @@ function GroupDrawerContent(props: { groupId: string; close: () => void; renameF
     if (!ok) error.set(tr("Could not update the group", "无法更新群聊"));
   };
 
+  const rightCaptions = () => (platform.desktop ? titleBarArea().right : 0);
+  const compactRightChrome = () => rightCaptions() > 0;
+  const headerHeight = () => (platform.desktop ? effectiveTitleBarBottom() : 44);
+  const headerPaddingTop = () => (platform.desktop ? paneTopInset() : 0);
+  const headerPaddingBottom = () => (platform.desktop ? Math.max(0, effectiveTitleBarBottom() - TITLE_BAR_HEIGHT - paneTopInset()) : 0);
+
   return (
     <View testID="group-member-manager" class="min-h-0 flex-1 flex-col">
       <View
+        testID="group-drawer-header"
         desktop={{ windowDrag: true }}
-        class="shrink-0 flex-row items-center justify-between px-3"
+        class={`shrink-0 flex-row items-center ${compactRightChrome() ? "justify-start gap-2.5" : "justify-between"}`}
         style={{
-          height: 44 + (platform.desktop ? paneTopInset() : 0),
-          paddingTop: platform.desktop ? paneTopInset() : 0,
+          height: headerHeight(),
+          paddingTop: headerPaddingTop(),
+          paddingBottom: headerPaddingBottom(),
+          paddingLeft: 12,
+          paddingRight: compactRightChrome() ? titleBarRightPadding(rightCaptions(), 8) : 12,
         }}
       >
-        <View desktop={{ windowDrag: false }}>
+        <View desktop={{ windowDrag: false }} class="shrink-0">
           <BaseButton
             testID="group-drawer-close"
             accessibilityLabel={tr("Close Panel", "关闭面板")}
+            tooltip={platform.desktop ? tip(tr("Close Panel", "关闭面板"), "escape", "bottom") : undefined}
             onPress={props.close}
             class={`size-[30px] items-center justify-center rounded-full border-[0.5px] border-hairline bg-card/85 shadow-sidebar-row dark:bg-card/80 dark:shadow-none ${PRESS} ${PRESS_SCALE} ${FOCUS_RING} hover:bg-card`}
           >
             <Icon name="x" size={14} tone="muted-foreground" />
           </BaseButton>
         </View>
-        <Text class="text-[12px] font-medium text-muted-foreground">{tr("Group info", "群聊信息")}</Text>
-        <View class="size-[30px]" />
+        <Text
+          testID="group-drawer-title"
+          class={compactRightChrome() ? "min-w-0 flex-1 truncate text-[12px] font-medium text-muted-foreground" : "text-[12px] font-medium text-muted-foreground"}
+        >
+          {tr("Group info", "群聊信息")}
+        </Text>
+        <If when={!compactRightChrome()}>
+          <View class="size-[30px]" />
+        </If>
       </View>
 
       <Scroll class="min-h-0 flex-1" contentClass="gap-3.5 px-3 pb-8 pt-1.5">
@@ -789,6 +1032,18 @@ function GroupChatInner(props: { groupId: string; pane?: "primary" | "split"; is
   const error = signal("");
   const nearBottom = signal(true);
   const distanceFromEnd = signal(0);
+  const newMessageCount = signal(0);
+  const tailCounter = createTailAnchorCounter<GroupMessage>((message) => message.role === "assistant");
+  let trackedGroupScrollId = props.groupId;
+  effect(() => {
+    const gid = props.groupId;
+    const rows = renderedMessages();
+    const away = !nearBottom();
+    const resetting = gid !== trackedGroupScrollId;
+    trackedGroupScrollId = gid;
+    const next = resetting ? tailCounter.reset(rows) : tailCounter.sync(rows, away);
+    if (untracked(newMessageCount) !== next) newMessageCount.set(next);
+  });
   const renameFocusTick = signal(0);
   const prose = allocateProseConversation();
   const throwSurface = createSmsThrowSurface(`group:${props.groupId}:${splitPane ? "split" : "primary"}`);
@@ -800,6 +1055,12 @@ function GroupChatInner(props: { groupId: string; pane?: "primary" | "split"; is
     message.role === "user" ? [message.id] : [message.id, ...pipBubbleRows({ id: message.id, text: message.text, at: message.at }, prose).map((row) => row.id)],
   ));
   let scroller: ScrollRef | undefined;
+  const messageNodes = new Map<string, ViewRef>();
+  const registerMessageNode = (id: string, node: ViewRef | undefined) => {
+    if (node) messageNodes.set(id, node);
+    else messageNodes.delete(id);
+  };
+  cleanup(() => messageNodes.clear());
   let followAfterSend = false;
   let lastComposerHeight = 0;
   let composerGrowthFollowing = false;
@@ -851,10 +1112,14 @@ function GroupChatInner(props: { groupId: string; pane?: "primary" | "split"; is
       .filter((session) => !session.persona && session.originGroupId === props.groupId && (session.status === "working" || session.status === "blocked"))
       .sort((a, b) => a.createdAt - b.createdAt),
   );
-  // The members whose turns are running — their 1:1 daemon sessions own the actual
-  // stop button. Personas with no session yet can't be stopped.
+  // Only members whose turns are actively running for this group — never a member
+  // that merely has a queued group message behind an unrelated 1:1 or other-group run.
   const respondingMembers = computed(() => {
-    const ids = new Set(respondingEntries().map((entry) => entry.personaId));
+    const ids = new Set(
+      respondingEntries()
+        .filter((entry) => entry.state === "working")
+        .map((entry) => entry.personaId),
+    );
     if (ids.size === 0) return [];
     return personalAgents().filter((agent) => ids.has(agent.personaId ?? "default"));
   });
@@ -1068,9 +1333,13 @@ function GroupChatInner(props: { groupId: string; pane?: "primary" | "split"; is
     return doSend(composerText());
   };
 
+  const pane = splitPane ? "split" : "primary";
   const composerStore: ComposerStore = {
     isActive: surfaceVisible,
-    isFocused: surfaceVisible,
+    isFocused: () => surfaceVisible() && (!isSplitOpen() || focusedPane() === pane),
+    onFocusPane: () => {
+      if (isSplitOpen()) focusPane(pane);
+    },
     draft: composerText,
     setDraft: (value) => composerText.set(value),
     attachments: composerAttachments,
@@ -1105,7 +1374,7 @@ function GroupChatInner(props: { groupId: string; pane?: "primary" | "split"; is
     send: handleSend,
     stop: async () => {
       for (const member of untracked(respondingMembers)) {
-        if (member.id) await stopDaemonSession(member.id);
+        if (member.id) await stopDaemonSession(member.id, { groupId: props.groupId });
       }
     },
     inputTestID: "group-composer-input",
@@ -1161,18 +1430,55 @@ function GroupChatInner(props: { groupId: string; pane?: "primary" | "split"; is
     }, { when: "always" }));
   });
 
+  cleanup(registerPaneFocus(splitPane ? "split" : "primary", () => composerStore.requestFocus()));
+
   const toggleDrawer = () => {
     if (splitPane) drawerOpen.set(!untracked(drawerOpen));
     else toggleGroupDrawerHere();
   };
-  effect(() => {
-    cleanup(keymap.bind("mod+shift+i", toggleDrawer));
+  if (splitPane) {
+    splitGroupDrawerToggler = toggleDrawer;
+    cleanup(() => {
+      if (splitGroupDrawerToggler === toggleDrawer) splitGroupDrawerToggler = undefined;
+    });
+  }
+
+  const find = createFindController<GroupFindMatch>({
+    target: splitPane ? "split-group" : "primary-group",
+    search: (query) => findInGroupMessages(renderedMessages(), query),
+    onJump: (match) => {
+      nearBottom.set(false);
+      cancelFollowRaf();
+      messageNodes.get(match.rowId)?.reveal({ vertical: "center", animated: !untracked(reduceMotion) });
+    },
+    onRestoreFocus: () => composerStore.requestFocus(),
   });
 
-  // Escape stops the active member turns, like the composer's stop button advertises.
   effect(() => {
-    if (respondingMembers().length === 0 || !surfaceVisible()) return;
-    cleanup(keymap.bind("escape", () => void composerStore.stop(), { when: "always" }));
+    if (!surfaceVisible() && untracked(find.open)) {
+      find.close(false);
+    }
+  });
+
+  const stopShortcutsBlocked = () =>
+    isPaletteOpen() ||
+    isCompareOpen() ||
+    createSheetOpen() ||
+    Boolean(pendingDialog()) ||
+    isZoomOpen() ||
+    isWallpaperAdjustOpen() ||
+    appUpdateVisible() ||
+    isOnboardingOpen() ||
+    splitDrag() ||
+    isRightInspectorOverlayOpen();
+
+  // Mod+. and Escape stop the active member turns, matching the composer's stop button and Session menu,
+  // only while this group pane owns focus and no FindBar or modal overlay preempts keyboard shortcuts.
+  effect(() => {
+    if (respondingMembers().length === 0 || !composerStore.isFocused() || find.open() || stopShortcutsBlocked()) return;
+    const stopTurn = () => void composerStore.stop();
+    cleanup(keymap.bind("mod+.", stopTurn, { when: "always" }));
+    if (!mentionOpen()) cleanup(keymap.bind("escape", stopTurn, { when: "always" }));
   });
 
   // Same left control as TopChrome: full mode, or the drawer in compact layout.
@@ -1287,7 +1593,18 @@ function GroupChatInner(props: { groupId: string; pane?: "primary" | "split"; is
                   </View>
                 );
               }
-              return <GroupTimelineMessage message={row.message} messages={renderedMessages} members={currentMembers} prose={prose} throwSurface={throwSurface} surfaceActive={surfaceVisible} />;
+              return (
+                <GroupTimelineMessage
+                  message={row.message}
+                  messages={renderedMessages}
+                  members={currentMembers}
+                  prose={prose}
+                  throwSurface={throwSurface}
+                  surfaceActive={surfaceVisible}
+                  registerNode={registerMessageNode}
+                  findMatchOf={find.matchOf}
+                />
+              );
             }}
           </Each>
           <If when={respondingEntries().length > 0 && surfaceVisible()}>
@@ -1312,91 +1629,14 @@ function GroupChatInner(props: { groupId: string; pane?: "primary" | "split"; is
     </View>
   );
 
-  const isLeftmostPane = computed(() => {
-    if (!isSplitOpen()) return !splitPane;
-    return splitSide() === "left" ? splitPane : !splitPane;
-  });
-  const isRightmostPane = computed(() => {
-    if (!isSplitOpen()) return !splitPane;
-    return splitSide() === "right" ? splitPane : !splitPane;
-  });
-  const leftInset = computed(() => {
-    if (!isLeftmostPane()) return 12;
-    if (!sidebarOpen() || compactLayout()) {
-      const lights = titleBarArea().left;
-      return lights ? lights + 12 : 12;
-    }
-    return 12;
-  });
-  const rightInset = computed(() => (isRightmostPane() ? titleBarRightPadding(titleBarArea().right, 12, 0) : 12));
-  const stripHovered = signal(false);
-  const identityHovered = signal(false);
-  const chromeHovered = computed(() => stripHovered() || identityHovered());
-  const framedByHeaderBand = computed(() => HEADER_BAND && Boolean(wallpaper()));
-  const hoverBarSurface = computed(() => {
-    if (!wallpaper()) return "bg-background/72 dark:bg-background/68";
-    return WALLPAPER_FROST ? "bg-background/52 dark:bg-background/46" : "bg-background";
-  });
-
-  const header = (
-    <View testID="group-top-chrome" desktop={{ windowDrag: true }} class="pointer-events-none absolute inset-x-0 top-0 z-40" style={{ height: topVeilHeight(true) }}>
-      <If when={!framedByHeaderBand()}>
-        <View
-          testID={chromeHovered() ? "group-top-chrome-hover-bar-active" : "group-top-chrome-hover-bar"}
-          class={`pointer-events-none absolute inset-x-0 top-0 border-b-[0.5px] border-hairline transition-opacity duration-180 ease-out-quint motion-reduce:transition-none ${hoverBarSurface()}`}
-          style={{
-            height: TITLE_BAR_HEIGHT + paneTopInset(),
-            opacity: chromeHovered() ? 1 : 0,
-            ...(wallpaper() && WALLPAPER_FROST ? glassDuringResize(GLASS_REGULAR) : undefined),
-          }}
-        />
-      </If>
-      <HeaderBand show={Boolean(wallpaper())} height={topVeilHeight(true)} />
-      <View
-        testID="group-top-chrome-strip"
-        desktop={{ windowDrag: true }}
-        class="pointer-events-auto absolute inset-x-0 top-0"
-        style={{ height: TITLE_BAR_HEIGHT + paneTopInset() }}
-        onMouseEnter={() => stripHovered.set(true)}
-        onMouseLeave={() => stripHovered.set(false)}
-      >
-        <View
-          class="absolute inset-x-0 top-0 flex-row items-start justify-between"
-          style={{ paddingTop: paneTopInset() + 4, paddingLeft: leftInset(), paddingRight: rightInset() }}
-        >
-          <View class="w-20 items-start">
-            <If when={!splitPane && isLeftmostPane() && (!sidebarOpen() || sidebarRail() || compactLayout())}>
-              <GlassCircle testID="group-sidebar-open" icon="sidebar" label={tr("Show Sidebar", "显示侧边栏")} shortcut="mod+b" onPress={expandSidebar} />
-            </If>
-          </View>
-          <View class="flex-row items-center gap-2">
-            <If when={!splitPane}>
-              <GlassCircle
-                testID="group-split-toggle"
-                icon="split"
-                label={isSplitOpen() ? tr("Close Split View", "关闭分屏") : tr("Split View", "分屏对话")}
-                shortcut={"mod+\\"}
-                active={isSplitOpen()}
-                onPress={() => toggleSplitView("right")}
-              />
-            </If>
-            <GlassCircle testID="group-info-button" icon="info" label={tr("Group info", "群聊信息")} shortcut="mod+shift+i" active={drawerOpen()} onPress={toggleDrawer} />
-            <If when={splitPane}>
-              <GlassCircle testID="group-split-close" icon="x" label={tr("Close Split", "关闭分屏")} onPress={() => closeSplit()} />
-            </If>
-          </View>
-        </View>
-      </View>
-      <GroupHeaderIdentity groupId={props.groupId} isSplit={splitPane} onPress={toggleDrawer} onHoverChange={(hovered) => identityHovered.set(hovered)} />
-    </View>
-  );
-
   const mentionPopup = (
     <If when={mentionOpen()}>
       <Overlay onCancel={dismissMention} class="pointer-events-none" />
       <View class={`pointer-events-none absolute inset-x-0 bottom-full z-30 mb-2 ${splitPane ? "px-5" : compactLayout() ? "px-3" : "px-6"}`}>
         <View
           testID="group-mention-popup"
+          role="listbox"
+          accessibilityLabel={tr("Mention member", "提及成员")}
           class={`pointer-events-auto overflow-hidden rounded-xl corner-squircle ${chatStage(true)} ${POPUP}`}
           style={glassDuringResize(PLATFORM_GLASS_REGULAR)}
         >
@@ -1405,16 +1645,18 @@ function GroupChatInner(props: { groupId: string; pane?: "primary" | "split"; is
               const member = memberRef();
               const selected = () => mentionIndex() === index();
               return (
-                <View
+                <BaseButton
                   testID={`group-mention-${member.personaId}`}
-                  role="button"
-                  class={`flex-row items-center gap-2 px-3 py-2 ${PRESS} ${selected() ? "bg-accent" : "hover:bg-accent/60"}`}
+                  role="option"
+                  selected={selected()}
+                  accessibilityLabel={`${member.title} @${member.personaId}`}
+                  class={`flex-row items-center gap-2 px-3 py-2 ${PRESS} ${FOCUS_RING} selected:bg-accent hover:bg-accent/60`}
                   onPress={() => insertMention(member.personaId)}
                 >
                   <PersonaAvatar avatar={() => member.avatar} coat={() => member.coat as never} size={member.avatar ? 22 : 17} framed={Boolean(member.avatar)} />
                   <Text class={`${uiType("sm")} text-foreground`}>{member.title}</Text>
                   <Text class={`${uiType("xs")} text-subtle`}>@{member.personaId}</Text>
-                </View>
+                </BaseButton>
               );
             }}
           </Each>
@@ -1471,8 +1713,17 @@ function GroupChatInner(props: { groupId: string; pane?: "primary" | "split"; is
             open={drawerOpen}
             onClose={() => drawerOpen.set(false)}
             paneWidth={paneWidth}
-            forceOverlay={splitPane}
+            forceOverlay={() => splitPane || isSplitOpen()}
             allowOverlay={() => currentView().name === "group" || (splitPane && (currentView().name === "chat" || currentView().name === "doc"))}
+            closeOnEscape
+            escapeBlocked={() => mentionOpen() || respondingMembers().length > 0 || isPaletteOpen() || Boolean(pendingDialog())}
+            accessibilityLabel={tr("Group info", "群聊信息")}
+            suppressInitialFocus={() => renameFocusTick() > 0}
+            onRestoreFocus={() => {
+              if (isStageView() || isPaletteOpen() || isCompareOpen() || createSheetOpen() || pendingDialog()) return;
+              if (splitPane && !isSplitOpen()) return;
+              focusPaneSurface(splitPane ? "split" : "primary");
+            }}
             dockedTestID="group-info-drawer-docked"
             overlayTestID="group-info-drawer"
             backdropTestID="group-drawer-backdrop"
@@ -1491,12 +1742,35 @@ function GroupChatInner(props: { groupId: string; pane?: "primary" | "split"; is
               <ScrollToBottomPill
                 visible={renderedMessages().length > 0 && distanceFromEnd() > 200}
                 bottom={foot().end}
+                waiting={activeGroupSubtasks().some((s) => s.status === "blocked")}
+                streaming={respondingEntries().length > 0}
+                newCount={newMessageCount()}
                 onPress={() => {
+                  newMessageCount.set(tailCounter.reset(untracked(renderedMessages)));
                   nearBottom.set(true);
                   scrollEnd(true);
                 }}
               />
-              {header}
+              <GroupTopChrome
+                groupId={props.groupId}
+                splitPane={splitPane}
+                drawerOpen={drawerOpen}
+                expandSidebar={expandSidebar}
+                toggleDrawer={toggleDrawer}
+              />
+              <FindBar
+                open={find.open}
+                focusTick={find.focusTick}
+                top={() => findBarTop(true)}
+                query={find.query}
+                hasSettledQuery={find.hasSettledQuery}
+                activeIndex={find.activeIndex}
+                total={find.total}
+                onQueryChange={find.setQuery}
+                onNext={find.stepNext}
+                onPrev={find.stepPrev}
+                onClose={() => find.close(true)}
+              />
               <PipThrowLayer surface={throwSurface} smsSlotOf={smsSlotOf} />
               {composerLayer}
             </View>

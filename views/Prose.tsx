@@ -44,6 +44,7 @@ import {
   settleVeil,
   sliceChunks,
   VEIL_MIST_EPSILON,
+  VEIL_MIST_MAX_BLOCK_CHARS,
   veilEnd,
   veilIsFading,
   type RowVeil,
@@ -125,6 +126,32 @@ const VEIL_BLUR_SUPPORTED =
  */
 const VEIL_BLUR_RADIUS_PX = platform.os === "macos" ? 1.6 : 0.9;
 const VEIL_BLUR_FILTER = `blur(${VEIL_BLUR_RADIUS_PX}px)`;
+
+const VEIL_MIST_ACTIVE_STYLE: TextStyle = {
+  position: "absolute",
+  top: 0,
+  left: 0,
+  right: 0,
+  pointerEvents: "none",
+  opacity: 1,
+  filter: VEIL_BLUR_FILTER,
+  userSelect: "none",
+};
+
+const VEIL_MIST_IDLE_STYLE: TextStyle = {
+  position: "absolute",
+  top: 0,
+  left: 0,
+  right: 0,
+  pointerEvents: "none",
+  opacity: 0,
+  userSelect: "none",
+};
+
+/** Overlay style for `VeiledText`'s keep-alive mist layer: active `CIGaussianBlur` vs. idle `opacity: 0` with no blur filter. */
+export function veilMistOverlayStyle(active: boolean): TextStyle {
+  return active ? VEIL_MIST_ACTIVE_STYLE : VEIL_MIST_IDLE_STYLE;
+}
 
 /** The table's typography inside the zoom layer: the same recipe, a step roomier. */
 const zoomTableClasses = computed(() => ({
@@ -250,6 +277,20 @@ export function flatInlineText(content: readonly TextViewInline[]): string {
     else if (n.type === "custom" && n.text) s += n.text;
   }
   return s;
+}
+
+function flatInlineTextLength(content: readonly TextViewInline[]): number {
+  let len = 0;
+  for (const n of content) {
+    if (n.type === "text") len += n.text.length;
+    else if (n.type === "code") len += n.code.length;
+    else if (n.type === "keyboard") len += n.text.length;
+    else if (n.type === "break") len += 1;
+    else if (n.type === "math") len += n.tex.length;
+    else if ("content" in n && n.content) len += flatInlineTextLength(n.content);
+    else if (n.type === "custom" && n.text) len += n.text.length;
+  }
+  return len;
 }
 
 type ToneRole = "fg" | "muted" | "brand";
@@ -601,9 +642,12 @@ export function renderVeiledInlines(
 
 /**
  * Dual-layer blur-in prose text: a permanent `<View class="relative">` keeps the base `<Text>`
- * mounted (preserving selection) while an optional blurred mist `<Text>` overlays only during
- * the active mist window (`~120ms`) and unmounts immediately afterwards. Bubbles, mobile
- * platforms, reduced motion, and settled text stay strictly single-layer.
+ * mounted (preserving selection) while an optional blurred mist `<Text>` stays keep-alive mounted
+ * during active streaming (switching to idle `opacity: 0` with no blur filter and empty spans
+ * outside the active mist window, avoiding AppKit subview mount/unmount and TrackingArea storms
+ * across streaming pauses) and unmounts completely once streaming ends and all chunks settle.
+ * Blocks exceeding `VEIL_MIST_MAX_BLOCK_CHARS`, bubbles, mobile platforms, reduced motion, and
+ * settled text stay strictly single-layer.
  */
 function VeiledText(props: {
   selectable?: boolean;
@@ -616,15 +660,25 @@ function VeiledText(props: {
   baseTone: ToneRole;
   inBubble?: boolean;
   token?: FontToken;
+  streaming?: boolean;
 }) {
+  const charLen = computed(() => flatInlineTextLength(props.content));
   const frame = computed(() => {
     const rawChunks = props.chunks;
     const now = sampleVeilFrameNow(rawChunks);
-    const canMist = VEIL_BLUR_SUPPORTED && !props.inBubble && !reduceMotion() && rawChunks.length > 0;
+    const canMist =
+      VEIL_BLUR_SUPPORTED &&
+      !props.inBubble &&
+      !reduceMotion() &&
+      charLen() <= VEIL_MIST_MAX_BLOCK_CHARS;
     const dark = canMist ? colorScheme() === "dark" : false;
-    const useMist = canMist && chunksHaveActiveMist(rawChunks, now, dark);
-    return { chunks: rawChunks, now, dark, useMist };
+    const hasChunks = rawChunks.length > 0;
+    const useMist = canMist && hasChunks && chunksHaveActiveMist(rawChunks, now, dark);
+    const mountMist = canMist && (Boolean(props.streaming) || hasChunks);
+    return { chunks: rawChunks, now, dark, useMist, mountMist };
   });
+  const mountMist = computed(() => frame().mountMist);
+  const useMist = computed(() => frame().useMist);
 
   return (
     <View selectable={props.selectable} class={props.outerClass ? `relative ${props.outerClass}` : "relative"}>
@@ -634,7 +688,7 @@ function VeiledText(props: {
         class={props.textClass}
       >
         {(() => {
-          const { chunks, now, dark, useMist } = frame();
+          const { chunks, now, dark, useMist: activeMist } = frame();
           return renderVeiledInlines(
             props.content,
             chunks,
@@ -643,28 +697,21 @@ function VeiledText(props: {
             props.token,
             false,
             now,
-            useMist ? "crisp" : "single",
+            activeMist ? "crisp" : "single",
             dark,
           );
         })()}
       </Text>
-      <If when={frame().useMist}>
+      <If when={mountMist()}>
         <Text
           testID="prose-mist-overlay"
           importantForAccessibility="no-hide-descendants"
           accessibilityElementsHidden
           class={props.textClass}
-          style={{
-            position: "absolute",
-            top: 0,
-            left: 0,
-            right: 0,
-            pointerEvents: "none",
-            filter: VEIL_BLUR_FILTER,
-            userSelect: "none",
-          }}
+          style={veilMistOverlayStyle(useMist())}
         >
           {(() => {
+            if (!useMist()) return null;
             const { chunks, now, dark } = frame();
             return renderVeiledInlines(
               props.content,
@@ -831,6 +878,7 @@ function VeiledListView(props: {
   baseTone: ToneRole;
   chunks: () => ReadonlyMap<string, VeilChunk[]>;
   inBubble?: boolean;
+  streaming?: boolean;
 }) {
   const bullets = ["•", "◦", "▪"];
   // The marker column is one width for the whole list, sized for its widest
@@ -885,6 +933,10 @@ function VeiledListView(props: {
                 <Each of={item().children} key="index">
                   {(child, k) => {
                     const key = () => `${props.prefix}:${j()}:${k()}`;
+                    const isTailChild = () =>
+                      Boolean(props.streaming) &&
+                      j() === props.block.items.length - 1 &&
+                      k() === item().children.length - 1;
                     return (
                       <View>
                         <If when={child().type === "paragraph" ? (child() as Extract<TextViewBlock, { type: "paragraph" }>) : undefined}>
@@ -895,6 +947,7 @@ function VeiledListView(props: {
                               chunks={props.chunks().get(key()) ?? []}
                               baseTone={props.baseTone}
                               inBubble={props.inBubble}
+                              streaming={isTailChild()}
                             />
                           )}
                         </If>
@@ -907,6 +960,7 @@ function VeiledListView(props: {
                               baseTone={props.baseTone}
                               chunks={props.chunks}
                               inBubble={props.inBubble}
+                              streaming={isTailChild()}
                             />
                           )}
                         </If>
@@ -2054,33 +2108,38 @@ export function ProseBlock(props: { row: ProseRow; inBubble?: boolean }) {
                           {(quote) => (
                             <View class={props.inBubble ? "gap-1 border-l-2 border-brand/35 pl-3" : "gap-1.5 border-l-2 border-brand/35 pl-3.5"} selectable>
                               <Each of={quote().children} key="index">
-                                {(qChild, k) => (
-                                  <View>
-                                    <If when={qChild().type === "paragraph" ? (qChild() as Extract<TextViewBlock, { type: "paragraph" }>) : undefined}>
-                                      {(qp) => (
-                                        <VeiledText
-                                          textClass={`${props.inBubble ? bubbleType() : `${readingType()} ${readingLeading()}`} italic`}
-                                          content={qp().content}
-                                          chunks={chunksOf(`bq:${index()}:${k()}`)}
-                                          baseTone="muted"
-                                          inBubble={props.inBubble}
-                                        />
-                                      )}
-                                    </If>
-                                    <If when={qChild().type === "list" ? (qChild() as Extract<TextViewBlock, { type: "list" }>) : undefined}>
-                                      {(qList) => (
-                                        <VeiledListView
-                                          block={qList()}
-                                          prefix={`bq:${index()}:L${k()}`}
-                                          depth={0}
-                                          baseTone="muted"
-                                          chunks={chunksMap}
-                                          inBubble={props.inBubble}
-                                        />
-                                      )}
-                                    </If>
-                                  </View>
-                                )}
+                                {(qChild, k) => {
+                                  const isTailChild = () => props.row.tail && k() === quote().children.length - 1;
+                                  return (
+                                    <View>
+                                      <If when={qChild().type === "paragraph" ? (qChild() as Extract<TextViewBlock, { type: "paragraph" }>) : undefined}>
+                                        {(qp) => (
+                                          <VeiledText
+                                            textClass={`${props.inBubble ? bubbleType() : `${readingType()} ${readingLeading()}`} italic`}
+                                            content={qp().content}
+                                            chunks={chunksOf(`bq:${index()}:${k()}`)}
+                                            baseTone="muted"
+                                            inBubble={props.inBubble}
+                                            streaming={isTailChild()}
+                                          />
+                                        )}
+                                      </If>
+                                      <If when={qChild().type === "list" ? (qChild() as Extract<TextViewBlock, { type: "list" }>) : undefined}>
+                                        {(qList) => (
+                                          <VeiledListView
+                                            block={qList()}
+                                            prefix={`bq:${index()}:L${k()}`}
+                                            depth={0}
+                                            baseTone="muted"
+                                            chunks={chunksMap}
+                                            inBubble={props.inBubble}
+                                            streaming={isTailChild()}
+                                          />
+                                        )}
+                                      </If>
+                                    </View>
+                                  );
+                                }}
                               </Each>
                             </View>
                           )}
@@ -2095,6 +2154,7 @@ export function ProseBlock(props: { row: ProseRow; inBubble?: boolean }) {
                           baseTone="fg"
                           chunks={chunksMap}
                           inBubble={props.inBubble}
+                          streaming={props.row.tail}
                         />
                       )}
                     </If>
@@ -2114,6 +2174,7 @@ export function ProseBlock(props: { row: ProseRow; inBubble?: boolean }) {
                         baseTone="fg"
                         inBubble={props.inBubble}
                         token={HEADING_TOKENS[heading().level] ?? "md"}
+                        streaming={props.row.tail}
                       />
                     );
                   }}
@@ -2131,6 +2192,7 @@ export function ProseBlock(props: { row: ProseRow; inBubble?: boolean }) {
                       chunks={chunksOf(key())}
                       baseTone="fg"
                       inBubble={props.inBubble}
+                      streaming={props.row.tail}
                     />
                     <If when={para().media.length > 0}>
                       <MediaGallery items={para().media} />

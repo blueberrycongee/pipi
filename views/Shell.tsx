@@ -2,7 +2,7 @@ import { cleanup, computed, effect, keymap, platform, signal, untracked, View } 
 import { AlertDialog } from "nsh/base";
 import { Application, currentWindow, isAvailable, Menu, Window, type WindowRef } from "nsh/desktop";
 import { activeLanguage, tr, tf } from "../lib/i18n";
-import { bindWindow, nativeTitleBarHeight, SHEET_INSET, trafficLightsOffset } from "../lib/layout";
+import { bindWindow, compactLayout, nativeTitleBarHeight, SHEET_INSET, trafficLightsOffset } from "../lib/layout";
 import { observeWindowResizeBursts } from "../lib/resize";
 import { DYNAMIC_WALLPAPER_ENABLED } from "../lib/wallpaper";
 import {
@@ -59,12 +59,14 @@ import {
   endSplitDrag,
   focusedPane,
   focusPane,
+  focusPaneSurface,
   isSplitOpen,
   moveSplitDrag,
   splitDrag,
   splitSide,
   splitTarget,
   toggleSplitView,
+  type FocusedPane,
 } from "../store/split";
 import {
   activeTabId,
@@ -88,10 +90,11 @@ import { AgentSpace, toggleAgentSpaceHere } from "./AgentSpace";
 import { AutomationsStage } from "./AutomationsStage";
 import { Onboarding } from "./Onboarding";
 import { Chat } from "./Chat";
-import { RightInspector, RightInspectorOverlayHost } from "./RightInspector";
+import { isRightInspectorOverlayOpen, RightInspector, RightInspectorOverlayHost } from "./RightInspector";
 import { mobileBetaEnabled } from "../store/mobile-beta";
 import { AccessRequestDialog } from "./Devices";
 import { DocDeck, notifyDocPointerUp } from "./DocEditor";
+import { closeFind, openFind, setFindEscapeBlocked, type FindTarget } from "./FindBar";
 import { GroupDeck } from "./GroupDeck";
 import { ExtensionDialog, hasInlinePrompt } from "./ExtensionDialog";
 import { PersonaBirthLayer } from "./PersonaBirthLayer";
@@ -99,7 +102,7 @@ import { CreateSheet } from "./CreateSheet";
 import { createSheetOpen } from "./create-sheet";
 import { Palette } from "./Palette";
 import { closeAnyEditHistory, setEditHistoryEscapeBlocker } from "./pip-edit-history";
-import { Settings } from "./Settings";
+import { isSettingsNavOpen, setSettingsNavOpen, Settings } from "./Settings";
 import { notifySidebarPointerMove, notifySidebarPointerUp } from "./Sidebar";
 import { SidebarSplit, sidebarGlassProbe } from "./SidebarSplit";
 import {
@@ -129,6 +132,18 @@ import {
 export { sidebarGlassProbe };
 
 const toggleSettings = () => (currentView().name === "settings" ? leaveSettings() : showSettings());
+
+/** Opens or toggles Settings directly on the Keyboard Shortcuts page (also closes Palette if open). */
+function toggleShortcuts() {
+  const view = currentView();
+  if (view.name === "settings" && view.section === "shortcuts" && (!compactLayout() || !isSettingsNavOpen())) {
+    leaveSettings();
+    return;
+  }
+  setPaletteOpen(false);
+  showSettings("shortcuts");
+  if (compactLayout()) setSettingsNavOpen(false);
+}
 
 const splitStopFocused = computed(() => isSplitOpen() && focusedPane() === "split");
 const canStopFocused = computed(() => {
@@ -161,11 +176,60 @@ const editorOwnsModB = computed(() => {
   return view === "doc";
 });
 
+/** True when an upper modal, overlay, or full-stage view blocks starting Find-in-Conversation. */
+const findBlockedByOverlay = computed(() =>
+  Boolean(
+    appUpdateVisible() ||
+    isOnboardingOpen() ||
+    isPaletteOpen() ||
+    isCompareOpen() ||
+    createSheetOpen() ||
+    isZoomOpen() ||
+    isWallpaperAdjustOpen() ||
+    pendingDialog() ||
+    isStageView() ||
+    splitDrag() ||
+    isRightInspectorOverlayOpen(),
+  ),
+);
+
+/** Active conversation surface eligible for `⌘F` Find-in-Conversation (never `doc`, leaving `RichEditor` untouched). */
+const focusedFindTarget = computed<FindTarget | undefined>(() => {
+  if (findBlockedByOverlay()) return undefined;
+  if (isSplitOpen() && focusedPane() === "split") {
+    const kind = splitTarget()?.kind;
+    if (kind === "chat") return "split-chat";
+    if (kind === "group") return "split-group";
+    return undefined;
+  }
+  const view = currentView().name;
+  if (view === "chat") return "primary-chat";
+  if (view === "group") return "primary-group";
+  return undefined;
+});
+
+const canFindInConversation = computed(() => focusedFindTarget() !== undefined);
+
+function openFocusedFindBar() {
+  const target = untracked(focusedFindTarget);
+  if (!target) return;
+  openFind(target);
+}
+
+function closeFocusedFindBar(): boolean {
+  const target = untracked(focusedFindTarget);
+  return target ? closeFind(target) : false;
+}
+
 setEditHistoryEscapeBlocker(() => Boolean(
   splitDrag() || appUpdateVisible() || isOnboardingOpen() || isPaletteOpen() || isCompareOpen() || createSheetOpen() || isZoomOpen() || isWallpaperAdjustOpen() || pendingDialog() || isRenaming() || isStageView() || pipMessageMenu() || pipReplyTarget() || pipLongPressTarget(),
 ));
 
-/** Escape leaves what is on top: a dialog or inline prompt closes itself; then settings or sub-agent inspection; then the run stops. */
+setFindEscapeBlocked(() => Boolean(
+  splitDrag() || appUpdateVisible() || isOnboardingOpen() || isPaletteOpen() || isCompareOpen() || createSheetOpen() || isZoomOpen() || isWallpaperAdjustOpen() || pendingDialog() || isRenaming() || isStageView() || pipMessageMenu() || pipReplyTarget() || pipLongPressTarget() || personaInspector().open || isRightInspectorOverlayOpen(),
+));
+
+/** Escape leaves what is on top: a dialog or inline prompt closes itself; then settings or sub-agent inspection; then find; then the run stops. */
 function escape() {
   if (appUpdateVisible() || isOnboardingOpen()) return;
   if (splitDrag()) return cancelSplitDrag();
@@ -187,6 +251,7 @@ function escape() {
   if (pipMessageMenu() || pipReplyTarget() || pipLongPressTarget()) return;
   if (personaInspector().open) return;
   if (closeAnyEditHistory()) return;
+  if (closeFocusedFindBar()) return;
   if (splitStopFocused()) {
     if (canStopSplit()) void stopSplit();
     return;
@@ -309,6 +374,14 @@ function focusMessage() {
   focusComposer();
 }
 
+/** ⌘⌥← / ⌘⌥→: move focus to the physical left or right pane while split view is open. */
+function focusSplitDirection(dir: "left" | "right") {
+  if (!isSplitOpen() || isStageView() || isPaletteOpen() || isCompareOpen() || createSheetOpen() || pendingDialog()) return;
+  const targetPane: FocusedPane = splitSide() === dir ? "split" : "primary";
+  focusPane(targetPane);
+  focusPaneSurface(targetPane);
+}
+
 /** The application menu: every command has a place in it, and its shortcut lives here. */
 let applicationMenuInstallCount = 0;
 /** Test/perf probe: how many times this process handed a newly built menu to the platform. */
@@ -320,6 +393,7 @@ function applicationMenu() {
   applicationMenuInstallCount++;
   const severalTabs = openTabs().length > 1 && activeTabId() !== undefined;
   const bindModB = !editorOwnsModB();
+  const canFind = canFindInConversation();
   Menu.setApplicationMenu([
     {
       label: "pipi",
@@ -428,7 +502,25 @@ function applicationMenu() {
     },
     {
       label: tr("Edit", "编辑"),
-      submenu: [{ role: "undo" }, { role: "redo" }, { type: "separator" }, { role: "cut" }, { role: "copy" }, { role: "paste" }, { role: "selectAll" }],
+      submenu: [
+        { role: "undo" },
+        { role: "redo" },
+        { type: "separator" },
+        { role: "cut" },
+        { role: "copy" },
+        { role: "paste" },
+        { role: "selectAll" },
+        { type: "separator" },
+        {
+          label: tr("Find in Conversation…", "在对话中查找…"),
+          ...(canFind ? { shortcut: "mod+f" } : {}),
+          disabled: !canFind,
+          onSelect: () => {
+            ensureMainWindowVisible();
+            if (canFindInConversation()) openFocusedFindBar();
+          },
+        },
+      ],
     },
     {
       label: tr("View", "视图"),
@@ -439,6 +531,14 @@ function applicationMenu() {
           onSelect: () => {
             ensureMainWindowVisible();
             setPaletteOpen(!isPaletteOpen());
+          },
+        },
+        {
+          label: tr("Keyboard Shortcuts", "快捷键速查"),
+          shortcut: "mod+/",
+          onSelect: () => {
+            ensureMainWindowVisible();
+            toggleShortcuts();
           },
         },
         {
@@ -459,6 +559,24 @@ function applicationMenu() {
           label: isSplitOpen() ? tr("Close Split View", "关闭分屏") : tr("Split View", "分屏对话"),
           shortcut: "mod+\\",
           onSelect: () => toggleSplitView("right"),
+        },
+        {
+          label: tr("Focus Left Pane", "聚焦左侧分屏"),
+          shortcut: "mod+alt+left",
+          disabled: !isSplitOpen(),
+          onSelect: () => {
+            ensureMainWindowVisible();
+            focusSplitDirection("left");
+          },
+        },
+        {
+          label: tr("Focus Right Pane", "聚焦右侧分屏"),
+          shortcut: "mod+alt+right",
+          disabled: !isSplitOpen(),
+          onSelect: () => {
+            ensureMainWindowVisible();
+            focusSplitDirection("right");
+          },
         },
         { label: tr("Super Agent Details", "Super Agent 详情"), shortcut: "mod+shift+i", onSelect: toggleAgentSpaceHere },
         { label: tr("Random Wallpaper", "随机壁纸"), shortcut: "mod+u", onSelect: () => void randomWallpaper() },
@@ -530,6 +648,7 @@ const applicationMenuSignature = computed(() =>
     isStoppingFocused(),
     canStopFocused(),
     editorOwnsModB(),
+    canFindInConversation(),
     isCurrentSessionArchived(),
     canArchiveCurrentSession(),
   ]),
@@ -548,21 +667,24 @@ export function Shell() {
     // to every session or tab update.
     let installedMenuSignature: string | undefined;
     let installedEditorModB = untracked(editorOwnsModB);
+    let installedCanFind = untracked(canFindInConversation);
     let menuInstallTimer: ReturnType<typeof setTimeout> | undefined;
     const installMenu = (signature: string) => {
       installedMenuSignature = signature;
       installedEditorModB = untracked(editorOwnsModB);
+      installedCanFind = untracked(canFindInConversation);
       applicationMenuInstallLog.push(signature);
       untracked(applicationMenu);
     };
     effect(() => {
       const signature = applicationMenuSignature();
       const editorModB = editorOwnsModB();
+      const canFind = canFindInConversation();
       if (signature === installedMenuSignature) return;
       clearTimeout(menuInstallTimer);
-      // Release/reclaim ⌘B immediately when entering or leaving a Markdown editor
-      // after boot so an immediate Bold press is never swallowed by the menu.
-      if (installedMenuSignature !== undefined && editorModB !== installedEditorModB) {
+      // Release/reclaim ⌘B and ⌘F immediately when entering or leaving a Markdown editor
+      // after boot so an immediate Bold or RichEditor Find press is never swallowed by the menu.
+      if (installedMenuSignature !== undefined && (editorModB !== installedEditorModB || canFind !== installedCanFind)) {
         installMenu(signature);
         return;
       }
@@ -579,11 +701,13 @@ export function Shell() {
     // The window controls always ride on the constant `stripLine(SHEET_INSET)`
     // (Linux's through the bar's height) across both default and wallpaper
     // full-bleed canvases, so switching skins never shifts them vertically.
+    // Only macOS applies the traffic-light offset; Windows/Linux explicitly
+    // clear it to override `nsh.json`'s macOS default.
     win.set({
       titleBar: {
         style: "hidden",
         height: nativeTitleBarHeight(platform.os, SHEET_INSET),
-        controlsOffset: trafficLightsOffset(SHEET_INSET),
+        controlsOffset: platform.os === "macos" ? trafficLightsOffset(SHEET_INSET) : { x: 0, y: 0 },
       },
     });
     // The close button always routes through `handleWindowClose` — on macOS it
@@ -628,6 +752,7 @@ export function Shell() {
       "mod+shift+[": () => cycleTab(-1),
       "mod+o": () => void chooseWorkspace(),
       "mod+,": toggleSettings,
+      "mod+/": toggleShortcuts,
       "mod+k": () => setPaletteOpen(!isPaletteOpen()),
       "mod+shift+o": () => setCompareOpen(!isCompareOpen()),
       "mod+shift+i": toggleAgentSpaceHere,
@@ -644,6 +769,19 @@ export function Shell() {
   // own keymap otherwise takes ⌘L as a text-editing key. Unlike the other
   // menued commands it must win before the focused editor on every platform.
   keymap.bind("mod+l", focusMessage, { when: "always", overFocused: true });
+  // Physical split pane switching uses the same unconditional overFocused pattern
+  // so focused Inputs and RichEditors never swallow ⌘⌥← / ⌘⌥→.
+  keymap.bind(
+    {
+      "mod+alt+left": () => focusSplitDirection("left"),
+      "mod+alt+right": () => focusSplitDirection("right"),
+    },
+    { when: "always", overFocused: true },
+  );
+  effect(() => {
+    if (!canFindInConversation()) return;
+    cleanup(keymap.bind("mod+f", openFocusedFindBar, { when: "always", overFocused: true }));
+  });
   // Browser/editor-style direct tab positions. Desktop menu shortcuts cover
   // the app's menued commands; numbered tabs deliberately stay keymap-owned so
   // ⌘9 can mean “last tab” without nine visible menu items.
@@ -798,6 +936,11 @@ export function Shell() {
             allowOverlay={() => currentView().name === "chat" || currentView().name === "group"}
             closeOnEscape
             escapeBlocked={primaryInspectorEscapeBlocked}
+            accessibilityLabel={tr("Super Agent Details", "Super Agent 详情")}
+            onRestoreFocus={() => {
+              if (isStageView() || isPaletteOpen() || isCompareOpen() || createSheetOpen() || pendingDialog()) return;
+              focusPaneSurface("primary");
+            }}
             dockedTestID="persona-inspector-docked"
             overlayTestID="persona-inspector-overlay"
             backdropTestID="persona-inspector-backdrop"

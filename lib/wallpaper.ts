@@ -3,6 +3,8 @@ import themeJson from "../theme.json";
 import {
   LEGACY_WALLPAPER_PRESETS,
   WALLPAPER_PRESET_DEFS,
+  WALLPAPER_PRESET_RENDER_SCALE,
+  wallpaperPresetRenderScale,
   wallpaperPresetUniforms,
   type WallpaperPreset,
   type WallpaperPresetDef,
@@ -52,7 +54,7 @@ export function isAvailableWallpaperEffect(v: unknown): v is WallpaperEffect {
 export type WallpaperKind = "image" | "video" | "shader";
 
 export type { WallpaperPreset } from "./wallpaper-presets";
-export { wallpaperPresetUniforms };
+export { WALLPAPER_PRESET_RENDER_SCALE, wallpaperPresetRenderScale, wallpaperPresetUniforms };
 
 export const WALLPAPER_PRESETS: readonly WallpaperPreset[] = Object.keys(
   WALLPAPER_PRESET_DEFS,
@@ -93,6 +95,30 @@ export const WALLPAPER_PAUSE_MODES: readonly WallpaperPauseMode[] = [
 
 export function isWallpaperPauseMode(v: unknown): v is WallpaperPauseMode {
   return typeof v === "string" && (WALLPAPER_PAUSE_MODES as readonly string[]).includes(v);
+}
+
+export interface WallpaperPauseState {
+  dynamicEnabled?: boolean;
+  surfacePaused?: boolean;
+  layerActive?: boolean;
+  userPaused: boolean;
+  reducedMotion: boolean;
+  pauseMode: WallpaperPauseMode;
+  lifecycle: "active" | "inactive" | "background";
+  windowVisible?: boolean;
+  windowMinimized?: boolean;
+}
+
+/** Single decision function for pausing dynamic wallpaper shaders/videos across
+ * foreground gating, window hide/minimize, reduce-motion, and user pause modes. */
+export function shouldPauseWallpaper(state: WallpaperPauseState): boolean {
+  if (state.dynamicEnabled === false) return true;
+  if (state.surfacePaused || state.layerActive === false) return true;
+  if (state.userPaused || state.reducedMotion) return true;
+  if (state.windowVisible === false || state.windowMinimized === true) return true;
+  if (state.pauseMode === "inactive" && state.lifecycle !== "active") return true;
+  if (state.pauseMode === "background" && state.lifecycle === "background") return true;
+  return false;
 }
 
 export interface WallpaperAdjustment {

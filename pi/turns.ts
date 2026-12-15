@@ -10,6 +10,7 @@ import {
 } from "../lib/media";
 import { extractCreatedPersona, isPersonaCreateTool, type CreatedPersonaCard } from "../lib/persona-card";
 import { automationReceiptKeys, extractAutomationReceipt, isAutomationTool, type AutomationReceipt } from "../lib/automation-receipt";
+import { stripInvisibleNoise } from "../sidecar/message-edits-core.mjs";
 import type { IconName } from "../ui/Icon";
 import { rowsMutationHint, type Row, type ToolRow } from "./transcript";
 
@@ -1079,7 +1080,7 @@ const isTurnRow = (row: Row): row is TurnRow =>
   row.kind === "persona-card" ||
   row.kind === "automation-receipt";
 
-const noopReplyText = (text: string) => /^`*\s*<pipi-noop\s*\/?>\s*`*$/i.test(text.trim());
+const noopReplyText = (text: string) => /^`*\s*<pipi-noop\s*\/?>\s*`*$/i.test(stripInvisibleNoise(text).trim());
 const emptyDeliveryShell = (row: Row) => row.kind === "delivery" && !row.text.trim() && !(row.attachments?.length);
 
 function hasVisibleReplyAfter(rows: readonly Row[], index: number): boolean {

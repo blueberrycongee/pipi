@@ -701,7 +701,7 @@ test("focus keeps rich markdown and wrap-boundary incoming bubbles on the same b
     const before = app.layout(selector)!;
     expect(before).toBeTruthy();
     if (boundaryCanary) {
-      expect(Math.abs(before.width - 518)).toBeLessThanOrEqual(0.51);
+      expect(Math.abs(before.width - 543)).toBeLessThanOrEqual(0.51);
       if (!(await realPlatform(app))) expect(before.height).toBe(154);
     }
 

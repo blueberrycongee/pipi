@@ -21,6 +21,7 @@ import {
   splitFrameChunkBounds,
 } from "./pipi-daemon.mjs";
 import { closeMemoryDb, openMemoryDb } from "./memory-db.mjs";
+import { strictSilentProtocolReply } from "./message-edits.mjs";
 
 /** A boot-time agent probe can still be writing its cache while a daemon test
  *  tears down; remove once it has settled instead of racing the child. */
@@ -198,6 +199,44 @@ function mcpPayload(res) {
   } catch {
     return {};
   }
+}
+
+function emitToolExchange(toolCallId, toolName, args, result, isError) {
+  const callMsg = {
+    role: "assistant",
+    content: [{ type: "toolCall", id: toolCallId, name: toolName, arguments: args || {} }],
+    stopReason: "toolUse",
+    timestamp: Date.now(),
+  };
+  const toolMsg = {
+    role: "toolResult",
+    toolCallId,
+    toolName,
+    content: result?.content || [],
+    ...(result?.details ? { details: result.details } : {}),
+    isError: isError === true,
+    timestamp: Date.now(),
+  };
+  messages.push(callMsg, toolMsg);
+  saveMessages();
+  emit({ type: "message_start", message: callMsg });
+  emit({ type: "message_end", message: callMsg });
+  emit({ type: "tool_execution_start", toolCallId, toolName, args: args || {} });
+  emit({ type: "tool_execution_end", toolCallId, toolName, result: result || { content: [] }, isError: isError === true, durationMs: 1 });
+  emit({ type: "message_start", message: toolMsg });
+  emit({ type: "message_end", message: toolMsg });
+}
+
+function finishSilentToolCase(toolName, result, args = {}, isError = false) {
+  emitToolExchange("tool_" + (++seq), toolName, args, result, isError);
+  const asst = { role: "assistant", content: [{ type: "text", text: "<no-reply/>" }], stopReason: "stop", timestamp: Date.now() };
+  messages.push(asst);
+  saveMessages();
+  emit({ type: "message_start", message: asst });
+  emit({ type: "message_end", message: asst });
+  emit({ type: "turn_end" });
+  emit({ type: "agent_end", willRetry: false });
+  return false;
 }
 
 async function runSingleTurn(promptText, promptImages = []) {
@@ -467,6 +506,76 @@ async function runSingleTurn(promptText, promptImages = []) {
     return false;
   }
 
+  if (cmdText === "error-visible-retry") {
+    const partial = {
+      role: "assistant",
+      content: [{ type: "text", text: "partially visible before the provider error" }],
+      stopReason: "error",
+      errorMessage: "provider exploded mid-turn",
+      timestamp: Date.now(),
+    };
+    messages.push(partial);
+    saveMessages();
+    emit({ type: "message_start", message: partial });
+    emit({ type: "message_end", message: partial });
+    emit({ type: "turn_end" });
+    emit({ type: "agent_end", willRetry: true });
+    emit({ type: "agent_start" });
+    emit({ type: "turn_start" });
+    const recovered = { role: "assistant", content: [{ type: "text", text: "recovered visible answer" }], stopReason: "stop", timestamp: Date.now() };
+    messages.push(recovered);
+    saveMessages();
+    emit({ type: "message_start", message: recovered });
+    emit({ type: "message_end", message: recovered });
+    emit({ type: "turn_end" });
+    emit({ type: "agent_end", willRetry: false });
+    return false;
+  }
+
+  if (cmdText === "tool-text-hidden") {
+    return finishSilentToolCase("bash", { content: [{ type: "text", text: "ordinary process output" }] }, { command: "echo ordinary" });
+  }
+  if (cmdText === "tool-image-visible") {
+    return finishSilentToolCase("bash", { content: [{ type: "image", data: "aGVsbG8=", mimeType: "image/png" }] }, { command: "make-image" });
+  }
+  if (cmdText === "tool-read-image-hidden") {
+    return finishSilentToolCase("read_file", { content: [{ type: "image", data: "aGVsbG8=", mimeType: "image/png" }] }, { path: "preview.png" });
+  }
+  if (cmdText === "tool-resource-doc-hidden") {
+    return finishSilentToolCase("bash", { content: [{ type: "resource", uri: "file:///tmp/report.pdf", name: "report.pdf", mimeType: "application/pdf" }] }, { command: "make-report" });
+  }
+  if (cmdText === "tool-resource-image-visible") {
+    return finishSilentToolCase("bash", { content: [{ type: "resource", uri: "file:///tmp/shot.png", name: "shot.png", mimeType: "image/png" }] }, { command: "make-screenshot" });
+  }
+  if (cmdText === "persona-card-only" || cmdText === "persona-card-error") {
+    const details = {
+      pipiPersona: true,
+      eventId: "pb_test",
+      sessionId: "s_created",
+      personaId: "created",
+      name: "Created",
+      agentId: "pi",
+      agentName: "Pi",
+      createdAt: Date.now(),
+    };
+    return finishSilentToolCase("persona_create", { content: [{ type: "text", text: JSON.stringify(details) }], details }, { name: "Created" }, cmdText === "persona-card-error");
+  }
+  if (cmdText === "automation-receipt-only" || cmdText === "automation-receipt-error") {
+    const details = {
+      trigger: { id: "tr_test", name: "Deploy watch", source: { type: "topic" }, enabled: true },
+      pipiAutomation: {
+        eventId: "aut_test",
+        action: "created",
+        triggerId: "tr_test",
+        name: "Deploy watch",
+        sourceType: "topic",
+        enabled: true,
+        createdAt: Date.now(),
+      },
+    };
+    return finishSilentToolCase("automations", { content: [{ type: "text", text: JSON.stringify(details) }], details }, { action: "create", name: "Deploy watch" }, cmdText === "automation-receipt-error");
+  }
+
   if (cmdText === "present-media-only" || cmdText === "present-media-args-only" || cmdText === "present-media-error") {
     const toolCallId = \`present_\${++seq}\`;
     const args = { title: "Generated image", files: [{ path: "preview.png", kind: "image", title: "preview.png" }] };
@@ -521,6 +630,36 @@ async function runSingleTurn(promptText, promptImages = []) {
   } else if (cmdText === "empty-reply") {
     reply = "";
   } else if (cmdText === "no-reply") {
+    reply = "<no-reply/>";
+  } else if (cmdText === "bare-no-reply") {
+    reply = "<no-reply>";
+  } else if (cmdText === "bare-noop") {
+    reply = "<pipi-noop>";
+  } else if (cmdText === "whitespace-reply") {
+    reply = "  \\n\\t ";
+  } else if (cmdText === "zero-width-reply") {
+    reply = "\\u200b";
+  } else if (cmdText === "edited-only") {
+    reply = "[edited]";
+  } else if (cmdText === "mcp-present-silent") {
+    const presentRes = await callMcp("present_files", { files: [{ path: "mcp-preview.png", kind: "image", title: "mcp-preview.png" }] });
+    fs.writeFileSync(path.join(process.cwd(), "mcp-present-status.json"), JSON.stringify({ isError: Boolean(presentRes?.result?.isError) }));
+    reply = "<no-reply/>";
+  } else if (cmdText === "mcp-failed-present-silent") {
+    await callMcp("present_files", { files: [] });
+    reply = "<no-reply/>";
+  } else if (cmdText === "mcp-failed-persona-silent") {
+    await callMcp("persona_create", {});
+    reply = "<no-reply/>";
+  } else if (cmdText === "relay-start-silent") {
+    await callMcp("session_start", { agent: "pi", title: "RelayOnlyChild", message: "no-reply", worktree: false });
+    reply = "<no-reply/>";
+  } else if (cmdText === "relay-send-stop-fail-silent") {
+    await callMcp("session_send", { session: "s_missing", message: "unreachable" });
+    await callMcp("session_stop", { session: "s_missing", force: true });
+    reply = "<no-reply/>";
+  } else if (cmdText.startsWith("relay-persona-failure:")) {
+    await callMcp("session_send", { session: cmdText.slice("relay-persona-failure:".length), message: "fail:session-wake-failure" });
     reply = "<no-reply/>";
   } else if (cmdText === "edit-fail-silent") {
     const editRes = await callMcp("message_edit", { content: "should not land" });
@@ -895,12 +1034,13 @@ async function openControl(homeDir, envOverrides) {
   return { client, call, readMessages, events, sessions, waitUntil };
 }
 
-const hasAssistantProtocolMarker = (messages) => (messages ?? []).some((message) => message.role === "assistant" && Array.isArray(message.content) && message.content.some((block) => {
-  if (block?.type !== "text" || typeof block.text !== "string") return false;
-  const trimmed = block.text.trim();
-  const unwrapped = trimmed.replace(/^`+/, "").replace(/`+$/, "").trim();
-  return /^(?:\[edited\]|<no-reply\s*\/>)$/i.test(unwrapped);
-}));
+const hasAssistantProtocolMarker = (messages) =>
+  (messages ?? []).some(
+    (message) =>
+      message.role === "assistant" &&
+      Array.isArray(message.content) &&
+      message.content.some((block) => block?.type === "text" && typeof block.text === "string" && strictSilentProtocolReply(block.text)),
+  );
 
 async function configureMockAgents(ctrl, mockBin, extra = {}, extraAgents = []) {
   await ctrl.call("config", {
@@ -2854,6 +2994,7 @@ test("peer Super Agents return one answer once, strict noop stays silent, mentio
   const peerB = await startPersona("peer-b", "Peer B");
   await sendMcpSessionSend(peerA, peerB, "peer-report");
   await ctrl.waitUntil(async () => assistantTurns(await ctrl.readMessages(peerA.id)).some((message) => String(message.text || "").includes("peer-completion")));
+  assert.equal(ctrl.sessions.get(peerB.id)?.visibleReplySeq ?? 0, 0, "a peer-to-peer session_send answer must not raise the recipient's desktop notification cursor");
   assert.equal((await ctrl.readMessages(peerB.id)).upstreamInitiator, "user", "a peer delivery does not overwrite the root Super Agent's upstream");
   const peerAAssistantCount = assistantTurns(await ctrl.readMessages(peerA.id)).length;
   await sleep(350);
@@ -3863,6 +4004,8 @@ test("personal agent unread counts visible turns, edits, viewing state, failures
   const { session: started } = await ctrl.call("start_session", { input: { persona: true, agentId: "pi", message: "first-visible" } });
   const id = started.id;
   const unreadState = () => ctrl.sessions.get(id) ?? after?.sessions.get(id);
+  const visibleReply = () => unreadState();
+  const visibleSeq = () => visibleReply()?.visibleReplySeq ?? 0;
   const waitCount = async (count) => {
     await ctrl.waitUntil(() => unreadState()?.unreadCount === count && unreadState()?.unread === (count > 0));
   };
@@ -3883,7 +4026,13 @@ test("personal agent unread counts visible turns, edits, viewing state, failures
   // Ordinary visible replies accumulate one count per completed background turn.
   await ctrl.waitUntil(async () => (await lastAnswer()).includes("first-visible"));
   await waitCount(1);
+  assert.equal(visibleSeq(), 1);
+  assert.equal(visibleReply()?.visibleReplyKind, "reply");
+  assert.ok((visibleReply()?.lastVisibleReplyPreview ?? "").includes("first-visible"), `expected first reply preview, got ${visibleReply()?.lastVisibleReplyPreview}`);
+  const beforeSecondSeq = visibleSeq();
   await sendVisible("second-visible", 2);
+  assert.equal(visibleSeq(), beforeSecondSeq + 1);
+  assert.equal(visibleReply()?.visibleReplyKind, "reply");
 
   // Editing an already-unread message keeps the same honest count; the silent
   // protocol ending does not count as another bubble.
@@ -3891,59 +4040,68 @@ test("personal agent unread counts visible turns, edits, viewing state, failures
   assert.equal(unreadState()?.unreadCount, 2);
 
   // Reading clears both forms together. Editing after the person read the
-  // previous reply raises exactly one notice, even though the turn itself is silent.
+  // previous reply is still only an in-place rewrite: with no new visible bubble,
+  // it must not raise a 1:1 unread notice at all.
   await ctrl.call("mark_read", { sessionId: id });
   await ctrl.waitUntil(() => unreadState()?.unreadCount === 0 && unreadState()?.unread === false);
   await sendBackgroundAndSettle("edit-silent:Edited after read");
-  assert.equal(unreadState()?.unreadCount, 1);
+  assert.equal(unreadState()?.unreadCount, 0);
 
-  // A visible reply in the same turn as an edit is a second visible update:
-  // the edit notices the rewrite, the settle counts the new reply.
+  // A visible reply in the same turn as an edit counts once — for the new
+  // visible bubble, never for the silent in-place edit itself.
   await ctrl.call("mark_read", { sessionId: id });
   await sendBackgroundAndSettle("edit-visible:Progress so far|A fresh visible answer");
-  assert.equal(unreadState()?.unreadCount, 2);
+  assert.equal(unreadState()?.unreadCount, 1);
 
   // A bare protocol no-reply is silent and never inflates the count; neither the
   // answer summary nor the verbose message history exposes it as chat content.
   await sendAndSettle("no-reply");
-  assert.equal(unreadState()?.unreadCount, 2);
+  assert.equal(unreadState()?.unreadCount, 1);
   const protocolRead = await ctrl.readMessages(id);
   assert.notEqual(protocolRead.lastAnswer, "<no-reply/>");
   assert.ok(!hasAssistantProtocolMarker(protocolRead.messages));
 
   // A media-only assistant update is still a visible reply even without prose.
+  const beforeMediaSeq = visibleSeq();
   await sendAndSettle("media-only");
-  assert.equal(unreadState()?.unreadCount, 3);
+  assert.equal(unreadState()?.unreadCount, 2);
+  assert.equal(visibleSeq(), beforeMediaSeq + 1);
+  assert.equal(visibleReply()?.visibleReplyKind, "card");
+  assert.equal(visibleReply()?.lastVisibleReplyPreview ?? "", "");
 
   // Media surfaced through a successful present_files tool result is visible in
   // Pip's chat even when the model adds no final prose. Both the structured
   // payload and the args-only fallback count exactly once; an errored call does not.
   await sendAndSettle("present-media-only");
-  assert.equal(unreadState()?.unreadCount, 4);
+  assert.equal(unreadState()?.unreadCount, 3);
   await sendAndSettle("present-media-args-only");
-  assert.equal(unreadState()?.unreadCount, 5);
+  assert.equal(unreadState()?.unreadCount, 4);
   await sendAndSettle("present-media-error");
-  assert.equal(unreadState()?.unreadCount, 5);
+  assert.equal(unreadState()?.unreadCount, 4);
 
   // An aborted turn contributes nothing.
   await ctrl.call("send", { sessionId: id, message: "slow:500:late" });
   await ctrl.waitUntil(() => unreadState()?.status === "working");
   await ctrl.call("stop", { sessionId: id });
   await ctrl.waitUntil(() => unreadState()?.status === "idle");
-  assert.equal(unreadState()?.unreadCount, 5);
+  assert.equal(unreadState()?.unreadCount, 4);
 
   // A visible partial reply inside the abort-cut turn itself contributes nothing either.
   await ctrl.call("send", { sessionId: id, message: "abort-visible:3000:partially visible before stop" });
   await ctrl.waitUntil(async () => JSON.stringify(await ctrl.readMessages(id)).includes("partially visible before stop"));
   await ctrl.call("stop", { sessionId: id });
   await ctrl.waitUntil(() => unreadState()?.status === "idle");
-  assert.equal(unreadState()?.unreadCount, 5);
+  assert.equal(unreadState()?.unreadCount, 4);
 
   // A failure does not multiply notices the person has not read yet; once read,
   // the next failed background turn raises exactly one notice again.
+  const beforeFailureSeq = visibleSeq();
   await ctrl.call("send", { sessionId: id, message: "fail:broken" });
   await ctrl.waitUntil(() => unreadState()?.status === "failed");
-  assert.equal(unreadState()?.unreadCount, 5);
+  assert.equal(unreadState()?.unreadCount, 4);
+  assert.equal(visibleSeq(), beforeFailureSeq + 1);
+  assert.equal(visibleReply()?.visibleReplyKind, "failed");
+  assert.ok((visibleReply()?.lastVisibleReplyPreview ?? "").includes("broken"), `expected failure preview, got ${visibleReply()?.lastVisibleReplyPreview}`);
   await ctrl.call("mark_read", { sessionId: id });
   await ctrl.call("send", { sessionId: id, message: "fail:broken-again" });
   await ctrl.waitUntil(() => unreadState()?.status === "failed" && unreadState()?.unreadCount === 1);
@@ -3953,9 +4111,12 @@ test("personal agent unread counts visible turns, edits, viewing state, failures
   // makes the same attachment count background replies again; re-viewing clears.
   await ctrl.call("mark_read", { sessionId: id });
   await ctrl.call("attach", { session: { id } });
+  const beforeSeenLiveSeq = visibleSeq();
   await ctrl.call("send", { sessionId: id, message: "seen-live" });
   await ctrl.waitUntil(async () => (await lastAnswer()).includes("seen-live"));
   assert.equal(unreadState()?.unreadCount, 0);
+  assert.equal(visibleSeq(), beforeSeenLiveSeq + 1, "viewing the chat must not suppress the daemon's visible-reply cursor");
+  assert.equal(visibleReply()?.visibleReplyKind, "reply");
   await ctrl.call("viewing", { sessionId: id, viewing: false });
   await sendVisible("hidden-but-attached", 1);
   await ctrl.call("viewing", { sessionId: id, viewing: true });
@@ -4017,6 +4178,176 @@ test("personal agent unread counts visible turns, edits, viewing state, failures
   after = await openControl(homeDir, { HOME: tmp });
   assert.equal(after.sessions.get(id)?.unreadCount, 2);
   assert.equal(after.sessions.get(id)?.unread, true);
+});
+
+test("personal agent unread never counts invisible text, silent edits, relay-only orchestration, or failed card calls", async (t) => {
+  const tmp = tempDir("pipi-daemon-unread-invisible-");
+  const homeDir = path.join(tmp, "home");
+  const mockBin = writeMockAgent(tmp);
+  const ctrl = await openControl(homeDir, { HOME: tmp });
+  t.after(() => {
+    ctrl.client.close();
+    try {
+      process.kill(JSON.parse(fs.readFileSync(path.join(homeDir, "daemon.json"), "utf8")).pid, "SIGTERM");
+    } catch {}
+  });
+  await configureMockAgents(ctrl, mockBin);
+
+  const { session: started } = await ctrl.call("start_session", { input: { persona: true, agentId: "pi", message: "first-visible" } });
+  const id = started.id;
+  const state = () => ctrl.sessions.get(id);
+  const visibleSeq = () => state()?.visibleReplySeq ?? 0;
+  await ctrl.waitUntil(() => state()?.status === "idle" && state()?.unreadCount === 1);
+  assert.equal(visibleSeq(), 1);
+  const sendAndSettle = async (message) => {
+    const before = state()?.lastActive ?? 0;
+    await ctrl.call("send", { sessionId: id, message });
+    await ctrl.waitUntil(() => (state()?.lastActive ?? 0) > before && state()?.status !== "working" && state()?.status !== "blocked");
+  };
+  const sendBackgroundAndSettle = (message) =>
+    sendAndSettle(`<pipi-message from="s_background" title="Background" agent="Pi" status="idle">\n${message}\n</pipi-message>`);
+  const failures = [];
+  let seqBeforeSilent = visibleSeq();
+  const checkSilent = (command) => {
+    const count = state()?.unreadCount ?? 0;
+    if (count !== 0 || state()?.unread !== false) failures.push(`${command}: unreadCount ${count}, unread ${state()?.unread}`);
+    const seq = visibleSeq();
+    if (seq !== seqBeforeSilent) failures.push(`${command}: visibleReplySeq ${seqBeforeSilent} -> ${seq}`);
+  };
+  const expectSilentDirect = async (command) => {
+    await ctrl.call("mark_read", { sessionId: id });
+    await ctrl.waitUntil(() => state()?.unreadCount === 0 && state()?.unread === false);
+    seqBeforeSilent = visibleSeq();
+    await sendAndSettle(command);
+    checkSilent(command);
+  };
+  const expectSilentBackground = async (command) => {
+    await ctrl.call("mark_read", { sessionId: id });
+    await ctrl.waitUntil(() => state()?.unreadCount === 0 && state()?.unread === false);
+    seqBeforeSilent = visibleSeq();
+    await sendBackgroundAndSettle(command);
+    checkSilent(command);
+  };
+
+  for (const command of [
+    "empty-reply",
+    "whitespace-reply",
+    "zero-width-reply",
+    "no-reply",
+    "bare-no-reply",
+    "reply-noop",
+    "bare-noop",
+    "edited-only",
+    "tool-text-hidden",
+  ]) {
+    await expectSilentDirect(command);
+  }
+
+  // Re-establish a completed visible answer after the direct silent probes;
+  // otherwise message_edit correctly refuses to cross the newest user boundary.
+  await sendAndSettle("echo:edit-target");
+  await expectSilentBackground("edit-silent:quietly updated without a bubble");
+  await expectSilentBackground("mcp-failed-present-silent");
+  await expectSilentBackground("mcp-failed-persona-silent");
+  await expectSilentBackground("relay-send-stop-fail-silent");
+
+  await ctrl.call("mark_read", { sessionId: id });
+  seqBeforeSilent = visibleSeq();
+  await sendBackgroundAndSettle("relay-start-silent");
+  const countAfterRelayStart = state()?.unreadCount ?? 0;
+  if (countAfterRelayStart !== 0 || state()?.unread !== false) failures.push(`relay-start-silent: unreadCount ${countAfterRelayStart}, unread ${state()?.unread}`);
+  if (visibleSeq() !== seqBeforeSilent) failures.push(`relay-start-silent: visibleReplySeq ${seqBeforeSilent} -> ${visibleSeq()}`);
+  // The delegated child exists; any silent completion it sends back is the
+  // same background `<no-reply/>` case already covered above.
+  await ctrl.waitUntil(async () => (await ctrl.call("list")).sessions.find((session) => session.title === "RelayOnlyChild"));
+
+  // A session-to-session wake that fails is relayed to its initiator; it is not
+  // a direct desktop notification for the person.
+  await ctrl.call("mark_read", { sessionId: id });
+  seqBeforeSilent = visibleSeq();
+  await ctrl.call("start_session", { input: { agentId: "pi", title: "FailureRelay", message: `relay-persona-failure:${id}` } });
+  await ctrl.waitUntil(() => state()?.status === "failed");
+  checkSilent("session-initiated failure");
+
+  assert.deepEqual(failures, []);
+});
+
+test("personal agent unread mirrors visible persona surfaces and ignores errored partials", async (t) => {
+  const tmp = tempDir("pipi-daemon-unread-visible-surfaces-");
+  const homeDir = path.join(tmp, "home");
+  const mockBin = writeMockAgent(tmp);
+  const ctrl = await openControl(homeDir, { HOME: tmp });
+  t.after(() => {
+    ctrl.client.close();
+    try {
+      process.kill(JSON.parse(fs.readFileSync(path.join(homeDir, "daemon.json"), "utf8")).pid, "SIGTERM");
+    } catch {}
+  });
+  await configureMockAgents(ctrl, mockBin);
+
+  const { session: started } = await ctrl.call("start_session", { input: { persona: true, agentId: "pi", message: "first-visible" } });
+  const id = started.id;
+  const state = () => ctrl.sessions.get(id);
+  const visibleSeq = () => state()?.visibleReplySeq ?? 0;
+  await ctrl.waitUntil(() => state()?.status === "idle" && state()?.unreadCount === 1);
+  assert.equal(visibleSeq(), 1);
+  const sendAndSettle = async (message) => {
+    const before = state()?.lastActive ?? 0;
+    await ctrl.call("send", { sessionId: id, message });
+    await ctrl.waitUntil(() => (state()?.lastActive ?? 0) > before && state()?.status !== "working" && state()?.status !== "blocked");
+  };
+  const mismatches = [];
+  const expectUnreadAfterRead = async (command, expected) => {
+    await ctrl.call("mark_read", { sessionId: id });
+    await ctrl.waitUntil(() => state()?.unreadCount === 0 && state()?.unread === false);
+    const seqBefore = visibleSeq();
+    await sendAndSettle(command);
+    const actual = state()?.unreadCount ?? 0;
+    if (actual !== expected) mismatches.push(`${command}: expected ${expected}, got ${actual}`);
+    const seqDelta = visibleSeq() - seqBefore;
+    if (seqDelta !== expected) mismatches.push(`${command}: expected visibleReplySeq delta ${expected}, got ${seqDelta}`);
+  };
+
+  // Persona projection mirrors pi/turns.ts: image/audio media from an ordinary
+  // non-read tool is its own visible media row, while document resources and
+  // media folded inside read tools stay hidden.
+  await expectUnreadAfterRead("tool-image-visible", 1);
+  await expectUnreadAfterRead("tool-read-image-hidden", 0);
+  await expectUnreadAfterRead("tool-resource-doc-hidden", 0);
+  await expectUnreadAfterRead("tool-resource-image-visible", 1);
+
+  // A successful present_files call through pipi's MCP endpoint is visible even
+  // when an external engine never echoes the tool as a transcript row.
+  await expectUnreadAfterRead("mcp-present-silent", 1);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(homeDir, "persona", "mcp-present-status.json"), "utf8")), { isError: false });
+
+  // Successful persona/automation cards are visible receipts; failed versions
+  // of the same calls contribute nothing.
+  await expectUnreadAfterRead("persona-card-only", 1);
+  await expectUnreadAfterRead("persona-card-error", 0);
+  await expectUnreadAfterRead("automation-receipt-only", 1);
+  await expectUnreadAfterRead("automation-receipt-error", 0);
+
+  // A visible partial in an errored, retried turn is discarded; only the
+  // recovered completed turn counts.
+  await expectUnreadAfterRead("error-visible-retry", 1);
+
+  // A blocking approval is itself a user-facing unread surface even before the
+  // person answers it.
+  await ctrl.call("mark_read", { sessionId: id });
+  await ctrl.waitUntil(() => state()?.unreadCount === 0 && state()?.unread === false);
+  const seqBeforeBlocked = visibleSeq();
+  await ctrl.call("send", { sessionId: id, message: "block:approve deployment" });
+  await ctrl.waitUntil(() => state()?.status === "blocked" && state()?.unreadCount === 1);
+  assert.equal(visibleSeq(), seqBeforeBlocked + 1);
+  assert.equal(state()?.visibleReplyKind, "blocked");
+  assert.equal(state()?.lastVisibleReplyPreview ?? "", "");
+  const blockedRead = await ctrl.readMessages(id);
+  const dialog = blockedRead.pendingDialogs?.[0];
+  assert.ok(dialog?.id, "expected the blocked dialog in session_read");
+  await ctrl.call("tool", { name: "session_send", args: { session: id, dialogId: dialog.id, answer: true } });
+  await ctrl.waitUntil(() => state()?.status === "idle");
+  assert.deepEqual(mismatches, []);
 });
 
 test("a mid-run process exit does not leak completed turn counters into the revived run", async (t) => {
@@ -4746,9 +5077,12 @@ test("message_edit from a black-box ACP engine updates repeatedly, restores snap
   assert.equal(records().filter((record) => record.type === "message_edit").length, 0);
   assert.ok(records().some((record) => record.type === "message_end" && record.message?.content?.some((block) => block.text === "Edit rejected; new reply.")));
   await ctrl.call("detach", { sessionId: sid });
+  await ctrl.call("mark_read", { sessionId: sid });
   const activeAt = ctrl.sessions.get(sid).lastActive;
   ctrl.client.send({ type: "in", sessionId: sid, line: JSON.stringify({ id: "d_unread_background", type: "prompt", message: envelope }) });
-  await ctrl.waitUntil(() => ctrl.sessions.get(sid)?.status === "idle" && ctrl.sessions.get(sid)?.lastActive > activeAt && ctrl.sessions.get(sid)?.unread === true);
+  await ctrl.waitUntil(() => ctrl.sessions.get(sid)?.status === "idle" && ctrl.sessions.get(sid)?.lastActive > activeAt);
+  assert.equal(ctrl.sessions.get(sid)?.unread, false, "a silent edit-only background turn is not an unread notice");
+  assert.equal(ctrl.sessions.get(sid)?.unreadCount, 0);
   assert.equal((await ctrl.readMessages(sid)).lastAnswer, "Consolidated progress 7.\n\nAll details together.");
   const inst = JSON.parse(fs.readFileSync(path.join(homeDir, "daemon.json"), "utf8"));
   ctrl.client.close();
@@ -7707,6 +8041,28 @@ async function oneTurn(prompt, images = []) {
 
   const rule = matchRule(prompt);
   let reply = rule?.reply ?? "ack";
+  if (rule?.die) {
+    setTimeout(() => process.exit(42), 5);
+    await new Promise(() => {});
+  }
+  if (rule?.fail) {
+    const failed = { role: "assistant", content: [], stopReason: "error", errorMessage: String(rule.fail), timestamp: Date.now() };
+    messages.push(failed);
+    saveMessages();
+    emit({ type: "message_start", message: failed });
+    emit({ type: "message_end", message: failed });
+    emit({ type: "turn_end" });
+    return;
+  }
+  if (rule?.block) {
+    emit({
+      type: "extension_ui_request",
+      id: "dlg_" + (++seq),
+      method: "confirm",
+      params: { title: "Approve group action", prompt: String(rule.block) },
+    });
+    await waitGate("block-never");
+  }
   if (rule?.waitBeforeCalls) await waitGate(rule.waitBeforeCalls);
   if (Array.isArray(rule?.calls)) {
     for (const call of rule.calls) {
@@ -8332,6 +8688,58 @@ test("Group Chat 2.0 enforces group boundaries, collaborative multi-summon, sile
   // Human sends a fresh message -> hop count resets to 0 -> handoff succeeds again!
   await ctrl.call("group_send", { groupId: group.id, mentions: ["alpha"], message: "human-reset-hops" });
   await ctrl.waitUntil(async () => (await readGroup(group.id)).messages.some((m) => m.text === "reset-relay-succeeded"), 10_000);
+});
+
+test("Group Chat 2.0 failure, blocked, crash, and queued startup failure never create 1:1 unread", async (t) => {
+  const { tmp, ctrl, harness, startPersona, listSessions } = await setupGroup2Daemon(t, "pipi-g2-unread-failures-");
+  const alpha = await startPersona("alpha", "Alpha");
+  const beta = await startPersona("beta", "Beta");
+  const gamma = await startPersona("gamma", "Gamma");
+  const delta = await startPersona("delta", "Delta");
+  const group = (await ctrl.call("group_create", { name: "Failure Room", memberPersonaIds: ["alpha", "beta", "gamma", "delta"] })).group;
+  const rowFor = async (personaId) => (await listSessions()).find((session) => session.personaId === personaId);
+  const expectNoUnread = async (personaId, label) => {
+    const row = await rowFor(personaId);
+    assert.equal(row?.unreadCount || 0, 0, `${label} must not create a 1:1 unread notice`);
+    assert.equal(row?.unread || false, false);
+    assert.equal(row?.visibleReplySeq || 0, 0, `${label} must not advance the 1:1 desktop notification cursor`);
+  };
+
+  const alphaAt = ctrl.sessions.get(alpha.id)?.lastActive ?? 0;
+  await ctrl.call("group_send", { groupId: group.id, mentions: ["alpha"], message: "group-normal-completion" });
+  await ctrl.waitUntil(() => (ctrl.sessions.get(alpha.id)?.lastActive ?? 0) > alphaAt && ctrl.sessions.get(alpha.id)?.status === "idle");
+  await expectNoUnread("alpha", "a normal group completion");
+
+  harness.setRules([
+    { once: "alpha-fails", cwdIncludes: path.join("personas", "alpha"), match: "group-model-failure", fail: "provider exploded" },
+    { once: "beta-blocks", cwdIncludes: path.join("personas", "beta"), match: "group-blocking-approval", block: "approve the dangerous group step" },
+    { once: "gamma-dies", cwdIncludes: path.join("personas", "gamma"), match: "group-process-crash", die: true },
+  ]);
+
+  await ctrl.call("group_send", { groupId: group.id, mentions: ["alpha"], message: "group-model-failure" });
+  await ctrl.waitUntil(() => ctrl.sessions.get(alpha.id)?.status === "failed");
+  await expectNoUnread("alpha", "a failed group turn");
+
+  await ctrl.call("group_send", { groupId: group.id, mentions: ["beta"], message: "group-blocking-approval" });
+  await ctrl.waitUntil(() => ctrl.sessions.get(beta.id)?.status === "blocked");
+  await expectNoUnread("beta", "a blocked group turn");
+  await ctrl.call("stop", { sessionId: beta.id, force: true });
+  await ctrl.waitUntil(() => ctrl.sessions.get(beta.id)?.status === "idle");
+  await expectNoUnread("beta", "a stopped blocked group turn");
+
+  await ctrl.call("group_send", { groupId: group.id, mentions: ["gamma"], message: "group-process-crash" });
+  await ctrl.waitUntil(() => ctrl.sessions.get(gamma.id)?.status === "failed");
+  await expectNoUnread("gamma", "a group member process crash");
+
+  // The startup failure path is distinct: the group delivery is queued while
+  // the member is unloaded, so the process dies before writePrompt can stamp
+  // the group initiator on the session.
+  await ctrl.call("stop", { sessionId: delta.id, force: true });
+  await ctrl.waitUntil(() => ctrl.sessions.get(delta.id)?.loaded === false);
+  fs.rmSync(harness.mockBin, { force: true });
+  await ctrl.call("group_send", { groupId: group.id, mentions: ["delta"], message: "group-startup-failure" });
+  await ctrl.waitUntil(() => ["failed", "interrupted"].includes(ctrl.sessions.get(delta.id)?.status));
+  await expectNoUnread("delta", "a queued group wake whose process cannot start");
 });
 
 test("Group Chat 2.0 multi-group isolation: shared Super Agent runs concurrent subtasks for Group A & B with zero cross-talk and persists originGroupId across restart", async (t) => {

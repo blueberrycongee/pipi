@@ -6,6 +6,15 @@ import { mediaRowFromProtocolBlock, normalizeMcpToolName, splitFileMessage, type
 import { personaCardFromProtocolBlock, type CreatedPersonaCard } from "../lib/persona-card";
 import { automationReceiptFromProtocolBlock, type AutomationReceipt } from "../lib/automation-receipt";
 import { stripDuplicateErrorEcho } from "../sidecar/error-echo.mjs";
+import {
+  hasVisibleText,
+  runawaySilentProtocolStart as coreRunawaySilentProtocolStart,
+  silentMarkerLine as coreSilentMarkerLine,
+  silentProtocolOpening as coreSilentProtocolOpening,
+  stripInvisibleNoise,
+  stripRunawayProtocolShell as coreStripRunawayProtocolShell,
+  stripSilentProtocol as coreStripSilentProtocol,
+} from "../sidecar/message-edits-core.mjs";
 import { structuralRowMaterializer } from "../lib/structural-rows";
 import type {
   AgentMessage,
@@ -36,6 +45,8 @@ export type Row =
   | {
       kind: "user";
       id: string;
+      /** Stable Pi tree entry ID when loaded from session tree/file, for exact fork resolution. */
+      entryId?: string;
       text: string;
       images: number;
       imageBlocks?: ImageContent[];
@@ -600,111 +611,38 @@ function deliveryTrailerAttachments(trailer: string): FileAttachment[] {
   return splitFileMessage(trailer.trim().replace(notes, "").trim()).files;
 }
 
-/** The exact protocol-only endings a silent orchestration/edit turn may use. */
-const SILENT_ENDING = /^(?:\[edited\]|<no-reply\s*\/>|<pipi-noop\s*\/>)$/i;
-const RUNAWAY_SILENT_START = /^(?:\[edited\]|<no-reply\s*\/>|<pipi-noop\s*\/>)[ \t]*(?:\r?\n[ \t]*)+(?:user[ \t]*(?:\r?\n[ \t]*)+)?<USER_REQUEST>/i;
-const RUNAWAY_PROTOCOL_SHELL = /(?:(?:^(?:\[edited\]|<no-reply\s*\/>|<pipi-noop\s*\/>)[ \t]*(?:\r?\n[ \t]*)+|^user[ \t]*(?:\r?\n[ \t]*)+)?<USER_REQUEST>\s*<pipi-message\b(?:[^>\"']|\"[^\"]*\"|'[^']*')*>[\s\S]*?<\/pipi-message>\s*<\/USER_REQUEST>(?:\s*<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>)?)/gim;
+export const stripRunawayProtocolShell = coreStripRunawayProtocolShell;
+export const stripSilentProtocol = coreStripSilentProtocol;
+const silentMarkerLine = coreSilentMarkerLine;
+const silentProtocolOpening = coreSilentProtocolOpening;
+const runawaySilentProtocolStart = coreRunawaySilentProtocolStart;
 
-const insideFence = (text: string, offset: number): boolean => {
-  let fence: { char: string; length: number } | undefined;
-  for (const line of text.slice(0, offset).split(/\r?\n/)) {
-    const match = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
-    if (!match) continue;
-    const [, marks, rest] = match;
-    if (!fence) fence = { char: marks[0], length: marks.length };
-    else if (marks[0] === fence.char && marks.length >= fence.length && rest.trim() === "") fence = undefined;
-  }
-  return fence !== undefined;
-};
-
-export function stripRunawayProtocolShell(text: string): string {
-  const token = "\u0000pipi-runaway-shell\u0000";
-  const marked = text.replace(RUNAWAY_PROTOCOL_SHELL, (match, offset, whole) => (
-    insideFence(whole, offset) ? match : token
-  ));
-  if (marked === text) return text;
-  return marked.replace(/\s*\u0000pipi-runaway-shell\u0000\s*/g, (match, offset, whole) => {
-    const before = whole.slice(0, offset);
-    const after = whole.slice(offset + match.length);
-    if (!before || !after) return "";
-    if (!match.includes("\n")) return " ";
-    return (match.match(/\r\n|\n|\r/g) ?? []).length > 2 ? "\n\n" : "\n";
-  });
-}
-
-const silentMarkerLine = (line: string): boolean => {
-  const trimmed = line.trim();
-  const unwrapped = trimmed.replace(/^`+/, "").replace(/`+$/, "").trim();
-  return SILENT_ENDING.test(unwrapped);
-};
-
-/** A message opening on the silence protocol is silent however much noise follows the marker. */
-const silentProtocolOpening = (text: string): boolean => {
-  const trimmed = text.trim();
-  if (!trimmed) return false;
-  const firstLine = trimmed.split(/\r?\n/, 1)[0];
-  if (/^ {0,3}(?:`{3,}|~{3,})/.test(firstLine)) return false;
-  const unwrapped = trimmed.replace(/^`+/, "").trimStart();
-  return /^(?:\[edited\]|<no-reply\s*\/>|<pipi-noop\s*\/>)/i.test(unwrapped);
-};
-
-const stripSilentMarkerLines = (text: string): string => {
-  const lines = text.split(/\r?\n/);
-  const kept: string[] = [];
-  let fence: { char: string; length: number } | undefined;
-  let removed = false;
-  for (let index = 0; index < lines.length; index++) {
-    const line = lines[index];
-    const inside = fence !== undefined;
-    const match = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
-    if (!inside && silentMarkerLine(line)) {
-      removed = true;
-      if (kept.at(-1) === "" && lines[index + 1] === "") index++;
-      continue;
-    }
-    kept.push(line);
-    if (match) {
-      const [, marks, rest] = match;
-      if (!fence) fence = { char: marks[0], length: marks.length };
-      else if (marks[0] === fence.char && marks.length >= fence.length && rest.trim() === "") fence = undefined;
-    }
-  }
-  if (!removed) return text;
-  const joined = kept.join("\n");
-  return joined.trim() ? joined.replace(/^\n+/, "").replace(/\n+$/, "") : "";
-};
-
-/** Removes protocol-only endings without cutting inline prose that merely discusses them. */
-export function stripSilentProtocol(text: string): string {
-  if (RUNAWAY_SILENT_START.test(text.trim()) || silentProtocolOpening(text)) return "";
-  return stripSilentMarkerLines(stripRunawayProtocolShell(text));
-}
-
-const silentEditEnding = (text: string): boolean => !stripSilentProtocol(text).trim();
+const silentEditEnding = (text: string): boolean => !hasVisibleText(stripSilentProtocol(text));
 
 export function visibleEditVersions(versions: readonly MessageVersion[] | undefined): MessageVersion[] {
   return (versions ?? []).flatMap((version) => {
     const content = stripSilentProtocol(version.content);
-    return content.trim() && !silentEditEnding(content) ? [{ ...version, content }] : [];
+    return hasVisibleText(content) && !silentEditEnding(content) ? [{ ...version, content }] : [];
   });
 }
 
 const simpleSilentOpeningPrefix = (text: string, marker: string): boolean => {
-  const lower = text.toLowerCase();
+  const lower = stripInvisibleNoise(text).toLowerCase();
   return marker.startsWith(lower) || lower.startsWith(marker);
 };
 
 /** Incremental form of a self-closing silence marker (`<no-reply/>`, `<pipi-noop/>`): hides every prefix without ever joining a fenced block's lines together. */
 const tagSilentOpeningPrefix = (text: string, literal: string): boolean => {
-  const lower = text.toLowerCase();
+  const lower = stripInvisibleNoise(text).toLowerCase();
   const shared = Math.min(lower.length, literal.length);
   for (let index = 0; index < shared; index++) {
     if (lower[index] !== literal[index]) return false;
   }
   if (lower.length <= literal.length) return true;
   let index = literal.length;
-  while (index < lower.length && /\s/.test(lower[index])) index++;
+  while (index < lower.length && /[\s\u200b-\u200d\u2060\ufeff]/.test(lower[index])) index++;
   if (index === lower.length) return true;
+  if (lower[index] === ">") return true;
   if (lower[index] !== "/") return false;
   if (index + 1 === lower.length) return true;
   return lower[index + 1] === ">";
@@ -712,20 +650,20 @@ const tagSilentOpeningPrefix = (text: string, literal: string): boolean => {
 
 /** Whether the stream so far can still open on a silence marker; three or more opening backticks are a fence instead. */
 const silentOpeningPrefix = (text: string): boolean => {
-  let rest = text.replace(/^\s+/, "");
+  let rest = text.replace(/^[\s\u200b-\u200d\u2060\ufeff]+/, "");
   if (!rest) return true;
   if (/^~{3,}/.test(rest)) return false;
   const backticks = rest.match(/^`+/)?.[0].length ?? 0;
   if (backticks >= 3) return false;
   if (backticks) {
-    rest = rest.slice(backticks).replace(/^\s+/, "");
+    rest = rest.slice(backticks).replace(/^[\s\u200b-\u200d\u2060\ufeff]+/, "");
     if (!rest) return true;
   }
   return simpleSilentOpeningPrefix(rest, "[edited]") || tagSilentOpeningPrefix(rest, "<no-reply") || tagSilentOpeningPrefix(rest, "<pipi-noop");
 };
 
 function silentStreamWithheld(text: string): boolean {
-  if (!text.trim()) return true;
+  if (!hasVisibleText(text)) return true;
   if (silentEditEnding(text)) return true;
   return silentOpeningPrefix(text);
 }
@@ -733,7 +671,7 @@ function silentStreamWithheld(text: string): boolean {
 const RUNAWAY_TAG = /<USER_REQUEST>/i;
 const FENCE_LINE = /^ {0,3}(`{3,}|~{3,})(.*)$/;
 /** Every character a silence marker line can hold (`silentMarkerLine`); one outside the set rules the line out for good. */
-const MARKER_CHARS = /^[\s`[\]<>/\-editnorply]*$/i;
+const MARKER_CHARS = /^[\s`[\]<>/\-editnorply\u200b-\u200d\u2060\ufeff]*$/i;
 
 /**
  * One streaming persona text block, filtered as it grows: `visible()` answers
@@ -801,7 +739,7 @@ class SilentStream {
       return text;
     }
     const visible = stripSilentProtocol(text);
-    return visible.trim() ? visible : undefined;
+    return hasVisibleText(visible) ? visible : undefined;
   }
 
   #feed(piece: string) {
@@ -1572,7 +1510,10 @@ export class Transcript {
               : undefined;
         if (
           !sameVisualRow(old, row) ||
-          (row.kind === "user" && old.kind === "user" && (old.at === undefined) !== (row.at === undefined)) ||
+          (row.kind === "user" &&
+            old.kind === "user" &&
+            ((old.at === undefined) !== (row.at === undefined) ||
+              (row.entryId !== undefined && old.entryId !== row.entryId))) ||
           (isTurnRow(row) &&
             isTurnRow(old) &&
             !((old.t0 === undefined) === (row.t0 === undefined) &&
@@ -1773,13 +1714,20 @@ export class Transcript {
           : undefined;
       const effectiveDuration =
         keepDuration ?? (row.kind === "thinking" || row.kind === "tool" ? row.durationMs : undefined);
+      const keepEntryId =
+        row.kind === "user" && old.kind === "user" && row.entryId === undefined && old.entryId !== undefined
+          ? old.entryId
+          : undefined;
       // Returning `old` (`===`) whenever visually & structurally unchanged keeps the
       // exact row reference on screen so `buildDisplayRows`, `stableDisplayRows`, and
       // `<List>` do zero re-measurement on unaffected prefix rows.
       if (
         id === old.id &&
         sameVisualRow(old, row) &&
-        (row.kind !== "user" || old.kind !== "user" || (old.at === undefined) === (row.at === undefined)) &&
+        (row.kind !== "user" ||
+          old.kind !== "user" ||
+          ((old.at === undefined) === (row.at === undefined) &&
+            (row.entryId === undefined || old.entryId === row.entryId))) &&
         (!isTurnRow(row) ||
           !isTurnRow(old) ||
           ((old.t0 === undefined) === (row.t0 === undefined) &&
@@ -1793,13 +1741,14 @@ export class Transcript {
         if (old !== row) changed = true;
         return old;
       }
-      if (id === row.id && keepTurnMs === undefined && keepDuration === undefined) return row;
+      if (id === row.id && keepTurnMs === undefined && keepDuration === undefined && keepEntryId === undefined) return row;
       changed = true;
       return {
         ...row,
         id,
         ...(keepTurnMs !== undefined ? { turnMs: keepTurnMs } : {}),
         ...(keepDuration !== undefined ? { durationMs: keepDuration } : {}),
+        ...(keepEntryId !== undefined ? { entryId: keepEntryId } : {}),
       } as Row;
     });
     if (!changed) return;
@@ -2756,7 +2705,7 @@ export class Transcript {
     const relayFailed = this.#turnTools().some((tool) => ORCHESTRATION_ACTION_TOOLS.has(normalizeMcpToolName(tool.name)) && tool.status === "error");
     if (!orchestrated && !relayFailed) return false;
     const targets = rows.filter((row, index): row is Extract<Row, { kind: "text" }> =>
-      index > lastSubstantive && row.kind === "text" && (orchestrated ? silentEditEnding(row.text.trim()) : RUNAWAY_SILENT_START.test(row.text.trim())));
+      index > lastSubstantive && row.kind === "text" && (orchestrated ? silentEditEnding(row.text.trim()) : runawaySilentProtocolStart(row.text)));
     if (!targets.length) {
       if (!orchestrated || !this.#silentProtocolEnding) return false;
       this.#silentOrchestration = true;
@@ -3431,6 +3380,7 @@ export class Transcript {
             this.#turnStart = burst[0]?.t0 ?? msgAt;
           }
           const staged = !burst && confirmUser ? this.#takeStaged(text, images) : undefined;
+          const entryId = typeof message.entryId === "string" && message.entryId ? message.entryId : undefined;
           const committed = !burst && !staged && confirmUser ? this.#takeCommitted(text, images) : undefined;
           if (committed) {
             // Its row already sits in `#rows` — the echo only confirms it, in
@@ -3440,7 +3390,8 @@ export class Transcript {
               const confirmed = this.#confirmedUserRow(row);
               const at = validTimestamp(confirmed.at) ?? msgAt;
               const withReply = split.reply && !sameJsonValue(confirmed.reply, split.reply) ? { ...confirmed, reply: split.reply } : confirmed;
-              this.#set(at !== undefined && withReply.at !== at ? { ...withReply, at } : withReply);
+              const withAt = at !== undefined && withReply.at !== at ? { ...withReply, at } : withReply;
+              this.#set(entryId && withAt.entryId !== entryId ? { ...withAt, entryId } : withAt);
             }
           } else if (!burst) {
             const keptImages = imageBlocks.length ? imageBlocks : staged?.row.imageBlocks;
@@ -3453,7 +3404,7 @@ export class Transcript {
                   ? { ...this.#confirmedUserRow(staged.row), reply: split.reply }
                   : this.#confirmedUserRow(staged.row)
                 : undefined;
-            const row: Row =
+            const baseRow: Extract<Row, { kind: "user" }> =
               stagedRow
                 ? (at !== undefined && stagedRow.at !== at ? { ...stagedRow, at } : stagedRow)
                 : {
@@ -3465,6 +3416,7 @@ export class Transcript {
                     ...(keptImages?.length ? { imageBlocks: keptImages } : {}),
                     ...(split.reply ? { reply: split.reply } : {}),
                   };
+            const row: Row = entryId && baseRow.entryId !== entryId ? { ...baseRow, entryId } : baseRow;
             this.#push(row);
             this.#turnStart = staged?.t0 ?? msgAt;
           }

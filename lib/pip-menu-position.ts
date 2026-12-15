@@ -24,7 +24,7 @@ export const PIP_MENU_GAP = 8;
  * is handled by scrolling inside the sticker panel rather than choosing a
  * worse seat for the menu.
  */
-export const PIP_MENU_ENVELOPE: PipMenuSize = { width: 285, height: 161 };
+export const PIP_MENU_ENVELOPE: PipMenuSize = { width: 285, height: 213 };
 
 const fitsRight = (bubble: PipMenuFrame, pane: PipMenuFrame, size: PipMenuSize, gap: number, margin: number) =>
   bubble.x + bubble.width + gap + size.width + margin <= pane.x + pane.width;

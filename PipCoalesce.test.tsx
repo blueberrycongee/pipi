@@ -34,7 +34,7 @@ test("a rapid Pip burst stages every bubble at once but dispatches one coalesced
   expect(count(app, "第一句")).toBe(1);
   expect(count(app, "第二句")).toBe(1);
   expect(count(app, "第三句")).toBe(1);
-  expect(app.count("id:pip-active-avatar")).toBe(0);
+  expect(app.count("id:pip-working-row")).toBe(0);
   expect(prompts(app).length).toBe(0);
 
   await app.waitUntil(() => prompts(app).length === 1, { timeout: 5000 });
@@ -119,7 +119,7 @@ test("a rapid burst while Pip works becomes one steer, not one interruption per 
   await app.waitFor("text:Hey, I'm Pip.");
 
   await app.waitUntil(() => prompts(app).length === 1, { timeout: 5000 });
-  await app.waitFor("id:pip-active-avatar");
+  await app.waitFor("id:pip-working-row");
   await app.waitUntil(() => count(app, "and keep it small") === 1, { timeout: 5000 });
   expect(count(app, "also check tests")).toBe(1);
   expect(count(app, "and keep it small")).toBe(1);
@@ -144,7 +144,7 @@ test("Stop before a mid-run burst settles cancels it and returns its text to the
   await app.waitFor("text:Hey, I'm Pip.");
 
   await app.waitUntil(() => prompts(app).length === 1, { timeout: 5000 });
-  await app.waitFor("id:pip-active-avatar");
+  await app.waitFor("id:pip-working-row");
   await app.waitUntil(() => count(app, "actually stop first") === 1, { timeout: 5000 });
   expect(count(app, "wait, one more thing")).toBe(1);
   expect(count(app, "actually stop first")).toBe(1);

@@ -297,3 +297,179 @@ test("global watchboard lists every Super Agent by default and filters cleanly b
   await app.waitFor("id:agent-automation-row-t_theirs");
   expect(app.count("id:agent-automation-row-t_mine")).toBe(1);
 });
+
+test("command error keeps left-rail cadence without raw stderr, folds technical details by default, and Retry recovers via baseline only", async () => {
+  const fullCommand = 'bash "/Users/blueberrycongee/Library/Application Support/dev.pipi.app/scripts/check-session-health.sh" --strict --json';
+  const failed = trigger({
+    id: "t_cmd_err",
+    name: "Session health check",
+    source: { type: "command", command: fullCommand, intervalSeconds: 120, mode: "on-change" },
+    sourceError: "command exited 141",
+    watch: { checkedAt: Date.now() - 10_000 },
+  });
+  const app = await launch({ "fixture.triggers": seeded([failed]) });
+  await app.waitFor("id:agent-automation-row-t_cmd_err");
+  await app.waitFor("id:agent-automation-diagnostic");
+
+  // Left row shows neutral micro-icon + calm status + preserved cadence, never colored dots or raw stderr.
+  expect(app.count("id:agent-automation-status-icon-t_cmd_err")).toBe(1);
+  expect(app.count("id:agent-automation-status-dot-t_cmd_err")).toBe(0);
+  expect(reads(app, "agent-automation-status-t_cmd_err", "Didn't succeed")).toBe(true);
+  expect(reads(app, "agent-automation-cadence-t_cmd_err", "· Every 2 minutes")).toBe(true);
+  expect(app.count("id:agent-automation-problem-at-t_cmd_err")).toBe(1);
+  expect(app.count("id:agent-automation-row-t_cmd_err >> text:command exited 141")).toBe(0);
+
+  // Header omits duplicate standing word while the top recovery strip is shown.
+  expect(app.count("id:agent-automation-detail-standing")).toBe(0);
+
+  // Top strip is human-first by default: raw stderr and shell command path stay folded out of the main surface.
+  expect(reads(app, "agent-automation-diagnostic-title", "Last check didn't succeed")).toBe(true);
+  expect(app.count("id:agent-automation-problem-retry")).toBe(1);
+  expect(app.count("id:agent-automation-problem-resume")).toBe(0);
+  expect(app.count("id:agent-automation-problem-edit")).toBe(1);
+  expect(app.count("id:agent-automation-problem-toggle")).toBe(1);
+  expect(app.count("id:automation-problem")).toBe(0);
+  expect(app.count("id:automation-command")).toBe(0);
+  expect(app.count("id:agent-automation-detail-t_cmd_err >> text:What to listen to")).toBe(0);
+  expect(reads(app, "agent-automation-detail-runs", "Every 2 minutes · Fires when output changes")).toBe(true);
+
+  // Expanding Technical details reveals neutral monospace error + executed command + one-click copy.
+  await app.press("id:agent-automation-problem-toggle");
+  await app.waitFor("id:automation-problem");
+  expect(reads(app, "automation-problem", "command exited 141")).toBe(true);
+  expect(reads(app, "automation-problem-command", fullCommand)).toBe(true);
+  await app.press("id:agent-automation-problem-copy");
+  await app.waitUntil(() => app.clipboard() === `command exited 141\n${fullCommand}`);
+
+  // Retry runs baseline check (never fires a test event) and clears the diagnostic strip on recovery.
+  await app.press("id:agent-automation-problem-retry");
+  await app.waitUntil(() => app.count("id:agent-automation-diagnostic") === 0);
+  await app.waitFor("id:automation-baseline");
+  expect(app.count("id:agent-automation-status-icon-t_cmd_err")).toBe(0);
+  expect(app.texts().some((text) => text.includes("Test event for Session health check"))).toBe(false);
+});
+
+test("diagnostic states distinguish auto-stopped, expired one-shot, manually paused with residual error, and http first-check failure", async () => {
+  const now = Date.now();
+  const autoStopped = trigger({
+    id: "t_stopped",
+    name: "Auto-stopped poll",
+    enabled: false,
+    disabledReason: "Stopped after 5 consecutive failures",
+    sourceError: "command exited 1",
+    source: { type: "command", command: "curl -sf https://status.example.com", intervalSeconds: 300 },
+    lastEvent: { at: now - 120_000, outcome: "error", reason: "command exited 1" },
+  });
+  const expired = trigger({
+    id: "t_expired",
+    name: "Missed reminder",
+    enabled: false,
+    once: true,
+    completedAt: now - 300_000,
+    expiredAt: now - 300_000,
+    disabledReason: "Reminder missed by more than 24 hours",
+    source: { type: "schedule", at: new Date(now - 90_000_000).toISOString() },
+  });
+  const manuallyPausedWithError = trigger({
+    id: "t_paused_err",
+    name: "Paused watch",
+    enabled: false,
+    sourceError: "HTTP 503 Service Unavailable",
+    watch: { checkedAt: now - 60_000 },
+    source: { type: "http", url: "https://example.com/status", extract: "text", condition: "changed", intervalSeconds: 300 },
+  });
+  const httpFirstFail = trigger({
+    id: "t_http_first_fail",
+    name: "Pricing monitor",
+    sourceError: "HTTP 502 Bad Gateway",
+    watch: { checkedAt: now - 15_000 },
+    source: { type: "http", url: "https://example.com/pricing", extract: "text", condition: "changed", intervalSeconds: 300 },
+  });
+  const app = await launch({ "fixture.triggers": seeded([httpFirstFail, autoStopped, manuallyPausedWithError, expired]) });
+
+  // 1. HTTP first-check failure hides empty "What to listen to" shell while keeping calm recovery strip.
+  await app.waitFor("id:agent-automation-row-t_http_first_fail");
+  await app.press("label:Pricing monitor");
+  await app.waitFor("id:agent-automation-detail-t_http_first_fail");
+  await app.waitFor("id:agent-automation-diagnostic");
+  expect(reads(app, "agent-automation-diagnostic-title", "Last check didn't succeed")).toBe(true);
+  expect(app.count("id:automation-problem")).toBe(0);
+  expect(app.count("id:agent-automation-detail-t_http_first_fail >> text:What to listen to")).toBe(0);
+  expect(app.count("id:agent-automation-detail-t_http_first_fail >> text:Last checked")).toBe(0);
+
+  // 2. Auto-stopped shows Pause strip with Resume + Edit, folds reason until expanded, and Resume clears stopped state.
+  await app.press("label:Auto-stopped poll");
+  await app.waitFor("id:agent-automation-detail-t_stopped");
+  expect(reads(app, "agent-automation-status-t_stopped", "Stopped")).toBe(true);
+  expect(reads(app, "agent-automation-diagnostic-title", "Paused automatically")).toBe(true);
+  expect(app.count("id:automation-problem")).toBe(0);
+  expect(app.count("id:agent-automation-problem-resume")).toBe(1);
+  expect(app.count("id:agent-automation-problem-retry")).toBe(0);
+  expect(app.count("id:agent-automation-problem-edit")).toBe(1);
+
+  await app.press("id:agent-automation-problem-toggle");
+  await app.waitFor("id:automation-problem");
+  expect(reads(app, "automation-problem", "Stopped after 5 consecutive failures")).toBe(true);
+
+  await app.press("id:agent-automation-problem-resume");
+  await app.waitUntil(() => app.accessibility("id:agent-automation-detail-switch")?.checked === "true");
+  // After Resume clears disabledReason, the residual sourceError still surfaces as Last check didn't succeed (not Stopped).
+  expect(reads(app, "agent-automation-diagnostic-title", "Last check didn't succeed")).toBe(true);
+
+  // 3. Manually paused trigger with residual sourceError is NOT misclassified as auto-stopped.
+  await app.press("label:Paused watch");
+  await app.waitFor("id:agent-automation-detail-t_paused_err");
+  expect(reads(app, "agent-automation-diagnostic-title", "Last check didn't succeed")).toBe(true);
+  expect(app.count("id:agent-automation-problem-retry")).toBe(1);
+  expect(app.count("id:agent-automation-problem-resume")).toBe(0);
+
+  // 4. Expired one-shot reminder shows Edit only — never Resume or Retry.
+  await app.press("label:Missed reminder");
+  await app.waitFor("id:agent-automation-detail-t_expired");
+  expect(reads(app, "agent-automation-diagnostic-title", "Reminder expired")).toBe(true);
+  expect(app.count("id:agent-automation-problem-resume")).toBe(0);
+  expect(app.count("id:agent-automation-problem-retry")).toBe(0);
+  expect(app.count("id:agent-automation-problem-edit")).toBe(1);
+
+  await app.press("id:agent-automation-problem-edit");
+  await app.waitFor("id:automation-form");
+});
+
+test("technical details disclosure toggles cleanly and narrow 390px diagnostic strip wraps without overlap", async () => {
+  const longStderr = [
+    "Error: command exited with code 141 (SIGPIPE)",
+    "at /Users/blueberrycongee/scripts/check-session-health.sh:42",
+    "curl: (23) Failed writing body (0 != 16384)",
+    "stderr: broken pipe while streaming daemon status payload to jq filter",
+    "hint: ensure upstream jq expression reads full stdin before exiting",
+  ].join("\n");
+  const failed = trigger({
+    id: "t_multiline",
+    name: "Daemon health probe",
+    source: { type: "command", command: "curl -sS http://127.0.0.1:49999/health | jq -e .ok", intervalSeconds: 120 },
+    sourceError: longStderr,
+    watch: { checkedAt: Date.now() - 5_000 },
+  });
+  const app = await launch({ "fixture.triggers": seeded([failed]), "fixture.initialTrigger": "t_multiline" }, { width: 390, height: 760 });
+  await app.waitFor("id:agent-automation-detail-t_multiline");
+  await app.waitFor("id:agent-automation-diagnostic");
+
+  // Folded by default; clicking Technical details reveals and collapses the monospace output cleanly.
+  expect(app.count("id:automation-problem")).toBe(0);
+  await app.waitFor("id:agent-automation-problem-toggle");
+  await app.press("id:agent-automation-problem-toggle");
+  await app.waitFor("id:automation-problem");
+  expect(reads(app, "automation-problem", longStderr)).toBe(true);
+  await app.press("id:agent-automation-problem-toggle");
+  await app.waitUntil(() => app.count("id:automation-problem") === 0);
+
+  // Narrow 390px layout keeps diagnostic strip and its Retry/Edit buttons within viewport bounds without overlap.
+  const card = app.layout("id:agent-automation-diagnostic")!;
+  const retry = app.layout("id:agent-automation-problem-retry")!;
+  const edit = app.layout("id:agent-automation-problem-edit")!;
+  expect(card.width).toBeGreaterThan(280);
+  expect(card.x + card.width).toBeLessThanOrEqual(390);
+  expect(retry.x + retry.width).toBeLessThanOrEqual(card.x + card.width);
+  expect(edit.x + edit.width).toBeLessThanOrEqual(card.x + card.width);
+  expect(retry.x + retry.width).toBeLessThanOrEqual(edit.x + 1);
+});

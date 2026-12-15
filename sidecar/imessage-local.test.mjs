@@ -726,8 +726,11 @@ async function handle(cmd) {
   else if (cmd.type === "prompt") {
     emit({ id: cmd.id, type: "response", command: "prompt", success: true, data: { disposition: "started" } });
     const text = String(cmd.message || "");
+    const failing = text.includes("imsg-failure");
     const user = { role: "user", content: text, timestamp: Date.now() };
-    const asst = { role: "assistant", content: [{ type: "text", text: "echo:" + text }], stopReason: "stop", timestamp: Date.now() };
+    const asst = failing
+      ? { role: "assistant", content: [{ type: "text", text: "" }], stopReason: "error", errorMessage: "imsg provider exploded", timestamp: Date.now() }
+      : { role: "assistant", content: [{ type: "text", text: "echo:" + text }], stopReason: "stop", timestamp: Date.now() };
     messages.push(user, asst);
     emit({ type: "agent_start" }); emit({ type: "turn_start" }); emit({ type: "message_start", message: user }); emit({ type: "message_end", message: user });
     emit({ type: "message_start", message: asst }); emit({ type: "message_end", message: asst }); emit({ type: "turn_end" }); emit({ type: "agent_end", willRetry: false }); emit({ type: "agent_settled", aborted: false });
@@ -840,6 +843,14 @@ process.stdin.on("data", (chunk) => {
       call("send", { sessionId: peer.id, message: "imsg-from-9", fromSessionId: imsgSession.id }),
       /exchange limit reached between these two sessions/,
     );
+    const adoptSettleDeadline = Date.now() + 8000;
+    let beforeChannelTurn = (await call("read", { sessionId: imsgSession.id })).session;
+    while (beforeChannelTurn.status !== "idle") {
+      if (Date.now() > adoptSettleDeadline) assert.fail("timed out waiting for the adopted persona to settle before the channel turn");
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      beforeChannelTurn = (await call("read", { sessionId: imsgSession.id })).session;
+    }
+    const beforeChannelSeq = beforeChannelTurn.visibleReplySeq ?? 0;
     fixture.insertMessage({ handle: "+15551234567", text: "imessage human reset" });
     const deadline = Date.now() + 8000;
     while (Date.now() < deadline) {
@@ -847,8 +858,33 @@ process.stdin.on("data", (chunk) => {
       if (snap.status === "idle" && snap.lastAnswer?.includes("imessage human reset")) break;
       await new Promise((resolve) => setTimeout(resolve, 100));
     }
+    // The inbound channel turn itself is now complete. Its visible echo did
+    // not advance the desktop-notification cursor: that answer belongs back on
+    // the channel, even though later session-to-session traffic may count.
+    let channelSnap = (await call("read", { sessionId: imsgSession.id })).session;
+    assert.equal(channelSnap.visibleReplySeq ?? 0, beforeChannelSeq);
+
     const afterImsgReset = await call("send", { sessionId: peer.id, message: "imsg-from-after-reset", fromSessionId: imsgSession.id });
     assert.equal(afterImsgReset.attributedFrom, imsgSession.id);
+    const relaySettleDeadline = Date.now() + 8000;
+    let relaySettled = (await call("read", { sessionId: imsgSession.id })).session;
+    while (!(relaySettled.status === "idle" && relaySettled.lastAnswer?.includes("imsg-from-after-reset"))) {
+      if (Date.now() > relaySettleDeadline) assert.fail("timed out waiting for the post-reset session relay to settle");
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      relaySettled = (await call("read", { sessionId: imsgSession.id })).session;
+    }
+
+    const beforeChannelFailure = relaySettled;
+    const beforeFailureSeq = beforeChannelFailure.visibleReplySeq ?? 0;
+    fixture.insertMessage({ handle: "+15551234567", text: "imsg-failure" });
+    const failureDeadline = Date.now() + 8000;
+    for (;;) {
+      channelSnap = (await call("read", { sessionId: imsgSession.id })).session;
+      if (channelSnap.status === "failed") break;
+      if (Date.now() > failureDeadline) assert.fail("timed out waiting for the channel-originated failure");
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    assert.equal(channelSnap.visibleReplySeq ?? 0, beforeFailureSeq);
 
     await call("channel_disconnect", { channelType: "imessage" });
     const afterDisconnect = await call("channel_status", { channelType: "imessage" });

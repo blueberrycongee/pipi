@@ -1,4 +1,4 @@
-import { Animated, cleanup, colorScheme, computed, createAnimatedValue, effect, keymap, reduceMotion, Scroll, signal, Text, untracked, View, windowSize } from "nsh";
+import { Animated, cleanup, colorScheme, computed, createAnimatedValue, effect, keymap, platform, reduceMotion, Scroll, signal, Text, untracked, View, windowSize } from "nsh";
 import type { JSX } from "nsh";
 import { Button as BaseButton, Input } from "nsh/base";
 import type { AgentHarnessStatus } from "../agents/types";
@@ -20,6 +20,7 @@ import {
   optimisticThinkingLevel,
   prewarmAgentCatalog,
   sessionState,
+  showAgentSettings,
   switchAgentHarness,
   thinkingLevels,
 } from "../store/app";
@@ -350,6 +351,8 @@ export function PersonaEnginePanel(props: {
   onSelectThinking?: (level: ThinkingLevel) => void;
   onSelectConfig?: (configId: string, value: string | boolean) => void;
   onCollapse?: () => void;
+  /** Close the hosting popover/layer before following the empty state into engine settings. */
+  onClose?: () => void;
   onInputFocusChange?: (focused: boolean) => void;
   footerSlot?: JSX.Element;
   /** `title` or `tabs`: what stands at the end of the engine's top row (a layer's close button). */
@@ -836,10 +839,25 @@ export function PersonaEnginePanel(props: {
             contentClass="px-2.5 pb-2.5 pt-0.5 gap-0.5"
           >
             <If when={groupedModels().length === 0}>
-              <View class="items-center px-4 py-8">
+              <View class="items-center gap-3 px-4 py-8">
                 <Text class={`text-center ${uiType("xs")} text-muted-foreground`}>
-                  {tf("No models match “{modelQuery}”.", "没有与“{modelQuery}”匹配的模型。", {"modelQuery": modelQuery()})}
+                  {engineModels().length
+                    ? tf("No models match “{modelQuery}”.", "没有与“{modelQuery}”匹配的模型。", {"modelQuery": modelQuery()})
+                    : tr("Connect a provider to see its models here.", "连接服务商后即可在此查看其模型。")}
                 </Text>
+                <If when={platform.desktop && engineModels().length === 0}>
+                  <BaseButton
+                    testID={`${tid}-model-configure`}
+                    accessibilityLabel={tf("Configure {name}", "配置 {name}", {"name": currentEngine()?.name ?? ""})}
+                    onPress={() => {
+                      props.onClose?.();
+                      showAgentSettings(engine());
+                    }}
+                    class={`${uiHeight(28)} justify-center rounded-md corner-squircle bg-secondary px-2.5 ${PRESS} ${FOCUS_RING} hover:bg-secondary/80`}
+                  >
+                    <Text class={`${uiType("base")} font-medium text-secondary-foreground`}>{tf("Configure {name}", "配置 {name}", {"name": currentEngine()?.name ?? ""})}</Text>
+                  </BaseButton>
+                </If>
               </View>
             </If>
             {groupedModels().map((section, sectionIdx) => (
@@ -1371,6 +1389,7 @@ export function PersonaRunPanel(props: {
       onSelectModel={run.pressModel}
       onSelectThinking={run.pressThinking}
       onSelectConfig={run.pressConfig}
+      onClose={props.onClose}
       footerSlot={
         <View class="w-full shrink-0">
           {props.footerSlot}

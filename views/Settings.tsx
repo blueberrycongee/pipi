@@ -1,6 +1,6 @@
 import { Animated, batch, cleanup, computed, createAnimatedValue, effect, Image, keymap, List, openUrl, Overlay, platform, reduceMotion, Scroll, signal, Text, untracked, View } from "nsh";
 import type { AnimatedValue, InputRef, JSX, ViewStyle } from "nsh";
-import { AlertDialog, Button as BaseButton, Input, Popover } from "nsh/base";
+import { AlertDialog, Button as BaseButton, Input, Popover, Tab, Tabs } from "nsh/base";
 import { BUILTIN_AGENTS } from "../agents/catalog";
 import type { AcpDistribution, AcpRegistryEntry, AcpRegistryResult, AgentHarnessStatus, RuntimeMode } from "../agents/types";
 import manifest from "../nsh.json";
@@ -9,7 +9,16 @@ import { editorPreferenceChoices, openLabel, type EditorChoice } from "../lib/ed
 import { basename, compactNumber, compactPath, formatInteger, money, relativeTime, tildePath } from "../lib/format";
 import { undoableAction } from "../lib/undoable";
 import { activeLanguage, formatAgentMeta, queueModeLabel, runtimeModeText, tr, tf, tp } from "../lib/i18n";
-import { compactLayout, hapticLight, paneTopInset, TRANSCRIPT_WIDTHS, type TranscriptWidth } from "../lib/layout";
+import { compactLayout, hapticLight, isTouchLayout, paneTopInset, titleBarArea, TRANSCRIPT_WIDTHS, type TranscriptWidth } from "../lib/layout";
+import { effectiveTitleBarBottom, nonMacTitleBarHeight, nonMacTitleBarTopPadding } from "../lib/platform-chrome";
+import {
+  countBindingCaps,
+  filterShortcutSections,
+  isCompoundBinding,
+  shortcutFilterOptions,
+  type ResolvedShortcutEntry,
+  type ShortcutFilterId,
+} from "../lib/shortcuts";
 import { glassDuringResize } from "../lib/resize";
 import {
   AVAILABLE_WALLPAPER_EFFECTS,
@@ -32,7 +41,7 @@ import { agentDir } from "../pi/credentials";
 import type { QueueMode } from "../pi/protocol";
 import { PROVIDERS, type ProviderInfo, providerName } from "../pi/providers";
 import type { SessionSummary } from "../pi/sessions";
-import type { UsageSlice, UsageTimeframe } from "../pi/usage";
+import type { UsageDay, UsageHour, UsageModelRow, UsageSlice, UsageTimeframe } from "../pi/usage";
 import {
   activeAgent,
   activeAgentId,
@@ -53,8 +62,12 @@ import {
   externalMcpConfig,
   fetchAcpRegistry,
   installPipiCli,
+  isCompareOpen,
+  isPaletteOpen,
   isRunning,
+  isStageView,
   openSession,
+  pendingDialog,
   randomWallpaper,
   refreshAgents,
   refreshUsageStats,
@@ -118,7 +131,10 @@ import {
 import { backend } from "../store/backend";
 import { mobileBetaEnabled, mobileBetaSource, reloadMobileBeta, setMobileBetaEnabled, unlockMobileBeta } from "../store/mobile-beta";
 import { chooseDocsFolder, notesDir, resetDocsFolder, revealDocsFolder } from "../store/docs";
+import { focusedPane, focusPaneSurface, isSplitOpen } from "../store/split";
+import { createSheetOpen } from "./create-sheet";
 import { installedEditors, refreshEditors } from "../store/editors";
+import { notificationPermission, toggleDesktopNotifications } from "../store/notifications";
 import { appUpdate, checkForAppUpdate, installAppUpdate } from "../store/update";
 import {
   allPendingCliUpdates,
@@ -144,6 +160,7 @@ import {
   type AutoArchiveDays,
   autoArchiveDays,
   autoRetryChoice,
+  desktopNotifications,
   docsFolder,
   externalEditor,
   FONT_SIZES,
@@ -176,7 +193,7 @@ import {
   setExternalEditor,
 } from "../store/prefs";
 import { AgentLogo } from "../ui/AgentLogo";
-import { Button, Chip, IconButton, Kbd } from "../ui/Button";
+import { Button, Chip, IconButton, KeyChord } from "../ui/Button";
 import { Rule, Segmented, SettingGroup, SettingRow, Switch, TextField } from "../ui/Controls";
 import { DotMatrixSpinner } from "../ui/DotMatrixSpinner";
 import { EmptyMark } from "../ui/EmptyMark";
@@ -200,6 +217,14 @@ import { wallpaperPresetLabel, WallpaperPresetPreview } from "./WallpaperPresetT
  * to the list. Wide windows keep the two panes and ignore it.
  */
 const settingsNavOpen = signal(true);
+
+/** Whether compact Settings is currently showing its section nav list instead of a page. */
+export const isSettingsNavOpen = () => settingsNavOpen();
+
+/** Shows or hides the compact Settings section nav list (used by global shortcuts like `mod+/`). */
+export function setSettingsNavOpen(open: boolean) {
+  settingsNavOpen.set(open);
+}
 
 const hasWallpaperFrost = () => Boolean(wallpaper()) && WALLPAPER_FROST;
 const cardSurface = () => (hasWallpaperFrost() ? settingCardSurface(true) : SETTING_CARD_SURFACE);
@@ -236,9 +261,13 @@ function Page(props: { title: string; lead?: string; action?: JSX.Element; back?
 }
 
 /** A value shown as data: monospaced, selectable, quiet. */
-function Value(props: { text: string; fullText?: string }) {
+function Value(props: { text: string; fullText?: string; hint?: string }) {
   return (
-    <View selectable class="min-w-0 max-w-72 shrink" tooltip={props.fullText && props.fullText !== props.text ? tip(props.fullText) : undefined}>
+    <View
+      selectable
+      class="min-w-0 max-w-72 shrink"
+      tooltip={props.hint ? tip(props.hint) : props.fullText && props.fullText !== props.text ? tip(props.fullText) : undefined}
+    >
       <Text class={`truncate font-mono ${uiType("xs")} text-muted-foreground`}>{props.text}</Text>
     </View>
   );
@@ -1897,6 +1926,7 @@ function General() {
                       config={wp()}
                       effect={wallpaperEffect()}
                       paused
+                      renderScale={0.25}
                     />
                   </BaseButton>
                   <Button
@@ -2195,6 +2225,27 @@ function General() {
             onChange={setSendMode}
           />
         </SettingRow>
+        <If when={platform.desktop}>
+          <Rule />
+          <SettingRow
+            title={tr("Desktop notifications", "桌面通知")}
+            description={
+              notificationPermission() === "denied"
+                ? tr("Notifications are turned off for pipi in System Settings.", "系统设置中已关闭 pipi 的通知。")
+                : notificationPermission() === "unavailable"
+                  ? tr("System notifications are unavailable in this build.", "此构建不支持系统通知。")
+                  : tr("Notify when a Super Agent or group replies while you are away.", "未查看或切到后台时，Super Agent 或群聊发来新回复即通知。")
+            }
+          >
+            <Switch
+              testID="settings-desktop-notifications"
+              label={tr("Desktop notifications", "桌面通知")}
+              checked={desktopNotifications() && notificationPermission() === "granted"}
+              disabled={notificationPermission() === "unavailable"}
+              onChange={(enabled) => void toggleDesktopNotifications(enabled)}
+            />
+          </SettingRow>
+        </If>
         <Rule />
         <SettingRow
           title={tr("Pip appearance", "Pip 形象")}
@@ -2722,9 +2773,10 @@ function ArchivePage() {
 // ── Usage ───────────────────────────────────────────────────────────────────
 
 /** One headline figure of Usage: what it counts, the number large, and how it breaks down. */
-function Stat(props: { label: string; value: string; detail?: string; tooltip?: string }) {
+function Stat(props: { label: string; value: string; detail?: string; tooltip?: string; testID?: string }) {
   return (
     <View
+      testID={props.testID}
       class={`min-w-0 flex-1 gap-1 ${cardSurface()} px-4 pb-3.5 pt-3`}
       tooltip={props.tooltip ? tip(props.tooltip, undefined, "top") : undefined}
     >
@@ -2740,11 +2792,18 @@ function Stat(props: { label: string; value: string; detail?: string; tooltip?: 
 }
 
 const formatUsd = (dollars: number) => (dollars === 0 ? "$0.00" : money(dollars));
+const pad2 = (n: number) => String(n).padStart(2, "0");
+const formatDailyAvg = (avg: number) => (avg < 10 ? avg.toFixed(1).replace(/\.0$/, "") : formatInteger(Math.round(avg)));
 
 function Usage() {
   const data = () => usageStats();
   const timeframe = signal<UsageTimeframe>("all");
-  const metric = signal<"tokens" | "cost">("tokens");
+  const metric = signal<"sessions" | "tokens" | "cost">("sessions");
+
+  const hasRhythm = () => Boolean(data().rhythm);
+  const effectiveMetric = (): "sessions" | "tokens" | "cost" =>
+    hasRhythm() ? metric() : metric() === "sessions" ? "tokens" : metric();
+  const modelMetric = (): "tokens" | "cost" => (effectiveMetric() === "cost" ? "cost" : "tokens");
 
   const slice = computed<UsageSlice>(() => {
     const d = data();
@@ -2753,10 +2812,9 @@ function Usage() {
     if (timeframe() === "all") {
       return { totals: d.totals, agents: d.agents, models: d.models, daily: d.daily };
     }
-    const pad = (n: number) => String(n).padStart(2, "0");
     const dayAt = (back: number) => {
       const at = new Date(Date.now() - back * 86_400_000);
-      return `${at.getFullYear()}-${pad(at.getMonth() + 1)}-${pad(at.getDate())}`;
+      return `${at.getFullYear()}-${pad2(at.getMonth() + 1)}-${pad2(at.getDate())}`;
     };
     const cutoff = timeframe() === "today" ? dayAt(0) : timeframe() === "d7" ? dayAt(6) : dayAt(29);
     const days = d.daily.filter((entry) => entry.day >= cutoff);
@@ -2789,10 +2847,11 @@ function Usage() {
 
   const totals = () => slice().totals;
 
+  const showHourlyChart = () => timeframe() === "today" && hasRhythm() && (slice().hourly?.length ?? 0) === 24;
+
   const chartDays = computed(() => {
     if (timeframe() === "today") return [];
     const byDay = new Map(slice().daily.map((day) => [day.day, day]));
-    const pad = (n: number) => String(n).padStart(2, "0");
     const now = Date.now();
     let span = timeframe() === "d7" ? 7 : 30;
     if (timeframe() === "all" && slice().daily.length > 0) {
@@ -2802,19 +2861,46 @@ function Usage() {
         span = Math.max(30, Math.min(60, daysSinceFirst));
       }
     }
-    const out: { day: string; tokens: number; reportedCost: number; estimatedCost: number; cost: number }[] = [];
+    const out: UsageDay[] = [];
     for (let back = span - 1; back >= 0; back--) {
       const at = new Date(now - back * 86_400_000);
-      const key = `${at.getFullYear()}-${pad(at.getMonth() + 1)}-${pad(at.getDate())}`;
-      out.push(byDay.get(key) ?? { day: key, tokens: 0, reportedCost: 0, estimatedCost: 0, cost: 0 });
+      const key = `${at.getFullYear()}-${pad2(at.getMonth() + 1)}-${pad2(at.getDate())}`;
+      out.push(byDay.get(key) ?? { day: key, tokens: 0, reportedCost: 0, estimatedCost: 0, cost: 0, sessions: 0 });
     }
     return out;
   });
 
-  const dayValue = (day: { tokens: number; cost: number }) => (metric() === "cost" ? day.cost : day.tokens);
+  const hasChart = () => showHourlyChart() || chartDays().length > 0;
+
+  const dayValue = (day: UsageDay) =>
+    effectiveMetric() === "sessions" ? (day.sessions ?? 0) : effectiveMetric() === "cost" ? day.cost : day.tokens;
   const maxDay = computed(() => {
     const vals = chartDays().map(dayValue);
-    return Math.max(metric() === "cost" ? 0.0001 : 1, ...vals);
+    return Math.max(effectiveMetric() === "cost" ? 0.0001 : 1, ...vals);
+  });
+
+  const hourValue = (hour: UsageHour) =>
+    effectiveMetric() === "sessions" ? hour.sessions : effectiveMetric() === "cost" ? hour.cost : hour.tokens;
+  const maxHour = computed(() => {
+    const nowHour = data().rhythm?.nowHour ?? 23;
+    const vals = (slice().hourly ?? []).filter((h) => h.hour <= nowHour).map(hourValue);
+    return Math.max(effectiveMetric() === "cost" ? 0.0001 : 1, ...vals);
+  });
+
+  const todayPeak = computed(() => {
+    const r = data().rhythm;
+    const hourly = slice().hourly;
+    if (timeframe() !== "today" || !r || !hourly) return undefined;
+    let bestHour = -1;
+    let bestCount = 0;
+    for (const bucket of hourly) {
+      if (bucket.hour > r.nowHour) continue;
+      if (bucket.sessions >= bestCount && bucket.sessions > 0) {
+        bestCount = bucket.sessions;
+        bestHour = bucket.hour;
+      }
+    }
+    return bestCount >= 2 ? { hour: bestHour, count: bestCount } : undefined;
   });
 
   const agentById = availableAgentsById;
@@ -2827,16 +2913,17 @@ function Usage() {
     return providerName(id);
   };
 
-  const rowMetric = (row: { tokens: { total: number }; cost: number }) => (metric() === "cost" ? row.cost : row.tokens.total);
-  const sortRows = <T extends { tokens: { total: number }; cost: number }>(rows: T[]): T[] =>
+  const rowMetric = (row: { tokens: { total: number }; cost: number }, basis: "tokens" | "cost") =>
+    basis === "cost" ? row.cost : row.tokens.total;
+  const sortRows = <T extends { tokens: { total: number }; cost: number }>(rows: T[], basis: "tokens" | "cost"): T[] =>
     [...rows].sort((a, b) =>
-      metric() === "cost" ? b.cost - a.cost || b.tokens.total - a.tokens.total : b.tokens.total - a.tokens.total || b.cost - a.cost,
+      basis === "cost" ? b.cost - a.cost || b.tokens.total - a.tokens.total : b.tokens.total - a.tokens.total || b.cost - a.cost,
     );
 
-  const share = (row: { tokens: { total: number }; cost: number }) => {
-    const denom = metric() === "cost" ? totals().cost : totals().total;
+  const share = (row: { tokens: { total: number }; cost: number }, basis: "tokens" | "cost") => {
+    const denom = basis === "cost" ? totals().cost : totals().total;
     if (!denom) return 0;
-    return Math.round((rowMetric(row) / denom) * 100);
+    return Math.round((rowMetric(row, basis) / denom) * 100);
   };
 
   const figures = (row: { tokens: { total: number }; cost: number; estimatedCost?: number }) => {
@@ -2847,14 +2934,92 @@ function Usage() {
     return compactNumber(row.tokens.total);
   };
 
-  const reporting = computed(() => sortRows(slice().agents.filter((agent) => agent.tokens.total > 0 || agent.cost > 0)));
+  const displayedAgents = computed(() => {
+    if (effectiveMetric() === "sessions") {
+      return [...slice().agents]
+        .filter((agent) => agent.sessions > 0)
+        .sort(
+          (a, b) =>
+            b.sessions - a.sessions ||
+            b.tokens.total - a.tokens.total ||
+            b.cost - a.cost ||
+            a.agentId.localeCompare(b.agentId),
+        );
+    }
+    return sortRows(
+      slice().agents.filter((agent) => agent.tokens.total > 0 || agent.cost > 0),
+      modelMetric(),
+    );
+  });
   const silent = computed(() => slice().agents.filter((agent) => agent.tokens.total === 0 && agent.cost === 0 && agent.sessions > 0));
-  const sortedModels = computed(() => sortRows(slice().models));
+  const sortedModels = computed(() => sortRows(slice().models, modelMetric()));
   const silentNames = () => silent().map((agent) => agentName(agent.agentId)).join(tr(", ", "、"));
   const silentSessions = () => silent().reduce((sum, agent) => sum + agent.sessions, 0);
 
+  const agentShare = (agent: { sessions: number; tokens: { total: number }; cost: number }) => {
+    if (effectiveMetric() === "sessions") {
+      const denom = totals().sessions;
+      return denom > 0 ? Math.round((agent.sessions / denom) * 100) : 0;
+    }
+    return share(agent, modelMetric());
+  };
+
   const allEmpty = () => data().totals.total === 0 && data().totals.cost === 0 && data().totals.sessions === 0;
   const empty = () => totals().total === 0 && totals().cost === 0 && totals().sessions === 0;
+
+  const msgsTools = () =>
+    tf("{messages} msgs · {tools} tools", "{messages} 消息 · {tools} 工具", {
+      messages: compactNumber(totals().userMessages + totals().assistantMessages),
+      tools: compactNumber(totals().toolCalls),
+    });
+
+  const sessionsDetail = () => {
+    const r = data().rhythm;
+    if (!r || timeframe() === "all") return msgsTools();
+    if (timeframe() === "today") {
+      const peak = todayPeak();
+      if (!peak) return msgsTools();
+      return tf("Peak {hour} · {count}", "峰值 {hour} · {count}", {
+        hour: `${pad2(peak.hour)}:00`,
+        count: formatInteger(peak.count),
+      });
+    }
+    if (timeframe() === "d7") {
+      return tf("This week {count}", "本周 {count}", { count: formatInteger(r.weekSessions) });
+    }
+    return tf("This month {count}", "本月 {count}", { count: formatInteger(r.monthSessions) });
+  };
+
+  const sessionsTooltip = () => {
+    const r = data().rhythm;
+    if (!r || timeframe() === "all") return undefined;
+    if (timeframe() === "today") {
+      const peak = todayPeak();
+      if (!peak) return undefined;
+      const range = `${pad2(peak.hour)}:00–${pad2(peak.hour + 1)}:00`;
+      return `${tf("Busiest hour {range}", "最忙时段 {range}", { range })} · ${msgsTools()}`;
+    }
+    if (timeframe() === "d7") {
+      const dailyTotal = chartDays().reduce((sum, day) => sum + (day.sessions ?? 0), 0);
+      return [
+        tf("This week (since {date}): {count}", "本周（{date} 起）：{count}", {
+          date: r.weekStart,
+          count: formatInteger(r.weekSessions),
+        }),
+        tf("Daily average {avg}", "日均 {avg}", { avg: formatDailyAvg(dailyTotal / 7) }),
+        msgsTools(),
+      ].join(" · ");
+    }
+    const dailyTotal = chartDays().reduce((sum, day) => sum + (day.sessions ?? 0), 0);
+    return [
+      tf("This month (since {date}): {count}", "本月（{date} 起）：{count}", {
+        date: r.monthStart,
+        count: formatInteger(r.monthSessions),
+      }),
+      tf("Daily average {avg}", "日均 {avg}", { avg: formatDailyAvg(dailyTotal / 30) }),
+      msgsTools(),
+    ].join(" · ");
+  };
 
   const cacheDenom = () => totals().input + totals().cacheRead + totals().cacheWrite;
   const cacheHitPct = () => (cacheDenom() > 0 ? Math.round((totals().cacheRead / cacheDenom()) * 100) : 0);
@@ -2905,35 +3070,95 @@ function Usage() {
     if (estimatedCost() > 0) parts.push(tf("Est. {estimated}", "估算 {estimated}", { estimated: formatUsd(estimatedCost()) }));
     if (cacheSavings() > 0) parts.push(tf("Cache saved ~{saved}", "缓存约省 {saved}", { saved: formatUsd(cacheSavings()) }));
     if (totals().unpriced > 0) parts.push(tf("{unpriced} unpriced", "{unpriced} 无公开定价", { unpriced: compactNumber(totals().unpriced) }));
+    const snapshot = data().pricingSnapshot;
+    if (estimatedCost() > 0 && snapshot) {
+      parts.push(
+        tf(
+          "Estimated at public API list prices as of {date}; subscription plans may cost less.",
+          "按 {date} 的公开 API 标价估算，订阅套餐的实际支出可能更低。",
+          { date: snapshot },
+        ),
+      );
+    }
     return parts.length > 0 ? parts.join(" · ") : undefined;
   };
 
+  /** Why a model row's tokens carry no price, shown after its call count. */
+  const unpricedReason = (row: UsageModelRow) => {
+    if (row.unpriced <= 0) return undefined;
+    const status = row.pricing?.status;
+    if (status === "no-public-price" || status === "unmatched") return tr("No public price", "无公开定价");
+    if (status === "routing") return tr("Routing model", "路由模型");
+    if (status === "composite") return tr("Mixed models", "混合模型");
+    if (status === "local") return tr("Local model", "本地模型");
+    return undefined;
+  };
+  const modelSubtitle = (row: UsageModelRow) => {
+    const base = `${sourceName(row.provider)} · ${tf("{calls} calls", "{calls} 次调用", { calls: compactNumber(row.messages) })}`;
+    const reason = unpricedReason(row);
+    return reason ? `${base} · ${reason}` : base;
+  };
+  const pricedAs = (row: UsageModelRow) =>
+    row.pricing?.via === "alias" && row.pricing.key ? tf("Priced as {model}", "按 {model} 计价", { model: row.pricing.key }) : undefined;
+
+  const hourTooltip = (hour: UsageHour) => {
+    const parts = [
+      `${pad2(hour.hour)}:00–${pad2(hour.hour + 1)}:00`,
+      tp(hour.sessions, "{count} session", "{count} sessions", "{count} 个会话"),
+      tf("{tokens} tokens", "{tokens} tokens", { tokens: compactNumber(hour.tokens) }),
+    ];
+    if (hour.cost > 0) parts.push(`${hour.estimatedCost > 0 ? "≈" : ""}${money(hour.cost)}`);
+    return parts.join(" · ");
+  };
+
+  const dayTooltip = (day: UsageDay) => {
+    const parts = [day.day];
+    if (hasRhythm()) parts.push(tp(day.sessions ?? 0, "{count} session", "{count} sessions", "{count} 个会话"));
+    parts.push(tf("{tokens} tokens", "{tokens} tokens", { tokens: compactNumber(day.tokens) }));
+    if (day.cost > 0) parts.push(`${(day.estimatedCost ?? 0) > 0 ? "≈" : ""}${money(day.cost)}`);
+    return parts.join(" · ");
+  };
+
   const chartTitle = () =>
-    timeframe() === "d7"
-      ? tr("Last 7 days", "近 7 天")
-      : timeframe() === "d30"
-        ? tr("Last 30 days", "近 30 天")
-        : tr("Daily activity", "每日趋势");
+    timeframe() === "today"
+      ? tr("Today by hour", "今日分时")
+      : timeframe() === "d7"
+        ? tr("Last 7 days", "近 7 天")
+        : timeframe() === "d30"
+          ? tr("Last 30 days", "近 30 天")
+          : tr("Daily activity", "每日趋势");
 
   const metricToggle = () => (
     <Segmented
-      value={metric()}
+      testID="usage-metric"
+      optionTestID={(v) => `usage-metric-${v}`}
+      compact={compactLayout()}
+      value={effectiveMetric()}
       onChange={(v) => metric.set(v)}
       label={tr("Metric", "指标")}
-      options={[
-        { value: "tokens", label: tr("Tokens", "Tokens") },
-        { value: "cost", label: tr("Cost", "费用") },
-      ]}
+      options={
+        hasRhythm()
+          ? [
+              { value: "sessions" as const, label: tr("Sessions", "会话") },
+              { value: "tokens" as const, label: tr("Tokens", "Tokens") },
+              { value: "cost" as const, label: tr("Cost", "费用") },
+            ]
+          : [
+              { value: "tokens" as const, label: tr("Tokens", "Tokens") },
+              { value: "cost" as const, label: tr("Cost", "费用") },
+            ]
+      }
     />
   );
 
   return (
     <Page
       title={tr("Usage", "用量")}
-      lead={tr("Token and cost breakdown across your saved sessions.", "已保存会话的 Token 与费用统计。")}
+      lead={tr("Session rhythm, tokens and cost across your saved sessions.", "已保存会话的活跃节奏、Token 与费用统计。")}
       action={
         <View class="flex-row items-center gap-2">
           <Segmented
+            compact={compactLayout()}
             value={timeframe()}
             onChange={(v) => timeframe.set(v)}
             label={tr("Timeframe", "时间范围")}
@@ -2977,71 +3202,107 @@ function Usage() {
         <View class="gap-6">
           <View class="flex-row gap-3">
             <Stat
+              testID="usage-stat-sessions"
+              label={tr("Sessions", "会话")}
+              value={formatInteger(totals().sessions)}
+              detail={sessionsDetail()}
+              tooltip={sessionsTooltip()}
+            />
+            <Stat
+              testID="usage-stat-tokens"
               label={tr("Tokens", "Tokens")}
               value={compactNumber(totals().total)}
               detail={tokensDetail()}
               tooltip={tokensTooltip()}
             />
             <Stat
+              testID="usage-stat-cost"
               label={tr("Cost", "费用")}
               value={costValue()}
               detail={costDetail()}
               tooltip={costTooltip()}
             />
-            <Stat
-              label={tr("Sessions", "会话")}
-              value={formatInteger(totals().sessions)}
-              detail={tf("{messages} msgs · {tools} tools", "{messages} 消息 · {tools} 工具", {
-                messages: compactNumber(totals().userMessages + totals().assistantMessages),
-                tools: compactNumber(totals().toolCalls),
-              })}
-            />
           </View>
-          <If when={chartDays().length > 0}>
-            <View class="gap-1.5">
-              <View class="flex-row items-center justify-between px-1.5">
-                <Text class={`${uiType("sm")} font-medium text-muted-foreground`} role="header">
+          <If when={hasChart()}>
+            <View testID="usage-chart" class="gap-1.5">
+              <View class="flex-row items-center justify-between gap-2 px-1.5">
+                <Text class={`min-w-0 flex-1 truncate ${uiType("sm")} font-medium text-muted-foreground`} role="header">
                   {chartTitle()}
                 </Text>
                 {metricToggle()}
               </View>
               <View class={`${cardSurface()} px-4`}>
                 <View class="gap-2 py-3">
-                  <View class="h-20 flex-row items-end gap-1">
-                    <Each of={chartDays()} key={(day) => day.day}>
-                      {(day) => (
-                        <View
-                          class={`min-w-0 flex-1 rounded-sm corner-squircle ${dayValue(day()) > 0 ? "bg-primary" : "bg-input"}`}
-                          style={{ height: dayValue(day()) > 0 ? `${Math.max(4, Math.round((dayValue(day()) / maxDay()) * 100))}%` : 3 }}
-                          tooltip={tip(
-                            `${day().day} · ${tf("{tokens} tokens", "{tokens} tokens", { tokens: compactNumber(day().tokens) })}${day().cost > 0 ? ` · ${(day().estimatedCost ?? 0) > 0 ? "≈" : ""}${money(day().cost)}` : ""}`,
-                            undefined,
-                            "top",
-                          )}
-                        />
-                      )}
-                    </Each>
-                  </View>
-                  <View class="flex-row items-center justify-between">
-                    <Text class={`${uiType("2xs")} text-subtle`}>{chartDays()[0]?.day ?? ""}</Text>
-                    <Text class={`${uiType("2xs")} text-subtle`}>{tr("today", "今天")}</Text>
-                  </View>
+                  <If
+                    when={showHourlyChart()}
+                    else={
+                      <View class="gap-2">
+                        <View class="h-20 flex-row items-end gap-1">
+                          <Each of={chartDays()} key={(day) => day.day}>
+                            {(day) => (
+                              <View
+                                class={`min-w-0 flex-1 rounded-sm corner-squircle ${dayValue(day()) > 0 ? "bg-primary" : "bg-input"}`}
+                                style={{ height: dayValue(day()) > 0 ? `${Math.max(4, Math.round((dayValue(day()) / maxDay()) * 100))}%` : 3 }}
+                                tooltip={tip(dayTooltip(day()), undefined, "top")}
+                              />
+                            )}
+                          </Each>
+                        </View>
+                        <View class="flex-row items-center justify-between">
+                          <Text class={`${uiType("2xs")} text-subtle`}>{chartDays()[0]?.day ?? ""}</Text>
+                          <Text class={`${uiType("2xs")} text-subtle`}>{tr("today", "今天")}</Text>
+                        </View>
+                      </View>
+                    }
+                  >
+                    <View class="gap-2">
+                      <View class="h-20 flex-row items-end gap-1">
+                        <Each of={slice().hourly ?? []} key={(hour) => String(hour.hour)}>
+                          {(hour) => {
+                            const future = () => hour().hour > (data().rhythm?.nowHour ?? 23);
+                            const value = () => hourValue(hour());
+                            return (
+                              <View
+                                testID={`usage-hour-${hour().hour}`}
+                                class={`min-w-0 flex-1 rounded-sm corner-squircle ${future() ? "" : value() > 0 ? "bg-primary" : "bg-input"}`}
+                                style={{
+                                  height: future()
+                                    ? 3
+                                    : value() > 0
+                                      ? `${Math.max(4, Math.round((value() / maxHour()) * 100))}%`
+                                      : 3,
+                                }}
+                                tooltip={future() ? undefined : tip(hourTooltip(hour()), undefined, "top")}
+                              />
+                            );
+                          }}
+                        </Each>
+                      </View>
+                      <View class="flex-row">
+                        {[0, 6, 12, 18].map((h) => (
+                          <View class="min-w-0 flex-1">
+                            <Text class={`${uiType("2xs")} tabular-nums text-subtle`}>{`${pad2(h)}:00`}</Text>
+                          </View>
+                        ))}
+                      </View>
+                    </View>
+                  </If>
                 </View>
               </View>
             </View>
           </If>
         </View>
       </If>
-      <If when={reporting().length > 0}>
+      <If when={displayedAgents().length > 0}>
         <View class="gap-1.5">
-          <View class="flex-row items-center justify-between px-1.5">
-            <Text class={`${uiType("sm")} font-medium text-muted-foreground`} role="header">
+          <View class="flex-row items-center justify-between gap-2 px-1.5">
+            <Text class={`min-w-0 flex-1 truncate ${uiType("sm")} font-medium text-muted-foreground`} role="header">
               {tr("By agent", "按智能体")}
             </Text>
-            <If when={chartDays().length === 0}>{metricToggle()}</If>
+            <If when={!hasChart()}>{metricToggle()}</If>
           </View>
           <View class={`${cardSurface()} px-4`}>
-            <Each of={reporting()} key={(agent) => agent.agentId}>
+            <Each of={displayedAgents()} key={(agent) => agent.agentId}>
               {(agent, index) => (
                 <View>
                   <If when={index() > 0}>
@@ -3053,16 +3314,20 @@ function Usage() {
                         <AgentLogo id={agent().agentId} size={16} tone="muted-foreground" />
                         <Text class={`${uiType("base")} text-foreground`}>{agentName(agent().agentId)}</Text>
                         <Text class={`shrink truncate ${uiType("sm")} text-muted-foreground`}>
-                          {tf("{sessions} sessions · {messages} msgs", "{sessions} 会话 · {messages} 消息", {
-                            sessions: compactNumber(agent().sessions),
-                            messages: compactNumber(agent().messages),
-                          })}
+                          {effectiveMetric() === "sessions"
+                            ? tf("{messages} msgs", "{messages} 消息", {
+                                messages: compactNumber(agent().messages),
+                              })
+                            : tf("{sessions} sessions · {messages} msgs", "{sessions} 会话 · {messages} 消息", {
+                                sessions: compactNumber(agent().sessions),
+                                messages: compactNumber(agent().messages),
+                              })}
                         </Text>
                       </View>
-                      <Value text={figures(agent())} />
+                      <Value text={effectiveMetric() === "sessions" ? formatInteger(agent().sessions) : figures(agent())} />
                     </View>
                     <View class="h-1 overflow-hidden rounded-full bg-input">
-                      <View class="h-1 rounded-full bg-primary" style={{ width: `${share(agent())}%` }} />
+                      <View class="h-1 rounded-full bg-primary" style={{ width: `${agentShare(agent())}%` }} />
                     </View>
                   </View>
                 </View>
@@ -3071,7 +3336,7 @@ function Usage() {
           </View>
         </View>
       </If>
-      <If when={silent().length > 0}>
+      <If when={effectiveMetric() !== "sessions" && silent().length > 0}>
         <Text class={`${uiType("sm")} text-subtle`}>
           {tf("No usage reported: {silentNames} ({silentSessions} sessions)", "未计入：{silentNames}（{silentSessions} 个会话）", {
             silentSessions: silentSessions(),
@@ -3080,7 +3345,16 @@ function Usage() {
         </Text>
       </If>
       <If when={sortedModels().length > 0}>
-        <SettingGroup title={tr("By model", "按模型")}>
+        <SettingGroup
+          title={tr("By model", "按模型")}
+          headerAccessory={
+            <If when={effectiveMetric() === "sessions"}>
+              <Text testID="usage-model-basis" class={`${uiType("xs")} text-subtle`}>
+                {tr("Tokens", "Tokens")}
+              </Text>
+            </If>
+          }
+        >
           <Each of={sortedModels()} key={(m) => `${m.provider}·${m.model}`}>
             {(model, index) => (
               <View>
@@ -3094,15 +3368,13 @@ function Usage() {
                         {model().model === "default" ? tr("Default model", "默认模型") : model().model || tr("Unattributed", "未归属")}
                       </Text>
                       {model().provider ? (
-                        <Text class={`truncate ${uiType("xs")} text-muted-foreground`}>
-                          {`${sourceName(model().provider)} · ${tf("{calls} calls", "{calls} 次调用", { calls: compactNumber(model().messages) })}`}
-                        </Text>
+                        <Text class={`truncate ${uiType("xs")} text-muted-foreground`}>{modelSubtitle(model())}</Text>
                       ) : null}
                     </View>
-                    <Value text={figures(model())} />
+                    <Value text={figures(model())} hint={pricedAs(model())} />
                   </View>
                   <View class="h-1 overflow-hidden rounded-full bg-input">
-                    <View class="h-1 rounded-full bg-primary" style={{ width: `${share(model())}%` }} />
+                    <View class="h-1 rounded-full bg-primary" style={{ width: `${share(model(), modelMetric())}%` }} />
                   </View>
                 </View>
               </View>
@@ -3116,153 +3388,155 @@ function Usage() {
 
 // ── Shortcuts ───────────────────────────────────────────────────────────────
 
-/** One row of the cheat sheet: what it does on the left, its caps on the right. */
-function ShortcutRow(props: { title: string; description?: string; caps: JSX.Element }) {
+/** One row of the cheat sheet: action on the left, physical keycaps on the right (stacks cleanly on narrow windows). */
+function ShortcutRow(props: { entry: ResolvedShortcutEntry; isLast: boolean }) {
+  const stacked = () =>
+    compactLayout() && (isCompoundBinding(props.entry.binding) || countBindingCaps(props.entry.binding) > 3);
+  const borderClass = () => (props.isLast ? "" : "border-b-[0.5px] border-hairline");
   return (
-    <SettingRow title={props.title} description={props.description}>
-      <View class="shrink-0 flex-row items-center gap-1.5">{props.caps}</View>
-    </SettingRow>
+    <If
+      when={stacked()}
+      else={
+        <View
+          testID={`shortcut-row-${props.entry.id}`}
+          class={`${uiMinHeight(38)} flex-row items-center justify-between gap-4 px-4 py-2 transition-colors duration-150 hover:bg-accent/45 ${borderClass()}`}
+        >
+          <View class="min-w-0 flex-1 gap-0.5">
+            <Text class={`${uiType("sm")} font-medium text-foreground`}>{props.entry.title}</Text>
+            {props.entry.description ? (
+              <Text class={`${uiType("2xs")} leading-snug text-muted-foreground`}>{props.entry.description}</Text>
+            ) : null}
+          </View>
+          <KeyChord spec={props.entry.binding} class="shrink-0" />
+        </View>
+      }
+    >
+      <View
+        testID={`shortcut-row-${props.entry.id}`}
+        class={`${uiMinHeight(38)} gap-1.5 px-4 py-2.5 transition-colors duration-150 hover:bg-accent/45 ${borderClass()}`}
+      >
+        <View class="min-w-0 gap-0.5">
+          <Text class={`${uiType("sm")} font-medium text-foreground`}>{props.entry.title}</Text>
+          {props.entry.description ? (
+            <Text class={`${uiType("2xs")} leading-snug text-muted-foreground`}>{props.entry.description}</Text>
+          ) : null}
+        </View>
+        <KeyChord spec={props.entry.binding} align="start" />
+      </View>
+    </If>
   );
 }
 
-/** The keyboard's map of the app, in the same order the menus offer it. */
-function ShortcutsPage() {
+/** The keyboard's map of the app: searchable, grouped, platform-accurate physical keycaps. */
+function ShortcutsPage(props: {
+  searchQuery: () => string;
+  setSearchQuery: (value: string) => void;
+  group: () => ShortcutFilterId;
+  setGroup: (value: ShortcutFilterId) => void;
+}) {
+  const isSearching = () => props.searchQuery().trim().length > 0;
+  const sections = computed(() => {
+    activeLanguage();
+    return filterShortcutSections({
+      query: props.searchQuery(),
+      group: props.group(),
+      ctx: { sendMode: sendMode() },
+    });
+  });
+  const totalMatches = computed(() => sections().reduce((sum, sec) => sum + sec.items.length, 0));
+
+  const onSearchChange = (value: string) => {
+    const wasEmpty = props.searchQuery().trim().length === 0;
+    props.setSearchQuery(value);
+    if (wasEmpty && value.trim().length > 0 && props.group() !== "all") {
+      props.setGroup("all");
+    }
+  };
+
+  const clearAll = () => {
+    props.setSearchQuery("");
+    props.setGroup("all");
+  };
+
   return (
     <Page title={tr("Shortcuts", "快捷键")} lead={tr("The keyboard's way around pipi.", "用键盘操作 pipi 的全部方式。")}>
-      <SettingGroup title={tr("Sessions", "会话")}>
-        <ShortcutRow title={tr("New session", "新建会话")} caps={<Kbd keys="mod+n" />} />
-        <Rule />
-        <ShortcutRow title={tr("Add project folder", "添加项目文件夹")} caps={<Kbd keys="mod+o" />} />
-        <Rule />
-        <ShortcutRow title={tr("Compare agents", "智能体并行对比")} caps={<Kbd keys="mod+shift+o" />} />
-        <Rule />
-        <ShortcutRow title={tr("Focus message", "聚焦输入框")} caps={<Kbd keys="mod+l" />} />
-        <Rule />
-        <ShortcutRow
-          title={tr("Stop", "停止")}
-          description={tr("Stops the run, a shell command, or queued sends.", "停止当前运行、shell 命令或排队发送。")}
-          caps={<Kbd keys="mod+." />}
-        />
-      </SettingGroup>
-      <SettingGroup title={tr("Composer", "输入框")}>
-        <ShortcutRow title={tr("Send", "发送")} caps={<Kbd keys="enter" />} />
-        <Rule />
-        <ShortcutRow
-          title={tr("Queue a follow-up", "排队追问")}
-          description={tr("Sends once the run finishes.", "本轮结束后发送。")}
-          caps={<Kbd keys="mod+enter" />}
-        />
-        <Rule />
-        <ShortcutRow
-          title={tr("Slash commands", "斜杠命令")}
-          description={tr("At the start of a message: the agent's own commands.", "在消息开头输入：智能体自带的命令。")}
-          caps={<Kbd text="/" />}
-        />
-        <Rule />
-        <ShortcutRow
-          title={tr("Complete the highlighted command", "补全高亮命令")}
-          caps={
-            <>
-              <Kbd keys="enter" />
-              <Kbd keys="tab" />
-            </>
-          }
-        />
-        <Rule />
-        <ShortcutRow
-          title={tr("Move through the menu", "在菜单中移动")}
-          caps={
-            <>
-              <Kbd keys="up" />
-              <Kbd keys="down" />
-            </>
-          }
-        />
-        <Rule />
-        <ShortcutRow
-          title={tr("Attach a document", "引用文档")}
-          description={tr("Type @ to attach an open or saved document to this session.", "输入 @ 将打开或已保存的文档附到当前会话。")}
-          caps={<Kbd text="@" />}
-        />
-        <Rule />
-        <ShortcutRow
-          title={tr("Run a shell command", "运行 shell 命令")}
-          description={tr("! runs it and adds the output to the conversation; !! leaves it out.", "! 运行并把输出带入对话；!! 运行但不带入。")}
-          caps={
-            <>
-              <Kbd text="!" />
-              <Kbd text="!!" />
-            </>
-          }
-        />
-      </SettingGroup>
-      <SettingGroup title={tr("Documents", "文档")}>
-        <ShortcutRow title={tr("New document", "新建文档")} caps={<Kbd keys="mod+shift+n" />} />
-        <Rule />
-        <ShortcutRow
-          title={tr("Continue a draft in a document", "在文档中继续写")}
-          description={tr("Moves what the composer holds into a document.", "把输入框里写到一半的内容搬进文档。")}
-          caps={<Kbd keys="mod+e" />}
-        />
-        <Rule />
-        <ShortcutRow
-          title={tr("Blocks", "插入块")}
-          description={tr("In a document: headings, lists, quotes, code, tables.", "在文档中：标题、列表、引用、代码、表格。")}
-          caps={<Kbd text="/" />}
-        />
-      </SettingGroup>
-      <SettingGroup title={tr("App", "应用")}>
-        <ShortcutRow title={tr("Command palette", "命令面板")} caps={<Kbd keys="mod+k" />} />
-        <Rule />
-        <ShortcutRow
-          title={tr("Next and previous tab", "下一个与上一个标签页")}
-          caps={
-            <>
-              <Kbd keys="mod+shift+]" />
-              <Kbd keys="mod+shift+[" />
-            </>
-          }
-        />
-        <Rule />
-        <ShortcutRow
-          title={tr("Switch to tab 1–9", "切换到第 1–9 个标签页")}
-          caps={
-            <>
-              <Kbd keys="mod+1" />
-              <Kbd text="–" />
-              <Kbd keys="mod+9" />
-            </>
-          }
-        />
-        <Rule />
-        <ShortcutRow title={tr("Reopen closed tab", "重新打开关闭的标签页")} caps={<Kbd keys="mod+shift+t" />} />
-        <Rule />
-        <ShortcutRow title={tr("Toggle split view", "切换分屏")} caps={<Kbd keys="mod+\" />} />
-        <Rule />
-        <ShortcutRow title={tr("Toggle the bottom panel", "切换底部面板")} caps={<Kbd keys="mod+shift+b" />} />
-        <Rule />
-        <ShortcutRow title={tr("Settings", "设置")} caps={<Kbd keys="mod+," />} />
-        <Rule />
-        <ShortcutRow title={tr("Super Agent Panel", "Super Agent 面板")} caps={<Kbd keys="mod+shift+i" />} />
-        <Rule />
-        <ShortcutRow title={tr("Toggle sidebar width", "切换侧边栏（宽 / 窄）")} caps={<Kbd keys="mod+b" />} />
-        <Rule />
-        <ShortcutRow title={tr("Random wallpaper", "随机切换壁纸")} caps={<Kbd keys="mod+u" />} />
-        <Rule />
-        <ShortcutRow
-          title={tr("Close tab", "关闭标签页")}
-          description={tr("The window, when only one tab is open.", "只剩一个标签页时关闭窗口。")}
-          caps={<Kbd keys="mod+w" />}
-        />
-        <Rule />
-        <ShortcutRow title={tr("Quit pipi", "退出 pipi")} caps={<Kbd keys="mod+q" />} />
-        <Rule />
-        <ShortcutRow
-          title={tr("Escape", "退出当前层")}
-          description={tr("Closes what's on top — a menu, dialog or Settings — and stops the run once nothing is.", "关闭最上层的菜单、对话框或设置页；没有可关闭的层时停止运行。")}
-          caps={<Kbd keys="escape" />}
-        />
-      </SettingGroup>
+      <View class="gap-2.5">
+        <View class="relative w-full">
+          <TextField
+            testID="shortcuts-search"
+            value={props.searchQuery()}
+            onChange={onSearchChange}
+            placeholder={tr("Search shortcuts or keys...", "搜索快捷键或按键…")}
+            label={tr("Search shortcuts or keys...", "搜索快捷键或按键…")}
+            class="w-full"
+            inputClass={props.searchQuery().length > 0 ? "pl-8 pr-8" : "pl-8"}
+            hintClass="left-8"
+          />
+          <View class="pointer-events-none absolute inset-y-0 left-2.5 justify-center">
+            <Icon name="search" size={13} tone="subtle" />
+          </View>
+          <If when={props.searchQuery().length > 0}>
+            <View class="absolute inset-y-0 right-2 justify-center">
+              <BaseButton
+                testID="shortcuts-search-clear"
+                onPress={() => props.setSearchQuery("")}
+                accessibilityLabel={tr("Clear search", "清空搜索")}
+                class={`size-5 items-center justify-center rounded-full ${PRESS} ${FOCUS_RING} hover:bg-accent`}
+              >
+                <Icon name="x" size={11} tone="muted-foreground" />
+              </BaseButton>
+            </View>
+          </If>
+        </View>
+        <Scroll horizontal scrollbar={false} class="w-full" contentClass="flex-row items-center">
+          <Segmented
+            testID="shortcuts-group-filter"
+            value={props.group()}
+            options={shortcutFilterOptions()}
+            onChange={(value) => props.setGroup(value)}
+            label={tr("Shortcut groups", "快捷键分组")}
+            optionTestID={(value) => `shortcuts-group-${value}`}
+          />
+        </Scroll>
+      </View>
+
+      <If when={isSearching() && totalMatches() > 0}>
+        <Text testID="shortcuts-match-count" class={`-mt-3 px-1.5 ${uiType("2xs")} tabular-nums text-subtle`}>
+          {tp(totalMatches(), "{count} matching shortcut", "{count} matching shortcuts", "找到 {count} 项匹配快捷键")}
+        </Text>
+      </If>
+
+      <If
+        when={sections().length > 0}
+        else={
+          <View testID="shortcuts-empty" class={`${cardSurface()} items-center gap-3 px-6 py-10`}>
+            <Text class={`${uiType("sm")} text-muted-foreground`}>{tr("No matching shortcuts", "没有匹配的快捷键")}</Text>
+            <Button testID="shortcuts-clear-filter" label={tr("Clear filter", "清空筛选")} size="sm" onPress={clearAll} />
+          </View>
+        }
+      >
+        <View class="gap-5">
+          <Each of={sections()} key={(sec) => sec.group.id}>
+            {(sec) => (
+              <View testID={`shortcuts-section-${sec().group.id}`} class="gap-1.5">
+                <View class="flex-row items-center justify-between gap-2 px-1.5">
+                  <Text class={`${uiType("sm")} font-medium text-muted-foreground`} role="header">
+                    {sec().group.title()}
+                  </Text>
+                  <Text class={`${uiType("2xs")} tabular-nums text-subtle`}>{String(sec().items.length)}</Text>
+                </View>
+                <View class={`${cardSurface()} overflow-hidden`}>
+                  <Each of={sec().items} key={(item) => item.id}>
+                    {(item, index) => (
+                      <ShortcutRow entry={item()} isLast={index() === sec().items.length - 1} />
+                    )}
+                  </Each>
+                </View>
+              </View>
+            )}
+          </Each>
+        </View>
+      </If>
     </Page>
   );
 }
@@ -3551,8 +3825,8 @@ const SETTINGS_SEARCH_INDEX: readonly SettingsSearchEntry[] = [
   { id: "memory", section: "memory", label: () => tr("Memory", "记忆"), keywords: "memory super agent remember preference 记忆 偏好 跨对话" },
   { id: "devices", section: "devices", label: () => tr("Devices", "设备"), keywords: "devices phone mobile beta pair mesh remote 设备 手机 配对 远程", visible: () => mobileBetaEnabled() },
   { id: "archive", section: "archive", label: () => tr("Archive", "归档"), keywords: "archive auto inactive restore delete 归档 自动归档 恢复" },
-  { id: "usage", section: "usage", label: () => tr("Usage", "用量"), keywords: "usage tokens cost daily model agent stats 用量 费用 统计 模型" },
-  { id: "shortcuts", section: "shortcuts", label: () => tr("Shortcuts", "快捷键"), keywords: "shortcuts keyboard hotkey keymap 快捷键 键盘" },
+  { id: "usage", section: "usage", label: () => tr("Usage", "用量"), keywords: "usage tokens cost daily model agent stats sessions hourly rhythm peak week month 用量 费用 统计 模型 会话 时段 节奏 本周 本月" },
+  { id: "shortcuts", section: "shortcuts", label: () => tr("Shortcuts", "快捷键"), keywords: "shortcuts keyboard hotkey keymap mod cmd ctrl shift 快捷键 键盘 热键 速查" },
   { id: "about", section: "about", label: () => tr("About & updates", "关于与更新"), keywords: "about version update github data directory 关于 版本 更新 数据目录" },
 ];
 
@@ -3568,12 +3842,25 @@ function SettingsNav(props: {
   backTestID?: string;
   searchQuery: () => string;
   setSearchQuery: (value: string) => void;
+  focusSearchTick: () => number;
 }) {
   const layerActive = LayerActive();
   const composing = signal(false);
+  const searchHighlight = signal(0);
+  const searchFocused = signal(false);
   let searchRef: InputRef | undefined;
   effect(() => {
-    if (!layerActive()) searchRef?.blur();
+    if (!layerActive()) {
+      searchRef?.blur();
+      searchFocused.set(false);
+    }
+  });
+  let lastFocusTick = untracked(props.focusSearchTick);
+  effect(() => {
+    const tick = props.focusSearchTick();
+    if (tick === lastFocusTick) return;
+    lastFocusTick = tick;
+    if (untracked(layerActive)) searchRef?.focus();
   });
 
   const sectionMap = computed(() => {
@@ -3616,6 +3903,28 @@ function SettingsNav(props: {
 
   const navBg = () => (hasWallpaperFrost() ? "bg-sidebar/75 dark:bg-sidebar/65" : "bg-sidebar");
   const isSearching = () => props.searchQuery().trim().length > 0;
+  const navTopInset = () => {
+    if (!platform.desktop) return Math.max(44, paneTopInset() + 36);
+    if (platform.os === "macos") return 44;
+    if (titleBarArea().left > 0) return effectiveTitleBarBottom();
+    if (compactLayout()) return nonMacTitleBarTopPadding(12);
+    return 12;
+  };
+
+  effect(() => {
+    props.searchQuery();
+    untracked(() => searchHighlight.set(0));
+  });
+
+  effect(() => {
+    if (!isSearching() || !layerActive() || !searchFocused()) return;
+    const move = (delta: number) => {
+      const count = untracked(searchHits).length;
+      if (!count) return;
+      searchHighlight.update((index) => (index + delta + count) % count);
+    };
+    cleanup(keymap.bind({ up: () => move(-1), down: () => move(1) }, { when: "always", repeat: true }));
+  });
 
   return (
     <View
@@ -3626,7 +3935,7 @@ function SettingsNav(props: {
           : `w-[232px] shrink-0 border-r-[0.5px] border-hairline ${navBg()}`
       }
     >
-      <View desktop={{ windowDrag: true }} class="shrink-0" style={{ paddingTop: Math.max(44, paneTopInset() + 36) }} />
+      <View testID="settings-nav-titlebar" desktop={{ windowDrag: true }} class="shrink-0" style={{ paddingTop: navTopInset() }} />
       <SettingsBackButton testID={props.backTestID} />
       <View class="mx-2.5 mb-2.5 h-8 flex-row items-center gap-1.5 rounded-lg corner-squircle border-[0.5px] border-hairline bg-accent px-2.5 dark:bg-sunken/85">
         <Icon name="search" size={13} tone="subtle" />
@@ -3638,9 +3947,12 @@ function SettingsNav(props: {
             testID="settings-nav-search"
             value={props.searchQuery()}
             onChange={({ value }) => props.setSearchQuery(value)}
+            onFocus={() => searchFocused.set(true)}
+            onBlur={() => searchFocused.set(false)}
             onSubmit={() => {
-              const first = searchHits()[0];
-              if (first) navigateTo(first.section);
+              const hits = searchHits();
+              const target = hits[searchHighlight()] ?? hits[0];
+              if (target) navigateTo(target.section);
             }}
             onCompositionChange={({ composing: now }) => composing.set(now)}
             scrollbar={false}
@@ -3671,7 +3983,11 @@ function SettingsNav(props: {
         <If
           when={isSearching()}
           else={
-            <View class="gap-0.5">
+            <Tabs
+              orientation="vertical"
+              accessibilityLabel={tr("Settings sections", "设置分区")}
+              class="gap-0.5"
+            >
               {NAV_GROUPS.map((group) => {
                 const items = () =>
                   group.sections
@@ -3698,9 +4014,8 @@ function SettingsNav(props: {
                               ? tr("Update available", "有可用更新")
                               : undefined;
                         return (
-                          <BaseButton
+                          <Tab
                             testID={`settings-nav-${item().id}`}
-                            role="tab"
                             selected={active()}
                             onPress={() => {
                               showSettings(item().id);
@@ -3729,14 +4044,14 @@ function SettingsNav(props: {
                             <If when={updateReady()}>
                               <View class="size-2 shrink-0 rounded-full bg-brand" />
                             </If>
-                          </BaseButton>
+                          </Tab>
                         );
                       }}
                     </Each>
                   </View>
                 );
               })}
-            </View>
+            </Tabs>
           }
         >
           <View testID="settings-nav-search-results" class="gap-0.5">
@@ -3749,13 +4064,15 @@ function SettingsNav(props: {
               }
             >
               <Each of={searchHits()} key={(hit) => hit.id}>
-                {(hit) => {
+                {(hit, index) => {
                   const sec = () => sectionMap().get(hit().section);
+                  const highlighted = () => index() === searchHighlight();
                   return (
                     <BaseButton
                       testID={`settings-search-hit-${hit().id}`}
+                      selected={highlighted()}
                       onPress={() => navigateTo(hit().section)}
-                      class={`${uiMinHeight(36)} flex-row items-center gap-2 rounded-lg corner-squircle px-2.5 py-1.5 transition-colors duration-150 ${FOCUS_RING} hover:bg-accent`}
+                      class={`${uiMinHeight(36)} flex-row items-center gap-2 rounded-lg corner-squircle px-2.5 py-1.5 transition-colors duration-150 ${FOCUS_RING} selected:bg-accent hover:bg-accent`}
                     >
                       <If when={sec()}>
                         {(s) => <Icon name={s().icon} size={uiIconSize(14)} tone="muted-foreground" />}
@@ -3794,6 +4111,9 @@ export function Settings() {
   const parentActive = LayerActive();
   const layerActive = () => parentActive() && open();
   const navSearchQuery = signal("");
+  const shortcutsSearchQuery = signal("");
+  const shortcutsGroup = signal<ShortcutFilterId>("all");
+  const searchFocusTick = signal(0);
   const shown = keepLast<Extract<AppView, { name: "settings" }>>(() => {
     const view = currentView();
     return view.name === "settings" ? view : undefined;
@@ -3841,7 +4161,17 @@ export function Settings() {
     },
     { id: "archive", render: () => <ArchivePage /> },
     { id: "usage", render: () => <Usage /> },
-    { id: "shortcuts", render: () => <ShortcutsPage /> },
+    {
+      id: "shortcuts",
+      render: () => (
+        <ShortcutsPage
+          searchQuery={shortcutsSearchQuery}
+          setSearchQuery={(value) => shortcutsSearchQuery.set(value)}
+          group={shortcutsGroup}
+          setGroup={(value) => shortcutsGroup.set(value)}
+        />
+      ),
+    },
     { id: "about", render: () => <About /> },
   ];
 
@@ -3883,6 +4213,8 @@ export function Settings() {
         void opacity.timing(1, { duration: SETTINGS_FADE_MS, easing: EASE_OUT_QUINT });
       } else {
         navSearchQuery.set("");
+        shortcutsSearchQuery.set("");
+        shortcutsGroup.set("all");
         if (reduced) {
           batch(() => {
             opacity.set(0);
@@ -3903,16 +4235,72 @@ export function Settings() {
     void opacity.stop();
   });
 
-  // Opening the stage refreshes any CLI-written Mobile Beta flag (and on a phone starts at the section list).
+  // Opening the stage refreshes any CLI-written Mobile Beta flag (and on a phone opens the section list for General, or lands straight on deep-linked sections like Shortcuts).
   effect(() => {
     if (!open()) return;
-    if (compactLayout()) untracked(() => settingsNavOpen.set(true));
+    if (compactLayout()) untracked(() => settingsNavOpen.set(section() === "general"));
     void reloadMobileBeta().then((changed) => {
       if (changed) pushDaemonConfig();
     });
   });
 
+  // Focus loop: entering Settings focuses the nav search field (except when landing on an agent subpage,
+  // Shortcuts, or touch/compact nav-hidden layouts); leaving Settings returns focus to the active pane.
+  let wasOpenForFocus = false;
+  let openFocusTimer: ReturnType<typeof setTimeout> | undefined;
+  let closeFocusScheduled = false;
+  effect(() => {
+    const isOpen = open();
+    if (isOpen === wasOpenForFocus) return;
+    wasOpenForFocus = isOpen;
+    untracked(() => {
+      clearTimeout(openFocusTimer);
+      openFocusTimer = undefined;
+      if (isOpen) {
+        closeFocusScheduled = false;
+        if (!isTouchLayout() && (!compactLayout() || settingsNavOpen()) && !pagedAgent() && section() !== "shortcuts") {
+          openFocusTimer = setTimeout(() => {
+            openFocusTimer = undefined;
+            if (
+              untracked(open) &&
+              !untracked(isTouchLayout) &&
+              (!untracked(compactLayout) || untracked(settingsNavOpen)) &&
+              !untracked(pagedAgent) &&
+              untracked(section) !== "shortcuts"
+            ) {
+              searchFocusTick.update((n) => n + 1);
+            }
+          }, 0);
+        }
+      } else {
+        closeFocusScheduled = true;
+        queueMicrotask(() => {
+          if (!closeFocusScheduled) return;
+          closeFocusScheduled = false;
+          if (
+            untracked(isStageView) ||
+            untracked(isPaletteOpen) ||
+            untracked(isCompareOpen) ||
+            untracked(createSheetOpen) ||
+            untracked(pendingDialog)
+          ) {
+            return;
+          }
+          focusPaneSurface(untracked(isSplitOpen) ? untracked(focusedPane) : "primary");
+        });
+      }
+    });
+  });
+  cleanup(() => {
+    clearTimeout(openFocusTimer);
+    closeFocusScheduled = false;
+  });
+
   const escapeSettings = () => {
+    if (section() === "shortcuts" && shortcutsSearchQuery().length > 0) {
+      shortcutsSearchQuery.set("");
+      return;
+    }
     if (navSearchQuery().length > 0) {
       navSearchQuery.set("");
       return;
@@ -3933,13 +4321,19 @@ export function Settings() {
       <If when={open()}>
         <Overlay onCancel={escapeSettings} class="pointer-events-none" />
       </If>
-      <View testID="settings-modal-panel" class="min-h-0 min-w-0 flex-1 flex-row">
+      <View
+        testID="settings-modal-panel"
+        role="dialog"
+        accessibilityLabel={tr("Settings", "设置")}
+        class="min-h-0 min-w-0 flex-1 flex-row"
+      >
         <LayerActive.Provider value={layerActive}>
           <If when={!compactLayout() || settingsNavOpen()}>
             <SettingsNav
               section={section()}
               searchQuery={navSearchQuery}
               setSearchQuery={(value) => navSearchQuery.set(value)}
+              focusSearchTick={searchFocusTick}
               // Providers owns the legacy `settings-back`; duplicate pressable ids are ambiguous to tests.
               backTestID={!compactLayout() && pagedAgent() ? "settings-home-back" : "settings-back"}
             />
@@ -3948,7 +4342,12 @@ export function Settings() {
             class={`min-h-0 min-w-0 flex-1 flex-col ${contentSurface()}`}
             style={compactLayout() && settingsNavOpen() ? { display: "none" } : undefined}
           >
-            <View desktop={{ windowDrag: true }} class="h-10 shrink-0" />
+            <View
+              testID="settings-content-titlebar"
+              desktop={{ windowDrag: true }}
+              class="shrink-0"
+              style={{ height: Math.max(40, nonMacTitleBarHeight()) }}
+            />
             <ViewDeck active={activePane()} panes={panes} />
           </View>
         </LayerActive.Provider>

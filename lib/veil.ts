@@ -22,8 +22,12 @@ export const VEIL_MIST_CUTOFF = 0.55;
 export const VEIL_MIST_WEIGHT_LIGHT = 0.90;
 /** Dark-mode mist optical weight (slightly calmer to prevent halo glare on dark surfaces). */
 export const VEIL_MIST_WEIGHT_DARK = 0.84;
-/** Below this mist alpha, a span is skipped in the blur layer and the layer unmounts once all spans fall under it. */
+/** Below this mist alpha, a span is skipped in the blur layer and the layer drops to idle (`opacity: 0`, no blur filter). */
 export const VEIL_MIST_EPSILON = 0.005;
+/** Maximum flat-text length of a single streaming block/item eligible for dual-layer mist blur.
+ * Longer blocks gracefully degrade to single-layer cubic ease-out fade to avoid rebuilding two huge
+ * `<Text>` trees and running full-height offscreen `CIGaussianBlur` every frame. */
+export const VEIL_MIST_MAX_BLOCK_CHARS = 500;
 /** Gap clamp feeding the EMA (`min(gap, 1000)`). */
 const VEIL_GAP_CLAMP_MS = 1000;
 /** First-seen text longer than this indicates re-attaching mid-reply: seed baseline. */

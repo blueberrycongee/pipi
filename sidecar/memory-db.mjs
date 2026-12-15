@@ -698,6 +698,22 @@ function validateScopedReadOnlySql(body) {
   }
 }
 
+function messageExcludedSourceClauses({ table = "excluded_sources", personaPredicate = null } = {}) {
+  const prefix = personaPredicate ? `${personaPredicate}\n          AND ` : "";
+  return [
+    `NOT EXISTS (
+        SELECT 1 FROM ${table} es
+        WHERE ${prefix}(es.source_message_id IS NOT NULL AND es.source_message_id = im.id)
+      )`,
+    `NOT EXISTS (
+        SELECT 1 FROM ${table} es
+        WHERE ${prefix}(es.text_hash IS NOT NULL AND im.text_hash IS NOT NULL AND es.text_hash = im.text_hash
+            AND (es.source_session_id IS NULL OR es.source_session_id = im.session_id)
+            AND (es.source_group_id IS NULL OR es.source_group_id = im.group_id))
+      )`,
+  ];
+}
+
 function createScopedSqlViews(db, scope) {
   const personaId = cleanOptionalText(scope?.personaId) || "default";
   const pidLit = sqlStringLiteral(personaId);
@@ -711,6 +727,10 @@ function createScopedSqlViews(db, scope) {
     const marker = sqlStringLiteral(`|${personaId}|`);
     groupClause = `(im.group_id IS NOT NULL AND (im.sender_persona_id = ${pidLit} OR im.recipient_persona_id = ${pidLit} OR instr(COALESCE(im.visible_persona_ids, ''), ${marker}) > 0))`;
   }
+  const excludedClauses = messageExcludedSourceClauses({
+    table: "main.excluded_sources",
+    personaPredicate: `(es.persona_id = 'global' OR es.persona_id = ${pidLit})`,
+  }).join("\n      AND ");
   db.exec(`
     DROP VIEW IF EXISTS temp.indexed_messages;
     DROP VIEW IF EXISTS temp.excluded_sources;
@@ -742,16 +762,7 @@ function createScopedSqlViews(db, scope) {
         (im.group_id IS NULL AND (s.persona_id = ${pidLit} OR im.sender_persona_id = ${pidLit} OR (im.sender_persona_id IS NULL AND im.sender = ${pidLit})))
         OR ${groupClause}
       )
-      AND NOT EXISTS (
-        SELECT 1 FROM main.excluded_sources es
-        WHERE (es.persona_id = 'global' OR es.persona_id = ${pidLit})
-          AND (
-            (es.source_message_id IS NOT NULL AND es.source_message_id = im.id)
-            OR (es.text_hash IS NOT NULL AND im.text_hash IS NOT NULL AND es.text_hash = im.text_hash
-                AND (es.source_session_id IS NULL OR es.source_session_id = im.session_id)
-                AND (es.source_group_id IS NULL OR es.source_group_id = im.group_id))
-          )
-      );
+      AND ${excludedClauses};
   `);
 }
 
@@ -2253,29 +2264,10 @@ function messageWhere({ personaId, project, allowedGroupIds, includeExcluded = f
     params.push(...projectValues, ...projectValues);
   }
   if (!includeExcluded) {
-    if (pid) {
-      where.push(`NOT EXISTS (
-        SELECT 1 FROM excluded_sources es
-        WHERE (es.persona_id = 'global' OR es.persona_id = ?)
-          AND (
-            (es.source_message_id IS NOT NULL AND es.source_message_id = im.id)
-            OR (es.text_hash IS NOT NULL AND im.text_hash IS NOT NULL AND es.text_hash = im.text_hash
-                AND (es.source_session_id IS NULL OR es.source_session_id = im.session_id)
-                AND (es.source_group_id IS NULL OR es.source_group_id = im.group_id))
-          )
-      )`);
-      params.push(pid);
-    } else {
-      where.push(`NOT EXISTS (
-        SELECT 1 FROM excluded_sources es
-        WHERE (
-          (es.source_message_id IS NOT NULL AND es.source_message_id = im.id)
-          OR (es.text_hash IS NOT NULL AND im.text_hash IS NOT NULL AND es.text_hash = im.text_hash
-              AND (es.source_session_id IS NULL OR es.source_session_id = im.session_id)
-              AND (es.source_group_id IS NULL OR es.source_group_id = im.group_id))
-        )
-      )`);
-    }
+    where.push(...messageExcludedSourceClauses({
+      personaPredicate: pid ? "(es.persona_id = 'global' OR es.persona_id = ?)" : null,
+    }));
+    if (pid) params.push(pid, pid);
   }
   return { sql: where.join(" AND "), params };
 }
@@ -2738,15 +2730,17 @@ export function selectProjectRelayMemories(db, {
        AND NOT EXISTS (
          SELECT 1 FROM excluded_sources es
          WHERE (es.persona_id = 'global' OR es.persona_id = ?)
-           AND (
-             (es.memory_id IS NOT NULL AND es.memory_id = m.id)
-             OR (es.source_message_id IS NOT NULL AND m.source_message_id IS NOT NULL AND es.source_message_id = m.source_message_id)
-           )
+           AND es.memory_id IS NOT NULL AND es.memory_id = m.id
+       )
+       AND NOT EXISTS (
+         SELECT 1 FROM excluded_sources es
+         WHERE (es.persona_id = 'global' OR es.persona_id = ?)
+           AND es.source_message_id IS NOT NULL AND m.source_message_id IS NOT NULL AND es.source_message_id = m.source_message_id
        )
      ORDER BY m.pinned DESC, m.updated_at DESC
      LIMIT 200`,
   )
-    .all(...projectValues, pid, pid)
+    .all(...projectValues, pid, pid, pid)
     .map(plain);
   if (!rows.length) return empty;
 

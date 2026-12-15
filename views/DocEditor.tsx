@@ -24,6 +24,7 @@ import { currentView, showChat, underlyingView, wallpaper } from "../store/app";
 import { backend } from "../store/backend";
 import { ensureDoc, isNote, revealDoc, SLASH_KEYS, syncDoc, type MarkdownDoc } from "../store/docs";
 import { ensureDocAssistant, type DocSelection } from "../store/doc-assistant";
+import { focusedPane, isSplitOpen, registerPaneFocus, splitTarget, type FocusedPane } from "../store/split";
 import { addDocToNewSession, addDocToTab, docChatTargets, docDraftOrigin, openTabs, returnDraftDocToOrigin } from "../store/tabs";
 import { Icon, type IconName } from "../ui/Icon";
 import { type DeckPane, DURATION, EASING, keepLast, LayerActive, ViewDeck } from "../ui/motion";
@@ -361,6 +362,7 @@ function Editor(props: {
   pickedWords: Signal<number>;
   liveSelection: Signal<DocSelection | undefined>;
   drafting: () => boolean;
+  pane?: "primary" | "split";
   embedded?: boolean;
   onDraggingChange: (dragging: boolean) => void;
   bindPointer: (bridge: EditorPointerBridge) => () => void;
@@ -654,9 +656,12 @@ function Editor(props: {
   });
   sync(true);
 
-  // In front on the deck: the caret is the document's. Asked again a turn
-  // later — the pane is laid out (`display`) in the commit this runs in.
+  // In front on the deck: sync file contents whenever visible, but claim keyboard
+  // focus only when this editor's pane actually owns active focus (never from an
+  // unfocused split pane when a stage view such as Settings closes).
   const layerActive = LayerActive();
+  const pane: FocusedPane = props.pane ?? "primary";
+  const ownsKeyboardFocus = () => Boolean(props.embedded) || !isSplitOpen() || focusedPane() === pane;
   effect(() => {
     if (!layerActive()) {
       clearTimers();
@@ -668,8 +673,13 @@ function Editor(props: {
     }
     // Coming forward, the document is what its file says now: an agent may have written it meanwhile.
     void syncDoc(props.doc.path);
-    session.focus();
-    const timer = setTimeout(() => session.focus(), 0);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    if (untracked(ownsKeyboardFocus)) {
+      session.focus();
+      timer = setTimeout(() => {
+        if (untracked(layerActive) && untracked(ownsKeyboardFocus)) session.focus();
+      }, 0);
+    }
     pointerUpListeners.add(finishPointerDrag);
     const unbind = keymap.bind(
       "mod+j",
@@ -687,7 +697,7 @@ function Editor(props: {
     <View class="relative min-h-0 flex-1">
       <RichEditor
         editor={session}
-        autoFocus
+        autoFocus={untracked(ownsKeyboardFocus)}
         accessibilityLabel={tr("Document", "文档")}
         placeholder={props.drafting() ? "" : tr("Write a brief, a draft, anything…  “/” for blocks", "写需求、写文章、随手记…  输入“/”插入块")}
         placeholders={{
@@ -956,6 +966,21 @@ export function DocEditor(props: { path: string; pane?: "primary" | "split"; emb
   let selectionReader: (() => DocSelection | undefined) | undefined;
   const drafting = () => Boolean(doc.session()) && !doc.readOnly() && doc.words() === 0 && assistant.running();
 
+  effect(() => {
+    if (props.embedded) return;
+    const pane: FocusedPane = props.pane === "split" ? "split" : "primary";
+    const ownsPane = (() => {
+      if (pane === "split") {
+        const target = splitTarget();
+        return isSplitOpen() && target?.kind === "doc" && target.path === props.path;
+      }
+      const base = underlyingView();
+      return base.name === "doc" && base.docId === props.path;
+    })();
+    if (!ownsPane) return;
+    cleanup(registerPaneFocus(pane, () => doc.session()?.focus()));
+  });
+
   return (
     <View
       testID="doc-editor"
@@ -999,6 +1024,7 @@ export function DocEditor(props: { path: string; pane?: "primary" | "split"; emb
                 pickedWords={pickedWords}
                 liveSelection={liveSelection}
                 drafting={drafting}
+                pane={props.pane}
                 embedded={props.embedded}
                 onDraggingChange={(dragging) => orbPointer.setDraggingSelection(dragging)}
                 bindPointer={(bridge) => {

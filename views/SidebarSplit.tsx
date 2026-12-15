@@ -24,6 +24,7 @@ import { animateLayoutPass, EASING } from "../ui/motion";
 import { GLASS_REGULAR, SIDEBAR_GLASS, WALLPAPER_FROST } from "../ui/styles";
 import { Sidebar } from "./Sidebar";
 import { SidebarRail } from "./SidebarRail";
+import { isOnboardingOpen } from "../store/onboarding";
 import { WallpaperUnderlay } from "./Wallpaper";
 
 /**
@@ -423,7 +424,7 @@ export function SidebarSplit(props: { children: JSX.Element }) {
 
   return (
     <View class="relative flex-1 flex-row bg-background">
-      <WallpaperUnderlay />
+      <WallpaperUnderlay paused={isOnboardingOpen()} probe />
       <If when={!narrow() && sidebarOpen()}>
         <View
           testID="sidebar-container"

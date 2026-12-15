@@ -3,7 +3,8 @@ import { Button as BaseButton, Input, Popover } from "nsh/base";
 import { runtimeModeRank } from "../agents/catalog";
 import type { RuntimeMode, WorkspaceIsolation } from "../agents/types";
 import { formatAgentMeta, runtimeModeIcon, runtimeModeText, tr, tf } from "../lib/i18n";
-import { compactLayout, hapticSelection, paneTopInset, titleBarArea } from "../lib/layout";
+import { compactLayout, hapticSelection, paneTopInset, TITLE_BAR_HEIGHT, titleBarArea, titleBarRightPadding } from "../lib/layout";
+import { effectiveTitleBarBottom } from "../lib/platform-chrome";
 import { glassDuringResize } from "../lib/resize";
 import {
   activeAgent,
@@ -474,8 +475,14 @@ export function CompareDialog() {
         <View
           testID="compare-stage-header"
           desktop={{ windowDrag: true }}
-          class="h-[52px] shrink-0 flex-row items-center gap-2 border-b-[0.5px] border-hairline pr-3"
-          style={{ paddingTop: paneTopInset(), paddingLeft: stageLeftInset() }}
+          class="shrink-0 flex-row items-center gap-2 border-b-[0.5px] border-hairline"
+          style={{
+            height: Math.max(52, effectiveTitleBarBottom()),
+            paddingTop: paneTopInset(),
+            paddingBottom: Math.max(0, effectiveTitleBarBottom() - TITLE_BAR_HEIGHT - paneTopInset()),
+            paddingLeft: stageLeftInset(),
+            paddingRight: titleBarRightPadding(titleBarArea().right, 12),
+          }}
         >
           <View desktop={{ windowDrag: false }} class="shrink-0">
             <BaseButton

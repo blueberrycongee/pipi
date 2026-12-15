@@ -13,11 +13,14 @@ import {
   isVideoWallpaperPath,
   parseWallpaperEngineProject,
   resolveWallpaperPreset,
+  shouldPauseWallpaper,
   WALLPAPER_EFFECTS,
   WALLPAPER_PRESET_META,
+  WALLPAPER_PRESET_RENDER_SCALE,
   WALLPAPER_PRESET_SHADERS,
   WALLPAPER_PRESETS,
   WALLPAPER_SHADERS,
+  wallpaperPresetRenderScale,
   wallpaperPresetUniforms,
   wallpaperShaderUniforms,
 } from "./wallpaper";
@@ -240,4 +243,61 @@ test("dynamic shader effects and procedural presets provide WGSL sources and uni
   expect(presetU.paperR).toBe(1);
   expect(presetU.paperG).toBe(1);
   expect(presetU.paperB).toBe(1);
+});
+
+test("wallpaperPresetRenderScale stratifies smooth vs crisp presets and clamps preview caps", () => {
+  // Smooth diffused glow runs at 0.5 (-75% shaded pixels); crisp grid/glyph/SDF-digit presets hold 0.75 (-43.75%).
+  expect(WALLPAPER_PRESET_RENDER_SCALE).toEqual({
+    aurora: 0.5,
+    pixel: 0.75,
+    ascii: 0.75,
+    jelly: 0.75,
+  });
+  for (const preset of WALLPAPER_PRESETS) {
+    const scale = wallpaperPresetRenderScale(preset);
+    expect(scale).toBe(WALLPAPER_PRESET_META[preset].renderScale);
+    expect(scale).toBeGreaterThan(0);
+    expect(scale).toBeLessThanOrEqual(1);
+  }
+  // Preview ceiling caps downward (e.g. 60x36 Settings button) without ever exceeding the preset's own scale.
+  expect(wallpaperPresetRenderScale("aurora", 0.25)).toBe(0.25);
+  expect(wallpaperPresetRenderScale("jelly", 0.25)).toBe(0.25);
+  expect(wallpaperPresetRenderScale("aurora", 0.9)).toBe(0.5);
+  expect(wallpaperPresetRenderScale("ascii", 0.9)).toBe(0.75);
+  expect(wallpaperPresetRenderScale("pixel", 0.01)).toBe(0.125);
+  expect(wallpaperPresetRenderScale("aurora", Number.NaN)).toBe(0.5);
+});
+
+test("shouldPauseWallpaper pauses on background, unfocus, hidden/minimized window, reduceMotion, or inactive layer", () => {
+  const playing = {
+    dynamicEnabled: true,
+    surfacePaused: false,
+    layerActive: true,
+    userPaused: false,
+    reducedMotion: false,
+    pauseMode: "inactive" as const,
+    lifecycle: "active" as const,
+    windowVisible: true,
+    windowMinimized: false,
+  };
+  expect(shouldPauseWallpaper(playing)).toBe(false);
+
+  // Foreground gating under default "inactive" mode: pauses on both inactive and background, resumes on active.
+  expect(shouldPauseWallpaper({ ...playing, lifecycle: "inactive" })).toBe(true);
+  expect(shouldPauseWallpaper({ ...playing, lifecycle: "background" })).toBe(true);
+
+  // "background" mode keeps playing while unfocused on screen, pauses once backgrounded.
+  expect(shouldPauseWallpaper({ ...playing, pauseMode: "background", lifecycle: "inactive" })).toBe(false);
+  expect(shouldPauseWallpaper({ ...playing, pauseMode: "background", lifecycle: "background" })).toBe(true);
+
+  // "never" mode still pauses when the window is off-screen (macOS close-to-hide or minimized).
+  expect(shouldPauseWallpaper({ ...playing, pauseMode: "never", lifecycle: "inactive" })).toBe(false);
+  expect(shouldPauseWallpaper({ ...playing, pauseMode: "never", windowVisible: false })).toBe(true);
+  expect(shouldPauseWallpaper({ ...playing, pauseMode: "never", windowMinimized: true })).toBe(true);
+
+  // Reduced motion, manual pause, hidden layer, or occluded underlay always pause.
+  expect(shouldPauseWallpaper({ ...playing, reducedMotion: true })).toBe(true);
+  expect(shouldPauseWallpaper({ ...playing, userPaused: true })).toBe(true);
+  expect(shouldPauseWallpaper({ ...playing, surfacePaused: true })).toBe(true);
+  expect(shouldPauseWallpaper({ ...playing, layerActive: false })).toBe(true);
 });

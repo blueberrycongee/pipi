@@ -1,8 +1,9 @@
-import { keymap, platform, Text } from "nsh";
+import { keymap, platform, Text, View } from "nsh";
 import type { Edges, JSX, ViewStyle } from "nsh";
 import { Button as BaseButton } from "nsh/base";
 import { compactLayout, hapticLight, isTouchLayout } from "../lib/layout";
 import { Icon, type IconName, type Tone } from "./Icon";
+import { splitKeystrokeTokens, type ShortcutBinding } from "./kbd";
 import { StableLabel } from "./StableLabel";
 import { FOCUS_RING, PRESS, PRESS_SCALE } from "./styles";
 import { tip } from "./Tip";
@@ -90,6 +91,7 @@ export function IconButton(props: {
   disabled?: boolean;
   selected?: boolean;
   tooltip?: boolean | string;
+  disabledTooltip?: string;
   tipPlacement?: "top" | "bottom" | "left" | "right";
   hitSlop?: number | Partial<Edges>;
   class?: string;
@@ -113,7 +115,17 @@ export function IconButton(props: {
       selected={props.selected}
       hitSlop={props.hitSlop ?? (touch() ? 4 : undefined)}
       accessibilityLabel={props.label}
-      tooltip={platform.desktop && !props.disabled && props.tooltip !== false ? tip(tipLabel(), props.shortcut, props.tipPlacement) : undefined}
+      tooltip={
+        platform.desktop
+          ? props.disabled
+            ? props.disabledTooltip
+              ? tip(props.disabledTooltip, undefined, props.tipPlacement)
+              : undefined
+            : props.tooltip !== false
+              ? tip(tipLabel(), props.shortcut, props.tipPlacement)
+              : undefined
+          : undefined
+      }
       class={`shrink-0 items-center justify-center ${touch() ? "rounded-full" : "rounded-md corner-squircle"} ${PRESS} active:scale-[0.94] disabled:active:scale-100 motion-reduce:active:scale-100 ${FOCUS_RING} hover:bg-accent active:bg-accent selected:bg-accent disabled:opacity-40 ${
         props.size === "sm" ? (compactLayout() ? "size-8" : "size-6") : (compactLayout() ? "size-9" : "size-7")
       } ${props.class ?? ""}`}
@@ -124,9 +136,80 @@ export function IconButton(props: {
   );
 }
 
-/** A keystroke as the platform writes it, in a quiet keycap. `keys` is a `keymap` keystroke (`"mod+k"`); `text` is a literal cap for typed syntax (`"!"`). */
-export function Kbd(props: { keys?: string; text?: string }) {
-  return <Text class={`shrink-0 rounded-sm corner-squircle border border-border bg-muted px-1 ${uiType("2xs")} text-muted-foreground`}>{props.keys ? keymap.label(props.keys) : props.text}</Text>;
+/** A single physical keycap. Uses semantic bottom-edge thickness instead of custom shadows (`INV-18`). */
+export function KeyCap(props: { text: string; compact?: boolean }) {
+  const containerClass = () =>
+    props.compact
+      ? "shrink-0 min-w-[18px] min-h-[18px] py-0.5 px-1 items-center justify-center rounded-[4px] bg-foreground/8"
+      : "shrink-0 min-w-[22px] min-h-[22px] py-0.5 px-1.5 items-center justify-center rounded-[5px] corner-squircle border-[0.5px] border-b-[1.5px] border-hairline-hover bg-card dark:border-b-[0.5px] dark:bg-secondary/95";
+  const textClass = () =>
+    props.compact
+      ? `${uiType("2xs")} font-medium text-muted-foreground leading-none whitespace-nowrap`
+      : `${uiType("2xs")} font-medium text-foreground leading-none whitespace-nowrap`;
+  return (
+    <View class={containerClass()}>
+      <Text class={textClass()}>{props.text}</Text>
+    </View>
+  );
+}
+
+/**
+ * A keystroke split into physical `<KeyCap>` elements in platform modifier order.
+ * `keys` is a `keymap` keystroke (`"mod+k"`); `text` is a literal cap for typed syntax (`"!"`).
+ *
+ * Note: `<Kbd>` renders a `<View>` container and must not be nested directly inside `<Text>`.
+ */
+export function Kbd(props: { keys?: string; text?: string; compact?: boolean }) {
+  return (
+    <View class="shrink-0 flex-row items-center gap-1">
+      {props.keys ? (
+        <Each of={splitKeystrokeTokens(props.keys)} key={(token, i) => `${i}-${token}`}>
+          {(token) => <KeyCap text={token()} compact={props.compact} />}
+        </Each>
+      ) : (
+        <KeyCap text={props.text ?? ""} compact={props.compact} />
+      )}
+    </View>
+  );
+}
+
+function renderChordItem(spec: ShortcutBinding, compact?: boolean): JSX.Element {
+  switch (spec.kind) {
+    case "chord":
+      return <Kbd keys={spec.keys} compact={compact} />;
+    case "literal":
+      return <KeyCap text={spec.text} compact={compact} />;
+    case "range":
+      return (
+        <View class="shrink-0 flex-row items-center gap-1">
+          <Kbd keys={spec.from} compact={compact} />
+          <Text class={`px-0.5 text-subtle ${uiType("2xs")}`}>–</Text>
+          <Kbd keys={spec.to} compact={compact} />
+        </View>
+      );
+    case "or":
+      return (
+        <View class="shrink-0 flex-row flex-wrap items-center gap-1">
+          {spec.items.map((item, index) => (
+            <>
+              {index > 0 ? <Text class={`px-0.5 text-subtle ${uiType("2xs")}`}>/</Text> : null}
+              {renderChordItem(item, compact)}
+            </>
+          ))}
+        </View>
+      );
+  }
+}
+
+/** Renders a structured shortcut binding (chord, literal, alternative `/` list, or `–` range) with physical keycaps. */
+export function KeyChord(props: { spec: ShortcutBinding; compact?: boolean; align?: "start" | "end"; class?: string }) {
+  return (
+    <View
+      class={`flex-row flex-wrap items-center ${props.align === "start" ? "justify-start" : "justify-end"} gap-1 ${props.class ?? ""}`}
+    >
+      {renderChordItem(props.spec, props.compact)}
+    </View>
+  );
 }
 
 /** A chip: a compact control that shows a current choice and opens something to change it. */
@@ -136,6 +219,7 @@ export function Chip(props: {
   iconTone?: Tone;
   iconOnly?: boolean;
   tipText?: string;
+  disabledTooltip?: string;
   tipPlacement?: "top" | "bottom" | "left" | "right";
   onPress?: () => void;
   disabled?: boolean;
@@ -158,7 +242,17 @@ export function Chip(props: {
           : undefined
       }
       disabled={props.disabled}
-      tooltip={platform.desktop && !props.disabled && props.tipText ? tip(props.tipText, undefined, props.tipPlacement) : undefined}
+      tooltip={
+        platform.desktop
+          ? props.disabled
+            ? props.disabledTooltip
+              ? tip(props.disabledTooltip, undefined, props.tipPlacement)
+              : undefined
+            : props.tipText
+              ? tip(props.tipText, undefined, props.tipPlacement)
+              : undefined
+          : undefined
+      }
       accessibilityLabel={props.label}
       hitSlop={touch() ? 3 : undefined}
       class={`${touch() ? (props.iconOnly ? "size-9 justify-center rounded-full" : "h-9 rounded-full px-2.5") : `${uiHeight(24)} rounded-md corner-squircle px-1.5`} min-w-0 ${maxWidth()} shrink flex-row items-center gap-1.5 ${uiType("sm")} text-muted-foreground ${PRESS} ${PRESS_SCALE} ${FOCUS_RING} hover:bg-accent hover:text-foreground active:bg-accent aria-expanded:bg-accent disabled:opacity-50 ${props.class ?? ""}`}

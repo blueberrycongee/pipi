@@ -585,8 +585,10 @@ export function judgeWatch(source, prior, current) {
   };
 }
 
+const NOOP_INVISIBLE = /[\u200b-\u200d\u2060\ufeff]/g;
+
 /** `<pipi-noop/>` alone: an agent woken by an event saying there is nothing to tell the person. */
-export const isNoopReply = (reply) => /^`*\s*<pipi-noop\s*\/?>\s*`*$/i.test(String(reply ?? "").trim());
+export const isNoopReply = (reply) => /^`*\s*<pipi-noop\s*\/?>\s*`*$/i.test(String(reply ?? "").replace(NOOP_INVISIBLE, "").trim());
 
 // ── Envelope ─────────────────────────────────────────────────────────────────
 

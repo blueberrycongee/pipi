@@ -55,13 +55,14 @@
 // steady at once. `harness.then`'s `"<ms>:music:on"` / `"<ms>:music:off"` starts or stops the music, and the
 // probes read so far are left in storage at `harness.musicProbes`.
 import * as fs from "fs/promises";
-import { mount, Storage } from "nsh";
+import { lifecycle, mount, Storage } from "nsh";
 import wallpaperPicture from "./assets/brand/dmg-background@2x.png";
 import { fakeAcpRegistryHarness, fakeAgentCliUpdatesHarness, fakeAudioHarness, fakeBackend, fakeDaemonHarness, sampleHistory } from "./dev/fake-pi";
 import { _resetAgentCliUpdatesForTests, setAgentCliUpdateTimingForTest } from "./store/agent-updates";
 import { setListeningTimingForTest } from "./store/music";
 import { setPrefsPersistDebounceForTest } from "./store/prefs";
-import { bootEvents, boot, newSession, openDaemonSession, openSession, send, setBootProbeEnabled, setDraft, showSettings, type SettingsSection } from "./store/app";
+import { configureNotificationsForTest, type DesktopNotificationPermission } from "./store/notifications";
+import { bootEvents, boot, newSession, openDaemonSession, openSession, send, setBootProbeEnabled, setDraft, showSettings, wallpaperPaused, type SettingsSection } from "./store/app";
 import { backend as machine, useBackend } from "./store/backend";
 import { resetMemoryStoreForTest } from "./store/memory";
 import { setMobileBetaUnlockedForTests } from "./store/mobile-beta";
@@ -76,7 +77,7 @@ import { transcriptMaskMetrics } from "./lib/scroll-mask";
 import { GLASS_REGULAR, PAGE_GLASS, SIDEBAR_GLASS } from "./ui/styles";
 import { stageCanvasStyle } from "./ui/StageSurface";
 import { applicationMenuInstallLog, applicationMenuInstalls, Shell, sidebarGlassProbe } from "./views/Shell";
-import { paneVeilReadingGlassProbe } from "./views/Wallpaper";
+import { paneVeilReadingGlassProbe, triggerWallpaperInteraction, wallpaperShaderProbe } from "./views/Wallpaper";
 import { composerCaretProbe, composerGlassProbe } from "./views/Composer";
 import { sidebarMetrics } from "./views/Sidebar";
 import { chatResizeMetrics, chatSurfaceParking } from "./views/Chat";
@@ -92,6 +93,7 @@ import { setSmsThrowMeasureDelayForHarness, setSmsThrowScrollSkewForHarness, sms
 setBootProbeEnabled(true);
 
 const harnessTimeline: Record<string, number> = { module: performance.now() };
+const wallpaperClickLog: Array<{ before: boolean; after: boolean; lifecycle: string }> = [];
 const markHarness = (name: string) => {
   harnessTimeline[name] = performance.now();
 };
@@ -279,6 +281,7 @@ Storage.getItem("harness.scenario").then(async (scenario) => {
       cutHistories,
       reply,
       historyWatermark: Boolean(await Storage.getItem("harness.watermark")),
+      tailTurns: Number((await Storage.getItem("harness.tailTurns")) ?? 0) || undefined,
       dies,
       starts: startsAllowed ? Number(startsAllowed) : undefined,
       availableAgentIds: JSON.parse((await Storage.getItem("harness.agents")) ?? "null") ?? undefined,
@@ -288,6 +291,7 @@ Storage.getItem("harness.scenario").then(async (scenario) => {
       prewarmCatalogs: JSON.parse((await Storage.getItem("harness.prewarmCatalogs")) ?? "null") ?? undefined,
       update: JSON.parse((await Storage.getItem("harness.update")) ?? "null") ?? undefined,
       musicPlaying: music === null ? undefined : music === "1",
+      usageLegacy: (await Storage.getItem("harness.usageLegacy")) === "1",
   });
   markHarness("fakeBackendCreated");
   void Storage.setItem("harness.remoteHostStarts", "0");
@@ -360,6 +364,61 @@ Storage.getItem("harness.scenario").then(async (scenario) => {
       void Storage.setItem("harness.transcriptMaskBuilds", String(transcriptMaskMetrics.builds));
       void Storage.setItem("harness.chatResizeMetrics", JSON.stringify(chatResizeMetrics));
     }, 20);
+  }
+  if (await Storage.getItem("harness.wallpaperDebug")) {
+    setInterval(() => {
+      void Storage.setItem("harness.wallpaperShader", JSON.stringify(wallpaperShaderProbe));
+    }, 20);
+  }
+  const harnessNotificationPermission = (await Storage.getItem("harness.notifications")) as DesktopNotificationPermission | null;
+  if (harnessNotificationPermission) {
+    const state = {
+      permission: harnessNotificationPermission,
+      requestOutcome: ((await Storage.getItem("harness.notificationsRequest")) || "granted") as DesktopNotificationPermission,
+      permissionCalls: 0,
+      requestCalls: 0,
+      shown: [] as Array<{ id: string; title: string; body: string }>,
+      closed: [] as string[],
+    };
+    const record = () =>
+      void Storage.setItem(
+        "harness.notificationState",
+        JSON.stringify({
+          permission: state.permission,
+          permissionCalls: state.permissionCalls,
+          requestCalls: state.requestCalls,
+          shown: state.shown,
+          closed: state.closed,
+        }),
+      );
+    configureNotificationsForTest({
+      permission: state.permission,
+      desktop: true,
+      native: {
+        async permission() {
+          state.permissionCalls++;
+          record();
+          return state.permission;
+        },
+        async requestPermission() {
+          state.requestCalls++;
+          state.permission = state.requestOutcome;
+          record();
+          return state.permission;
+        },
+        async show(options) {
+          state.shown.push({ id: options.id, title: options.title, body: options.body });
+          record();
+          return true;
+        },
+        async close(id) {
+          state.closed.push(id);
+          record();
+        },
+        on: () => () => undefined,
+      },
+    });
+    record();
   }
   markHarness("beforeBoot");
   void boot().then(loadRemoteAccess);
@@ -441,6 +500,12 @@ Storage.getItem("harness.scenario").then(async (scenario) => {
           x,
           y,
         });
+      } else if (target === "wallpaperclick") {
+        const before = wallpaperPaused();
+        triggerWallpaperInteraction(640, 260);
+        const after = wallpaperPaused();
+        wallpaperClickLog.push({ before, after, lifecycle: lifecycle() });
+        void Storage.setItem("harness.wallpaperClickLog", JSON.stringify(wallpaperClickLog));
       } else if (target.startsWith("daemon:")) {
         openDaemonSession(target.slice(7));
       } else {

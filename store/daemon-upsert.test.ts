@@ -88,6 +88,38 @@ test("an unchanged daemon push reuses the session and array references", () => {
   expect(daemonSessions().find((item) => item.id === session.id)).toBe(heldBefore);
 });
 
+test("visible reply notification fields update as volatile state without topology churn", () => {
+  useBackend(fakeBackend({ sessions: [] }));
+  const session: DaemonSession = {
+    ...baseDaemonSession("s_visible_notify_volatile"),
+    persona: true,
+    personaId: "writer",
+    visibleReplySeq: 0,
+  };
+  upsertDaemonSession(session);
+  const topologyBefore = daemonTopologyOfId(session.id);
+
+  upsertDaemonSession({
+    ...session,
+    visibleReplySeq: 1,
+    visibleReplyKind: "reply",
+    lastVisibleReplyPreview: "A visible answer",
+  });
+  expect(daemonVolatileOf(session.id)?.visibleReplySeq).toBe(1);
+  expect(daemonVolatileOf(session.id)?.visibleReplyKind).toBe("reply");
+  expect(daemonVolatileOf(session.id)?.lastVisibleReplyPreview).toBe("A visible answer");
+  expect(daemonTopologyOfId(session.id)).toBe(topologyBefore);
+
+  const listBefore = daemonSessions();
+  upsertDaemonSession({
+    ...session,
+    visibleReplySeq: 1,
+    visibleReplyKind: "reply",
+    lastVisibleReplyPreview: "A visible answer",
+  });
+  expect(daemonSessions()).toBe(listBefore);
+});
+
 test("semantic equality never swallows nested, unread, or toast-carrying changes", () => {
   useBackend(fakeBackend({ sessions: [] }));
   const title = "Perf unread child";

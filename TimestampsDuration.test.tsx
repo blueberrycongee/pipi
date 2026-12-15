@@ -126,20 +126,22 @@ test("Pip mode hides duration footnotes, keeps Edited, and shows turn duration i
   expect(app.count("id:pip-message-edited")).toBe(1);
   expect(app.texts()).toContain("Edited");
 
-  // Turn 2's avatar card still carries the exact time, its duration summary, and the process toggle.
+  // Turn 2's message menu carries the exact time, its duration summary, and the process toggle.
+  expect(app.count("id:pip-message-avatar")).toBe(0);
   expect(app.texts()).not.toContain("Read package.json");
-  await app.press("id:pip-message-avatar >> nth=1");
-  await app.waitFor("id:pip-status-card");
-  expect(app.count("id:pip-status-time")).toBe(1);
+  await app.rightClick("id:pip-sms-bubble >> nth=1");
+  await app.waitFor("id:pip-message-menu");
+  expect(app.count("id:pip-menu-time")).toBe(1);
+  expect(app.count("id:pip-menu-turn-summary")).toBe(1);
   expect(app.texts()).toContain("Finished in 12 seconds · Read package.json");
   await app.press("id:pip-process-toggle");
   await app.waitFor("text:Read package.json");
+  await app.rightClick("id:pip-sms-bubble >> nth=1");
+  await app.waitFor("id:pip-message-menu");
   await app.press("id:pip-process-toggle");
   await app.waitUntil(() => !app.texts().includes("Read package.json"));
-  await app.keyboard.press("escape");
-  await app.waitUntil(() => app.count("id:pip-status-card") === 0);
 
-  // Opening Pip message menu shows exact time in menu footer
+  // Opening Pip message menu via hover actions also shows exact time in menu footer.
   await app.hover("text:Hey there.");
   await app.waitFor("id:pip-message-actions >> nth=1");
   await app.press("id:pip-message-actions >> nth=1");
@@ -182,8 +184,93 @@ test("Pip mode localizes centered time dividers without duration footnotes in Ch
   expect(app.texts()).not.toContain("用时 2 分 18 秒");
   expect(app.texts()).toContain("已编辑");
 
-  await app.press("id:pip-message-avatar >> nth=0");
-  await app.waitFor("id:pip-status-card");
-  expect(app.count("id:pip-status-turn-summary")).toBe(1);
+  expect(app.count("id:pip-message-avatar")).toBe(0);
+  await app.rightClick("id:pip-sms-bubble >> nth=0");
+  await app.waitFor("id:pip-message-menu");
+  expect(app.count("id:pip-menu-time")).toBe(1);
+  expect(app.count("id:pip-menu-turn-summary")).toBe(1);
   expect(app.texts()).toContain("用时 12 秒");
+});
+
+test("coding user bubble reveals hover Fork button only on Pi engine and hides it on non-Pi engines", async () => {
+  const now = Date.now();
+  const history = [
+    { role: "user", content: "Refactor the parser", timestamp: now - 60_000 },
+    { role: "assistant", content: [{ type: "text", text: "Parser refactored." }], provider: "test", model: "test", timestamp: now - 50_000, stopReason: "stop" },
+  ];
+
+  // Pi engine renders user-message-fork hidden at rest and revealed on hover.
+  const piApp = await launch(history);
+  await piApp.waitFor("text:Parser refactored.");
+  expect(piApp.count("id:user-message-fork")).toBe(1);
+  expect(piApp.viewStyle("id:user-message-fork >> nth=0")?.opacity).toBeLessThan(0.1);
+  await piApp.hover("label:Conversation >> text:Refactor the parser");
+  await piApp.wait(220);
+  expect(piApp.viewStyle("id:user-message-fork >> nth=0")?.opacity).toBeGreaterThan(0.8);
+
+  // Non-Pi engine (Claude / ACP) never renders the Pi-only Fork button.
+  const acpApp = await open("./Harness.tsx", {
+    width: 1180,
+    height: 1100,
+    platform: "macos",
+    locale: "en-US",
+    clock: {},
+    storage: {
+      "harness.scenario": "welcome",
+      "harness.agents": JSON.stringify(["pi", "claude"]),
+      "pipi.prefs.v1": JSON.stringify({ defaultAgentId: "claude", onboardingCompleted: true }),
+    },
+  });
+  await acpApp.waitFor("text:Ask Claude Code…");
+  await acpApp.type("label:Message", "Check Claude bubble");
+  await acpApp.submit("label:Message");
+  await acpApp.waitFor("label:Conversation >> text:Check Claude bubble");
+  await acpApp.waitFor("label:Conversation >> text:Here is the plan.", { timeout: 10_000 });
+  expect(acpApp.count("id:user-message-fork")).toBe(0);
+});
+
+test("tail-truncated Pi history forks by stable entryId and hides Fork on unmapped live turns", async () => {
+  const now = Date.now();
+  const history = Array.from({ length: 6 }, (_, i) => [
+    { role: "user", content: `Turn ${i} prompt`, timestamp: now - (12 - i * 2) * 60_000 },
+    {
+      role: "assistant",
+      content: [{ type: "text", text: `Turn ${i} reply` }],
+      provider: "test",
+      model: "test",
+      timestamp: now - (11 - i * 2) * 60_000,
+      stopReason: "stop",
+    },
+  ]).flat();
+
+  const app = await open("./Harness.tsx", {
+    width: 1180,
+    height: 1100,
+    platform: "macos",
+    locale: "en-US",
+    clock: {},
+    storage: {
+      "harness.scenario": "history",
+      "harness.history": JSON.stringify(history),
+      "harness.tailTurns": "2",
+      "pipi.prefs.v1": JSON.stringify({ onboardingCompleted: true }),
+    },
+  });
+  await app.waitFor("text:Turn 5 reply");
+  // Only the trailing 2 turns loaded (`Turn 4` and `Turn 5`), both carrying stable entryIds.
+  expect(app.texts()).not.toContain("Turn 0 prompt");
+  expect(app.count("id:user-message-fork")).toBe(2);
+
+  // Sending a live turn while earlier history is still unloaded produces a row without an entryId:
+  // its Fork button must stay hidden so a local ordinal can never fork an earlier turn.
+  await app.type("id:composer-input", "Turn 6 live");
+  await app.submit("id:composer-input");
+  await app.waitFor("text:Turn 6 live");
+  await app.waitFor("text:Here is the plan.", { timeout: 10_000 });
+  expect(app.count("id:user-message-fork")).toBe(2);
+
+  // Clicking Fork on the first visible historical bubble (`Turn 4`, local ordinal 0) must fork
+  // to `Turn 4 prompt` by its stable entryId — never `Turn 0 prompt` at index 0.
+  await app.press("id:user-message-fork >> nth=0");
+  await app.waitUntil(() => app.value("id:composer-input") === "Turn 4 prompt", { timeout: 4000 });
 });
