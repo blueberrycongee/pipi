@@ -175,10 +175,12 @@ test("the sidecar asset manifest maps each helper to its own bundled asset URL",
 
 test("embedded Node runtime target and versioned data-directory leaf names are stable", () => {
   expect(runtimeTargetForPlatform("macos", "aarch64")).toBe("darwin-arm64");
+  expect(runtimeTargetForPlatform("macos", "x86_64")).toBe("darwin-x64");
   expect(runtimeTargetForPlatform("windows", "x86_64")).toBe("win-x64");
   expect(runtimeTargetForPlatform("linux", "x86_64")).toBe("linux-x64");
   expect(runtimeTargetForPlatform("linux", "aarch64")).toBe(undefined);
   expect(runtimeLeafName({ version: "22.23.5", target: "darwin-arm64" })).toBe("node-v22.23.5-darwin-arm64");
+  expect(runtimeLeafName({ version: "22.23.5", target: "darwin-x64" })).toBe("node-v22.23.5-darwin-x64");
   expect(runtimeLeafName({ version: "v22.23.5", target: "win-x64" })).toBe("node-v22.23.5-win-x64");
 });
 

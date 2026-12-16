@@ -89,6 +89,7 @@ Récupérez la dernière version sur [GitHub Releases](https://github.com/bluebe
 | Plateforme | Paquet | Configuration requise |
 | --- | --- | --- |
 | **macOS** (Apple Silicon) | `pipi-*-mac-arm64.dmg` | macOS 14+, avec signature et notarisation Apple |
+| **macOS** (Intel) | `pipi-*-mac-x64.dmg` | macOS 14+, avec signature et notarisation Apple |
 | **Windows** (x64) | `pipi-*-windows-x64*.zip` / `setup.exe` | Windows 10 (1809)+ ; le paquet n’est pas signé, SmartScreen peut donc demander confirmation au premier lancement |
 | **Linux** (x64) | `pipi-*-linux-x64.tar.gz` | GTK 4.14+ (Ubuntu 24.04 ou plus récent) |
 

@@ -291,3 +291,18 @@ test("release-notes script and platform notes never hardcode mobile beta copy", 
   assert.doesNotMatch(source, /mobile\s+beta|手机端/i);
   assert.doesNotMatch(PLATFORM_INSTALL_NOTES, /mobile|ios|android|手机/i);
 });
+
+test("macOS install notes cover both Apple Silicon and Intel DMGs and boilerplate stripper handles legacy and current lines", () => {
+  assert.match(PLATFORM_INSTALL_NOTES, /pipi-\*-mac-arm64\.dmg/);
+  assert.match(PLATFORM_INSTALL_NOTES, /pipi-\*-mac-x64\.dmg/);
+  const legacy = [
+    "- Real highlight",
+    "",
+    "---",
+    "",
+    "**macOS**: signed with an Apple Developer ID certificate and notarized by Apple; both the disk image and `pipi.app` inside it carry stapled notarization tickets and passed Gatekeeper assessment before upload.",
+  ].join("\n");
+  assert.equal(stripPlatformBoilerplate(legacy), "- Real highlight");
+  const current = ["- Real highlight", "", "---", "", PLATFORM_INSTALL_NOTES].join("\n");
+  assert.equal(stripPlatformBoilerplate(current), "- Real highlight");
+});

@@ -5,6 +5,7 @@
 // `<resources>/nsh/runtime/node[.exe]` beside `bundle.nshc`, then the app copies
 // it into its data directory before long-lived daemons use it.
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -13,9 +14,14 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
 const PACKAGE_TARGETS = {
   "darwin-arm64": { artifactPlatform: "macos-aarch64", archive: "tar.gz", executable: "node" },
+  "darwin-x64": { artifactPlatform: "macos-x86_64", archive: "tar.gz", executable: "node" },
   "win-x64": { artifactPlatform: "windows-x86_64", archive: "zip", executable: "node.exe" },
   "linux-x64": { artifactPlatform: "linux-x86_64", archive: "tar.gz", executable: "node" },
 };
+
+export function isDarwinTarget(target) {
+  return target === "darwin-arm64" || target === "darwin-x64";
+}
 
 function readJson(file) {
   return JSON.parse(fs.readFileSync(file, "utf8"));
@@ -44,7 +50,7 @@ function scanForNshResourceDir(dir, depth = 0) {
 
 /** Directory that nsh considers the package's resources/nsh directory. */
 export function findNshResourceDir(outDir, target) {
-  if (target === "darwin-arm64") {
+  if (isDarwinTarget(target)) {
     const mac = path.join(outDir, "pipi.app", "Contents", "Resources", "nsh");
     if (isNshResourceDir(mac)) return mac;
   }
@@ -55,7 +61,7 @@ export function findNshResourceDir(outDir, target) {
 
 /** The app directory that must be archived (`pipi.app` on macOS, the app folder elsewhere). */
 export function packageRootForResourceDir(resourceDir, target) {
-  if (target === "darwin-arm64") return path.dirname(path.dirname(path.dirname(resourceDir)));
+  if (isDarwinTarget(target)) return path.dirname(path.dirname(path.dirname(resourceDir)));
   return path.dirname(resourceDir);
 }
 
@@ -134,7 +140,7 @@ function archiveList(archive) {
 export function archiveRuntimeEntry({ target, packageRoot }) {
   const spec = PACKAGE_TARGETS[target];
   const root = path.basename(packageRoot);
-  return target === "darwin-arm64"
+  return isDarwinTarget(target)
     ? `${root}/Contents/Resources/nsh/runtime/${spec.executable}`
     : `${root}/nsh/runtime/${spec.executable}`;
 }
@@ -194,12 +200,69 @@ export function installNodeRuntime({
   return { skipped: false, resourceDir, destination, archive: canonicalArchive, archives, entry: entries[0], installer };
 }
 
+function sha256File(filePath) {
+  return createHash("sha256").update(fs.readFileSync(filePath)).digest("hex");
+}
+
+/**
+ * Recomputes `size` and `sha256` for the bundled Node binary inside `runtimeDir`
+ * and atomically updates `node-runtime.json`, preserving all other metadata fields.
+ * Must run after `codesign` mutates `runtime/node` and before sealing `pipi.app`.
+ */
+export function syncRuntimeMetadata(runtimeDir) {
+  const metadataFile = path.join(runtimeDir, "node-runtime.json");
+  if (!fs.existsSync(metadataFile)) throw new Error(`missing runtime metadata: ${metadataFile}`);
+  const metadata = readJson(metadataFile);
+  if (!metadata || typeof metadata !== "object" || Array.isArray(metadata)) {
+    throw new Error(`invalid runtime metadata: ${metadataFile}`);
+  }
+  const file = metadata.file || "node";
+  const binary = path.join(runtimeDir, file);
+  const stat = fs.existsSync(binary) ? fs.statSync(binary) : undefined;
+  if (!stat?.isFile() || stat.size === 0) throw new Error(`runtime binary is missing or empty: ${binary}`);
+  const updated = {
+    ...metadata,
+    size: stat.size,
+    sha256: sha256File(binary),
+  };
+  const tmp = `${metadataFile}.tmp-${process.pid}`;
+  fs.writeFileSync(tmp, `${JSON.stringify(updated, null, 2)}\n`);
+  fs.renameSync(tmp, metadataFile);
+  return { metadataFile, binary, metadata: updated };
+}
+
+/**
+ * Verifies that `runtimeDir/node-runtime.json` matches the on-disk runtime binary's
+ * exact byte size and SHA-256 digest.
+ */
+export function verifyRuntimeMetadata(runtimeDir) {
+  const metadataFile = path.join(runtimeDir, "node-runtime.json");
+  if (!fs.existsSync(metadataFile)) throw new Error(`missing runtime metadata: ${metadataFile}`);
+  const metadata = readJson(metadataFile);
+  if (!metadata || typeof metadata !== "object" || Array.isArray(metadata)) {
+    throw new Error(`invalid runtime metadata: ${metadataFile}`);
+  }
+  const file = metadata.file || "node";
+  const binary = path.join(runtimeDir, file);
+  const stat = fs.existsSync(binary) ? fs.statSync(binary) : undefined;
+  if (!stat?.isFile() || stat.size === 0) throw new Error(`runtime binary is missing or empty: ${binary}`);
+  if (metadata.size !== stat.size) {
+    throw new Error(`runtime metadata size mismatch for ${binary}: metadata=${metadata.size}, disk=${stat.size}`);
+  }
+  const actualSha = sha256File(binary);
+  if (typeof metadata.sha256 !== "string" || metadata.sha256.toLowerCase() !== actualSha) {
+    throw new Error(`runtime metadata sha256 mismatch for ${binary}: metadata=${metadata.sha256}, disk=${actualSha}`);
+  }
+  return { metadataFile, binary, size: stat.size, sha256: actualSha, metadata };
+}
+
 function parseArgs(argv) {
   const args = { required: false };
   for (let i = 0; i < argv.length; i += 1) {
     if (argv[i] === "--target") args.target = argv[++i];
     else if (argv[i] === "--out") args.outDir = path.resolve(argv[++i]);
     else if (argv[i] === "--runtime") args.runtimeDir = path.resolve(argv[++i]);
+    else if (argv[i] === "--sync-metadata") args.syncMetadataDir = path.resolve(argv[++i]);
     else if (argv[i] === "--required") args.required = true;
     else if (argv[i] === "--help" || argv[i] === "-h") args.help = true;
     else throw new Error(`unknown argument: ${argv[i]}`);
@@ -210,10 +273,16 @@ function parseArgs(argv) {
 function main() {
   const args = parseArgs(process.argv.slice(2));
   if (args.help) {
-    console.log("usage: node scripts/install-node-runtime.mjs --target darwin-arm64|win-x64|linux-x64 [--out .nsh/out] [--runtime .node-runtime/<target>] [--required]");
+    console.log("usage: node scripts/install-node-runtime.mjs --target darwin-arm64|darwin-x64|win-x64|linux-x64 [--out .nsh/out] [--runtime .node-runtime/<target>] [--required] | --sync-metadata <runtime-dir>");
     return;
   }
-  if (!args.target) throw new Error("pass --target darwin-arm64, win-x64 or linux-x64");
+  if (args.syncMetadataDir) {
+    syncRuntimeMetadata(args.syncMetadataDir);
+    const verified = verifyRuntimeMetadata(args.syncMetadataDir);
+    console.log(`synced and verified runtime metadata: ${verified.metadataFile} (${verified.size} bytes, sha256 ${verified.sha256})`);
+    return;
+  }
+  if (!args.target) throw new Error("pass --target darwin-arm64, darwin-x64, win-x64 or linux-x64");
   const result = installNodeRuntime({ ...args, log: (line) => console.log(line) });
   if (result.skipped) console.log(result.reason);
 }

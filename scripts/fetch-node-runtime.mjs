@@ -21,6 +21,13 @@ export const RUNTIME_TARGETS = {
     member: "bin/node",
     file: "node",
   },
+  "darwin-x64": {
+    nodePlatform: "darwin",
+    archiveSuffix: "darwin-x64.tar.xz",
+    archiveKind: "tar",
+    member: "bin/node",
+    file: "node",
+  },
   "win-x64": {
     nodePlatform: "win",
     archiveSuffix: "win-x64.zip",
@@ -43,6 +50,7 @@ export function normalizeVersion(version = NODE_LTS_VERSION) {
 
 export function defaultRuntimeTarget(platform = process.platform, arch = process.arch) {
   if (platform === "darwin" && arch === "arm64") return "darwin-arm64";
+  if (platform === "darwin" && arch === "x64") return "darwin-x64";
   if (platform === "win32" && arch === "x64") return "win-x64";
   if (platform === "linux" && arch === "x64") return "linux-x64";
   return undefined;
@@ -213,11 +221,11 @@ function parseArgs(argv) {
 async function main() {
   const args = parseArgs(process.argv.slice(2));
   if (args.help) {
-    console.log("usage: node scripts/fetch-node-runtime.mjs --target darwin-arm64|win-x64|linux-x64 [--version 22.23.5]");
+    console.log("usage: node scripts/fetch-node-runtime.mjs --target darwin-arm64|darwin-x64|win-x64|linux-x64 [--version 22.23.5]");
     return;
   }
   const target = args.target || defaultRuntimeTarget();
-  if (!target) throw new Error("pass --target darwin-arm64, win-x64 or linux-x64");
+  if (!target) throw new Error("pass --target darwin-arm64, darwin-x64, win-x64 or linux-x64");
   const result = await fetchNodeRuntime({ target, version: args.version, log: (line) => console.log(line) });
   console.log(`${result.cached ? "reused" : "fetched"} ${result.binary}`);
 }

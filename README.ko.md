@@ -89,6 +89,7 @@ Super Agent를 더 만들 수도 있습니다. 각 Super Agent는 자체 폴더,
 | 플랫폼 | 설치 패키지 | 요구 사항 |
 | --- | --- | --- |
 | **macOS** (Apple Silicon) | `pipi-*-mac-arm64.dmg` | macOS 14 이상, 서명 및 공증 완료 |
+| **macOS** (Intel) | `pipi-*-mac-x64.dmg` | macOS 14 이상, 서명 및 공증 완료 |
 | **Windows** (x64) | `pipi-*-windows-x64*.zip` / `setup.exe` | Windows 10 (1809) 이상. 현재 빌드는 서명되어 있지 않으므로 처음 실행할 때 SmartScreen 확인이 나타날 수 있습니다 |
 | **Linux** (x64) | `pipi-*-linux-x64.tar.gz` | GTK 4.14 이상(Ubuntu 24.04 이상) |
 

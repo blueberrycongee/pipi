@@ -34,12 +34,26 @@ jobs:
       - run: node scripts/check-agent-invariants.mjs
       - run: node scripts/extract-i18n.mjs --check
       - name: Static rules, their negative suites, and the sidecar contracts
-        run: node --test --test-concurrency=1 scripts/check-agent-invariants.test.mjs sidecar/sidecar-assets.test.mjs sidecar/daemon-client-fingerprint.test.mjs sidecar/arch-invariants.test.mjs
+        run: node --test --test-concurrency=1 scripts/check-agent-invariants.test.mjs scripts/release-workflow.test.mjs scripts/fetch-node-runtime.test.mjs scripts/release-notes.test.mjs scripts/macos-arch-release.test.mjs sidecar/sidecar-assets.test.mjs sidecar/daemon-client-fingerprint.test.mjs sidecar/arch-invariants.test.mjs
 
   macos:
-    name: Build, sign, notarize, verify
+    name: Build, sign, notarize, verify (macOS ${{ matrix.arch }})
     runs-on: macos-15
     timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            artifact: pipi-mac-arm64
+            dmg_glob: release/pipi-*-mac-arm64.dmg
+            update_glob: release/pipi-*-macos-aarch64.tar.gz
+            verification_file: release/verification-mac-arm64.json
+          - arch: x64
+            artifact: pipi-mac-x64
+            dmg_glob: release/pipi-*-mac-x64.dmg
+            update_glob: release/pipi-*-macos-x86_64.tar.gz
+            verification_file: release/verification-mac-x64.json
     env:
       PIPI_RELEASE_TEAM_ID: ${{ secrets.PIPI_RELEASE_TEAM_ID }}
       PIPI_RELEASE_SIGN_ID: ${{ secrets.PIPI_RELEASE_SIGN_ID }}
@@ -57,8 +71,13 @@ jobs:
       - run: nsh check .
       # The full gate: static rules, their negative suites, and the mounted
       # runtime invariants (`nsh test tests/arch-invariants.test.ts`, motion,
-      # i18n coverage, the sidecar manifest).
-      - run: npm run check:invariants
+      # i18n coverage, the sidecar manifest). Runs on the arm64 matrix leg;
+      # both legs share the same macos-15 runner image.
+      - if: matrix.arch == 'arm64'
+        run: npm run check:invariants
+      - name: Install Rust x86_64 target for Intel macOS cross-build
+        if: matrix.arch == 'x64'
+        run: rustup target add x86_64-apple-darwin
       - name: Install release credentials
         env:
           PIPI_RELEASE_CERTIFICATE_P12: ${{ secrets.PIPI_RELEASE_CERTIFICATE_P12 }}
@@ -68,14 +87,14 @@ jobs:
           node scripts/install-notary-key.mjs
           node scripts/import-release-signing.mjs
       - name: Build, sign, notarize and verify
-        run: node scripts/release-macos.mjs
+        run: node scripts/release-macos.mjs --arch ${{ matrix.arch }}
       - uses: actions/upload-artifact@v4
         with:
-          name: pipi-mac-arm64
+          name: ${{ matrix.artifact }}
           path: |
-            release/pipi-*-mac-arm64.dmg
-            release/pipi-*-macos-aarch64.tar.gz
-            release/verification.json
+            ${{ matrix.dmg_glob }}
+            ${{ matrix.update_glob }}
+            ${{ matrix.verification_file }}
           if-no-files-found: error
           retention-days: 30
       - name: Remove release credentials
@@ -174,7 +193,7 @@ jobs:
 
   release:
     name: GitHub Release
-    needs: [macos, windows, linux]
+    needs: [invariants, macos, windows, linux]
     if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
     permissions:
@@ -210,8 +229,44 @@ jobs:
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
           node -e '
-            const v = require("./dist/verification.json");
-            if ("v" + v.version !== process.env.RELEASE_TAG) throw Error("Artifact version does not match tag");
+            const crypto = require("node:crypto");
+            const fs = require("node:fs");
+            const tag = process.env.RELEASE_TAG;
+            const v = tag.replace(/^v/, "");
+            const sha256File = (p) => crypto.createHash("sha256").update(fs.readFileSync(p)).digest("hex");
+            const expected = [
+              { file: "dist/verification-mac-arm64.json", arch: "arm64", machOArch: "arm64", dmg: `pipi-${v}-mac-arm64.dmg`, update: `pipi-${v}-macos-aarch64.tar.gz` },
+              { file: "dist/verification-mac-x64.json", arch: "x64", machOArch: "x86_64", dmg: `pipi-${v}-mac-x64.dmg`, update: `pipi-${v}-macos-x86_64.tar.gz` },
+            ];
+            for (const item of expected) {
+              if (!fs.existsSync(item.file)) throw Error(`Missing macOS verification receipt: ${item.file}`);
+              const receipt = JSON.parse(fs.readFileSync(item.file, "utf8"));
+              if ("v" + receipt.version !== tag) throw Error(`${item.file} version v${receipt.version} does not match tag ${tag}`);
+              if (process.env.GITHUB_SHA && receipt.commit !== process.env.GITHUB_SHA) {
+                throw Error(`${item.file} commit ${receipt.commit} does not match GITHUB_SHA ${process.env.GITHUB_SHA}`);
+              }
+              if (receipt.arch !== item.arch || receipt.machOArch !== item.machOArch) {
+                throw Error(`${item.file} arch mismatch: got ${receipt.arch}/${receipt.machOArch}`);
+              }
+              if (receipt.artifact?.file !== item.dmg) {
+                throw Error(`${item.file} artifact.file mismatch: expected ${item.dmg}, got ${receipt.artifact?.file}`);
+              }
+              if (receipt.updateArchive?.file !== item.update) {
+                throw Error(`${item.file} updateArchive.file mismatch: expected ${item.update}, got ${receipt.updateArchive?.file}`);
+              }
+              const dmgPath = `dist/${item.dmg}`;
+              const updatePath = `dist/${item.update}`;
+              if (!fs.existsSync(dmgPath)) throw Error(`Missing macOS DMG: ${dmgPath}`);
+              if (!fs.existsSync(updatePath)) throw Error(`Missing macOS update archive: ${updatePath}`);
+              const actualDmgSha = sha256File(dmgPath);
+              if (actualDmgSha !== receipt.artifact?.sha256) {
+                throw Error(`${dmgPath} SHA-256 mismatch: expected ${receipt.artifact?.sha256}, got ${actualDmgSha}`);
+              }
+              const actualUpdateSha = sha256File(updatePath);
+              if (actualUpdateSha !== receipt.updateArchive?.sha256) {
+                throw Error(`${updatePath} SHA-256 mismatch: expected ${receipt.updateArchive?.sha256}, got ${actualUpdateSha}`);
+              }
+            }
           '
           # actions/checkout@v4 rewrites refs/tags/<tag> to point directly to the target commit,
           # dropping the annotated tag object; restore the real tag ref so release-notes.mjs reads its body.
@@ -234,6 +289,7 @@ jobs:
           # receipts are assets, not manifest entries.
           nsh update-manifest \
             "dist/pipi-$v-macos-aarch64.tar.gz" \
+            "dist/pipi-$v-macos-x86_64.tar.gz" \
             "dist/pipi-$v-windows-x86_64.zip" \
             "dist/pipi-$v-linux-x86_64.tar.gz" \
             --base-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$RELEASE_TAG" \

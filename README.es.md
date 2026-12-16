@@ -89,6 +89,7 @@ Consigue la versión más reciente en [GitHub Releases](https://github.com/blueb
 | Plataforma | Paquete | Requisitos |
 | --- | --- | --- |
 | **macOS** (Apple Silicon) | `pipi-*-mac-arm64.dmg` | macOS 14+, firmado y notarizado |
+| **macOS** (Intel) | `pipi-*-mac-x64.dmg` | macOS 14+, firmado y notarizado |
 | **Windows** (x64) | `pipi-*-windows-x64*.zip` / `setup.exe` | Windows 10 (1809)+; el paquete no está firmado, así que SmartScreen puede pedir confirmación |
 | **Linux** (x64) | `pipi-*-linux-x64.tar.gz` | GTK 4.14+ (Ubuntu 24.04 o posterior) |
 

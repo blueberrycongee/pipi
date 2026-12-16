@@ -89,6 +89,7 @@ Get the latest build from [GitHub Releases](https://github.com/blueberrycongee/p
 | Platform | Package | Requirements |
 | --- | --- | --- |
 | **macOS** (Apple Silicon) | `pipi-*-mac-arm64.dmg` | macOS 14+, signed and notarized |
+| **macOS** (Intel) | `pipi-*-mac-x64.dmg` | macOS 14+, signed and notarized |
 | **Windows** (x64) | `pipi-*-windows-x64*.zip` / `setup.exe` | Windows 10 (1809)+; the build is unsigned, so SmartScreen may ask for confirmation |
 | **Linux** (x64) | `pipi-*-linux-x64.tar.gz` | GTK 4.14+ (Ubuntu 24.04 or newer) |
 

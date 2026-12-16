@@ -46,6 +46,9 @@ jobs:
           node --test --test-concurrency=1
           scripts/check-agent-invariants.test.mjs
           scripts/release-workflow.test.mjs
+          scripts/fetch-node-runtime.test.mjs
+          scripts/release-notes.test.mjs
+          scripts/macos-arch-release.test.mjs
           sidecar/sidecar-assets.test.mjs
           sidecar/daemon-client-fingerprint.test.mjs
           sidecar/arch-invariants.test.mjs

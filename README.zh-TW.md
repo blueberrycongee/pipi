@@ -89,6 +89,7 @@ Pip 是預設的 Super Agent，釘選在側邊欄頂部。它不是每次任務�
 | 平台 | 安裝檔 | 系統需求 |
 | --- | --- | --- |
 | **macOS** (Apple Silicon) | `pipi-*-mac-arm64.dmg` | macOS 14+，已簽署並公證 |
+| **macOS** (Intel) | `pipi-*-mac-x64.dmg` | macOS 14+，已簽署並公證 |
 | **Windows** (x64) | `pipi-*-windows-x64*.zip` / `setup.exe` | Windows 10 (1809)+；目前安裝檔尚未簽署，首次執行若遇 SmartScreen 提示，請確認後繼續執行 |
 | **Linux** (x64) | `pipi-*-linux-x64.tar.gz` | GTK 4.14+（Ubuntu 24.04 以上） |
 

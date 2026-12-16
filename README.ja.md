@@ -89,6 +89,7 @@ Super Agent はほかにも作れます。それぞれに専用のフォルダ�
 | プラットフォーム | パッケージ | 必要条件 |
 | --- | --- | --- |
 | **macOS** (Apple Silicon) | `pipi-*-mac-arm64.dmg` | macOS 14 以降、署名・公証済み |
+| **macOS** (Intel) | `pipi-*-mac-x64.dmg` | macOS 14 以降、署名・公証済み |
 | **Windows** (x64) | `pipi-*-windows-x64*.zip` / `setup.exe` | Windows 10 (1809) 以降。現在のビルドは未署名のため、SmartScreen で確認が表示される場合があります |
 | **Linux** (x64) | `pipi-*-linux-x64.tar.gz` | GTK 4.14 以降（Ubuntu 24.04 以降） |
 

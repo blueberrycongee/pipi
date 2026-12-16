@@ -79,6 +79,7 @@ Super Agent 会直接帮你建好一条自动化，盯网页、盯 GitHub Releas
 直接去 [GitHub Releases](https://github.com/blueberrycongee/pipi/releases) 下对应安装包：
 
 * **macOS (Apple Silicon)**：`pipi-*-mac-arm64.dmg`（macOS 14+）
+* **macOS (Intel)**：`pipi-*-mac-x64.dmg`（macOS 14+）
 * **Windows (x64)**：`pipi-*-windows-x64*.zip` / `setup.exe`
 * **Linux (x64)**：`pipi-*-linux-x64.tar.gz`（GTK 4.14+）
 

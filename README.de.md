@@ -89,6 +89,7 @@ Den aktuellen Build findest du auf [GitHub Releases](https://github.com/blueberr
 | Plattform | Paket | Anforderungen |
 | --- | --- | --- |
 | **macOS** (Apple Silicon) | `pipi-*-mac-arm64.dmg` | macOS 14+, signiert und notarisiert |
+| **macOS** (Intel) | `pipi-*-mac-x64.dmg` | macOS 14+, signiert und notarisiert |
 | **Windows** (x64) | `pipi-*-windows-x64*.zip` / `setup.exe` | Windows 10 (1809)+; der Build ist derzeit nicht signiert, daher kann SmartScreen beim ersten Start eine Bestätigung verlangen |
 | **Linux** (x64) | `pipi-*-linux-x64.tar.gz` | GTK 4.14+ (Ubuntu 24.04 oder neuer) |
 

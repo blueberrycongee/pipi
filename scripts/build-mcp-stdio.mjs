@@ -89,7 +89,7 @@ function parseArgs(argv) {
 function main() {
   const args = parseArgs(process.argv.slice(2));
   if (args.help) {
-    console.log("usage: node scripts/build-mcp-stdio.mjs [--out <path> | --app <pipi.app>] [--arch arm64] [--cc clang]");
+    console.log("usage: node scripts/build-mcp-stdio.mjs [--out <path> | --app <pipi.app>] [--arch arm64|x86_64] [--cc clang]");
     return;
   }
   buildMcpStdio({ ...args, log: (line) => console.log(line) });

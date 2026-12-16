@@ -808,6 +808,7 @@ interface RuntimeTree {
 /** The Node distribution target for this host, using nsh's platform/arch names. */
 export function runtimeTargetForPlatform(platform = process.platform, arch = process.arch): string | undefined {
   if (platform === "macos" && arch === "aarch64") return "darwin-arm64";
+  if (platform === "macos" && arch === "x86_64") return "darwin-x64";
   if (platform === "windows" && arch === "x86_64") return "win-x64";
   if (platform === "linux" && arch === "x86_64") return "linux-x64";
   return undefined;

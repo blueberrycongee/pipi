@@ -11,6 +11,16 @@ Format guidelines for contributors and agents are defined in `AGENTS.md` (`## Re
 
 ### Fixed
 
+## v0.3.18 (2026-12-16)
+
+### New
+
+- **Intel Mac (x86_64) support**: Added a signed and notarized Intel Mac installer (`pipi-0.3.18-mac-x64.dmg`) alongside Apple Silicon (`mac-arm64.dmg`), with an embedded `darwin-x64` Node 22 LTS runtime, native `x86_64` MCP stdio proxy, and `macos-x86_64` in-app auto-updates.
+
+### Improved
+
+- **Hardened macOS runtime & release integrity**: Syncs and verifies `node-runtime.json` byte size and SHA-256 after re-signing the embedded Node binary, enforces bundle-wide Mach-O architecture checks across all macOS executables, and tightens Hardened Runtime and dual-architecture release receipt SHA-256 verification.
+
 ## v0.3.17 (2026-12-16)
 
 ### Improved
