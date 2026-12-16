@@ -1802,3 +1802,141 @@ test("Cmd+W in a group chat with multiple tabs leaves the group back to chat ins
   await app.waitUntil(() => app.count("id:group-chat") === 0, { timeout: 3000 });
   await app.waitFor("id:composer-input");
 }, 30000);
+
+test("@mention sends accurate mentions and highlights exact spans for spaced, prefix-overlapping, CJK, duplicate-title, code/URL, and Unicode names", async () => {
+  const now = Date.now();
+  const group: GroupRecord = {
+    id: "g_mention_lpm",
+    name: "Longest Prefix Squad",
+    memberPersonaIds: ["default", "nsh", "nsh-architect", "polar-loop-app", "physio-scientist", "elodie", "rev-a", "rev-b"],
+    defaultPersonaId: "nsh",
+    lastActivePersonaId: "nsh",
+    lastActiveAt: now - 5_000,
+    createdAt: now - 90_000,
+    updatedAt: now - 5_000,
+    unreadCount: 0,
+    messages: [],
+  };
+  const app = await open("./Harness.tsx", {
+    width: 1180,
+    height: 780,
+    platform: "macos",
+    locale: "en-US",
+    clock: {},
+    storage: {
+      "harness.scenario": "welcome",
+      "harness.runDelay": "100",
+      "pipi.prefs.v1": JSON.stringify({
+        sidebarOpen: true,
+        onboardingCompleted: true,
+        pinnedPersonalAgentIds: ["default", "nsh", "nsh-architect", "polar-loop-app", "physio-scientist", `group:${group.id}`],
+      }),
+      "harness.daemonSessions": JSON.stringify([
+        personaSeed("default", "Pip", now - 90_000),
+        personaSeed("nsh", "nsh", now - 85_000),
+        personaSeed("nsh-architect", "nsh 架构师", now - 80_000),
+        personaSeed("polar-loop-app", "Polar Loop App", now - 75_000),
+        personaSeed("physio-scientist", "生理算法科学家", now - 70_000),
+        personaSeed("elodie", "Élodie", now - 65_000),
+        personaSeed("rev-a", "Reviewer", now - 60_000),
+        personaSeed("rev-b", "Reviewer", now - 55_000),
+      ]),
+      "harness.groups": JSON.stringify([group]),
+    },
+  });
+  await openSeededGroup(app, group.id);
+  await app.waitFor("id:group-composer-input");
+
+  // 1. Autocomplete keeps multi-word spaced queries open and completes cleanly.
+  await app.type("id:group-composer-input", "@Polar L");
+  await app.waitFor("id:group-mention-polar-loop-app");
+  await app.press("id:group-mention-polar-loop-app");
+  expect(app.value("id:group-composer-input")).toBe("@Polar Loop App ");
+  expect(app.count("id:group-mention-popup")).toBe(0);
+
+  // 2. Selecting prefix member `nsh` closes the popup instead of immediately reopening for `nsh 架构师`.
+  await app.clear("id:group-composer-input");
+  await app.type("id:group-composer-input", "@ns");
+  await app.waitFor("id:group-mention-nsh");
+  await app.waitFor("id:group-mention-nsh-architect");
+  await app.press("id:group-mention-nsh");
+  expect(app.value("id:group-composer-input")).toBe("@nsh ");
+  await app.waitUntil(() => app.count("id:group-mention-popup") === 0, { timeout: 2000 });
+
+  // 3. Selecting a member with a duplicate title (`Reviewer`) inserts its unique `@personaId ` and routes to it.
+  await app.clear("id:group-composer-input");
+  await app.type("id:group-composer-input", "@Rev");
+  await app.waitFor("id:group-mention-rev-b");
+  await app.press("id:group-mention-rev-b");
+  expect(app.value("id:group-composer-input")).toBe("@rev-b ");
+  await app.waitUntil(() => app.count("id:group-mention-popup") === 0, { timeout: 2000 });
+
+  // 4. IME composition pauses the mention popup until composition ends.
+  await app.clear("id:group-composer-input");
+  await app.type("id:group-composer-input", "@");
+  await app.waitFor("id:group-mention-popup");
+  await app.compose("id:group-composer-input", "shengli");
+  await app.waitUntil(() => app.count("id:group-mention-popup") === 0, { timeout: 2000 });
+  await app.compose("id:group-composer-input", "");
+  await app.waitFor("id:group-mention-popup", { timeout: 2000 });
+
+  // 5. Typing an email, inline code, or URL does not trigger the mention popup.
+  for (const probe of ["foo@Pip", "foo+@Pip", "`@Pip", "https://example.org/@Pip"]) {
+    await app.clear("id:group-composer-input");
+    await app.type("id:group-composer-input", probe);
+    await app.wait(30);
+    expect(app.count("id:group-mention-popup")).toBe(0);
+  }
+
+  // 6. Multi-word spaced mention overrides sticky `nsh` and renders bold across the full `@Polar Loop App` span.
+  await app.clear("id:group-composer-input");
+  await app.type("id:group-composer-input", "@Polar Loop App 帮我看下");
+  await app.submit("id:group-composer-input");
+  await app.waitFor("text:Polar Loop App here — I received “@Polar Loop App 帮我看下”.", { timeout: 4000 });
+  expect(app.spanStyle("id:group-user-bubble >> nth=0 >> text:@Polar Loop App").fontWeight).toBeGreaterThanOrEqual(600);
+  expect(app.spanStyle("id:group-user-bubble >> nth=0 >> text:App").fontWeight).toBeGreaterThanOrEqual(600);
+  expect(app.spanStyle("id:group-user-bubble >> nth=0 >> text:帮我看下").fontWeight).toBe(400);
+
+  // 7. Multi-space prefix-overlapping `@nsh  架构师` routes to `nsh 架构师` (not `nsh`) and bolds `@nsh  架构师`.
+  await app.type("id:group-composer-input", "@nsh  架构师 帮我看下");
+  await app.submit("id:group-composer-input");
+  await app.waitFor("text:nsh 架构师 here — I received “@nsh  架构师 帮我看下”.", { timeout: 4000 });
+  expect(app.spanStyle("id:group-user-bubble >> nth=1 >> text:@nsh  架构师").fontWeight).toBeGreaterThanOrEqual(600);
+  expect(app.spanStyle("id:group-user-bubble >> nth=1 >> text:架构师").fontWeight).toBeGreaterThanOrEqual(600);
+  expect(app.spanStyle("id:group-user-bubble >> nth=1 >> text:帮我看下").fontWeight).toBe(400);
+
+  // 8. Chinese name with direct punctuation routes to `生理算法科学家` and bolds `@生理算法科学家` (not the comma).
+  await app.type("id:group-composer-input", "@生理算法科学家，帮我看下");
+  await app.submit("id:group-composer-input");
+  await app.waitFor("text:生理算法科学家 here — I received “@生理算法科学家，帮我看下”.", { timeout: 4000 });
+  expect(app.spanStyle("id:group-user-bubble >> nth=2 >> text:@生理算法科学家").fontWeight).toBeGreaterThanOrEqual(600);
+  expect(app.spanStyle("id:group-user-bubble >> nth=2 >> text:，帮我看下").fontWeight).toBe(400);
+
+  // 9. Unicode case folding (`@élodie`) routes to `Élodie` and bolds `@élodie`.
+  await app.type("id:group-composer-input", "@élodie 帮我看下");
+  await app.submit("id:group-composer-input");
+  await app.waitFor("text:Élodie here — I received “@élodie 帮我看下”.", { timeout: 4000 });
+  expect(app.spanStyle("id:group-user-bubble >> nth=3 >> text:@élodie").fontWeight).toBeGreaterThanOrEqual(600);
+  expect(app.spanStyle("id:group-user-bubble >> nth=3 >> text:帮我看下").fontWeight).toBe(400);
+
+  // 10. Inline code `` `@Pip` `` and bare URL do NOT hijack real mentions, and only the real mention span is bolded.
+  await app.type("id:group-composer-input", "`@Pip` 请 @nsh 看");
+  await app.submit("id:group-composer-input");
+  await app.waitFor("text:nsh here — I received “@Pip 请 @nsh 看”.", { timeout: 4000 });
+  expect(app.spanStyle("id:group-user-bubble >> nth=4 >> text:@Pip").fontWeight).toBe(400);
+  expect(app.spanStyle("id:group-user-bubble >> nth=4 >> text:@nsh").fontWeight).toBeGreaterThanOrEqual(600);
+
+  await app.type("id:group-composer-input", "https://example.org/@Pip/42 请 @Pip你好");
+  await app.submit("id:group-composer-input");
+  await app.waitFor("text:Pip here — I received “https://example.org/@Pip/42 请 @Pip你好”.", { timeout: 4000 });
+  expect(app.spanStyle("id:group-user-bubble >> nth=5 >> text:https://example.org/@Pip/42").fontWeight).toBe(400);
+  expect(app.spanStyle("id:group-user-bubble >> nth=5 >> text:@Pip你好").fontWeight).toBeGreaterThanOrEqual(600);
+  expect(app.spanStyle("id:group-user-bubble >> nth=5 >> text:你好").fontWeight).toBe(400);
+
+  // 11. Email (`foo+@Pip.com`) and ASCII continuation (`@Pipelines`) stay unbolded (400).
+  await app.type("id:group-composer-input", "联系 foo+@Pip.com 和 @Pipelines");
+  await app.submit("id:group-composer-input");
+  await app.waitFor("text:Pip here — I received “联系 foo+@Pip.com 和 @Pipelines”.", { timeout: 4000 });
+  expect(app.spanStyle("id:group-user-bubble >> nth=6 >> text:@Pip.com").fontWeight).toBe(400);
+  expect(app.spanStyle("id:group-user-bubble >> nth=6 >> text:@Pipelines").fontWeight).toBe(400);
+}, 35000);

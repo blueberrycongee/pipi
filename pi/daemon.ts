@@ -76,6 +76,8 @@ export interface DaemonSession {
   file?: string;
   /** Ordered predecessor engine segments (oldest → newest) persisted by the daemon across engine switches. */
   lineage?: SessionLineageSegment[];
+  /** Monotonic counter incremented each time a confirmed `new_session` resets this session's transcript and lineage. */
+  resetSeq?: number;
   agentId: string;
   agentName: string;
   driver: string;
@@ -1014,7 +1016,7 @@ export class DaemonClient {
   }
 
   /** The daemon's in-process probe of installed agent harnesses. */
-  async probeAgents(input: { overrides?: Record<string, unknown>; customAgents?: CustomAgentConfig[] }): Promise<AgentHarnessStatus[]> {
+  async probeAgents(input: { overrides?: Record<string, unknown>; customAgents?: CustomAgentConfig[]; force?: boolean }): Promise<AgentHarnessStatus[]> {
     const res = await this.call<{ agents: AgentHarnessStatus[] }>("probe_agents", { input });
     return Array.isArray(res.agents) ? res.agents : [];
   }

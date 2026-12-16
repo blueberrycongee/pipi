@@ -1,5 +1,5 @@
 import { expect, test } from "nsh/test";
-import { composeDocMessage, composeReplyMessage, plainMarkdown, splitDocMessage, splitReplyMessage, stripReplyMessage, titleWords } from "./doc-wire";
+import { composeDocMessage, composeReplyMessage, extractEscapedWikilinks, mergeEscapedWikilinkPlans, plainMarkdown, restoreMarkdownWikilinks, splitDocMessage, splitReplyMessage, stripReplyMessage, titleWords } from "./doc-wire";
 
 // A document riding on a message: what goes to the agent, and what the bubble reads back.
 //
@@ -69,6 +69,99 @@ test("a hard break is its line break; structure stays", () => {
 test("a stray backtick stops at its paragraph", () => {
   expect(plainMarkdown("it\\`s a\\_b\n\nnext c\\_d")).toBe("it`s a_b\n\nnext c_d");
   expect(plainMarkdown("open ` never closed a\\_b\n\nnext c\\_d")).toBe("open ` never closed a\\_b\n\nnext c_d");
+});
+
+test("restoreMarkdownWikilinks unescapes wikilinks and embeds while leaving links, tables, and code intact", () => {
+  expect(restoreMarkdownWikilinks("tags:: \\[\\[工具/应用\\]\\]")).toBe("tags:: [[工具/应用]]");
+  expect(restoreMarkdownWikilinks("See \\[\\[Page\\|Alias\\]\\], \\[\\[a/b\\]\\], and \\!\\[\\[img\\_1.png\\]\\]")).toBe(
+    "See [[Page|Alias]], [[a/b]], and ![[img_1.png]]",
+  );
+  expect(restoreMarkdownWikilinks("\\[\\[foo\\_bar\\_baz\\]\\] and \\[\\[\\_index\\]\\] and \\[\\[R\\&D\\]\\]")).toBe(
+    "[[foo_bar_baz]] and [[_index]] and [[R&D]]",
+  );
+  expect(restoreMarkdownWikilinks("[label](https://example.com) and ![alt](a.png)")).toBe(
+    "[label](https://example.com) and ![alt](a.png)",
+  );
+  // Table pipes inside wikilinks stay escaped so GFM table cells are not split.
+  expect(restoreMarkdownWikilinks("| Col |\n| --- |\n| \\[\\[Page\\|Alias\\]\\] |")).toBe(
+    "| Col |\n| --- |\n| [[Page\\|Alias]] |",
+  );
+  // Inline code spans and fenced code blocks keep their exact backslashes.
+  expect(restoreMarkdownWikilinks("inline `\\[\\[code\\]\\]` and \\[\\[real\\]\\]")).toBe(
+    "inline `\\[\\[code\\]\\]` and [[real]]",
+  );
+  expect(restoreMarkdownWikilinks("```md\n\\[\\[fenced\\]\\]\n```\n\n\\[\\[outside\\]\\]")).toBe(
+    "```md\n\\[\\[fenced\\]\\]\n```\n\n[[outside]]",
+  );
+  expect(restoreMarkdownWikilinks("~~~md\n\\[\\[tilde\\]\\]\n~~~\n\n\\[\\[after\\]\\]")).toBe(
+    "~~~md\n\\[\\[tilde\\]\\]\n~~~\n\n[[after]]",
+  );
+});
+
+test("restoreMarkdownWikilinks respects explicit escaped literals, backslash parity, code blocks, quote fences, tables, underscores, and nesting", () => {
+  // 1. Mixed real + explicitly escaped occurrences of the same wikilink token.
+  const source = "Use \\[\\[Page\\]\\] to link [[Page]] and \\[\\[Other\\]\\].";
+  const plan = extractEscapedWikilinks(source);
+  const serialized = "Use \\[\\[Page\\]\\] to link \\[\\[Page\\]\\] and \\[\\[Other\\]\\].";
+  expect(restoreMarkdownWikilinks(serialized, { preserveEscaped: plan })).toBe(
+    "Use \\[\\[Page\\]\\] to link [[Page]] and \\[\\[Other\\]\\].",
+  );
+  // Simple Set preservation also works.
+  expect(restoreMarkdownWikilinks("\\[\\[Literal\\]\\] and \\[\\[Live\\]\\]", { preserveEscaped: new Set(["[[Literal]]"]) })).toBe(
+    "\\[\\[Literal\\]\\] and [[Live]]",
+  );
+
+  // 2. Backslash parity before `\[` and backticks.
+  expect(restoreMarkdownWikilinks("\\\\\\\\\\[\\[x\\]\\]")).toBe("\\\\\\\\[[x]]");
+  expect(restoreMarkdownWikilinks("\\\\`\\[\\[in_code\\]\\]` and \\\\\\`\\[\\[outside\\]\\]")).toBe(
+    "\\\\`\\[\\[in_code\\]\\]` and \\\\\\`[[outside]]",
+  );
+
+  // 3. 4-space and Tab indented code blocks stay untouched.
+  expect(restoreMarkdownWikilinks("    \\[\\[indented\\]\\]\n\t\\[\\[tabbed\\]\\]\n\n\\[\\[prose\\]\\]")).toBe(
+    "    \\[\\[indented\\]\\]\n\t\\[\\[tabbed\\]\\]\n\n[[prose]]",
+  );
+
+  // 4. Blockquote-nested code fences (`> ~~~` and `> ``` `) stay untouched.
+  expect(restoreMarkdownWikilinks("> ~~~md\n> \\[\\[quoted_fence\\]\\]\n> ~~~\n>\n> \\[\\[quoted_prose\\]\\]")).toBe(
+    "> ~~~md\n> \\[\\[quoted_fence\\]\\]\n> ~~~\n>\n> [[quoted_prose]]",
+  );
+  expect(restoreMarkdownWikilinks("> ```\n> \\[\\[quoted_bt\\]\\]\n> ```")).toBe(
+    "> ```\n> \\[\\[quoted_bt\\]\\]\n> ```",
+  );
+
+  // 5. GFM tables without leading `|` keep `\|` inside wikilinks so columns are not split.
+  expect(restoreMarkdownWikilinks("Col A | Col B\n--- | ---\n\\[\\[Page\\|Alias\\]\\] | ok")).toBe(
+    "Col A | Col B\n--- | ---\n[[Page\\|Alias]] | ok",
+  );
+
+  // 6. Leading and double underscores in filenames restore cleanly without creating emphasis.
+  expect(restoreMarkdownWikilinks("\\[\\[\\_my\\_note\\]\\] and \\[\\[a\\_\\_b\\]\\] and \\[\\[dir/\\_index\\]\\]")).toBe(
+    "[[_my_note]] and [[a__b]] and [[dir/_index]]",
+  );
+
+  // 7. Nested bracket constructs and standard Markdown links are conservatively left untouched.
+  expect(restoreMarkdownWikilinks("\\[\\[outer \\[\\[inner\\]\\]\\]\\]")).toBe("\\[\\[outer \\[\\[inner\\]\\]\\]\\]");
+  expect(restoreMarkdownWikilinks("[label \\[\\[inside\\]\\]](https://example.com) and \\[\\[outside\\]\\]")).toBe(
+    "[label \\[\\[inside\\]\\]](https://example.com) and [[outside]]",
+  );
+
+  // 8. Line-context fingerprinting: deleting an earlier `[[Page]]` line never shifts/activates a later `\[\[Page\]\]`.
+  const twoLines = "First [[Page]] link.\n\nLiteral \\[\\[Page\\]\\] example.";
+  const twoLinePlan = extractEscapedWikilinks(twoLines);
+  expect(restoreMarkdownWikilinks("Literal \\[\\[Page\\]\\] example.", { preserveEscaped: twoLinePlan })).toBe(
+    "Literal \\[\\[Page\\]\\] example.",
+  );
+  // Adding a brand-new real `[[Page]]` on a new line still restores cleanly while the literal line stays escaped.
+  expect(
+    restoreMarkdownWikilinks("New \\[\\[Page\\]\\] link.\n\nLiteral \\[\\[Page\\]\\] example.", { preserveEscaped: twoLinePlan }),
+  ).toBe("New [[Page]] link.\n\nLiteral \\[\\[Page\\]\\] example.");
+
+  // 9. Merging plans preserves both original and inserted explicitly-escaped literals.
+  const merged = mergeEscapedWikilinkPlans(twoLinePlan, extractEscapedWikilinks("Inserted \\[\\[NewLiteral\\]\\] note."));
+  expect(
+    restoreMarkdownWikilinks("Literal \\[\\[Page\\]\\] example.\n\nInserted \\[\\[NewLiteral\\]\\] note.", { preserveEscaped: merged }),
+  ).toBe("Literal \\[\\[Page\\]\\] example.\n\nInserted \\[\\[NewLiteral\\]\\] note.");
 });
 
 test("inline document editor context instructs direct edits while staying invisible to bubbles and titles", () => {

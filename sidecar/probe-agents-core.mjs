@@ -28,66 +28,738 @@ function defaultModelEntry(provider, name) {
 
 async function readVersion(bin, args = ["--version"]) {
   try {
-    const { stdout, stderr } = await execBinary(bin, args, { env: childEnv(), timeout: 2500 });
-    const line = (stdout || stderr || "").trim().split("\n")[0]?.trim() || "";
-    return line.slice(0, 80);
+    const res = await execBinary(bin, args, { env: childEnv(), timeout: 2500 });
+    if (!res || res.code !== 0) return undefined;
+    const line = (res.stdout || res.stderr || "").trim().split("\n")[0]?.trim() || "";
+    return line ? line.slice(0, 80) : undefined;
   } catch {
     return undefined;
   }
 }
 
 // `--version` on every installed agent is a boot-time burst of CLI spawns whose
-// answer only changes when the binary does: the last result is kept per binary
-// path, keyed by (size, mtimeMs), at `<pipi-state-dir>/pipi-probe-cache.json`.
+// answer only changes when the binary or its underlying target/version-pointer
+// does: the last result is kept per binary path, keyed by a lightweight stat +
+// realpath + wrapper/managed-install fingerprint, at `<pipi-state-dir>/pipi-probe-cache.json`.
+const PROBE_CACHE_VERSION = 2;
+const MAX_WRAPPER_BYTES = 8192;
+const MAX_MARKER_BYTES = 65_536;
+const MAX_CURRENT_VERSION_BYTES = 256;
+const MAX_SHIM_META_BYTES = 16_384;
+const MANAGED_RELEASE_VERSION_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
+const SAFE_PKG_NAME_RE = /^(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/i;
 const probeCachePath = () => path.join(pipiStateDir(), "pipi-probe-cache.json");
 
-async function loadProbeCache() {
+function stripBom(raw) {
+  return typeof raw === "string" ? raw.replace(/^\uFEFF/, "") : "";
+}
+
+function toPosixPath(value) {
+  return `${value ?? ""}`.replace(/\\/g, "/");
+}
+
+function statStamp(filePath) {
   try {
-    const parsed = JSON.parse(await fsp.readFile(probeCachePath(), "utf8"));
-    if (parsed?.version === 1 && parsed.bins && typeof parsed.bins === "object") return parsed.bins;
+    const s = fs.statSync(filePath);
+    return `${s.size}:${Math.trunc(s.mtimeMs)}`;
+  } catch {
+    return "missing";
+  }
+}
+
+function lstatStamp(filePath) {
+  try {
+    const s = fs.lstatSync(filePath);
+    return `${s.size}:${Math.trunc(s.mtimeMs)}`;
+  } catch {
+    return "missing";
+  }
+}
+
+/**
+ * Reads at most `maxBytes` from a verified regular file using `openSync`/`readSync`,
+ * preventing unbounded reads or blocking on FIFOs/device nodes/huge binaries.
+ * Falls back cleanly to mocked `fsImpl` objects in unit tests.
+ */
+export function readBoundedRegularFile(filePath, maxBytes, fsImpl = fs) {
+  if (!filePath || typeof filePath !== "string" || !Number.isFinite(maxBytes) || maxBytes <= 0) return undefined;
+  try {
+    if (typeof fsImpl.openSync === "function" && typeof fsImpl.readSync === "function" && typeof fsImpl.closeSync === "function") {
+      const s = fsImpl.statSync?.(filePath);
+      if (!s || (typeof s.isFile === "function" && !s.isFile())) return undefined;
+      const toRead = Math.min(s.size, maxBytes);
+      if (toRead <= 0) return Buffer.alloc(0);
+      const fd = fsImpl.openSync(filePath, "r");
+      try {
+        const buf = Buffer.alloc(toRead);
+        const bytesRead = fsImpl.readSync(fd, buf, 0, toRead, 0);
+        return buf.subarray(0, bytesRead);
+      } finally {
+        fsImpl.closeSync(fd);
+      }
+    }
+    if (!fsImpl.existsSync?.(filePath)) return undefined;
+    if (typeof fsImpl.statSync === "function") {
+      const s = fsImpl.statSync(filePath);
+      if (s && typeof s.isFile === "function" && !s.isFile()) return undefined;
+    }
+    const raw = fsImpl.readFileSync?.(filePath, "utf8");
+    if (raw === undefined || raw === null) return undefined;
+    return Buffer.from(String(raw), "utf8").subarray(0, maxBytes);
+  } catch {
+    return undefined;
+  }
+}
+
+function readBoundedUtf8(filePath, maxBytes, fsImpl = fs) {
+  const buf = readBoundedRegularFile(filePath, maxBytes, fsImpl);
+  if (!buf || buf.includes(0)) return undefined;
+  return stripBom(buf.toString("utf8"));
+}
+
+function findNearestPackageJson(filePath, maxDepth = 6) {
+  let dir = path.dirname(filePath);
+  for (let depth = 0; depth < maxDepth; depth++) {
+    const pkgPath = path.join(dir, "package.json");
+    try {
+      if (fs.existsSync(pkgPath)) return pkgPath;
+    } catch {}
+    const parent = path.dirname(dir);
+    if (!parent || parent === dir) break;
+    dir = parent;
+  }
+  return undefined;
+}
+
+/**
+ * Detects Pi's official managed installation (`managed-install.json` with
+ * `kind: "pi-managed-install"`, `schemaVersion: 1`, `layout: "releases-v1"`),
+ * supporting `~/.pi/agent/install/`, `$PI_CODING_AGENT_DIR/install/`,
+ * `$PI_MANAGED_INSTALL_ROOT`, and upward derivation from the launcher's resolved
+ * path (`.../bin/pi` → `../install/`).
+ *
+ * Ownership is strictly grounded in `realPath`: a binary whose resolved target
+ * sits in external `node_modules` or outside the managed tree is never classified
+ * as managed even if a stale `managed-install.json` with a historical
+ * `entrypoint.path` remains on disk.
+ */
+export function detectPiManagedInstall({
+  binaryPath,
+  realPath,
+  home = os.homedir(),
+  env = process.env,
+  fsImpl = fs,
+  platform = process.platform,
+} = {}) {
+  if (!binaryPath || typeof binaryPath !== "string") return undefined;
+  const api = platform === "win32" ? path.win32 : path.posix;
+  const isWin = platform === "win32";
+  const sep = isWin ? "\\" : "/";
+
+  let resolvedReal = realPath;
+  if (!resolvedReal) {
+    try {
+      resolvedReal = fsImpl.realpathSync?.(binaryPath) || binaryPath;
+    } catch {
+      resolvedReal = binaryPath;
+    }
+  }
+
+  const stripExt = (p) => api.basename(p).replace(/\.(exe|cmd|bat|ps1)$/i, "").toLowerCase();
+  if (stripExt(binaryPath) !== "pi" && stripExt(resolvedReal) !== "pi") return undefined;
+
+  const norm = (p) => {
+    const normalized = api.normalize(p).replace(/[\\/]+$/, "");
+    return isWin ? normalized.toLowerCase() : normalized;
+  };
+  const isWithin = (child, parent) => {
+    if (!child || !parent) return false;
+    const nc = norm(child);
+    const np = norm(parent);
+    return nc === np || nc.startsWith(`${np}${sep}`);
+  };
+
+  const candidates = [];
+  const seen = new Set();
+  const addCandidate = (dir) => {
+    if (!dir || typeof dir !== "string") return;
+    const trimmed = dir.trim();
+    if (!trimmed) return;
+    const key = norm(trimmed);
+    if (!key || seen.has(key)) return;
+    seen.add(key);
+    candidates.push(trimmed);
+  };
+
+  const addFromBinary = (p) => {
+    const dir = api.dirname(p);
+    if (api.basename(dir).toLowerCase() === "bin") {
+      const parent = api.dirname(dir);
+      if (parent && parent !== dir) addCandidate(api.join(parent, "install"));
+    }
+    // Also support binaries pointing directly inside `<managedRoot>/releases/<ver>/...`.
+    let cur = dir;
+    for (let depth = 0; depth < 8; depth++) {
+      if (api.basename(cur).toLowerCase() === "releases") {
+        const parent = api.dirname(cur);
+        if (parent && parent !== cur) addCandidate(parent);
+        break;
+      }
+      const parent = api.dirname(cur);
+      if (!parent || parent === cur) break;
+      cur = parent;
+    }
+  };
+
+  addFromBinary(resolvedReal);
+  if (resolvedReal !== binaryPath) addFromBinary(binaryPath);
+  if (env?.PI_MANAGED_INSTALL_ROOT?.trim()) addCandidate(env.PI_MANAGED_INSTALL_ROOT.trim());
+  const configuredAgentDir = env?.PI_CODING_AGENT_DIR?.trim() || (home ? api.join(home, ".pi", "agent") : "");
+  if (configuredAgentDir) addCandidate(api.join(configuredAgentDir, "install"));
+
+  const realPosixLower = toPosixPath(resolvedReal).toLowerCase();
+
+  for (const managedRoot of candidates) {
+    const markerPath = api.join(managedRoot, "managed-install.json");
+    const markerRaw = readBoundedUtf8(markerPath, MAX_MARKER_BYTES, fsImpl);
+    if (!markerRaw) continue;
+    let marker;
+    try {
+      marker = JSON.parse(markerRaw);
+    } catch {
+      continue;
+    }
+    if (
+      !marker ||
+      typeof marker !== "object" ||
+      marker.kind !== "pi-managed-install" ||
+      marker.schemaVersion !== 1 ||
+      marker.layout !== "releases-v1"
+    ) {
+      continue;
+    }
+
+    let managedRootReal = managedRoot;
+    try {
+      managedRootReal = fsImpl.realpathSync?.(managedRoot) || managedRoot;
+    } catch {}
+    const releasesDir = api.join(managedRoot, "releases");
+    const releasesDirReal = api.join(managedRootReal, "releases");
+    // A resolved target inside external `node_modules` (outside this managed root's `releases/`)
+    // belongs to npm/nvm/pnpm/bun, never to a stale `managed-install.json`.
+    if (realPosixLower.includes("/node_modules/") && !isWithin(resolvedReal, releasesDir) && !isWithin(resolvedReal, releasesDirReal)) {
+      continue;
+    }
+
+    const rootParent = api.dirname(managedRoot);
+    const rootParentReal = api.dirname(managedRootReal);
+    const managedBinDir = rootParent && rootParent !== managedRoot ? api.join(rootParent, "bin") : "";
+    const managedBinDirReal = rootParentReal && rootParentReal !== managedRootReal ? api.join(rootParentReal, "bin") : "";
+    const inManagedRoot = (p) =>
+      isWithin(p, managedRoot) ||
+      isWithin(p, managedRootReal) ||
+      Boolean(managedBinDir && isWithin(p, managedBinDir)) ||
+      Boolean(managedBinDirReal && isWithin(p, managedBinDirReal));
+    const inManagedTree = inManagedRoot(resolvedReal);
+
+    let launcherExecsIntoManaged = false;
+    if (!inManagedTree && !realPosixLower.includes("/node_modules/")) {
+      const text = readBoundedUtf8(resolvedReal, MAX_WRAPPER_BYTES, fsImpl);
+      if (text) {
+        for (const line of text.split(/\r?\n/, 80)) {
+          const execTarget = extractLinearExecTarget(line);
+          if (!execTarget) continue;
+          let resolvedExec;
+          try {
+            resolvedExec = fsImpl.realpathSync?.(execTarget);
+          } catch {
+            resolvedExec = undefined;
+          }
+          if (resolvedExec && inManagedRoot(resolvedExec)) {
+            launcherExecsIntoManaged = true;
+            break;
+          }
+        }
+      }
+    }
+
+    if (!inManagedTree && !launcherExecsIntoManaged) continue;
+
+    const currentVersionPath = api.join(managedRoot, "current-version");
+    let currentVersion;
+    const rawVer = readBoundedUtf8(currentVersionPath, MAX_CURRENT_VERSION_BYTES, fsImpl);
+    if (rawVer) {
+      const line = rawVer.trim().split(/\r?\n/)[0]?.trim();
+      if (
+        line &&
+        !line.includes("/") &&
+        !line.includes("\\") &&
+        !line.includes("..") &&
+        MANAGED_RELEASE_VERSION_RE.test(line)
+      ) {
+        currentVersion = line;
+      }
+    }
+
+    let releaseDir;
+    if (currentVersion) {
+      const candidateReleaseDir = api.join(releasesDir, currentVersion);
+      if (isWithin(candidateReleaseDir, releasesDir)) releaseDir = candidateReleaseDir;
+    }
+
+    const entrypointPath = typeof marker.entrypoint?.path === "string" ? marker.entrypoint.path.trim() : "";
+    const wslWindowsInstall = !isWin && Boolean(entrypointPath) && /^(?:[A-Za-z]:\\|\\\\)/.test(entrypointPath);
+
+    return {
+      managedRoot,
+      markerPath,
+      marker,
+      currentVersionPath,
+      currentVersion,
+      releaseDir,
+      entrypointPath: entrypointPath || undefined,
+      wslWindowsInstall,
+    };
+  }
+
+  return undefined;
+}
+
+function extractNodeModulesRefFromToken(token) {
+  const cleaned = token.replace(/^["'`(]+|["'`);,]+$/g, "");
+  if (!cleaned) return undefined;
+  const posix = toPosixPath(cleaned);
+  const idx = posix.indexOf("node_modules/");
+  if (idx === -1) return undefined;
+  const rest = posix.slice(idx + "node_modules/".length);
+  const parts = rest.split("/").filter(Boolean);
+  if (!parts.length) return undefined;
+  const pkgName = parts[0].startsWith("@") && parts.length >= 2 ? `${parts[0]}/${parts[1]}` : parts[0];
+  if (!SAFE_PKG_NAME_RE.test(pkgName) || pkgName.includes("..")) return undefined;
+  const prefix = posix.slice(0, idx);
+  return { prefix, pkgName };
+}
+
+function stripShellVarPrefix(prefix) {
+  if (!prefix) return "";
+  let p = prefix;
+  if (p.startsWith("${")) {
+    const close = p.indexOf("}");
+    if (close > 2) p = p.slice(close + 1);
+  } else if (p.startsWith("$")) {
+    let i = 1;
+    while (i < p.length && /[A-Za-z0-9_]/.test(p[i])) i++;
+    p = p.slice(i);
+  } else if (p.startsWith("%")) {
+    const close = p.indexOf("%", 1);
+    if (close > 1) p = p.slice(close + 1);
+  }
+  return p.replace(/^\/+/, "");
+}
+
+function extractLinearExecTarget(line) {
+  const trimmed = line.trim();
+  if (!trimmed.startsWith("exec ") && !trimmed.startsWith("exec\t")) return undefined;
+  const rest = trimmed.slice(4).trim();
+  if (!rest) return undefined;
+  if (rest[0] === '"') {
+    const end = rest.indexOf('"', 1);
+    if (end <= 1) return undefined;
+    const candidate = rest.slice(1, end);
+    return candidate.includes("$") ? undefined : candidate;
+  }
+  if (rest[0] === "'") {
+    const end = rest.indexOf("'", 1);
+    return end > 1 ? rest.slice(1, end) : undefined;
+  }
+  let end = 0;
+  while (end < rest.length && !/[\s"'`;]/.test(rest[end])) end++;
+  const candidate = rest.slice(0, end);
+  return candidate.includes("$") ? undefined : candidate;
+}
+
+function inspectWrapperTargets(bin, realPath, stat) {
+  const extra = [];
+  if (!stat || !stat.isFile() || stat.size <= 0 || stat.size > MAX_WRAPPER_BYTES) return extra;
+  const text = readBoundedUtf8(realPath, MAX_WRAPPER_BYTES);
+  if (!text) return extra;
+
+  const baseDirs = [path.dirname(realPath)];
+  if (path.dirname(bin) !== baseDirs[0]) baseDirs.push(path.dirname(bin));
+  const lines = text.split(/\r?\n/, 80);
+
+  // 1. pnpm global shims, Windows npm `.cmd`/`.ps1` wrappers, `.bin` wrappers, or custom Node wrappers
+  // referencing `node_modules/<pkg>/...` without changing the outer wrapper on upgrade.
+  const seenPkgs = new Set();
+  for (const line of lines) {
+    if (!line.includes("node_modules")) continue;
+    for (const token of line.split(/[\s;|&]+/)) {
+      if (seenPkgs.size >= 4) break;
+      const ref = extractNodeModulesRefFromToken(token);
+      if (!ref) continue;
+      const candidates = [];
+      if (ref.prefix.startsWith("/") || /^[A-Za-z]:\//.test(ref.prefix)) {
+        candidates.push(path.join(ref.prefix, "node_modules", ref.pkgName, "package.json"));
+      } else {
+        const relPrefix = stripShellVarPrefix(ref.prefix);
+        for (const dir of baseDirs) {
+          if (relPrefix) candidates.push(path.join(dir, relPrefix, "node_modules", ref.pkgName, "package.json"));
+          candidates.push(path.join(dir, "node_modules", ref.pkgName, "package.json"));
+        }
+      }
+      for (const pkgPath of candidates) {
+        try {
+          if (!fs.existsSync(pkgPath)) continue;
+          let realPkgPath = pkgPath;
+          try {
+            realPkgPath = fs.realpathSync(pkgPath);
+          } catch {}
+          if (seenPkgs.has(realPkgPath)) break;
+          seenPkgs.add(realPkgPath);
+          extra.push(`wrap-pkg:${realPkgPath}:${statStamp(realPkgPath)}`);
+          break;
+        } catch {}
+      }
+    }
+    if (seenPkgs.size >= 4) break;
+  }
+
+  // 2. Python venv / `uv tool` / `pipx` entrypoints (`#!/.../venv/bin/python` or `Scripts/python.exe`).
+  const firstLine = lines[0] || "";
+  if (firstLine.startsWith("#!")) {
+    const shebangTarget = firstLine.slice(2).trim().split(/\s+/)[0]?.replace(/^["']|["']$/g, "");
+    if (shebangTarget && path.isAbsolute(shebangTarget) && /python[^\\/]*$/i.test(path.basename(shebangTarget))) {
+      const binDir = path.dirname(shebangTarget);
+      const venvRoot = path.dirname(binDir);
+      const pyvenvCfg = path.join(venvRoot, "pyvenv.cfg");
+      if (fs.existsSync(pyvenvCfg)) {
+        extra.push(`venv-cfg:${statStamp(pyvenvCfg)}`);
+        extra.push(`venv-bin:${statStamp(binDir)}`);
+        const uvReceipt = path.join(venvRoot, "uv-receipt.toml");
+        if (fs.existsSync(uvReceipt)) extra.push(`uv-receipt:${statStamp(uvReceipt)}`);
+        const pipxMeta = path.join(venvRoot, "pipx_metadata.json");
+        if (fs.existsSync(pipxMeta)) extra.push(`pipx-meta:${statStamp(pipxMeta)}`);
+        const libDir = path.join(venvRoot, "lib");
+        try {
+          if (fs.existsSync(libDir)) {
+            for (const entry of fs.readdirSync(libDir)) {
+              if (!entry.startsWith("python")) continue;
+              const sitePkgs = path.join(libDir, entry, "site-packages");
+              if (fs.existsSync(sitePkgs)) {
+                extra.push(`venv-sp:${statStamp(sitePkgs)}`);
+                break;
+              }
+            }
+          }
+        } catch {}
+      }
+    }
+  }
+
+  // 3. Simple POSIX `exec "/abs/path/to/binary" "$@"` launchers (linear line scan).
+  for (const line of lines) {
+    const execTarget = extractLinearExecTarget(line);
+    if (execTarget && path.isAbsolute(execTarget) && execTarget !== realPath) {
+      try {
+        const targetReal = fs.realpathSync(execTarget);
+        extra.push(`exec:${targetReal}:${statStamp(targetReal)}`);
+      } catch {}
+      break;
+    }
+  }
+
+  return extra;
+}
+
+function isWithinDir(childPath, dirPath) {
+  if (!childPath || !dirPath) return false;
+  const rel = path.relative(path.resolve(dirPath), path.resolve(childPath));
+  return rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel);
+}
+
+/**
+ * Builds a lightweight, zero-subprocess fingerprint for `bin` that invalidates
+ * whenever the launcher, its symlink target, Pi managed-install version pointer,
+ * package metadata, or version-manager shim target changes.
+ */
+export function buildVersionFingerprint(bin, { platform = process.platform, env = process.env } = {}) {
+  let stat;
+  try {
+    stat = fs.statSync(bin);
+    if (!stat.isFile()) return undefined;
+  } catch {
+    return undefined;
+  }
+
+  let realPath = bin;
+  try {
+    realPath = fs.realpathSync(bin);
+  } catch {
+    realPath = bin;
+  }
+
+  const parts = [`l:${lstatStamp(bin)}`, `rp:${realPath}`, `s:${stat.size}:${Math.trunc(stat.mtimeMs)}`];
+  let cacheable = true;
+
+  // 1. Pi official managed install (`~/.pi/agent/install/managed-install.json` + `current-version`).
+  const managed = detectPiManagedInstall({ binaryPath: bin, realPath, env, platform });
+  if (managed) {
+    parts.push(`pi-managed:${managed.managedRoot}`);
+    parts.push(`pi-marker:${statStamp(managed.markerPath)}`);
+    parts.push(`pi-cur:${managed.currentVersion || ""}:${statStamp(managed.currentVersionPath)}`);
+    if (managed.releaseDir) {
+      parts.push(`pi-rel:${statStamp(managed.releaseDir)}`);
+      parts.push(`pi-rel-pkg:${statStamp(path.join(managed.releaseDir, "package.json"))}`);
+      const relBin = path.join(managed.releaseDir, "node_modules", ".bin", platform === "win32" ? "pi.cmd" : "pi");
+      parts.push(`pi-rel-bin:${statStamp(relBin)}`);
+    }
+    return { stat, realPath, fingerprint: parts.join("|"), cacheable };
+  }
+
+  const origLower = toPosixPath(bin).toLowerCase();
+  const realLower = toPosixPath(realPath).toLowerCase();
+  const binBase = path.basename(bin).replace(/\.(exe|cmd|bat|ps1)$/i, "");
+
+  // 2. Volta shims (`~/.volta/bin/<cmd>` → `volta-shim`, whose binary never changes on upgrade).
+  const voltaEnvHome = env?.VOLTA_HOME?.trim();
+  const isVoltaShim =
+    origLower.includes("/.volta/bin/") ||
+    realLower.includes("/.volta/bin/") ||
+    realLower.endsWith("/volta-shim") ||
+    realLower.endsWith("/volta-shim.exe") ||
+    Boolean(voltaEnvHome && (isWithinDir(bin, path.join(voltaEnvHome, "bin")) || isWithinDir(realPath, path.join(voltaEnvHome, "bin"))));
+  if (isVoltaShim) {
+    const voltaHome =
+      voltaEnvHome ||
+      (path.basename(path.dirname(realPath)).toLowerCase() === "bin" ? path.dirname(path.dirname(realPath)) : path.dirname(path.dirname(bin)));
+    const binsDir = path.join(voltaHome, "tools", "user", "bins");
+    const packagesDir = path.join(voltaHome, "tools", "user", "packages");
+    const binMetaPath = path.join(binsDir, `${binBase}.json`);
+    const platformMetaPath = path.join(voltaHome, "tools", "user", "platform.json");
+    if (isWithinDir(binMetaPath, binsDir) && fs.existsSync(binMetaPath)) {
+      parts.push(`volta-bin:${statStamp(binMetaPath)}`);
+      parts.push(`volta-plat:${statStamp(platformMetaPath)}`);
+      const metaRaw = readBoundedUtf8(binMetaPath, MAX_SHIM_META_BYTES);
+      if (metaRaw) {
+        try {
+          const meta = JSON.parse(metaRaw);
+          if (typeof meta?.package === "string" && SAFE_PKG_NAME_RE.test(meta.package) && !meta.package.includes("..")) {
+            const pkgMetaPath = path.join(packagesDir, `${meta.package}.json`);
+            if (isWithinDir(pkgMetaPath, packagesDir)) {
+              parts.push(`volta-pkg:${statStamp(pkgMetaPath)}`);
+            }
+          }
+        } catch {}
+      }
+    } else {
+      cacheable = false;
+    }
+    return { stat, realPath, fingerprint: parts.join("|"), cacheable };
+  }
+
+  // 3. Opaque dynamic shims (`asdf`, `mise`, `pyenv`) resolve targets dynamically per config/cwd
+  // without ever modifying the shim file itself — bypass persistent version caching.
+  const asdfDir = env?.ASDF_DATA_DIR?.trim();
+  const miseDir = env?.MISE_DATA_DIR?.trim();
+  const pyenvDir = env?.PYENV_ROOT?.trim();
+  const isOpaqueShim =
+    origLower.includes("/.asdf/shims/") ||
+    realLower.includes("/.asdf/shims/") ||
+    origLower.includes("/.local/share/mise/shims/") ||
+    realLower.includes("/.local/share/mise/shims/") ||
+    origLower.includes("/.mise/shims/") ||
+    realLower.includes("/.mise/shims/") ||
+    origLower.includes("/.pyenv/shims/") ||
+    realLower.includes("/.pyenv/shims/") ||
+    Boolean(asdfDir && isWithinDir(bin, path.join(asdfDir, "shims"))) ||
+    Boolean(miseDir && isWithinDir(bin, path.join(miseDir, "shims"))) ||
+    Boolean(pyenvDir && isWithinDir(bin, path.join(pyenvDir, "shims")));
+  if (isOpaqueShim) {
+    return { stat, realPath, fingerprint: parts.join("|"), cacheable: false };
+  }
+
+  // 4. Scoop shims (Windows-only `scoop/shims/<cmd>.exe` + sibling `<cmd>.shim` pointing at `apps/<name>/current/...`).
+  if (platform === "win32") {
+    const shimMetaPath = `${bin.replace(/\.(exe|cmd|bat|ps1)$/i, "")}.shim`;
+    const shimText = readBoundedUtf8(shimMetaPath, MAX_SHIM_META_BYTES);
+    if (shimText) {
+      parts.push(`scoop-shim:${statStamp(shimMetaPath)}`);
+      for (const line of shimText.split(/\r?\n/, 16)) {
+        const m = /^\s*path\s*=\s*"?([^"\r\n]+)"?/i.exec(line);
+        if (m?.[1]) {
+          const target = m[1].trim();
+          let targetReal = target;
+          try {
+            targetReal = fs.realpathSync(target);
+          } catch {}
+          parts.push(`scoop-target:${targetReal}:${statStamp(targetReal)}`);
+          break;
+        }
+      }
+    }
+  }
+
+  // 5. `node_modules/.bin` shims (e.g. wrapper scripts rather than symlinks) and `node_modules` entrypoints.
+  if (realLower.includes("/node_modules/.bin/")) {
+    const wrapped = inspectWrapperTargets(bin, realPath, stat);
+    for (const item of wrapped) parts.push(item);
+    if (wrapped.length === 0) {
+      const pkgPath = findNearestPackageJson(realPath);
+      if (pkgPath) {
+        let realPkg = pkgPath;
+        try {
+          realPkg = fs.realpathSync(pkgPath);
+        } catch {}
+        parts.push(`pkg:${realPkg}:${statStamp(realPkg)}`);
+      }
+    }
+    return { stat, realPath, fingerprint: parts.join("|"), cacheable };
+  }
+
+  if (realLower.includes("/node_modules/")) {
+    const pkgPath = findNearestPackageJson(realPath);
+    if (pkgPath) {
+      let realPkg = pkgPath;
+      try {
+        realPkg = fs.realpathSync(pkgPath);
+      } catch {}
+      parts.push(`pkg:${realPkg}:${statStamp(realPkg)}`);
+    }
+    return { stat, realPath, fingerprint: parts.join("|"), cacheable };
+  }
+
+  // 6. Small text wrapper scripts (pnpm global shims, Windows npm `.cmd`, uv tool / pipx venvs, `exec` wrappers).
+  for (const item of inspectWrapperTargets(bin, realPath, stat)) {
+    parts.push(item);
+  }
+
+  return { stat, realPath, fingerprint: parts.join("|"), cacheable };
+}
+
+async function loadProbeCache(target = probeCachePath()) {
+  try {
+    const parsed = JSON.parse(await fsp.readFile(target, "utf8"));
+    if (parsed?.version === PROBE_CACHE_VERSION && parsed.bins && typeof parsed.bins === "object") return parsed.bins;
   } catch {}
   return {};
 }
 
-async function saveProbeCache(bins) {
-  const target = probeCachePath();
-  const tmp = `${target}.tmp.${process.pid}`;
+let probeCacheSaveSeq = 0;
+
+async function saveProbeCache(bins, target = probeCachePath()) {
+  const tmp = `${target}.tmp.${process.pid}.${Date.now()}.${++probeCacheSaveSeq}`;
   try {
     await fsp.mkdir(path.dirname(target), { recursive: true, mode: 0o700 });
-    await fsp.writeFile(tmp, JSON.stringify({ version: 1, bins }), { mode: 0o600 });
+    await fsp.writeFile(tmp, JSON.stringify({ version: PROBE_CACHE_VERSION, bins }), { mode: 0o600 });
     await fsp.rename(tmp, target);
-  } catch {}
+    return true;
+  } catch {
+    await fsp.rm(tmp, { force: true }).catch(() => undefined);
+    return false;
+  }
 }
 
-const probeCache = await loadProbeCache();
-let probeCacheDirty = false;
+let loadedProbeCachePath = probeCachePath();
+let probeCache = await loadProbeCache(loadedProbeCachePath);
+let probeCacheLoadPromise = undefined;
+let probeCacheLoadingPath = undefined;
+let probeCacheGen = 0;
+let probeCacheFlushedGen = 0;
+const flushQueues = new Map();
+
+async function ensureProbeCacheLoaded() {
+  const target = probeCachePath();
+  if (target === loadedProbeCachePath && !probeCacheLoadPromise) return;
+  if (probeCacheLoadPromise && probeCacheLoadingPath === target) {
+    await probeCacheLoadPromise;
+    return;
+  }
+  const loadTarget = target;
+  const run = loadProbeCache(loadTarget).then((loaded) => {
+    if (probeCacheLoadingPath === loadTarget) {
+      loadedProbeCachePath = loadTarget;
+      probeCache = loaded;
+      probeCacheGen = 0;
+      probeCacheFlushedGen = 0;
+    }
+  });
+  probeCacheLoadingPath = loadTarget;
+  const tracked = run.finally(() => {
+    if (probeCacheLoadPromise === tracked) {
+      probeCacheLoadPromise = undefined;
+      probeCacheLoadingPath = undefined;
+    }
+  });
+  probeCacheLoadPromise = tracked;
+  await tracked;
+}
+
+/** Persists pending version-cache mutations to `<pipi-state-dir>/pipi-probe-cache.json` serially. */
+export async function flushVersionCache() {
+  await ensureProbeCacheLoaded();
+  if (probeCacheGen <= probeCacheFlushedGen) return;
+  const target = loadedProbeCachePath;
+  const prev = flushQueues.get(target) || Promise.resolve();
+  const next = prev.then(async () => {
+    if (target !== loadedProbeCachePath) return;
+    if (probeCacheGen <= probeCacheFlushedGen) return;
+    const snapGen = probeCacheGen;
+    const snapshot = { ...probeCache };
+    const ok = await saveProbeCache(snapshot, target);
+    if (ok && target === loadedProbeCachePath && snapGen > probeCacheFlushedGen) {
+      probeCacheFlushedGen = snapGen;
+    }
+  });
+  const tracked = next.finally(() => {
+    if (flushQueues.get(target) === tracked) flushQueues.delete(target);
+  });
+  flushQueues.set(target, tracked);
+  await tracked;
+}
 
 /** Drops cached `--version` output for one binary (or all binaries) so the next probe re-executes `--version`. */
 export function invalidateVersionCache(bin) {
   if (typeof bin === "string" && bin) {
     if (bin in probeCache) {
       delete probeCache[bin];
-      probeCacheDirty = true;
+      probeCacheGen += 1;
     }
     return;
   }
   for (const key of Object.keys(probeCache)) {
     delete probeCache[key];
-    probeCacheDirty = true;
+    probeCacheGen += 1;
   }
 }
 
-/** `bin`'s version line — the cached one while the binary's (size, mtime) stands. */
+/** `bin`'s version line — cached while its full launcher/target/version-pointer fingerprint stands. */
 export async function versionFor(bin, { bypassCache = false } = {}) {
-  const stat = fs.existsSync(bin) ? fs.statSync(bin) : undefined;
-  if (!stat) return undefined;
-  if (!bypassCache) {
+  await ensureProbeCacheLoaded();
+  const fp = buildVersionFingerprint(bin);
+  if (!fp) return undefined;
+  if (!bypassCache && fp.cacheable) {
     const hit = probeCache[bin];
-    if (hit && hit.size === stat.size && hit.mtimeMs === stat.mtimeMs) return hit.version;
+    if (hit && hit.fingerprint === fp.fingerprint && typeof hit.version === "string" && hit.version.length > 0) {
+      return hit.version;
+    }
   }
   const version = await readVersion(bin);
-  probeCache[bin] = { size: stat.size, mtimeMs: stat.mtimeMs, version };
-  probeCacheDirty = true;
+  if (fp.cacheable) {
+    // Only persist valid, non-empty probe results — never cache failures, timeouts, or empty output.
+    if (typeof version === "string" && version.length > 0) {
+      probeCache[bin] = {
+        size: fp.stat.size,
+        mtimeMs: fp.stat.mtimeMs,
+        realPath: fp.realPath,
+        fingerprint: fp.fingerprint,
+        version,
+      };
+      probeCacheGen += 1;
+    }
+  } else if (bin in probeCache) {
+    delete probeCache[bin];
+    probeCacheGen += 1;
+  }
   return version;
 }
 
@@ -727,7 +1399,7 @@ export const SPECS = [
   },
 ];
 
-async function probeBuiltin(spec, overrides = {}) {
+async function probeBuiltin(spec, overrides = {}, { bypassCache = false } = {}) {
   const enabled = overrides[spec.id]?.enabled !== false;
   const envVars = [spec.envVar, ...(spec.fallbackEnvVars || [])].filter(Boolean);
   const hasApiKey = envVars.some((name) => !!resolveAgentApiKey(spec.id, name));
@@ -765,7 +1437,10 @@ async function probeBuiltin(spec, overrides = {}) {
   }
 
   const binBase = path.basename(resolved).replace(/\.(exe|cmd|bat|ps1)$/i, "");
-  const version = spec.skipVersion || binBase === "agy_acp_server" || binBase === "muse-acp" ? undefined : await versionFor(resolved);
+  const version =
+    spec.skipVersion || binBase === "agy_acp_server" || binBase === "muse-acp"
+      ? undefined
+      : await versionFor(resolved, { bypassCache });
   const authNote = spec.authFn ? spec.authFn() : "CLI ready";
   return {
     id: spec.id,
@@ -793,14 +1468,21 @@ async function probeBuiltin(spec, overrides = {}) {
 export async function probeAgents(input = {}) {
   const overrides = input.overrides || {};
   const customAgents = Array.isArray(input.customAgents) ? input.customAgents : [];
+  const bypassCache = input.force === true || input.bypassCache === true;
+  const onlyEnabledBuiltins = input.onlyEnabledBuiltins === true;
+  const targetSpecs = onlyEnabledBuiltins
+    ? SPECS.filter((spec) => overrides[spec.id]?.enabled !== false)
+    : SPECS;
+  const targetCustom = onlyEnabledBuiltins ? [] : customAgents;
   const results = await Promise.all([
-    ...SPECS.map((spec) => probeBuiltin(spec, overrides)),
-    ...customAgents.map(async (custom) => {
+    ...targetSpecs.map((spec) => probeBuiltin(spec, overrides, { bypassCache: bypassCache && overrides[spec.id]?.enabled !== false })),
+    ...targetCustom.map(async (custom) => {
       const enabled = overrides[custom.id]?.enabled !== false;
       const dist = custom.distribution || "binary";
       const launcher = dist === "npx" ? "npx" : dist === "uvx" ? "uvx" : custom.command;
       const resolved = resolveBinary(launcher);
-      const version = resolved && dist === "binary" ? await versionFor(resolved).catch(() => undefined) : undefined;
+      const version =
+        resolved && dist === "binary" ? await versionFor(resolved, { bypassCache: bypassCache && enabled }).catch(() => undefined) : undefined;
       const modelId = custom.defaultModel || "default";
       const hasApiKey = custom.envVar ? !!resolveAgentApiKey(custom.id, custom.envVar) : false;
       const cmdPreview =
@@ -841,6 +1523,6 @@ export async function probeAgents(input = {}) {
       };
     }),
   ]);
-  if (probeCacheDirty) await saveProbeCache(probeCache);
+  await flushVersionCache();
   return results;
 }

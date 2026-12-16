@@ -4,7 +4,15 @@
 //   nsh test AgentUpdate.test.tsx --target macos
 import { expect, open, test } from "nsh/test";
 import type { App } from "nsh/test";
-import type { AgentCliUpdateInfo } from "./agents/types";
+import type { AgentCliUpdateInfo, AgentHarnessStatus } from "./agents/types";
+import {
+  _resetAgentCliUpdatesForTests,
+  bindAgentCliUpdateHooks,
+  checkAgentCliUpdates,
+  cliUpdateFor,
+  reconcileAgentUpdatesWithProbedAgents,
+} from "./store/agent-updates";
+import { backend, useBackend } from "./store/backend";
 
 const OUT = ".nsh/shots/agent-updates";
 
@@ -424,5 +432,140 @@ test("macOS visual snapshots: floating reminder island and Settings → Agents u
     await settingsApp.waitFor("id:agent-update-copy-cmd-pi");
     await settingsApp.wait(80);
     await tryShot(settingsApp, `${OUT}/settings-agents-${mode}.png`);
+  }
+});
+
+test("reconcileAgentUpdatesWithProbedAgents clears stale version updates and drops stale channel entries on binaryPath switch", () => {
+  const cached: Record<string, AgentCliUpdateInfo> = {
+    pi: {
+      agentId: "pi",
+      agentName: "Pi",
+      binaryPath: "/Users/alex/.local/bin/pi",
+      realPath: "/Users/alex/.pi/agent/bin/pi",
+      currentVersion: "1.9.0",
+      latestVersion: "1.10.0",
+      updateAvailable: true,
+      channel: "native",
+      channelLabel: "Native",
+      confidence: "high",
+      canAutoUpgrade: true,
+      upgradeCommand: "pi update",
+      releaseUrl: "https://pi.dev",
+      checkedAt: Date.now() - 10_000,
+    },
+    codex: {
+      agentId: "codex",
+      agentName: "Codex",
+      binaryPath: "/opt/homebrew/bin/codex",
+      realPath: "/opt/homebrew/Cellar/codex/0.166.0/bin/codex",
+      currentVersion: "0.166.0",
+      latestVersion: "0.172.0",
+      updateAvailable: true,
+      channel: "homebrew",
+      channelLabel: "Homebrew",
+      confidence: "high",
+      canAutoUpgrade: true,
+      upgradeCommand: "brew upgrade codex",
+      releaseUrl: "https://github.com/openai/codex/releases",
+      checkedAt: Date.now() - 10_000,
+    },
+  };
+
+  const baseAgent = (fields: { id: string; name?: string; binaryPath?: string; version?: string }): AgentHarnessStatus => ({
+    id: fields.id,
+    name: fields.name ?? "Pi",
+    driver: "pi",
+    protocol: "rpc",
+    description: "",
+    available: true,
+    enabled: true,
+    statusText: "",
+    models: [],
+    supportedRuntimeModes: ["full-access"],
+    supportsWorktree: true,
+    supportsResume: true,
+    category: "featured",
+    ...(fields.binaryPath ? { binaryPath: fields.binaryPath } : {}),
+    ...(fields.version ? { version: fields.version } : {}),
+  });
+
+  // 1. After upgrading Pi outside pipi to 1.10.0 and clicking Re-scan, updateAvailable clears immediately (never v1.10.0 → v1.10.0).
+  const afterUpgrade = reconcileAgentUpdatesWithProbedAgents(cached, [
+    baseAgent({ id: "pi", binaryPath: "/Users/alex/.local/bin/pi", version: "1.10.0" }),
+    // 2. Switching Codex from Homebrew to nvm binaryPath drops its stale Homebrew channel entry.
+    baseAgent({ id: "codex", name: "Codex", binaryPath: "/Users/alex/.nvm/versions/node/v24/bin/codex", version: "0.166.0" }),
+  ]);
+
+  expect(afterUpgrade.pi?.currentVersion).toBe("1.10.0");
+  expect(afterUpgrade.pi?.updateAvailable).toBe(false);
+  expect(afterUpgrade.codex).toBeUndefined();
+});
+
+test("manual checkAgentCliUpdates trusts fresh local versions even while agentsProvider still holds the pre-check version", async () => {
+  const prevBackend = backend();
+  const toasts: Array<{ tone: string; text: string }> = [];
+  const stalePiAgent: AgentHarnessStatus = {
+    id: "pi",
+    name: "Pi",
+    driver: "pi",
+    protocol: "rpc",
+    description: "",
+    available: true,
+    enabled: true,
+    binaryPath: "/Users/alex/.local/bin/pi",
+    version: "1.9.0",
+    statusText: "CLI ready · 1.9.0",
+    models: [],
+    supportedRuntimeModes: ["full-access"],
+    supportsWorktree: true,
+    supportsResume: true,
+    category: "featured",
+  };
+
+  try {
+    _resetAgentCliUpdatesForTests();
+    useBackend({
+      ...prevBackend,
+      async checkAgentCliUpdates() {
+        return {
+          ok: true as const,
+          checkedAt: Date.now(),
+          cached: false,
+          updates: [
+            {
+              agentId: "pi",
+              agentName: "Pi",
+              binaryPath: "/Users/alex/.local/bin/pi",
+              realPath: "/Users/alex/.pi/agent/bin/pi",
+              currentVersion: "1.10.0",
+              latestVersion: "1.10.0",
+              updateAvailable: false,
+              channel: "native",
+              channelLabel: "Native",
+              confidence: "high",
+              canAutoUpgrade: true,
+              upgradeCommand: "pi update",
+              releaseUrl: "https://pi.dev",
+              checkedAt: Date.now(),
+            },
+          ],
+          skippedVersions: {},
+        };
+      },
+    });
+    bindAgentCliUpdateHooks({
+      agents: () => [stalePiAgent],
+      refreshAgents: async () => undefined,
+      toast: (tone, text) => toasts.push({ tone, text }),
+    });
+
+    await checkAgentCliUpdates({ manual: true });
+
+    expect(cliUpdateFor("pi")?.currentVersion).toBe("1.10.0");
+    expect(cliUpdateFor("pi")?.updateAvailable).toBe(false);
+    expect(toasts.some((t) => t.tone === "success")).toBe(true);
+  } finally {
+    _resetAgentCliUpdatesForTests();
+    useBackend(prevBackend);
   }
 });

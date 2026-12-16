@@ -1319,6 +1319,7 @@ function sessionSummary(info) {
           ...(avatar ? { avatar, hasAvatar: true, avatarHash: avatarHashFor(avatar) } : { hasAvatar: false }),
           ...(description ? { description } : {}),
           ...(lastPreview ? { lastPreview } : {}),
+          ...(Number.isSafeInteger(info?.resetSeq) && info.resetSeq > 0 ? { resetSeq: info.resetSeq } : {}),
           activeSubtasks: subtasks.activeSubtasks,
           blockedSubtasks: subtasks.blockedSubtasks,
           failedSubtasks: subtasks.failedSubtasks,

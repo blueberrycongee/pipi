@@ -122,6 +122,7 @@ import {
   receiveAgentUpdateProgress,
   startAgentCliUpdateChecks,
   stopAgentCliUpdateChecks,
+  syncAgentCliUpdatesWithAgents,
 } from "./agent-updates";
 import { receiveMemoryChanged } from "./memory";
 import { receiveTriggers } from "./triggers";
@@ -2880,6 +2881,15 @@ const REVIVE_WINDOW_MS = 60_000;
 let reopening: Promise<void> | undefined;
 /** Settles once that agent is as the reader left it, model and all: a message waits on it. */
 let revival: Promise<void> | undefined;
+/** Resolves when an in-place session reset (`/new` / `changeSession`) finishes settling. */
+let resetting: Promise<void> | undefined;
+const daemonResetListeners = new Set<(sessionId: string) => void>();
+
+/** Subscribes secondary surfaces (such as split chat panes) to confirmed daemon session resets. */
+export function onDaemonSessionReset(listener: (sessionId: string) => void): () => void {
+  daemonResetListeners.add(listener);
+  return () => daemonResetListeners.delete(listener);
+}
 /** Reactive mirror of `revival`, so Stop appears the moment an agent restart is in flight. */
 const reviving = signal(false);
 /**
@@ -3964,7 +3974,8 @@ function sameDaemonStructure(a: DaemonSession, b: DaemonSession): boolean {
     sameSemanticValue(a.choice, b.choice) &&
     sameSemanticValue(a.importedFrom, b.importedFrom) &&
     sameSemanticValue(a.worktree, b.worktree) &&
-    sameSemanticValue(a.lineage, b.lineage)
+    sameSemanticValue(a.lineage, b.lineage) &&
+    (a.resetSeq ?? 0) === (b.resetSeq ?? 0)
   );
 }
 
@@ -4128,6 +4139,15 @@ export function upsertDaemonSessions(incoming: readonly DaemonSession[], options
 
   for (let i = 0; i < accepted.length; i++) {
     const { session, prev } = accepted[i];
+    const wasReset = prev !== undefined && (session.resetSeq ?? 0) > (prev.resetSeq ?? 0);
+    if (wasReset) {
+      if (prev.file) {
+        visited.delete(prev.file);
+        dirtyVisitedFiles.delete(prev.file);
+      }
+      visitedByDaemon.delete(session.id);
+      dirtyVisitedDaemons.delete(session.id);
+    }
     if (session.file && visitedByDaemon.has(session.id)) {
       const stashed = visitedByDaemon.get(session.id)!;
       visitedByDaemon.delete(session.id);
@@ -4137,6 +4157,22 @@ export function upsertDaemonSessions(incoming: readonly DaemonSession[], options
     // The open session's rows refresh through its own stream (a settle re-lists, as before); every
     // other session re-reads its workspace list only when its file first materializes or a live run settles.
     const open = openClientId !== undefined && session.id === openClientId;
+    if (wasReset) {
+      if (open && !resetting) {
+        batch(() => {
+          pendingHandoff.set(undefined);
+          if (session.persona) clearPipReply();
+          const known = state();
+          if (known) state.set({ ...known, sessionFile: undefined, messageCount: 0 });
+        });
+        if (!untracked(running)) landHistory([]);
+      }
+      for (const listener of [...daemonResetListeners]) {
+        try {
+          listener(session.id);
+        } catch {}
+      }
+    }
     if (open && session.stopRequested === true && session.status === "idle" && session.stopping !== true) {
       batch(() => {
         running.set(false);
@@ -5439,6 +5475,7 @@ export async function boot() {
     refreshAgents,
     adoptAgent: (updated) => {
       agents.update((list) => list.map((item) => (item.id === updated.id ? updated : item)));
+      syncAgentCliUpdatesWithAgents([updated]);
     },
     toast,
   });
@@ -5485,28 +5522,33 @@ function healUnavailableAgentAfterProbe(found: readonly AgentHarnessStatus[]) {
   void start(targetCwd, undefined, fallbackId, undefined, undefined, false, recentWorkspaces().length === 0);
 }
 
-export async function refreshAgents() {
+let agentProbeGen = 0;
+
+export async function refreshAgents(options?: { force?: boolean }) {
   const owningBackend = backend();
   const probe = owningBackend.probeAgents;
   if (!probe) return;
+  const gen = ++agentProbeGen;
   const run = (async () => {
     try {
       if (owningBackend.connectDaemon) await ensureDaemon();
-      if (backend() !== owningBackend) return;
+      if (backend() !== owningBackend || gen !== agentProbeGen) return;
       const found = await probe({
         overrides: storedAgentOverrides(),
         customAgents: storedCustomAgents(),
+        ...(options?.force ? { force: true } : {}),
       });
-      if (backend() !== owningBackend) return;
+      if (backend() !== owningBackend || gen !== agentProbeGen) return;
       if (found.length) {
         agentsProbed = true;
         agentsProbedSignal.set(true);
         agents.set(found);
+        syncAgentCliUpdatesWithAgents(found);
         pushDaemonConfig();
         healUnavailableAgentAfterProbe(found);
       }
     } catch (error) {
-      if (backend() === owningBackend && phase().name !== "failed" && !isMobile()) {
+      if (backend() === owningBackend && gen === agentProbeGen && phase().name !== "failed" && !isMobile()) {
         toast("warning", `${tr("Could not scan coding agents", "无法扫描已安装的编码智能体")}: ${message(error)}`);
       }
     }
@@ -7804,15 +7846,16 @@ export async function send(mode: "steer" | "followUp" = "steer") {
   const immediateText = draft().trim();
   const immediateLine = immediateText ? parseSlashLine(immediateText) : undefined;
   if (immediateLine && appCommands().some((own) => answersTo(own, immediateLine.name))) {
-    if (heading() || revival) {
+    if (heading() || revival || resetting) {
       for (let wait = arrival; heading() && wait; wait = arrival === wait ? undefined : arrival) await wait;
       while (revival) await revival;
+      while (resetting) await resetting;
     }
     await runAppCommand(immediateText);
     return;
   }
 
-  const preSwitch = Boolean(heading() || revival);
+  const preSwitch = Boolean(heading() || revival || resetting);
   const pinnedClient = !preSwitch && phase().name === "ready" ? client : undefined;
   const pinnedWasQueued = running() || Boolean(state()?.isStreaming);
   const pinnedHandoff = pinnedClient ? pendingHandoff() : undefined;
@@ -7846,7 +7889,7 @@ export async function send(mode: "steer" | "followUp" = "steer") {
     // From here to the send nothing waits: the draft becomes the whole message and is cleared in the same turn,
     // so the field never shows a document's text.
     const withDocs = takeDocsIntoDraft();
-    const replySeed = isPersonaSession() ? pipReplyTarget() : undefined;
+    const replySeed = isPersonaSession() && !resetting ? pipReplyTarget() : undefined;
     let replyUsed = false;
     const encodeReply = (raw: string) => {
       if (!replySeed || raw.startsWith("!") || parseSlashLine(raw)) return raw;
@@ -7908,10 +7951,10 @@ export async function send(mode: "steer" | "followUp" = "steer") {
     releaseHold?.();
     releaseHold = undefined;
 
-    // A message written while a session change or revival is under way is for where it lands.
+    // A message written while a session change, revival, or in-place reset is under way is for where it lands.
     // Snapshot and clear the composer immediately so multiple queued messages submitted during
-    // a slow switch are preserved in FIFO order instead of overwriting `draft()`.
-    if (heading() || revival) {
+    // a slow switch or `/new` are preserved in FIFO order instead of overwriting `draft()` or leaking stale handoffs.
+    if (heading() || revival || resetting) {
       const text = draft().trim();
       const images = attachments().map(({ type, data, mimeType }) => ({ type, data, mimeType }));
       const pendingAttachments = attachments();
@@ -7921,6 +7964,7 @@ export async function send(mode: "steer" | "followUp" = "steer") {
         finishSendCount();
         for (let wait = arrival; heading() && wait; wait = arrival === wait ? undefined : arrival) await wait;
         while (revival) await revival;
+        while (resetting) await resetting;
         await runAppCommand(text);
         return;
       }
@@ -7929,7 +7973,7 @@ export async function send(mode: "steer" | "followUp" = "steer") {
       // there rather than as nothing, and the landing carries it across.
       const outgoing = encodeReply(text);
       const throwText = !withDocs && !images.length && !text.startsWith("!") && !parseSlashLine(text) ? text : undefined;
-      const stageIn = ahead?.transcript === transcript || (revival && !heading()) ? transcript : undefined;
+      const stageIn = ahead?.transcript === transcript || (revival && !heading() && !resetting) ? transcript : undefined;
       const preStagedId = stageIn?.stageUser(outgoing, images);
       batch(() => {
         draft.set("");
@@ -7948,6 +7992,7 @@ export async function send(mode: "steer" | "followUp" = "steer") {
       const runDeferred = deferredSendTail.then(async () => {
         for (let wait = arrival; heading() && wait; wait = arrival === wait ? undefined : arrival) await wait;
         while (revival) await revival;
+        while (resetting) await resetting;
         clearUsedReply();
         const burstable =
           isPersonaSession() &&
@@ -8859,8 +8904,15 @@ async function changeSession(what: string, action: () => Promise<{ cancelled: bo
   if (target) return headFor({ cwd: workspace(), file: target.file }, () => changeSession(what, action, undefined, false));
   if (busy()) await waitForChange();
   const mine = generation;
+  let releaseReset: (() => void) | undefined;
+  const myReset = new Promise<void>((resolve) => {
+    releaseReset = resolve;
+  });
+  resetting = myReset;
   return asChange(async () => {
     try {
+      const oldFile = state()?.sessionFile ?? currentDaemonSession()?.file;
+      const oldDid = openDaemonId();
       flushBufferedPersonaSends();
       await settle();
       if (mine !== generation) return false;
@@ -8871,9 +8923,18 @@ async function changeSession(what: string, action: () => Promise<{ cancelled: bo
         await stayPut();
         return false;
       }
+      if (oldFile) {
+        visited.delete(oldFile);
+        dirtyVisitedFiles.delete(oldFile);
+      }
+      if (oldDid) {
+        visitedByDaemon.delete(oldDid);
+        dirtyVisitedDaemons.delete(oldDid);
+      }
       batch(() => {
         setViewChat();
         pendingHandoff.set(undefined);
+        if (isPersonaSession()) clearPipReply();
         renaming.set(false);
         if (clearAttachments) attachments.set([]);
         running.set(false);
@@ -8895,6 +8956,9 @@ async function changeSession(what: string, action: () => Promise<{ cancelled: bo
       toast("error", isMobile() ? humanizeMobileError(error, what) : `${what}: ${message(error)}`);
       await stayPut();
       return false;
+    } finally {
+      if (resetting === myReset) resetting = undefined;
+      releaseReset?.();
     }
   });
 }

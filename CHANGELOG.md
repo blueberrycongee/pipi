@@ -11,6 +11,19 @@ Format guidelines for contributors and agents are defined in `AGENTS.md` (`## Re
 
 ### Fixed
 
+## v0.3.19 (2026-12-16)
+
+### New
+
+- **Classic cat avatar coat**: Restored the classic line-art cat as a selectable avatar coat in the Super Agent coat gallery.
+
+### Fixed
+
+- **Accurate Pi CLI update detection**: Fixed stale cached versions after upgrading Pi's managed install, ensured manual refresh re-probes wrapper and shim binaries, and recommended `pi update` instead of global npm installs.
+- **Markdown wikilinks and front-matter notes**: Stopped escaping Obsidian/Logseq `[[wikilinks]]` when opening or saving Markdown documents, and stopped deleting notes containing only YAML front matter when closing their tab.
+- **Clean Super Agent `/new` resets**: Fixed cross-engine Super Agent sessions retaining prior lineage after `/new`, preventing old conversation history and context from reappearing.
+- **Accurate group chat `@mention` routing**: Upgraded `@mention` matching to longest-prefix resolution across the UI and daemon so names with spaces, overlapping prefixes, and CJK text or punctuation right after a mention route accurately while ignoring code spans, URLs, and email addresses.
+
 ## v0.3.18 (2026-12-16)
 
 ### New

@@ -224,6 +224,9 @@ export interface ComposerStore {
   isActive: () => boolean;
   isFocused: () => boolean;
   onFocusPane?: () => void;
+  onCompositionChange?: (composing: boolean) => void;
+  onCaretChange?: (caret: number) => void;
+  consumePendingCaret?: () => number | undefined;
   draft: () => string;
   setDraft: (value: string) => void;
   attachments: () => Attachment[];
@@ -1427,10 +1430,14 @@ export function Composer(props?: {
   effect(() => {
     const draft = s.draft();
     if (draft !== trackedDraft) {
+      const requested = s.consumePendingCaret?.();
+      const nextCaret = requested === undefined ? draft.length : Math.max(0, Math.min(requested, draft.length));
       trackedDraft = draft;
-      selection = { start: draft.length, end: draft.length };
+      selection = { start: nextCaret, end: nextCaret };
       selectionCollapsed.set(true);
-      caretPos.set(draft.length);
+      caretPos.set(nextCaret);
+      s.onCaretChange?.(nextCaret);
+      if (requested !== undefined) input?.setSelection(nextCaret, nextCaret);
       if (!draft) {
         height.set(composerInputLineHeight());
         caretBounds.set(undefined);
@@ -2001,22 +2008,26 @@ export function Composer(props?: {
           selection = { start: caret, end: caret };
           selectionCollapsed.set(true);
           caretPos.set(caret);
+          s.onCaretChange?.(caret);
           s.setDraft(value);
         }}
         onSelectionChange={({ start, end }) => {
           selection = { start, end };
           selectionCollapsed.set(start === end);
           caretPos.set(end);
+          s.onCaretChange?.(end);
         }}
         onCaretMove={({ bounds }) => caretBounds.set(bounds)}
         onSubmit={() => submit()}
         onBlur={() => {
           inputFocused.set(false);
           composing.set(false);
+          s.onCompositionChange?.(false);
           if (isPrimary) noteComposerComposition(false);
         }}
         onCompositionChange={({ composing: now }) => {
           composing.set(now);
+          s.onCompositionChange?.(now);
           if (isPrimary) noteComposerComposition(now);
         }}
         onPaste={paste}

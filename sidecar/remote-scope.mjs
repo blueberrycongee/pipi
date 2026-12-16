@@ -70,6 +70,13 @@ export function requiredControlScope(msg) {
     if (msg?.name === "memory" && READ_ONLY_MEMORY_ACTIONS.has(msg?.args?.action)) return CLIENT_SCOPE_READ_ONLY;
     return CLIENT_SCOPE_FULL_CONTROL;
   }
+  // Forced local CLI re-probes bypass caches and spawn external binaries — reserve for full control.
+  if (type === "agent_updates_check" && msg?.force === true) {
+    return CLIENT_SCOPE_FULL_CONTROL;
+  }
+  if (type === "probe_agents" && (msg?.force === true || msg?.input?.force === true || msg?.input?.bypassCache === true)) {
+    return CLIENT_SCOPE_FULL_CONTROL;
+  }
   return READ_ONLY_CONTROL_OPS.has(type) ? CLIENT_SCOPE_READ_ONLY : CLIENT_SCOPE_FULL_CONTROL;
 }
 

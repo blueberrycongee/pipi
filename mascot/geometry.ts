@@ -62,7 +62,11 @@ export type Species = "cat" | "dog";
 /** Horizontal axis of the portrait, aligned with the headphone band. */
 const AX = 30;
 export const PORTRAIT = { x: AX - 25, y: 7, w: 50, h: 50 } as const;
+/** Full 64×64 square frame used when the classic line-art cat renders inside a square avatar slot. */
+export const CLASSIC_FRAME = { x: 0, y: 0, w: 64, h: 64 } as const;
+const CLASSIC_LINE = 3.2;
 type Point = [number, number];
+type Curve = [number, number, number, number, number, number];
 
 /** A shape mirrored about the body's axis. */
 function mirror<S extends Shape>(shape: S): S {
@@ -154,6 +158,7 @@ const spot = (fill: Paint, x: number, y: number, r: number): Path =>
 export interface Coat {
   name: { en: string; zh: string };
   species: Species;
+  style?: "memphis" | "classic";
   build: Build;
   base: Paint;
   ground: Paint;
@@ -251,11 +256,90 @@ export const COATS = {
     base: WHITE, ground: LEMON, accent: COBALT, motif: "zigzag", ear: SOOT,
     markings: [spot(SOOT, 29, 20, 3.3), spot(SOOT, 40, 33, 2.5), spot(SOOT, 36, 51, 3.4)],
   },
+  classic: {
+    name: { en: "Classic cat", zh: "经典小猫" }, species: "cat", style: "classic", build: CAT,
+    base: WHITE, ground: WHITE, accent: INK, motif: "zigzag",
+    markings: [],
+  },
 } satisfies Record<string, Coat>;
 
 export type CoatId = keyof typeof COATS;
 export const COAT_IDS = Object.keys(COATS) as CoatId[];
 export const isCoat = (id: unknown): id is CoatId => typeof id === "string" && id in COATS;
+
+/** Square viewport used when rendering a coat inside a 1:1 avatar slot. */
+export const avatarFrame = (coat: CoatId = "ghost") =>
+  (COATS[coat] as Coat).style === "classic" ? CLASSIC_FRAME : PORTRAIT;
+
+/** Original pre-redesign line-art ghost cat sheet (`81908c58^`), kept for the optional `classic` look. */
+function classicSheet(): Path {
+  const h = 16.5;
+  const m = 21;
+  const w = 25;
+  const top = 13.9;
+  const lobe = (w - 4.6) / 2;
+  const half: Curve[] = [
+    [2.6, 13.9, 4.2, 14.1, 5.6, 14.7],
+    [7.6, 11.6, h - 6.4, 8.7, h - 4.1, 9.4],
+    [h - 1.5, 10.3, h - 0.4, 16, h, 22],
+    [h + 2.6, 24.8, m - 0.6, 30, m, 35.5],
+    [m + 0.6, 41, w - 1, 44, w, 46.6],
+    [w + 1, 49.4, w - 1.4, 52, w - 4.6, 51.2],
+    [w - 9, 50.2, lobe + 5, 54.2, lobe, 54.2],
+    [lobe - 5, 54.2, 4.6, 50.4, 0, 50.4],
+  ];
+  const d: Cmd[] = [["M", AX, top], ...half.map((c): Cmd => ["C", AX + c[0], c[1], AX + c[2], c[3], AX + c[4], c[5]])];
+  const ends: Point[] = [[0, top], ...half.map((c): Point => [c[4], c[5]])];
+  for (let i = half.length - 1; i >= 0; i--) {
+    const [ax, ay, bx, by] = half[i];
+    d.push(["C", AX - bx, by, AX - ax, ay, AX - ends[i][0], ends[i][1]]);
+  }
+  d.push(["Z"]);
+  return { kind: "path", stroke: LINE_PAINT, width: CLASSIC_LINE, d };
+}
+
+function classicTail(): Path {
+  const o = AX + 21;
+  const b = AX + 25;
+  return {
+    kind: "path",
+    stroke: LINE_PAINT,
+    width: CLASSIC_LINE,
+    wag: true,
+    d: [
+      ["M", o + 0.3, 37],
+      ["C", o + 2.5, 33.4, o + 8.7, 33.6, o + 8.5, 38.6],
+      ["C", o + 8.3, 42.2, b + 2.6, 44.4, b + 0.4, 46],
+    ],
+  };
+}
+
+function classicWhiskers(): Path[] {
+  return both({
+    kind: "path",
+    stroke: INK,
+    width: 2,
+    d: [
+      ["M", AX + 12.6, 29.4],
+      ["L", AX + 16.2, 28.8],
+      ["M", AX + 12.6, 31.8],
+      ["L", AX + 15.9, 33],
+    ],
+  });
+}
+
+function classicCat(mood: Mood): Shape[] {
+  const body = silhouette("classic");
+  const slit: Eye = [{ rx: 2.9, ry: 4.5, fill: INK }];
+  return [
+    classicTail(),
+    { ...body, fill: WHITE, stroke: undefined },
+    body,
+    ...eye(mood, [AX - 5.8, 30.5], slit, -1, true),
+    ...eye(mood, [AX + 5.8, 30.5], slit, 1, true),
+    ...classicWhiskers(),
+  ];
+}
 
 // The circular field and its Memphis motif rotate together on the former tail
 // layer. The rim is concentric with the pivot, so only the motif appears to move.
@@ -263,13 +347,16 @@ const fields = new Map<CoatId, Path>();
 export function silhouette(coat: CoatId = "ghost"): Path {
   let field = fields.get(coat);
   if (!field) {
-    field = { ...capsule(AX, 32, 25, 25, COATS[coat].ground), wag: true };
+    field = (COATS[coat] as Coat).style === "classic"
+      ? classicSheet()
+      : { ...capsule(AX, 32, 25, 25, COATS[coat].ground), wag: true };
     fields.set(coat, field);
   }
   return field;
 }
 
-export const tailPivot = (_coat: CoatId = "ghost"): readonly [number, number] => [AX, 32];
+export const tailPivot = (coat: CoatId = "ghost"): readonly [number, number] =>
+  (COATS[coat] as Coat).style === "classic" ? [AX + 21 + 0.4, 40.5] : [AX, 32];
 
 function backdrop(c: Coat): Path[] {
   const color = c.ground === LEMON || c.ground === GOLD ? SOOT : WHITE;
@@ -388,9 +475,13 @@ export function pip(mood: Mood = "idle", coat: CoatId = "ghost"): Shape[] {
   const key = `${mood}:${coat}`;
   let shapes = PIPS.get(key);
   if (!shapes) {
-    const c = COATS[coat];
-    const portrait = c.species === "cat" ? catPortrait(c, mood) : dogPortrait(coat, c, mood);
-    shapes = [silhouette(coat), ...backdrop(c), ...portrait];
+    const c: Coat = COATS[coat];
+    if (c.style === "classic") {
+      shapes = classicCat(mood);
+    } else {
+      const portrait = c.species === "cat" ? catPortrait(c, mood) : dogPortrait(coat, c, mood);
+      shapes = [silhouette(coat), ...backdrop(c), ...portrait];
+    }
     PIPS.set(key, shapes);
   }
   return shapes;

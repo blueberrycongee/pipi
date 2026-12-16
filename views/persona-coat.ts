@@ -31,5 +31,7 @@ export function coatName(id: CoatId): string {
       return tr("Rottweiler", "罗威纳");
     case "dalmatian":
       return tr("Dalmatian", "斑点狗");
+    case "classic":
+      return tr("Classic cat", "经典小猫");
   }
 }

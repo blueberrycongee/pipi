@@ -269,6 +269,7 @@ export const messages: Record<string, string> = {
   "Choose wallpaper folder": "壁紙フォルダを選択",
   "Choose your language": "言語を選択",
   "Choose…": "選択…",
+  "Classic cat": "クラシック猫",
   "Clean": "クリーン",
   "Clean up": "整理",
   "Cleaned up {folders} missing folders and {runs} stale runs": "存在しないフォルダ {folders} 個と古い実行 {runs} 件を整理しました",

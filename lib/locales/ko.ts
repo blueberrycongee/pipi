@@ -269,6 +269,7 @@ export const messages: Record<string, string> = {
   "Choose wallpaper folder": "배경화면 폴더 선택",
   "Choose your language": "언어 선택",
   "Choose…": "선택…",
+  "Classic cat": "클래식 고양이",
   "Clean": "원본",
   "Clean up": "정리",
   "Cleaned up {folders} missing folders and {runs} stale runs": "없는 폴더 {folders}개와 오래된 실행 {runs}개를 정리했습니다",

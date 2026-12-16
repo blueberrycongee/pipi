@@ -28,6 +28,7 @@ export interface RemoteSessionSummary {
   avatarHash?: string;
   description?: string;
   lastPreview?: string;
+  resetSeq?: number;
   activeSubtasks?: number;
   blockedSubtasks?: number;
   failedSubtasks?: number;
@@ -98,6 +99,7 @@ export function normalizeRemoteSessionSummary(raw: unknown): RemoteSessionSummar
   const blockedSubtasks = optionalNonNegativeInt(item.blockedSubtasks);
   const failedSubtasks = optionalNonNegativeInt(item.failedSubtasks);
   const totalUnread = optionalNonNegativeInt(item.totalUnread);
+  const resetSeq = optionalNonNegativeInt(item.resetSeq);
   const avatar = typeof item.avatar === "string" && item.avatar ? item.avatar : undefined;
   const hasAvatar = typeof item.hasAvatar === "boolean" ? item.hasAvatar : Boolean(avatar);
   return {
@@ -118,6 +120,7 @@ export function normalizeRemoteSessionSummary(raw: unknown): RemoteSessionSummar
     ...(typeof item.avatarHash === "string" && item.avatarHash ? { avatarHash: item.avatarHash } : {}),
     ...(typeof item.description === "string" && item.description ? { description: item.description } : {}),
     ...(typeof item.lastPreview === "string" && item.lastPreview ? { lastPreview: item.lastPreview } : {}),
+    ...(resetSeq !== undefined && resetSeq > 0 ? { resetSeq } : {}),
     ...(activeSubtasks !== undefined ? { activeSubtasks } : {}),
     ...(blockedSubtasks !== undefined ? { blockedSubtasks } : {}),
     ...(failedSubtasks !== undefined ? { failedSubtasks } : {}),

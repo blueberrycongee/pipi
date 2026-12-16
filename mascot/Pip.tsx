@@ -4,7 +4,7 @@ import { acquireListeningHost, systemMusicPlaying } from "../store/music";
 import { pipCoat, pipListeningCompanion } from "../store/prefs";
 import { appForeground, BREATH_MS, EASING, LayerActive } from "../ui/motion";
 import { SurfaceActiveContext } from "../views/PipAdornments";
-import { BOUNDS, PORTRAIT, HEADPHONE_PAD, HEADPHONE_RIM, HEADPHONE_SHELL, headphonePaint, headphonePalette, headphones, LINE_PAINT, pip, silhouette, tailPivot, type CoatId, type Ellipse, type Mood, type Paint, type Path, type Shape } from "./geometry";
+import { avatarFrame, BOUNDS, HEADPHONE_PAD, HEADPHONE_RIM, HEADPHONE_SHELL, headphonePaint, headphonePalette, headphones, LINE_PAINT, pip, silhouette, tailPivot, type CoatId, type Ellipse, type Mood, type Paint, type Path, type Shape } from "./geometry";
 
 export type { CoatId, Mood } from "./geometry";
 
@@ -253,9 +253,9 @@ function PipLive(props: PipProps) {
   const body = createMotion();
   const mood = () => props.mood ?? "idle";
   const coat = () => props.coat ?? pipCoat();
-  const frame = props.avatar ? PORTRAIT : BOUNDS;
-  const scale = () => props.size / frame.w;
-  const height = () => (props.size * frame.h) / frame.w;
+  const frame = () => (props.avatar ? avatarFrame(coat()) : BOUNDS);
+  const scale = () => props.size / frame().w;
+  const height = () => (props.size * frame().h) / frame().w;
   const probe = { lids, tail, body };
   pipMotionObserver?.({ type: "probe", probe });
   let blinkTimer: ReturnType<typeof setTimeout> | undefined;
@@ -265,13 +265,15 @@ function PipLive(props: PipProps) {
   const hasLids = computed(() => layers().lids.length > 0);
   const tailOrigin = computed((): [number, number] => {
     const [px, py] = tailPivot(coat());
+    const f = frame();
     const s = scale();
-    return [(px - frame.x) * s, (py - frame.y) * s];
+    return [(px - f.x) * s, (py - f.y) * s];
   });
   const lidOrigin = computed((): [number, number] => {
     const cy = layers().lids[0]?.cy ?? 30.5;
+    const f = frame();
     const s = scale();
-    return [props.size / 2, (cy - frame.y) * s];
+    return [props.size / 2, (cy - f.y) * s];
   });
 
   // A canvas that lands inside a busy batch can lose its whole-picture
@@ -419,9 +421,10 @@ function PipLive(props: PipProps) {
 
   const drawLayer = (cx: CanvasRenderingContext2D, width: number, items: readonly Shape[]) => {
     repaint();
-    const s = width / frame.w;
+    const f = frame();
+    const s = width / f.w;
     cx.scale(s, s);
-    cx.translate(-frame.x, -frame.y);
+    cx.translate(-f.x, -f.y);
     const bodyPath = silhouette(coat());
     for (const shape of items) drawShape(cx, shape, bodyPath, paint);
   };
@@ -526,8 +529,9 @@ function PipStill(props: PipProps) {
 
   // No paint is ever a headphone part here, so no palette is ever resolved.
   const paint = (p: Paint) => (p === LINE_PAINT ? token("pip-line") : p);
-  const frame = props.avatar ? PORTRAIT : BOUNDS;
-  const height = () => (props.size * frame.h) / frame.w;
+  const coat = () => props.coat ?? pipCoat();
+  const frame = () => (props.avatar ? avatarFrame(coat()) : BOUNDS);
+  const height = () => (props.size * frame().h) / frame().w;
 
   return (
     <View class={props.class} style={{ width: props.size, height: height() }} accessibilityLabel="pipi" role="image">
@@ -535,12 +539,13 @@ function PipStill(props: PipProps) {
         style={{ width: props.size, height: height(), transformOrigin: "bottom" }}
         draw={(cx, { width }) => {
           repaint();
-          const s = width / frame.w;
+          const activeCoat = coat();
+          const f = props.avatar ? avatarFrame(activeCoat) : BOUNDS;
+          const s = width / f.w;
           cx.scale(s, s);
-          cx.translate(-frame.x, -frame.y);
-          const coat = props.coat ?? pipCoat();
-          const body = silhouette(coat);
-          for (const shape of resolvePipShapes(props.mood ?? "idle", coat)) drawShape(cx, shape, body, paint);
+          cx.translate(-f.x, -f.y);
+          const body = silhouette(activeCoat);
+          for (const shape of resolvePipShapes(props.mood ?? "idle", activeCoat)) drawShape(cx, shape, body, paint);
         }}
       />
     </View>

@@ -64,6 +64,7 @@ import {
   draftThinkingLevel,
   ensurePersonalAgent,
   findKnownSessionSummary,
+  onDaemonSessionReset,
   onStoreTeardown,
   peekWarmTranscriptRows,
   personaCoatOf,
@@ -205,6 +206,8 @@ interface SplitChatInternal {
   cheerTimer: ReturnType<typeof setTimeout> | undefined;
   errorTimer: ReturnType<typeof setTimeout> | undefined;
   gen: number;
+  /** Incremented whenever the backing daemon session confirms a `/new` reset so in-flight loads/sends discard stale state. */
+  resetGen: number;
   disposed: boolean;
 }
 
@@ -486,6 +489,23 @@ function handleEvent(s: SplitChatInternal, source: PiClient, event: SessionEvent
 }
 
 const activeControllers = new Set<SplitChatInternal>();
+onDaemonSessionReset((sessionId) => {
+  for (const s of activeControllers) {
+    if (s.disposed || untracked(s.daemonId) !== sessionId) continue;
+    const held = daemonSessionOfId(sessionId);
+    s.resetGen++;
+    s.transcript = new Transcript(() => activeLanguage(), { persona: () => held?.persona === true });
+    batch(() => {
+      s.loading.set(false);
+      s.sessionFile.set(undefined);
+      s.pendingHandoff.set(undefined);
+      s.queue.set({ steering: [], followUp: [] });
+      s.running.set(false);
+      s.activity.set({ kind: "idle" });
+    });
+    flushNow(s);
+  }
+});
 /* As the main chat's rail: a backgrounded split pane streams nothing it cannot
  * show, and the foreground's return publishes every controller's transcript in
  * one synchronous flush. */
@@ -599,6 +619,7 @@ export function createSplitChatController(target: Extract<SplitTarget, { kind: "
     cheerTimer: undefined,
     errorTimer: undefined,
     gen: 0,
+    resetGen: 0,
     disposed: false,
   };
   activeControllers.add(s);
@@ -631,11 +652,19 @@ export function createSplitChatController(target: Extract<SplitTarget, { kind: "
     if (s.client && !s.client.closed) return s.client;
     if (s.connectingPromise) return s.connectingPromise;
     const mine = s.gen;
+    const resetMine = s.resetGen;
     const work = (async (): Promise<PiClient | undefined> => {
       const wantedAgentId = untracked(s.selectedAgentId);
       const wantedMode = untracked(effectiveRuntimeMode);
       let file = untracked(s.sessionFile);
       let id = untracked(s.daemonId);
+      if (id) {
+        const known = daemonSessionOfId(id);
+        if (known && (known.resetSeq ?? 0) > 0 && !known.file) {
+          file = undefined;
+          s.sessionFile.set(undefined);
+        }
+      }
       if (!id && !file && target.personaId) {
         id = await ensurePersonalAgent(target.personaId).catch(() => undefined);
         if (id) {
@@ -709,7 +738,7 @@ export function createSplitChatController(target: Extract<SplitTarget, { kind: "
       s.client = started;
       batch(() => {
         s.daemonId.set(attached.session.id);
-        if (attached.session.file) s.sessionFile.set(attached.session.file);
+        if (s.resetGen === resetMine && attached.session.file) s.sessionFile.set(attached.session.file);
         s.selectedAgentId.set(attached.agentId);
         s.attachedAgentName.set(attached.agentName);
         s.error.set(undefined);
@@ -729,7 +758,7 @@ export function createSplitChatController(target: Extract<SplitTarget, { kind: "
         // No "load earlier" UI bounds this pane: a tail cap would hide earlier messages.
         historyPromise = readDisplayHistory(started, attached.agentId, replay)
           .then(async ({ messages }) => {
-            if (s.disposed || s.gen !== mine || started !== s.client) return;
+            if (s.disposed || s.gen !== mine || s.resetGen !== resetMine || started !== s.client) return;
             const lineage = attached.session.lineage;
             let lineageRows: Row[] = [];
             let lineageTail: LoadedLineageTail | undefined;
@@ -753,7 +782,7 @@ export function createSplitChatController(target: Extract<SplitTarget, { kind: "
                   readFallbackSnapshot: (path, persona) => backend().readSessionSnapshot(path, { keepBackgroundTools: false, persona }),
                 },
               });
-              if (s.disposed || s.gen !== mine || started !== s.client) return;
+              if (s.disposed || s.gen !== mine || s.resetGen !== resetMine || started !== s.client) return;
               lineageRows = lineageTail.rows;
             }
             batch(() => {
@@ -997,6 +1026,7 @@ export function createSplitChatController(target: Extract<SplitTarget, { kind: "
     if (!raw && heldDocs.length === 0 && heldFiles.length === 0 && heldImages.length === 0) return;
 
     const mine = s.gen;
+    const resetMine = s.resetGen;
     const clearOnStage = textOverride === undefined && heldDocs.length === 0;
     if (textOverride === undefined && !clearOnStage) {
       batch(() => {
@@ -1011,6 +1041,7 @@ export function createSplitChatController(target: Extract<SplitTarget, { kind: "
     for (const ref of heldDocs) {
       if (docAt(ref.path)) await flushDoc(ref.path).catch(() => undefined);
     }
+    if (s.disposed || s.gen !== mine || s.resetGen !== resetMine) return;
     const docParts = heldDocs.map((ref) => ({
       path: ref.path,
       title: ref.title,
@@ -1053,8 +1084,8 @@ export function createSplitChatController(target: Extract<SplitTarget, { kind: "
     });
 
     const client = await ensureClient(false);
-    if (!client || s.disposed || s.gen !== mine) {
-      if (stagedId) {
+    if (!client || s.disposed || s.gen !== mine || s.resetGen !== resetMine) {
+      if (stagedId && s.resetGen === resetMine) {
         s.transcript.dropStagedUser(stagedId);
         flushNow(s);
       }
@@ -1072,7 +1103,7 @@ export function createSplitChatController(target: Extract<SplitTarget, { kind: "
     // but the daemon still holds this session's persisted `lineage`: while the
     // new engine has exchanged no turn of its own, the first send rebuilds the
     // context it would otherwise arrive without.
-    const effectiveHandoff = handoff ?? rebuildHandoffFromPersistedLineage(stagedId);
+    const effectiveHandoff = s.resetGen === resetMine ? (handoff ?? rebuildHandoffFromPersistedLineage(stagedId)) : undefined;
     const wire = effectiveHandoff ? prependHandoffToPrompt(effectiveHandoff.context, visibleWire) : visibleWire;
     const wasRunning = untracked(s.running);
     try {
@@ -1088,9 +1119,9 @@ export function createSplitChatController(target: Extract<SplitTarget, { kind: "
         });
         await client.request("prompt", { message: wire, ...(images.length ? { images } : {}) });
       }
-      if (effectiveHandoff) s.pendingHandoff.set(undefined);
+      if (effectiveHandoff && s.resetGen === resetMine) s.pendingHandoff.set(undefined);
     } catch (error) {
-      if (s.disposed || s.gen !== mine) return;
+      if (s.disposed || s.gen !== mine || s.resetGen !== resetMine) return;
       const detail = errorMessage(error);
       // Roll the send back exactly: the staged bubble leaves, whatever the
       // composer held goes back, and a session that was not running before

@@ -269,6 +269,7 @@ export const messages: Record<string, string> = {
   "Choose wallpaper folder": "Hintergrundordner auswählen",
   "Choose your language": "Wähle deine Sprache",
   "Choose…": "Auswählen…",
+  "Classic cat": "Klassische Katze",
   "Clean": "Klar",
   "Clean up": "Aufräumen",
   "Cleaned up {folders} missing folders and {runs} stale runs": "{folders} fehlende Ordner und {runs} veraltete Läufe aufgeräumt",

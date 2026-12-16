@@ -424,12 +424,20 @@ async function oneTurn(prompt, images = []) {
   const hopZero = /<pipi-group\\b[^>]*\\shop="0"/.test(prompt);
   if (handoffTarget && hopZero) {
     didHandoff = true;
-    let handoffMessage = "reply:" + (marker || "handoff-answer") + (waitToken ? " wait:" + waitToken : "");
+    const visibleHandoff = prompt.includes("visible-handoff");
+    const customBodyMatch = /handoff-body:\\[([^\\]]+)\\]/.exec(prompt);
+    let handoffMessage = customBodyMatch
+      ? customBodyMatch[1] + " reply:" + (marker || "handoff-answer")
+      : "reply:" + (marker || "handoff-answer") + (waitToken ? " wait:" + waitToken : "");
     if (prompt.includes("nest-group")) {
       handoffMessage = /<pipi-group\\b[\\s\\S]*<\\/pipi-group>/.exec(prompt)?.[0] || handoffMessage;
     }
     try {
-      const result = await callMcp("session_send", { personaId: handoffTarget, message: handoffMessage, silent: true });
+      const result = await callMcp("session_send", {
+        personaId: handoffTarget,
+        message: handoffMessage,
+        ...(visibleHandoff ? {} : { silent: true }),
+      });
       if (result?.error || result?.result?.isError) reply = "handoff-call-error";
       else reply = "<pipi-noop/>";
     } catch (error) {
@@ -966,4 +974,241 @@ test("group_send materializes pasted images into group attachments and passes re
   assert.ok(imageOnlyMsg, "image-only user message should be accepted");
   assert.equal(Array.isArray(imageOnlyMsg.attachments) && imageOnlyMsg.attachments.length, 1);
   assert.equal(fs.existsSync(imageOnlyMsg.attachments[0]), true);
+});
+
+test("group_send longest-prefix server fallback routes spaces, overlapping prefixes, and CJK mentions away from sticky B", async (t) => {
+  const { ctrl, startPersona, release } = await setupGroupDaemon(t, "pipi-group-mentions-");
+  await startPersona("default", "Pip");
+  await startPersona("nsh", "nsh");
+  await startPersona("nsh-architect", "nsh 架构师");
+  await startPersona("polar-loop-app", "Polar Loop App");
+  await startPersona("physio-scientist", "生理算法科学家");
+
+  const group = (
+    await ctrl.call("group_create", {
+      name: "Mention Routing Squad",
+      memberPersonaIds: ["default", "nsh", "nsh-architect", "polar-loop-app", "physio-scientist"],
+      defaultPersonaId: "nsh",
+    })
+  ).group;
+
+  // Prime sticky lastActivePersonaId = "nsh".
+  const prime = await ctrl.call("group_send", {
+    groupId: group.id,
+    mentions: ["nsh"],
+    message: "reply:nsh-sticky-ready",
+  });
+  assert.equal(prime.targetPersonaId, "nsh");
+  await ctrl.waitUntil(async () => (await ctrl.readGroup(group.id)).messages.some((m) => m.role === "assistant" && m.senderPersonaId === "nsh" && m.text.includes("nsh-sticky-ready")));
+  assert.equal((await ctrl.readGroup(group.id)).lastActivePersonaId, "nsh");
+
+  // 1. Prefix-overlapping name with omitted mentions: must route to `nsh-architect`, NOT sticky `nsh`.
+  const overlapOmitted = await ctrl.call("group_send", {
+    groupId: group.id,
+    message: "@nsh 架构师 reply:architect-omitted",
+  });
+  assert.equal(overlapOmitted.targetPersonaId, "nsh-architect");
+  await ctrl.waitUntil(async () => (await ctrl.readGroup(group.id)).messages.some((m) => m.senderPersonaId === "nsh-architect" && m.text.includes("architect-omitted")));
+
+  // Re-prime sticky = "nsh".
+  await ctrl.call("group_send", { groupId: group.id, mentions: ["nsh"], message: "reply:nsh-reprime-1" });
+  await ctrl.waitUntil(async () => (await ctrl.readGroup(group.id)).messages.some((m) => m.senderPersonaId === "nsh" && m.text.includes("nsh-reprime-1")));
+
+  // 2. Stale/truncated client mentions (`["nsh"]`) for `@nsh 架构师`: daemon verifies against body and routes to `nsh-architect`.
+  const overlapStale = await ctrl.call("group_send", {
+    groupId: group.id,
+    mentions: ["nsh"],
+    message: "@nsh 架构师，帮我看下 reply:architect-stale",
+  });
+  assert.equal(overlapStale.targetPersonaId, "nsh-architect");
+  await ctrl.waitUntil(async () => (await ctrl.readGroup(group.id)).messages.some((m) => m.senderPersonaId === "nsh-architect" && m.text.includes("architect-stale")));
+
+  // 3. Multi-word space name with empty mentions: must route to `polar-loop-app`, NOT sticky `nsh-architect`.
+  const spaced = await ctrl.call("group_send", {
+    groupId: group.id,
+    mentions: [],
+    message: "@Polar Loop App 帮我看下 reply:polar-spaced",
+  });
+  assert.equal(spaced.targetPersonaId, "polar-loop-app");
+  await ctrl.waitUntil(async () => (await ctrl.readGroup(group.id)).messages.some((m) => m.senderPersonaId === "polar-loop-app" && m.text.includes("polar-spaced")));
+
+  // 4. Chinese name followed directly by punctuation or Chinese text (no space): must route to `physio-scientist`.
+  const cjkPunct = await ctrl.call("group_send", {
+    groupId: group.id,
+    message: "@生理算法科学家，帮我看下 reply:physio-punct",
+  });
+  assert.equal(cjkPunct.targetPersonaId, "physio-scientist");
+  await ctrl.waitUntil(async () => (await ctrl.readGroup(group.id)).messages.some((m) => m.senderPersonaId === "physio-scientist" && m.text.includes("physio-punct")));
+
+  // 5. ASCII name followed directly by Chinese (`@Pip你好`): must route to `default` (Pip).
+  const asciiCjk = await ctrl.call("group_send", {
+    groupId: group.id,
+    message: "@Pip你好 reply:pip-cjk",
+  });
+  assert.equal(asciiCjk.targetPersonaId, "default");
+  await ctrl.waitUntil(async () => (await ctrl.readGroup(group.id)).messages.some((m) => m.senderPersonaId === "default" && m.text.includes("pip-cjk")));
+
+  // 6. Multiple mentions (`@A ... @B`): A always wins routing even when B is sticky, and order is persisted.
+  const multi = await ctrl.call("group_send", {
+    groupId: group.id,
+    message: "@Polar Loop App 先看，顺便 @Pip 也看下 reply:polar-first",
+  });
+  assert.equal(multi.targetPersonaId, "polar-loop-app");
+  await ctrl.waitUntil(async () => (await ctrl.readGroup(group.id)).messages.some((m) => m.senderPersonaId === "polar-loop-app" && m.text.includes("polar-first")));
+  const afterMulti = await ctrl.readGroup(group.id);
+  const multiUserMsg = afterMulti.messages.find((m) => m.role === "user" && m.text.includes("reply:polar-first"));
+  assert.deepEqual(multiUserMsg?.mentions, ["polar-loop-app", "default"]);
+
+  // 7. Email and ASCII word continuation must NOT trigger `@Pip`: sticky `polar-loop-app` handles it.
+  const falsePositive = await ctrl.call("group_send", {
+    groupId: group.id,
+    message: "联系 foo@Pip.com 和 @Pipelines reply:sticky-not-pip",
+  });
+  assert.equal(falsePositive.targetPersonaId, "polar-loop-app");
+  await ctrl.waitUntil(async () => (await ctrl.readGroup(group.id)).messages.some((m) => m.senderPersonaId === "polar-loop-app" && m.text.includes("sticky-not-pip")));
+
+  // 8. Explicit `@A` while A is busy in another group and sticky B (`nsh`) is idle:
+  //    daemon must queue for A and NEVER route or fall back to B.
+  await ctrl.call("group_send", { groupId: group.id, mentions: ["nsh"], message: "reply:nsh-idle-sticky" });
+  await ctrl.waitUntil(async () => (await ctrl.readGroup(group.id)).messages.some((m) => m.senderPersonaId === "nsh" && m.text.includes("nsh-idle-sticky")));
+
+  const otherGroup = (
+    await ctrl.call("group_create", {
+      name: "Other Room",
+      memberPersonaIds: ["polar-loop-app", "default"],
+      defaultPersonaId: "polar-loop-app",
+    })
+  ).group;
+  await ctrl.call("group_send", {
+    groupId: otherGroup.id,
+    mentions: ["polar-loop-app"],
+    message: "reply:other-room-done wait:polar-busy-hold",
+  });
+  await ctrl.waitUntil(() => latestGroupActivity(ctrl, otherGroup.id)?.respondingPersonaId === "polar-loop-app");
+
+  ctrl.events.length = 0;
+  const queuedSend = await ctrl.call("group_send", {
+    groupId: group.id,
+    message: "@Polar Loop App 帮我看下 reply:queued-polar-answer",
+  });
+  assert.equal(queuedSend.targetPersonaId, "polar-loop-app");
+  assert.equal(queuedSend.delivery, "queued");
+  const duringQueued = await ctrl.readGroup(group.id);
+  assert.equal(duringQueued.respondingPersonaId, "polar-loop-app");
+  assert.equal(duringQueued.respondingState, "queued");
+  assert.equal(
+    groupActivityEvents(ctrl, group.id).some((event) => (event.group.respondingPersonaIds ?? []).includes("nsh")),
+    false,
+    "idle sticky B must never enter processing when A is explicitly @mentioned",
+  );
+
+  release("polar-busy-hold");
+  await ctrl.waitUntil(async () => {
+    const g = await ctrl.readGroup(group.id);
+    return g.messages.some((m) => m.senderPersonaId === "polar-loop-app" && m.text.includes("queued-polar-answer")) && !g.respondingPersonaId;
+  });
+});
+
+test("group_send skips code/URL/email false mentions, handles multi-space/tab, Unicode case, explicit non-slug, disambiguation, and handoff prefix conflict", async (t) => {
+  const { ctrl, startPersona } = await setupGroupDaemon(t, "pipi-group-redteam-");
+  await startPersona("default", "Pip");
+  await startPersona("nsh", "nsh");
+  await startPersona("nsh-architect", "nsh 架构师");
+  await startPersona("polar-loop-app", "Polar Loop App");
+  await startPersona("elodie", "Élodie");
+  await startPersona("rev-a", "Reviewer");
+  await startPersona("rev-b", "Reviewer");
+
+  const group = (
+    await ctrl.call("group_create", {
+      name: "Redteam Squad",
+      memberPersonaIds: ["default", "nsh", "nsh-architect", "polar-loop-app", "elodie", "rev-a", "rev-b"],
+      defaultPersonaId: "default",
+    })
+  ).group;
+
+  // Prime sticky = "default" (Pip).
+  await ctrl.call("group_send", { groupId: group.id, mentions: ["default"], message: "reply:pip-sticky" });
+  await ctrl.waitUntil(async () => (await ctrl.readGroup(group.id)).messages.some((m) => m.senderPersonaId === "default" && m.text.includes("pip-sticky")));
+
+  // P1-1: inline code, fenced code block, bare URL, Markdown link, and `foo+@Pip.com` must NOT hijack real `@nsh`.
+  for (const [tag, body] of [
+    ["inline-code", "`@Pip` 请 @nsh 看 reply:inline-code"],
+    ["fenced-code", "```ts\n// @Pip\n```\n请 @nsh 看 reply:fenced-code"],
+    ["bare-url", "https://example.org/@Pip/42 请 @nsh 看 reply:bare-url"],
+    ["md-link", "[@Pip](https://example.org/@Pip/42) 请 @nsh 看 reply:md-link"],
+    ["plus-email", "联系 foo+@Pip.com 请 @nsh 看 reply:plus-email"],
+  ]) {
+    const res = await ctrl.call("group_send", { groupId: group.id, message: body });
+    assert.equal(res.targetPersonaId, "nsh", `${tag} must route to nsh, not Pip`);
+    await ctrl.waitUntil(async () => (await ctrl.readGroup(group.id)).messages.some((m) => m.senderPersonaId === "nsh" && m.text.includes(tag)));
+  }
+
+  // P1-2: multi-space and tab inside member name still route to `nsh-architect` (not sticky `nsh`).
+  const doubleSpace = await ctrl.call("group_send", {
+    groupId: group.id,
+    message: "@nsh  架构师 帮我看下 reply:double-space",
+  });
+  assert.equal(doubleSpace.targetPersonaId, "nsh-architect");
+  await ctrl.waitUntil(async () => (await ctrl.readGroup(group.id)).messages.some((m) => m.senderPersonaId === "nsh-architect" && m.text.includes("double-space")));
+
+  await ctrl.call("group_send", { groupId: group.id, mentions: ["nsh"], message: "reply:nsh-sticky-again" });
+  await ctrl.waitUntil(async () => (await ctrl.readGroup(group.id)).messages.some((m) => m.senderPersonaId === "nsh" && m.text.includes("nsh-sticky-again")));
+
+  const tabSpace = await ctrl.call("group_send", {
+    groupId: group.id,
+    message: "@nsh\t架构师 帮我看下 reply:tab-space",
+  });
+  assert.equal(tabSpace.targetPersonaId, "nsh-architect");
+  await ctrl.waitUntil(async () => (await ctrl.readGroup(group.id)).messages.some((m) => m.senderPersonaId === "nsh-architect" && m.text.includes("tab-space")));
+
+  // P2-6: Unicode case folding (`@élodie` -> `Élodie`).
+  const unicodeRes = await ctrl.call("group_send", {
+    groupId: group.id,
+    message: "@élodie 请看下 reply:elodie-unicode",
+  });
+  assert.equal(unicodeRes.targetPersonaId, "elodie");
+  await ctrl.waitUntil(async () => (await ctrl.readGroup(group.id)).messages.some((m) => m.senderPersonaId === "elodie" && m.text.includes("elodie-unicode")));
+
+  // P1-4: explicit `mentions` without `@` in body never strips non-ASCII to guess a slug (`"nsh 研究员"` must NOT match `nsh`).
+  const nonSlug = await ctrl.call("group_send", {
+    groupId: group.id,
+    mentions: ["nsh 研究员", "polar-loop-app"],
+    message: "reply:no-lossy-slug",
+  });
+  assert.equal(nonSlug.targetPersonaId, "polar-loop-app");
+  await ctrl.waitUntil(async () => (await ctrl.readGroup(group.id)).messages.some((m) => m.senderPersonaId === "polar-loop-app" && m.text.includes("no-lossy-slug")));
+
+  // P1-3: explicit duplicate title `["Reviewer"]` is rejected as ambiguous (stays with sticky `polar-loop-app`),
+  // while disambiguated `@rev-b` routes directly to `rev-b`.
+  const ambigExplicit = await ctrl.call("group_send", {
+    groupId: group.id,
+    mentions: ["Reviewer"],
+    message: "reply:ambig-stays-sticky",
+  });
+  assert.equal(ambigExplicit.targetPersonaId, "polar-loop-app");
+  await ctrl.waitUntil(async () => (await ctrl.readGroup(group.id)).messages.some((m) => m.senderPersonaId === "polar-loop-app" && m.text.includes("ambig-stays-sticky")));
+
+  const disambig = await ctrl.call("group_send", {
+    groupId: group.id,
+    message: "@rev-b 帮我看下 reply:rev-b-direct",
+  });
+  assert.equal(disambig.targetPersonaId, "rev-b");
+  await ctrl.waitUntil(async () => (await ctrl.readGroup(group.id)).messages.some((m) => m.senderPersonaId === "rev-b" && m.text.includes("rev-b-direct")));
+
+  // P2-7: visible handoff to `nsh` whose body starts with `@nsh 架构师 ...` must prepend `@nsh `
+  // because the full-roster match at offset 0 belongs to `nsh-architect`, not `nsh`.
+  await ctrl.call("group_send", {
+    groupId: group.id,
+    mentions: ["default"],
+    message: "handoff-to:nsh visible-handoff `handoff-body:[@nsh 架构师 已经改完，请你验收]` reply:nsh-verified",
+  });
+  await ctrl.waitUntil(async () => {
+    const g = await ctrl.readGroup(group.id);
+    return g.messages.some((m) => m.senderPersonaId === "nsh" && m.text.includes("nsh-verified"));
+  });
+  const afterHandoff = await ctrl.readGroup(group.id);
+  const handoffBubble = afterHandoff.messages.find((m) => m.senderPersonaId === "default" && m.text.includes("已经改完"));
+  assert.ok(handoffBubble, "visible handoff bubble from default should be published");
+  assert.equal(handoffBubble.text.startsWith("@nsh @nsh 架构师 已经改完"), true, `expected @nsh prefix, got: ${handoffBubble.text}`);
 });

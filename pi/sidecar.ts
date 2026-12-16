@@ -65,6 +65,7 @@ import sessionIndexAsset from "../sidecar/session-index.mjs?url";
 import syncLogAsset from "../sidecar/sync-log.mjs?url";
 import gitDiffAsset from "../sidecar/git-diff.mjs?url";
 import groupsAsset from "../sidecar/groups.mjs?url";
+import groupMentionsAsset from "../sidecar/group-mentions.mjs?url";
 import triggersAsset from "../sidecar/triggers.mjs?url";
 import usageStatsAsset from "../sidecar/usage-stats.mjs?url";
 import workspacePathAsset from "../sidecar/workspace-path.mjs?url";
@@ -129,6 +130,7 @@ export const SIDECAR_ASSETS: Record<string, string> = {
   "sync-log.mjs": syncLogAsset,
   "git-diff.mjs": gitDiffAsset,
   "groups.mjs": groupsAsset,
+  "group-mentions.mjs": groupMentionsAsset,
   "tailscale.mjs": tailscaleAsset,
   "triggers.mjs": triggersAsset,
   "usage-stats.mjs": usageStatsAsset,
@@ -584,6 +586,7 @@ export const SIDECAR_FINGERPRINT_FILES = [
   "worktree.mjs",
   "media-cache.mjs",
   "groups.mjs",
+  "group-mentions.mjs",
   "channel-registry.mjs",
   "weixin-ilink.mjs",
   "slack-socket.mjs",

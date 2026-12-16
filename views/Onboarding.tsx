@@ -631,7 +631,7 @@ export function Onboarding() {
         <View class="gap-2.5 px-5 py-3">
           <Text class={`${uiType("sm")} font-medium text-foreground`}>Pip</Text>
           <View class="w-full gap-1.5">
-            {chunkRows(COAT_IDS, 7).map((row) => (
+            {chunkRows(COAT_IDS, 5).map((row) => (
               <View class="w-full flex-row gap-1.5">
                 {row.map(coatTile)}
               </View>

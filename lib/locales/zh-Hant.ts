@@ -269,6 +269,7 @@ export const messages: Record<string, string> = {
   "Choose wallpaper folder": "選擇桌布資料夾",
   "Choose your language": "選擇你的語言",
   "Choose…": "選擇…",
+  "Classic cat": "經典小貓",
   "Clean": "純淨",
   "Clean up": "一鍵清理",
   "Cleaned up {folders} missing folders and {runs} stale runs": "已清理 {folders} 個不存在的資料夾和 {runs} 筆臨時記錄",

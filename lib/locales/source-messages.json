@@ -1,7 +1,7 @@
 {
   "generatedBy": "scripts/extract-i18n.mjs",
   "description": "Statically extracted English source messages and their Simplified Chinese baseline. Keys are exact English source strings; values are the existing zh translation.",
-  "count": 2386,
+  "count": 2387,
   "messages": {
     "  in {place}": "  于 {place}",
     " · selection": " · 选中的内容",
@@ -442,6 +442,7 @@
     "Choose wallpaper folder": "选择壁纸文件夹",
     "Choose your language": "选择你的语言",
     "Choose…": "选择…",
+    "Classic cat": "经典小猫",
     "Clean": "纯净",
     "Clean up": "一键清理",
     "Cleaned up {folders} missing folders and {runs} stale runs": "已清理 {folders} 个不存在的文件夹和 {runs} 条临时记录",

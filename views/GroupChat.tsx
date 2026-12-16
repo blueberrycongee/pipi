@@ -1,4 +1,4 @@
-import { cleanup, computed, effect, keymap, Overlay, platform, reduceMotion, Scroll, signal, Text, untracked, View, type Signal } from "nsh";
+import { batch, cleanup, computed, effect, keymap, Overlay, platform, reduceMotion, Scroll, signal, Text, untracked, View, type Signal } from "nsh";
 import type { InputRef, ScrollEvent, ScrollRef, ViewRef, WheelEvent } from "nsh";
 import * as fs from "fs/promises";
 import { Button as BaseButton, Input } from "nsh/base";
@@ -7,6 +7,14 @@ import { activeLanguage, tf, tr } from "../lib/i18n";
 import { centeredBoxLeftInSafeSpan, chatStage, compactLayout, paneTopInset, pipBubbleCaps, SMS_USER_BUBBLE_CAPS, TITLE_BAR_HEIGHT, titleBarArea, titleBarRightPadding, topVeilHeight, type TopChromeSafeSpan } from "../lib/layout";
 import { effectiveTitleBarBottom } from "../lib/platform-chrome";
 import { findInGroupMessages, type FindMatchState, type GroupFindMatch } from "../lib/find-in-chat";
+import {
+  applyGroupMention,
+  filterGroupMentionCandidates,
+  formatLeadingGroupMention,
+  parseGroupMentions,
+  readActiveGroupMention,
+  splitGroupMentionSegments,
+} from "../lib/group-mentions";
 import { basename, conversationTime, isSameLocalDay, validTimestamp } from "../lib/format";
 import { classifyMediaKind, fileUriToPath, mimeTypeForPath, resolveMediaTarget, type FileAttachment, type MediaItem } from "../lib/media";
 import { glassDuringResize, resizeBurstActive } from "../lib/resize";
@@ -72,7 +80,6 @@ import { UserMarkdown } from "./UserMarkdown";
 import { pushWave, useBubbleLag } from "../ui/bubble-lag";
 import { createSmsThrowSurface, launchSmsThrow, noteThrowFootEnd, noteThrowScrollMetrics, noteThrowScrollState, resetSmsThrows, setThrowPaneSize, smsThrowNetDisplacement } from "../ui/pip-throw";
 
-const MENTION_RE = /@([^\s@]{1,48})/g;
 const GROUP_CLUSTER_MS = 5 * 60_000;
 const GROUP_STICKY_WINDOW_MS = 10 * 60_000;
 const IMAGE_WIRE_MIMES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
@@ -152,14 +159,8 @@ function personaVisionSupported(member: PersonaLike | undefined): boolean | unde
   return driver === "acp" ? false : true;
 }
 
-function parseMentions(text: string, members: GroupMemberLike[]): string[] {
-  const hits = new Set<string>();
-  for (const match of text.matchAll(MENTION_RE)) {
-    const query = (match[1] ?? "").toLowerCase();
-    const exact = members.find((member) => member.title.toLowerCase() === query || member.personaId.toLowerCase() === query);
-    if (exact) hits.add(exact.personaId);
-  }
-  return [...hits];
+function parseMentions(text: string, members: readonly GroupMemberLike[]): string[] {
+  return parseGroupMentions(text, members);
 }
 
 function memberRefs(members: GroupMemberLike[] | undefined): GroupMemberRef[] {
@@ -416,51 +417,12 @@ function GroupTopChrome(props: {
   );
 }
 
-function knownMentionNames(members: readonly GroupMemberLike[], mentions?: readonly string[]): Set<string> {
-  const names = new Set<string>();
-  for (const member of members) {
-    if (member.title.trim()) names.add(member.title.trim().toLowerCase());
-    if (member.personaId.trim()) names.add(member.personaId.trim().toLowerCase());
-  }
-  for (const id of mentions ?? []) {
-    if (typeof id === "string" && id.trim()) names.add(id.trim().toLowerCase());
-  }
-  return names;
-}
-
 function splitMentionSegments(text: string, members: readonly GroupMemberLike[], mentions?: readonly string[]): Array<{ text: string; mention: boolean }> {
-  if (!text.includes("@")) return [{ text, mention: false }];
-  const names = knownMentionNames(members, mentions);
-  if (names.size === 0) return [{ text, mention: false }];
-  const segments: Array<{ text: string; mention: boolean }> = [];
-  let cursor = 0;
-  for (const match of text.matchAll(MENTION_RE)) {
-    const start = match.index ?? 0;
-    const raw = match[0];
-    const token = (match[1] ?? "").replace(/[,:;，：；.!?！？]+$/, "");
-    const prev = start > 0 ? text[start - 1] : "";
-    if ((prev && /[\w]/.test(prev)) || !names.has(token.toLowerCase())) continue;
-    const mentionText = `@${token}`;
-    if (start > cursor) segments.push({ text: text.slice(cursor, start), mention: false });
-    segments.push({ text: mentionText, mention: true });
-    cursor = start + mentionText.length;
-    if (raw.length > mentionText.length) {
-      segments.push({ text: raw.slice(mentionText.length), mention: false });
-      cursor = start + raw.length;
-    }
-  }
-  if (cursor < text.length) segments.push({ text: text.slice(cursor), mention: false });
-  return segments.length ? segments : [{ text, mention: false }];
+  return splitGroupMentionSegments(text, members, mentions);
 }
 
 function formatIncomingGroupBubbleText(message: GroupMessage, members: readonly GroupMemberLike[]): string {
-  const text = message.text;
-  if (!text || !text.startsWith("@")) return text;
-  const match = /^@([^\s@,:;，：；.!?！？]{1,48})(?=$|[\s,:;，：；.!?！？\-—])/.exec(text);
-  if (!match) return text;
-  const names = knownMentionNames(members, message.mentions);
-  if (!names.has((match[1] ?? "").toLowerCase())) return text;
-  return `**@${match[1]}**${text.slice(match[0].length)}`;
+  return formatLeadingGroupMention(message.text, members, message.mentions);
 }
 
 function GroupUserBubble(props: {
@@ -1340,12 +1302,22 @@ function GroupChatInner(props: { groupId: string; pane?: "primary" | "split"; is
     return doSend(composerText());
   };
 
+  const composerComposing = signal(false);
+  const composerCaret = signal(untracked(composerText).length);
+  let pendingMentionCaret: number | undefined;
   const pane = splitPane ? "split" : "primary";
   const composerStore: ComposerStore = {
     isActive: surfaceVisible,
     isFocused: () => surfaceVisible() && (!isSplitOpen() || focusedPane() === pane),
     onFocusPane: () => {
       if (isSplitOpen()) focusPane(pane);
+    },
+    onCompositionChange: (now) => composerComposing.set(now),
+    onCaretChange: (caret) => composerCaret.set(caret),
+    consumePendingCaret: () => {
+      const next = pendingMentionCaret;
+      pendingMentionCaret = undefined;
+      return next;
     },
     draft: composerText,
     setDraft: (value) => composerText.set(value),
@@ -1391,39 +1363,54 @@ function GroupChatInner(props: { groupId: string; pane?: "primary" | "split"; is
     throwSurface,
   };
 
-  const mentionQuery = computed(() => {
-    const match = composerText().match(/@([^\s@]*)$/);
-    return match ? (match[1] ?? "") : null;
+  const mentionTrigger = computed(() => readActiveGroupMention(composerText(), composerCaret()));
+  const mentionKey = computed(() => {
+    const active = mentionTrigger();
+    return active ? `${active.start}:${active.query}` : null;
   });
   const mentionCandidates = computed(() => {
-    const query = mentionQuery();
-    if (query === null) return [];
-    const lower = query.toLowerCase();
-    return groupMembers(group()).filter((member) => !lower || member.title.toLowerCase().includes(lower) || member.personaId.toLowerCase().includes(lower)).slice(0, 6);
+    const active = mentionTrigger();
+    if (!active) return [];
+    return filterGroupMentionCandidates(groupMembers(group()), active.query, 6);
   });
-  // Esc dismisses without deleting the partial "@xxx" — the dismissed query is
-  // remembered so the menu stays closed until the text changes.
+  // Esc dismisses without deleting the partial "@xxx", and selecting a member
+  // whose title prefixes another (e.g. "nsh" vs "nsh 架构师") keeps the menu
+  // closed for the inserted "@nsh " until the user edits or types further.
   const mentionDismissed = signal<string | undefined>(undefined);
-  const mentionOpen = computed(() => mentionQuery() !== null && mentionQuery() !== mentionDismissed() && mentionCandidates().length > 0);
+  const mentionOpen = computed(
+    () => !composerComposing() && mentionKey() !== null && mentionKey() !== mentionDismissed() && mentionCandidates().length > 0,
+  );
   effect(() => {
-    if (mentionQuery() !== mentionDismissed()) mentionDismissed.set(undefined);
+    if (mentionKey() !== mentionDismissed()) mentionDismissed.set(undefined);
   });
-  const dismissMention = () => mentionDismissed.set(untracked(mentionQuery) ?? "");
+  const dismissMention = () => {
+    const key = untracked(mentionKey);
+    if (key !== null) mentionDismissed.set(key);
+  };
   effect(() => {
     if (!mentionOpen()) mentionIndex.set(0);
     else if (mentionIndex() >= mentionCandidates().length) mentionIndex.set(0);
   });
   const insertMention = (personaId: string) => {
-    const member = groupMembers(untracked(group)).find((candidate) => candidate.personaId === personaId);
+    const members = groupMembers(untracked(group));
+    const member = members.find((candidate) => candidate.personaId === personaId);
     if (!member) return;
-    composerText.update((text) => text.replace(/@([^\s@]*)$/, `@${member.title} `));
+    const current = untracked(composerText);
+    const trigger = readActiveGroupMention(current, untracked(composerCaret));
+    const applied = applyGroupMention(current, trigger, member, members);
+    pendingMentionCaret = applied.caret;
+    batch(() => {
+      composerText.set(applied.text);
+      composerCaret.set(applied.caret);
+      mentionDismissed.set(applied.dismissedKey);
+    });
     composerStore.requestFocus();
   };
   // The native Input swallows key events, so the menu's keys are bound like the
   // Composer's own menus: arrows cycle, Tab completes, Esc dismisses. Enter is
   // intercepted in handleSend before it can send a partial "@xxx".
   effect(() => {
-    if (!mentionOpen()) return;
+    if (!mentionOpen() || composerComposing() || !composerStore.isFocused()) return;
     cleanup(keymap.bind("escape", dismissMention, { when: "always" }));
     const move = (by: number) => {
       const count = untracked(mentionCandidates).length;

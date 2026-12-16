@@ -1200,7 +1200,7 @@ function AgentsPage(props: { focus?: string }) {
 
   const probe = async () => {
     refreshing.set(true);
-    await refreshAgents();
+    await refreshAgents({ force: true });
     refreshing.set(false);
   };
 

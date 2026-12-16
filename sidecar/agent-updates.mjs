@@ -20,15 +20,14 @@
 //   copyable commands + release links.
 // - Never invokes a shell (`shell: false`, strict arg/package validation).
 // - Offline / timeout failures stay completely silent during automatic checks.
-import { spawn } from "node:child_process";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
-import { childEnv, execBinary, pipiStateDir, resolveBinary } from "./env-paths.mjs";
-import { invalidateVersionCache, versionFor } from "./probe-agents-core.mjs";
+import { childEnv, execBinary, pipiStateDir, resolveBinary, spawnBinary } from "./env-paths.mjs";
+import { detectPiManagedInstall, flushVersionCache, versionFor } from "./probe-agents-core.mjs";
 import { proxiedFetch } from "./triggers.mjs";
 
 export const AGENT_UPDATES_STATE_FILE = "agent-updates.json";
@@ -381,6 +380,7 @@ export function detectInstallChannel({
   binaryPath,
   home = os.homedir(),
   platform = process.platform,
+  env = process.env,
   fsImpl = fs,
   resolveBinaryImpl = resolveBinary,
 } = {}) {
@@ -484,6 +484,28 @@ export function detectInstallChannel({
       };
     }
     return unknownResult("unknown");
+  }
+
+  // 2b. Pi official managed install (`~/.pi/agent/install/managed-install.json` with `kind: "pi-managed-install"`).
+  // Managed Pi owns its launcher, standalone Node runtime, and versioned `releases/<ver>` tree —
+  // it updates natively via `pi update`, never via `npm install -g`.
+  if (agentId === "pi" && spec) {
+    const managed = detectPiManagedInstall({ binaryPath, realPath, home, env, fsImpl, platform });
+    if (managed) {
+      const canAuto = !managed.wslWindowsInstall;
+      return {
+        channel: "native",
+        channelLabel: CHANNEL_LABELS.native,
+        confidence: canAuto ? "high" : "low",
+        canAutoUpgrade: canAuto,
+        realPath,
+        packageName: spec.npmPackage,
+        execBin: canAuto ? binaryPath : undefined,
+        execArgs: canAuto ? ["update"] : undefined,
+        upgradeCommand: "pi update",
+        releaseUrl,
+      };
+    }
   }
 
   const detectedPkg = resolveDetectedNpmPackage(spec, realPath, fsImpl, platform);
@@ -817,6 +839,7 @@ async function mapWithConcurrency(items, limit, worker) {
 export async function checkAgentUpdates({
   agents = [],
   force = false,
+  reprobeLocal = force,
   now = Date.now(),
   ttlMs = AGENT_UPDATES_TTL_MS,
   stateFile = defaultAgentUpdatesStatePath(),
@@ -826,26 +849,56 @@ export async function checkAgentUpdates({
   githubApiBase,
   fsImpl = fs,
   resolveBinaryImpl = resolveBinary,
+  readVersionImpl,
   home = os.homedir(),
   platform = process.platform,
+  env = process.env,
 } = {}) {
   const effectiveNow = typeof now === "function" ? now() : Number.isFinite(now) ? now : Date.now();
   const state = await readUpdateState(stateFile);
 
   // Strict eligibility gate: installed, enabled, built-in, known spec, parseable version.
-  const eligible = [];
+  const candidates = [];
   for (const agent of Array.isArray(agents) ? agents : []) {
     if (!agent || agent.available !== true || agent.enabled === false || agent.isCustom === true) continue;
     const spec = AGENT_UPDATE_SPECS[agent.id];
     if (!spec) continue;
     if (!agent.binaryPath || typeof agent.binaryPath !== "string") continue;
-    const currentVersion = extractSemver(agent.version || agent.statusText || "");
+    candidates.push({ agent, spec });
+  }
+
+  // When `force` (and `reprobeLocal`) is true, bypass the local version probe
+  // cache and re-execute `--version` without wiping existing valid cache entries
+  // on transient probe failures. Callers like `pipi-daemon.mjs` that already ran
+  // a fresh `probeAgentsRpc({ force: true })` pass `reprobeLocal: false` to avoid
+  // spawning every CLI twice.
+  const shouldReprobeLocal = Boolean(reprobeLocal) && (typeof readVersionImpl === "function" || fsImpl === fs);
+  const reprobedRaw = shouldReprobeLocal
+    ? await Promise.all(
+        candidates.map(async ({ agent }) => {
+          if (typeof readVersionImpl === "function") {
+            return readVersionImpl(agent.binaryPath).catch(() => undefined);
+          }
+          return versionFor(agent.binaryPath, { bypassCache: true }).catch(() => undefined);
+        }),
+      )
+    : undefined;
+  if (shouldReprobeLocal && fsImpl === fs && typeof readVersionImpl !== "function" && candidates.length > 0) {
+    await flushVersionCache();
+  }
+
+  const eligible = [];
+  for (let i = 0; i < candidates.length; i++) {
+    const { agent, spec } = candidates[i];
+    const freshVersion = reprobedRaw ? extractSemver(reprobedRaw[i]) : undefined;
+    const currentVersion = freshVersion || extractSemver(agent.version || agent.statusText || "");
     if (!currentVersion) continue;
     const detection = detectInstallChannel({
       agentId: agent.id,
       binaryPath: agent.binaryPath,
       home,
       platform,
+      env,
       fsImpl,
       resolveBinaryImpl,
     });
@@ -961,7 +1014,7 @@ export async function upgradeAgentCli({
   latestVersion,
   stateFile = defaultAgentUpdatesStatePath(),
   onProgress,
-  spawnImpl = spawn,
+  spawnImpl = spawnBinary,
   readVersionImpl,
   fsImpl = fs,
   resolveBinaryImpl = resolveBinary,
@@ -989,6 +1042,7 @@ export async function upgradeAgentCli({
     binaryPath,
     home,
     platform,
+    env: env ?? process.env,
     fsImpl,
     resolveBinaryImpl,
   });
@@ -1035,6 +1089,7 @@ export async function upgradeAgentCli({
   const result = await new Promise((resolve) => {
     let settled = false;
     let timedOut = false;
+    let timer;
     const finish = (outcome) => {
       if (settled) return;
       settled = true;
@@ -1054,7 +1109,7 @@ export async function upgradeAgentCli({
       return;
     }
 
-    const timer = setTimeout(() => {
+    timer = setTimeout(() => {
       timedOut = true;
       try {
         child.kill("SIGTERM");
@@ -1119,13 +1174,13 @@ export async function upgradeAgentCli({
 
   onProgress?.({ agentId, phase: "verifying", channel: detection.channel, channelLabel: detection.channelLabel });
 
-  // Re-probe the binary version directly (bypassing mtime/size cache for shims).
-  invalidateVersionCache(binaryPath);
+  // Re-probe the binary version directly (bypassing cache without erasing valid entries on failure).
   let freshRaw;
   if (typeof readVersionImpl === "function") {
     freshRaw = await readVersionImpl(binaryPath).catch(() => undefined);
   } else {
     freshRaw = await versionFor(binaryPath, { bypassCache: true }).catch(() => undefined);
+    await flushVersionCache();
     if (!freshRaw) {
       try {
         const { stdout, stderr } = await execBinary(binaryPath, ["--version"], { env: childEnv(), timeout: 3500 });

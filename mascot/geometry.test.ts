@@ -1,6 +1,8 @@
 import { expect, test } from "nsh/test";
 import {
+  avatarFrame,
   BOUNDS,
+  CLASSIC_FRAME,
   COAT_IDS,
   COATS,
   CUP,
@@ -10,6 +12,7 @@ import {
   HEADPHONE_SHELL,
   headphonePalette,
   headphones,
+  LINE_COLORS,
   LINE_PAINT,
   PORTRAIT,
   silhouette,
@@ -49,8 +52,8 @@ function bounds(paths: Path[]) {
 const shells = (coat: CoatId) => headphones(coat).front.filter((path) => path.fill === HEADPHONE_SHELL);
 const pads = (coat: CoatId) => headphones(coat).front.filter((path) => path.fill === HEADPHONE_PAD);
 
-test("all 14 coats wear headphones inside the canvas, even at the entrance's lift", () => {
-  expect(COAT_IDS.length).toBe(14);
+test("all 15 coats wear headphones inside the canvas, even at the entrance's lift", () => {
+  expect(COAT_IDS.length).toBe(15);
   for (const coat of COAT_IDS) {
     const { back, front } = headphones(coat);
     const all = bounds([...back, ...front]);
@@ -162,6 +165,7 @@ const HEAD: Record<CoatId, string[]> = {
   golden: ["#D09A4E"],
   rottweiler: ["#26262E"],
   dalmatian: ["#26262E", "#FFFFFF"],
+  classic: ["#FFFFFF"],
 };
 
 test("on every coat and in both appearances the headphones stand off the fur, the background and their own cushions", () => {
@@ -197,21 +201,42 @@ test("the blue-grey coats wear a warm colorway, not the indigo they would melt i
   }
 });
 
-test("each saved Bot has a distinct portrait with a centered rotating background", () => {
+test("each saved Bot has a distinct portrait, with classic line-art cat fitting unclipped inside its square avatar frame", () => {
   const designs = new Set<string>();
   for (const id of COAT_IDS) {
     const frame = silhouette(id);
     const [cx, cy] = tailPivot(id);
-    expect(bounds([frame])).toEqual({
-      minX: PORTRAIT.x, maxX: PORTRAIT.x + PORTRAIT.w,
-      minY: PORTRAIT.y, maxY: PORTRAIT.y + PORTRAIT.h,
-    });
-    expect(cx).toBe(PORTRAIT.x + PORTRAIT.w / 2);
-    expect(cy).toBe(PORTRAIT.y + PORTRAIT.h / 2);
     const pose = pip("idle", id);
-    expect(pose[0]).toBe(frame);
-    expect(frame.wag).toBe(true);
-    expect(pose.some((s) => s.kind === "path" && s.wag && s.clip)).toBe(true);
+    if (id === "classic") {
+      expect(avatarFrame(id)).toEqual(CLASSIC_FRAME);
+      expect(frame.stroke).toBe(LINE_PAINT);
+      expect(Math.abs(cx - 51.4)).toBeLessThan(1e-9);
+      expect(Math.abs(cy - 40.5)).toBeLessThan(1e-9);
+      expect(pose[0].kind).toBe("path");
+      expect((pose[0] as Path).wag).toBe(true);
+      const allPaths = pose.filter((s): s is Path => s.kind === "path");
+      const box = bounds(allPaths);
+      expect(box.minX).toBeGreaterThanOrEqual(CLASSIC_FRAME.x);
+      expect(box.maxX).toBeLessThanOrEqual(CLASSIC_FRAME.x + CLASSIC_FRAME.w);
+      expect(box.minY).toBeGreaterThanOrEqual(CLASSIC_FRAME.y);
+      expect(box.maxY).toBeLessThanOrEqual(CLASSIC_FRAME.y + CLASSIC_FRAME.h);
+      // Classic outline adapts via LINE_COLORS across light & dark backgrounds, and ink eyes stand off white fur.
+      expect(contrast(LINE_COLORS.light, BACKGROUND.light)).toBeGreaterThanOrEqual(12);
+      expect(contrast(LINE_COLORS.dark, BACKGROUND.dark)).toBeGreaterThanOrEqual(12);
+      const eyeEl = pose.find((s) => s.kind === "ellipse");
+      expect(eyeEl && eyeEl.kind === "ellipse" ? contrast(eyeEl.fill, "#FFFFFF") : 0).toBeGreaterThanOrEqual(12);
+    } else {
+      expect(avatarFrame(id)).toEqual(PORTRAIT);
+      expect(bounds([frame])).toEqual({
+        minX: PORTRAIT.x, maxX: PORTRAIT.x + PORTRAIT.w,
+        minY: PORTRAIT.y, maxY: PORTRAIT.y + PORTRAIT.h,
+      });
+      expect(cx).toBe(PORTRAIT.x + PORTRAIT.w / 2);
+      expect(cy).toBe(PORTRAIT.y + PORTRAIT.h / 2);
+      expect(pose[0]).toBe(frame);
+      expect(frame.wag).toBe(true);
+      expect(pose.some((s) => s.kind === "path" && s.wag && s.clip)).toBe(true);
+    }
     designs.add(JSON.stringify(pose));
   }
   expect(designs.size).toBe(COAT_IDS.length);

@@ -16,7 +16,7 @@ import {
   undo as undoCommand,
   type RichEditorSession,
 } from "nsh/base";
-import { plainMarkdown } from "../lib/doc-wire";
+import { extractEscapedWikilinks, mergeEscapedWikilinkPlans, plainMarkdown, restoreMarkdownWikilinks, type EscapedWikilinkPlan } from "../lib/doc-wire";
 import { fileNameOfPath, isPathInside, joinPath, parentPathOf, trimTrailingPathSeparators } from "../lib/file-path";
 import { tr, tf } from "../lib/i18n";
 import { merge3 } from "../lib/merge3";
@@ -131,6 +131,8 @@ interface DocState {
   base: string;
   /** Front matter, kept as written outside the editor (it has no block for it). */
   front: string;
+  /** Explicitly escaped wikilinks present in the disk baseline (`\[\[Page\]\]`) so serialization never activates them. */
+  escapedWikilinks: EscapedWikilinkPlan | undefined;
   /** The session's revision after a change that was the file's, not the person's: no save answers it. */
   quiet: number;
   /** Revision whose update triggered an intentional highlight (kept alive until a subsequent edit). */
@@ -265,11 +267,15 @@ function unkept(body: string): boolean {
   );
 }
 
+/** Serializes an editor session to Markdown while preserving `[[...]]` / `![[...]]` wikilinks and keeping source-escaped literals intact. */
+const serializeDoc = (session: RichEditorSession, preserveEscaped?: EscapedWikilinkPlan) =>
+  restoreMarkdownWikilinks(session.getMarkdown(), preserveEscaped ? { preserveEscaped } : undefined);
+
 /** Markdown as the editor writes it: what a file's text is compared and merged as. */
-function normalized(body: string): string {
+function normalized(body: string, preserveEscaped?: EscapedWikilinkPlan): string {
   const scratch = createRichEditor({ extensions: [StarterKit, TableKit], plugins: [markdown()], content: body, format: "markdown" });
   try {
-    return scratch.getMarkdown();
+    return serializeDoc(scratch, preserveEscaped);
   } finally {
     scratch.dispose();
   }
@@ -446,10 +452,13 @@ function reconcile(path: string, state: DocState, session: RichEditorSession, di
   const { front, body } = splitFront(disk.text);
   state.disk = disk.text;
   state.front = front;
-  const mine = session.getMarkdown();
-  const theirs = normalized(body);
+  const prevEscaped = state.escapedWikilinks;
+  const diskEscaped = extractEscapedWikilinks(body);
+  const mine = serializeDoc(session, prevEscaped);
+  const theirs = normalized(body, diskEscaped);
   const base = state.base;
   state.base = theirs;
+  state.escapedWikilinks = mine === base ? diskEscaped : mergeEscapedWikilinkPlans(prevEscaped, diskEscaped);
   if (theirs === mine) return;
   const merged = mine === base ? { text: theirs, conflict: false } : merge3(base, mine, theirs);
   if (merged.text !== mine) {
@@ -477,7 +486,7 @@ function reconcile(path: string, state: DocState, session: RichEditorSession, di
   if (merged.conflict) {
     toast("warning", tr("This document also changed on disk; where both changed the same lines, what you wrote was kept", "文档在磁盘上也被修改了；两边改到同一处的地方保留了你写的"));
   }
-  if (session.getMarkdown() === theirs) {
+  if (serializeDoc(session, state.escapedWikilinks) === theirs) {
     // Nothing of the person's is left to write.
     if (state.saveTimer !== undefined) clearTimeout(state.saveTimer);
     state.saveTimer = undefined;
@@ -536,20 +545,26 @@ async function writeDoc(path: string, state: DocState, session: RichEditorSessio
     state.saveTimer = undefined;
   }
   // A generated note nobody wrote in is not a note: nothing is made for it, and one emptied again is taken off the shelf.
-  // User-named Markdown files (e.g. in a custom documents folder) are never deleted when emptied.
-  if (isNote(path) && isGeneratedNoteName(path) && session.isEmpty) {
+  // User-named Markdown files (e.g. in a custom documents folder) and files holding YAML front matter are never deleted when emptied.
+  const canDeleteEmptyGenerated =
+    isNote(path) &&
+    isGeneratedNoteName(path) &&
+    !state.front &&
+    session.isEmpty &&
+    (!state.onDisk || !state.disk || state.dirtyFlag());
+  if (canDeleteEmptyGenerated) {
     if (state.onDisk) await fs.unlink(path).catch(() => undefined);
     state.onDisk = false;
     state.disk = undefined;
     state.mtime = 0;
     state.diskSize = undefined;
-    state.base = session.getMarkdown();
+    state.base = serializeDoc(session, state.escapedWikilinks);
     state.dirtyFlag.set(false);
     state.titleText.set(displayTitle(path, ""));
     void refreshNotes();
     return;
   }
-  const text = session.getMarkdown();
+  const text = serializeDoc(session, state.escapedWikilinks);
   if (state.onDisk && text === state.base) {
     state.dirtyFlag.set(false);
     return;
@@ -635,9 +650,10 @@ export function syncDoc(path: string): Promise<void> {
         state.mtime = disk.mtime;
         state.diskSize = disk.size;
         const body = splitFront(disk.text).body;
+        state.escapedWikilinks = extractEscapedWikilinks(body);
         replaceContent(session, body);
         state.quiet = session.revision;
-        state.base = session.getMarkdown();
+        state.base = serializeDoc(session, state.escapedWikilinks);
         state.dirtyFlag.set(false);
         setTitle(path, state, session, body);
         countWords(state, session);
@@ -675,6 +691,7 @@ export function ensureDoc(path: string, options?: { caret?: "end" }): MarkdownDo
     diskSize: undefined,
     base: "",
     front: "",
+    escapedWikilinks: undefined,
     quiet: -1,
     highlightRev: -1,
     changedUnseen: false,
@@ -713,15 +730,21 @@ export function ensureDoc(path: string, options?: { caret?: "end" }): MarkdownDo
       state.mtime = disk?.mtime ?? 0;
       state.diskSize = disk?.size;
       state.front = front;
-      state.base = session.getMarkdown();
+      state.escapedWikilinks = extractEscapedWikilinks(body);
+      state.base = serializeDoc(session, state.escapedWikilinks);
       if (!isGeneratedNoteName(path) && unkept(body)) {
         state.readOnlyFlag.set(true);
         session.setEditable(false);
       }
       if (options?.caret === "end") session.run(focusAt("end"));
+      state.quiet = session.revision;
       state.stopListeners = session.on("update", (ev) => {
         const rev = (ev as { revision?: number } | undefined)?.revision ?? session.revision;
         if (rev !== state.quiet && session.revision !== state.quiet) {
+          if (!state.dirtyFlag() && state.onDisk && serializeDoc(session, state.escapedWikilinks) === state.base) {
+            state.quiet = session.revision;
+            return;
+          }
           if (rev !== state.highlightRev && session.revision !== state.highlightRev) {
             clearHighlight(state, session);
             if (state.lastUpdateEvent()) state.lastUpdateEvent.set(undefined);
@@ -785,7 +808,8 @@ export async function docFileContent(path: string): Promise<string | undefined> 
   const session = state?.session();
   if (state && session) {
     if (state.readOnlyFlag() && state.disk !== undefined) return state.disk;
-    const text = session.getMarkdown();
+    const text = serializeDoc(session, state.escapedWikilinks);
+    if (state.onDisk && state.disk !== undefined && !state.dirtyFlag() && text === state.base) return state.disk;
     return state.front ? `${state.front}${state.front.endsWith("\n") ? "" : "\n"}\n${text}` : text;
   }
   return fs.readFile(path, "utf8").catch(() => undefined);
@@ -809,12 +833,16 @@ export function applyDocEdit(
   const session = state?.session();
   const body = markdownText.trim();
   if (!state || !session || state.readOnlyFlag() || !body) return false;
+  const insertedEscaped = extractEscapedWikilinks(body);
+  if (insertedEscaped) {
+    state.escapedWikilinks = mergeEscapedWikilinkPlans(state.escapedWikilinks, insertedEscaped);
+  }
   const beforeText = session.textBetween(undefined, undefined, "\n");
   const beforeWords = session.words();
   let changed: { from: number; to: number } | undefined;
 
   if (mode === "append") {
-    const existing = session.getMarkdown().trimEnd();
+    const existing = serializeDoc(session, state.escapedWikilinks).trimEnd();
     const combined = existing ? `${existing}\n\n${body}` : body;
     changed = replaceContent(session, combined);
     session.run(focusAt("end"));
@@ -838,7 +866,7 @@ export function applyDocEdit(
   }
 
   state.highlightRev = session.revision;
-  setTitle(path, state, session, session.getMarkdown());
+  setTitle(path, state, session, serializeDoc(session, state.escapedWikilinks));
   countWords(state, session);
   const ev: DocUpdateEvent = {
     id: ++updateEventSeq,
@@ -863,7 +891,7 @@ export function undoDoc(path: string): boolean {
   const ok = session.run(undoCommand());
   clearHighlight(state, session);
   state.lastUpdateEvent.set(undefined);
-  setTitle(path, state, session, session.getMarkdown());
+  setTitle(path, state, session, serializeDoc(session, state.escapedWikilinks));
   countWords(state, session);
   session.focus();
   return ok;
@@ -893,7 +921,15 @@ export function closeDoc(path: string): Promise<void> {
     if (state.countTimer !== undefined) clearTimeout(state.countTimer);
     state.stopListeners();
     clearHighlight(state, session);
-    const cleanEmptyGenerated = Boolean(session && state.onDisk && session.isEmpty && isNote(path) && isGeneratedNoteName(path));
+    const cleanEmptyGenerated = Boolean(
+      session &&
+        state.onDisk &&
+        !state.front &&
+        session.isEmpty &&
+        isNote(path) &&
+        isGeneratedNoteName(path) &&
+        (!state.disk || state.dirtyFlag()),
+    );
     if (session && (state.dirtyFlag() || cleanEmptyGenerated)) {
       state.saveTail = state.saveTail.then(() => writeDoc(path, state, session));
     }
@@ -956,7 +992,7 @@ export function ensureDocOnDisk(path: string): Promise<void> {
       await writeDoc(path, state, session);
     }
     if (state.onDisk) return;
-    const text = session.getMarkdown();
+    const text = serializeDoc(session, state.escapedWikilinks);
     const out = state.front ? `${state.front}${state.front.endsWith("\n") ? "" : "\n"}\n${text}` : text;
     try {
       const parent = parentPathOf(path);

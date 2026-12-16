@@ -14,7 +14,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { crc32, deflateSync } from "node:zlib";
 import { logo, LOGO_GRID } from "./logo.mjs";
-import { COAT_IDS, GRID, PORTRAIT, LINE_COLORS, LINE_PAINT, pip, silhouette, svgPath } from "../mascot/geometry.ts";
+import { avatarFrame, COAT_IDS, GRID, LINE_COLORS, LINE_PAINT, pip, silhouette, svgPath } from "../mascot/geometry.ts";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const out = (...parts) => {
@@ -35,9 +35,10 @@ function svgShape(s, line) {
 }
 
 function svg(mood, coat = "ghost", { size = 256, line = LINE_COLORS.light } = {}) {
+  const frame = avatarFrame(coat);
   const body = pip(mood, coat).map((s) => svgShape(s, line)).join("");
   const clip = `<defs><clipPath id="body"><path d="${svgPath(silhouette(coat).d)}"/></clipPath></defs>`;
-  return `<svg xmlns="http://www.w3.org/2000/svg" width="${size}" height="${size}" viewBox="${PORTRAIT.x} ${PORTRAIT.y} ${PORTRAIT.w} ${PORTRAIT.h}"><title>Pip</title>${clip}${body}</svg>\n`;
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="${size}" height="${size}" viewBox="${frame.x} ${frame.y} ${frame.w} ${frame.h}"><title>Pip</title>${clip}${body}</svg>\n`;
 }
 
 // ── Raster ──────────────────────────────────────────────────────────────────
@@ -221,7 +222,8 @@ function drawPip(target, mood, ox, oy, side, { coat = "ghost", line = LINE_COLOR
       }
     }
   }
-  drawShapes(target, shapes, ox + (GRID / 2 - PORTRAIT.x - PORTRAIT.w / 2) * scale, oy, side, scale, rgb, body);
+  const frame = avatarFrame(coat);
+  drawShapes(target, shapes, ox + (GRID / 2 - frame.x - frame.w / 2) * scale, oy, side, scale, rgb, body);
 }
 
 function drawShapes(target, shapes, ox, oy, side, scale, rgb, body) {

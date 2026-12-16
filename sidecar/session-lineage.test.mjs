@@ -439,3 +439,212 @@ test("read_file_tail enforces remote device security boundary while allowing reg
     /not an allowed session file/,
   );
 });
+
+test("Super Agent new_session is response-gated, preserves state on cancel, blocks stale attach, and survives incremental replay + disaster recovery", async (t) => {
+  const tmp = tempDir("pipi-lineage-new-session-");
+  const homeDir = path.join(tmp, "home");
+  const workDir = path.join(tmp, "work");
+  fs.mkdirSync(workDir, { recursive: true });
+  const fileA = path.join(workDir, "seg-a.jsonl");
+  const fileB = path.join(workDir, "seg-b.jsonl");
+  writePiTranscript(fileA, workDir, 2);
+  writePiTranscript(fileB, workDir, 2);
+
+  // Minimal fake Pi RPC binary whose `new_session` disposition is driven by a flag file.
+  const modeFile = path.join(tmp, "new-session-mode.txt");
+  const fakePi = path.join(tmp, "fake-pi.mjs");
+  fs.writeFileSync(
+    fakePi,
+    `#!/usr/bin/env node
+import fs from "node:fs";
+import readline from "node:readline";
+const modeFile = ${JSON.stringify(modeFile)};
+const sessIdx = process.argv.indexOf("--session");
+let currentFile = sessIdx >= 0 ? process.argv[sessIdx + 1] : undefined;
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+const emit = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+rl.on("line", (line) => {
+  let cmd;
+  try { cmd = JSON.parse(line); } catch { return; }
+  if (cmd.type === "get_state") {
+    emit({ id: cmd.id, type: "response", command: "get_state", success: true, data: { sessionId: "fake", sessionFile: currentFile, isStreaming: false, isCompacting: false, messageCount: 0 } });
+  } else if (cmd.type === "new_session") {
+    const mode = fs.existsSync(modeFile) ? fs.readFileSync(modeFile, "utf8").trim() : "ok";
+    if (mode === "cancel") {
+      emit({ id: cmd.id, type: "response", command: "new_session", success: true, data: { cancelled: true } });
+    } else if (mode === "fail") {
+      emit({ id: cmd.id, type: "response", command: "new_session", success: false, error: "busy" });
+    } else {
+      currentFile = undefined;
+      emit({ id: cmd.id, type: "response", command: "new_session", success: true, data: { cancelled: false } });
+    }
+  } else {
+    emit({ id: cmd.id, type: "response", command: cmd.type, success: true, data: {} });
+  }
+});
+`,
+    { mode: 0o755 },
+  );
+
+  let ctrl = await openControl(homeDir);
+  const responses = [];
+  const wireListener = (msg) => {
+    if (msg.type === "out" && typeof msg.line === "string") {
+      try {
+        const rec = JSON.parse(msg.line);
+        if (rec.type === "response") responses.push({ sessionId: msg.sessionId, rec });
+      } catch {}
+    }
+  };
+  ctrl.client.onLine(wireListener);
+  t.after(() => {
+    ctrl.client.close();
+    killDaemonAt(homeDir);
+  });
+
+  // 1. Create Super Agent on Claude with transcript fileA, then switch to Pi (running fakePi) to build lineage.
+  const { session: segA } = await ctrl.call("start_session", {
+    input: { persona: true, agentId: "claude" },
+  });
+  ctrl.client.send({ type: "file", sessionId: segA.id, file: fileA });
+  await new Promise((r) => setTimeout(r, 80));
+
+  const { session: segB } = await ctrl.call("start_session", {
+    input: { persona: true, replacePersona: segA.id, agentId: "pi", binaryPath: fakePi },
+  });
+  ctrl.client.send({ type: "file", sessionId: segB.id, file: fileB });
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(segB.lineage?.length, 1);
+  assert.equal(segB.lineage[0].file, fileA);
+
+  // Attach so the fake-pi process is live and ready to answer `new_session`.
+  await ctrl.call("attach", { session: { id: segB.id, agentId: "pi", binaryPath: fakePi } });
+
+  // 2. Cancelled `new_session` MUST preserve file, lineage, and persona.json untouched.
+  fs.writeFileSync(modeFile, "cancel");
+  ctrl.client.send({ type: "in", sessionId: segB.id, line: JSON.stringify({ id: "ns_cancel", type: "new_session" }) });
+  await new Promise((resolve, reject) => {
+    const deadline = Date.now() + 3000;
+    const poll = setInterval(() => {
+      if (responses.some((r) => r.rec.id === "ns_cancel")) {
+        clearInterval(poll);
+        resolve();
+      } else if (Date.now() > deadline) {
+        clearInterval(poll);
+        reject(new Error("timed out waiting for cancelled new_session response"));
+      }
+    }, 20);
+  });
+  const afterCancel = (await ctrl.call("list", {})).sessions.find((s) => s.id === segB.id);
+  assert.equal(afterCancel.file, fileB, "cancelled new_session must preserve file");
+  assert.equal(afterCancel.lineage?.length, 1, "cancelled new_session must preserve lineage");
+  assert.equal(afterCancel.resetSeq ?? 0, 0, "cancelled new_session must not advance resetSeq");
+
+  // 3. Confirmed `new_session` (`cancelled: false`) atomically clears file, lineage, preview, advances resetSeq, and marks persona.json `file: null`.
+  fs.writeFileSync(modeFile, "ok");
+  ctrl.client.send({ type: "in", sessionId: segB.id, line: JSON.stringify({ id: "ns_ok", type: "new_session" }) });
+  await new Promise((resolve, reject) => {
+    const deadline = Date.now() + 3000;
+    const poll = setInterval(() => {
+      if (responses.some((r) => r.rec.id === "ns_ok")) {
+        clearInterval(poll);
+        resolve();
+      } else if (Date.now() > deadline) {
+        clearInterval(poll);
+        reject(new Error("timed out waiting for confirmed new_session response"));
+      }
+    }, 20);
+  });
+  const afterOk = (await ctrl.call("list", {})).sessions.find((s) => s.id === segB.id);
+  assert.equal(afterOk.file, undefined);
+  assert.equal(afterOk.lineage, undefined);
+  assert.equal(afterOk.lastPreview, undefined);
+  assert.equal(afterOk.resetSeq, 1);
+
+  const manifestAfterNew = JSON.parse(fs.readFileSync(path.join(homeDir, "persona", "persona.json"), "utf8"));
+  assert.equal(manifestAfterNew.file, null, "persona.json must record explicit file: null on confirmed new_session");
+  assert.equal(manifestAfterNew.lineage, undefined, "persona.json must drop stale lineage on confirmed new_session");
+
+  // 4. Stale second client trying `attach(oldFile, oldLineage)` or `file: oldFile` MUST NOT resurrect old history.
+  const staleClient = await openControl(homeDir);
+  t.after(() => staleClient.client.close());
+  const staleAttach = await staleClient.call("attach", {
+    session: { id: segB.id, file: fileB, lineage: segB.lineage, driver: "pi", binaryPath: fakePi },
+  });
+  assert.equal(staleAttach.session.file, undefined, "stale attach(oldFile) must not resurrect cleared file");
+  assert.equal(staleAttach.session.lineage, undefined, "stale attach(oldLineage) must not resurrect cleared lineage");
+  staleClient.client.send({ type: "file", sessionId: segB.id, file: fileB });
+  await new Promise((r) => setTimeout(r, 80));
+  const afterStaleFile = (await ctrl.call("list", {})).sessions.find((s) => s.id === segB.id);
+  assert.equal(afterStaleFile.file, undefined, "stale file report for cleared file must be ignored");
+
+  // 5. Pure incremental `sessions.jsonl` replay (hard SIGKILL, no clean snapshot rewrite) preserves cleared lineage + resetSeq + clearedFiles.
+  const inst = JSON.parse(fs.readFileSync(path.join(homeDir, "daemon.json"), "utf8"));
+  ctrl.client.close();
+  staleClient.client.close();
+  process.kill(inst.pid, "SIGKILL");
+  await new Promise((r) => setTimeout(r, 250));
+
+  ctrl = await openControl(homeDir);
+  const restored = (await ctrl.call("list", {})).sessions.find((s) => s.id === segB.id);
+  assert.ok(restored, "Super Agent survives SIGKILL incremental sessions.jsonl replay");
+  assert.equal(restored.file, undefined);
+  assert.equal(restored.lineage, undefined);
+  assert.equal(restored.resetSeq, 1);
+
+  // 5b. Even after restart AND after a new transcript fileC is bound, late stale `{ type: "file", file: fileB }`
+  // and stale `attach(oldLineage)` MUST NOT overwrite fileC or re-inject cleared lineage!
+  const fileC = path.join(workDir, "seg-c-fresh.jsonl");
+  writePiTranscript(fileC, workDir, 1);
+  ctrl.client.send({ type: "file", sessionId: segB.id, file: fileC });
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal((await ctrl.call("list", {})).sessions.find((s) => s.id === segB.id)?.file, fileC);
+
+  ctrl.client.send({ type: "file", sessionId: segB.id, file: fileB });
+  await new Promise((r) => setTimeout(r, 80));
+  const afterLateStaleFile = (await ctrl.call("list", {})).sessions.find((s) => s.id === segB.id);
+  assert.equal(afterLateStaleFile.file, fileC, "late stale file report for cleared fileB must never overwrite new fileC");
+
+  const staleLineageAttach = await ctrl.call("attach", {
+    session: { id: segB.id, file: fileB, lineage: segB.lineage, agentId: "pi", binaryPath: fakePi },
+  });
+  assert.equal(staleLineageAttach.session.file, fileC, "stale attach after reset must keep fileC");
+  assert.equal(staleLineageAttach.session.lineage, undefined, "stale attach after reset must not re-inject old lineage");
+
+  // Re-reset once so disaster recovery step tests explicit `file: null` in persona.json.
+  fs.writeFileSync(modeFile, "ok");
+  const resetDone = new Promise((resolve, reject) => {
+    const deadline = Date.now() + 3000;
+    const stop = ctrl.client.onLine((msg) => {
+      if (msg.type === "out" && typeof msg.line === "string" && msg.line.includes('"ns_ok_2"')) {
+        resolve();
+      }
+    });
+    const timer = setInterval(() => {
+      if (Date.now() > deadline) {
+        clearInterval(timer);
+        reject(new Error("timed out waiting for ns_ok_2"));
+      }
+    }, 30);
+    timer.unref?.();
+    void stop;
+  });
+  ctrl.client.send({ type: "in", sessionId: segB.id, line: JSON.stringify({ id: "ns_ok_2", type: "new_session" }) });
+  await resetDone;
+
+  // 6. Disaster recovery (`rediscoverPersonasFromDisk` after sessions.jsonl wipe) respects `persona.json` `file: null`.
+  const inst2 = JSON.parse(fs.readFileSync(path.join(homeDir, "daemon.json"), "utf8"));
+  ctrl.client.close();
+  process.kill(inst2.pid, "SIGKILL");
+  await new Promise((r) => setTimeout(r, 250));
+  // Put a real saved transcript inside the persona folder itself so disk scan would normally pick it up!
+  writePiTranscript(path.join(homeDir, "persona", "old-persona-transcript.jsonl"), path.join(homeDir, "persona"), 2);
+  fs.writeFileSync(path.join(homeDir, "sessions.jsonl"), "");
+  fs.rmSync(path.join(homeDir, "sessions.jsonl.bak"), { force: true });
+
+  ctrl = await openControl(homeDir);
+  const recovered = (await ctrl.call("list", {})).sessions.find((s) => s.persona === true);
+  assert.ok(recovered, "Super Agent rediscovered from persona.json");
+  assert.equal(recovered.file, undefined, "rediscoverPersonasFromDisk must respect explicit file: null and not resurrect old transcripts");
+  assert.equal(recovered.lineage, undefined);
+});

@@ -80,6 +80,126 @@ export function cliUpgradeStateFor(agentId: string): AgentCliUpgradeState | unde
   return upgradeStates()[agentId];
 }
 
+function extractSemverSimple(raw: string | undefined): string | undefined {
+  if (typeof raw !== "string" || !raw.trim()) return undefined;
+  const match = /\bv?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z.-]+)?\b/.exec(raw);
+  if (!match) return undefined;
+  const major = Number(match[1]);
+  const minor = Number(match[2]);
+  const patch = Number(match[3]);
+  if (!Number.isSafeInteger(major) || !Number.isSafeInteger(minor) || !Number.isSafeInteger(patch)) return undefined;
+  return `${major}.${minor}.${patch}${match[4] ? `-${match[4]}` : ""}`;
+}
+
+function isSemverUpdateAvailable(currentRaw: string, latestRaw: string): boolean {
+  const parse = (raw: string) => {
+    const clean = extractSemverSimple(raw);
+    if (!clean) return undefined;
+    const dash = clean.indexOf("-");
+    const core = dash === -1 ? clean : clean.slice(0, dash);
+    const pre = dash === -1 ? [] : clean.slice(dash + 1).split(".");
+    const [major, minor, patch] = core.split(".").map(Number);
+    return { major, minor, patch, pre };
+  };
+  const cur = parse(currentRaw);
+  const lat = parse(latestRaw);
+  if (!cur || !lat) return false;
+  if (cur.pre.length === 0 && lat.pre.length > 0) return false;
+  if (cur.major !== lat.major) return cur.major < lat.major;
+  if (cur.minor !== lat.minor) return cur.minor < lat.minor;
+  if (cur.patch !== lat.patch) return cur.patch < lat.patch;
+  if (cur.pre.length === 0 && lat.pre.length === 0) return false;
+  if (cur.pre.length === 0) return false;
+  if (lat.pre.length === 0) return true;
+  const len = Math.max(cur.pre.length, lat.pre.length);
+  for (let i = 0; i < len; i++) {
+    if (i >= cur.pre.length) return true;
+    if (i >= lat.pre.length) return false;
+    const a = cur.pre[i];
+    const b = lat.pre[i];
+    if (a === b) continue;
+    const aNum = /^\d+$/.test(a);
+    const bNum = /^\d+$/.test(b);
+    if (aNum && bNum) return Number(a) < Number(b);
+    if (aNum !== bNum) return aNum;
+    return a < b;
+  }
+  return false;
+}
+
+/**
+ * Pure reconciler keeping cached `updatesById` consistent with newly probed
+ * `agents` after a local Re-scan or upgrade:
+ * - Drops stale channel metadata if an agent switched `binaryPath` (or became unavailable/custom);
+ * - Updates `currentVersion` and clears `updateAvailable` when the local binary
+ *   already reached or surpassed `latestVersion` (preventing `v1.10.0 → v1.10.0`).
+ */
+export function reconcileAgentUpdatesWithProbedAgents(
+  updates: Record<string, AgentCliUpdateInfo>,
+  probedAgents: readonly AgentHarnessStatus[],
+): Record<string, AgentCliUpdateInfo> {
+  if (!Object.keys(updates).length || !probedAgents.length) return updates;
+  const byId = new Map(probedAgents.map((a) => [a.id, a]));
+  let changed = false;
+  const next: Record<string, AgentCliUpdateInfo> = {};
+
+  for (const [id, info] of Object.entries(updates)) {
+    const agent = byId.get(id);
+    if (!agent) {
+      next[id] = info;
+      continue;
+    }
+    if (!agent.available || agent.isCustom) {
+      changed = true;
+      continue;
+    }
+    if (agent.binaryPath && info.binaryPath && agent.binaryPath !== info.binaryPath) {
+      changed = true;
+      continue;
+    }
+    const probedVer = extractSemverSimple(agent.version || agent.statusText);
+    if (probedVer && probedVer !== info.currentVersion) {
+      const updateAvailable = isSemverUpdateAvailable(probedVer, info.latestVersion);
+      next[id] = {
+        ...info,
+        currentVersion: probedVer,
+        updateAvailable,
+        skipped: updateAvailable ? info.skipped : false,
+      };
+      changed = true;
+      continue;
+    }
+    next[id] = info;
+  }
+
+  return changed ? next : updates;
+}
+
+let agentSyncGen = 0;
+
+/** Reconciles `updatesById` and non-running upgrade state against freshly probed `agents`. */
+export function syncAgentCliUpdatesWithAgents(probedAgents: readonly AgentHarnessStatus[]) {
+  agentSyncGen += 1;
+  const current = updatesById();
+  const reconciled = reconcileAgentUpdatesWithProbedAgents(current, probedAgents);
+  if (reconciled === current) return;
+  batch(() => {
+    updatesById.set(reconciled);
+    upgradeStates.update((prev) => {
+      let next: Record<string, AgentCliUpgradeState> | undefined;
+      for (const [id, st] of Object.entries(prev)) {
+        if (st.phase === "running") continue;
+        // Clear stale failed state if the agent's channel changed or was updated outside pipi.
+        if (st.phase === "failed" && (!(id in reconciled) || !reconciled[id].updateAvailable)) {
+          if (!next) next = { ...prev };
+          delete next[id];
+        }
+      }
+      return next ?? prev;
+    });
+  });
+}
+
 /** True when `agentId` is currently installed, enabled, and non-custom. */
 function isAgentEligible(agentId: string): boolean {
   const agent = agentsProvider().find((a) => a.id === agentId);
@@ -171,6 +291,7 @@ export function checkAgentCliUpdates(options: { manual?: boolean } = {}): Promis
   }
 
   const owningBackend = backend();
+  const syncGenAtStart = agentSyncGen;
   const run = (async () => {
     checking.set(true);
     try {
@@ -187,9 +308,15 @@ export function checkAgentCliUpdates(options: { manual?: boolean } = {}): Promis
       for (const item of result.updates ?? []) {
         nextMap[item.agentId] = item;
       }
+      // Only reconcile against `agentsProvider()` if a newer Re-scan actually landed
+      // while this async check was in flight; otherwise trust this check's fresher
+      // locally re-probed versions instead of reverting to the pre-check snapshot.
+      const reconciledMap =
+        agentSyncGen !== syncGenAtStart ? reconcileAgentUpdatesWithProbedAgents(nextMap, agentsProvider()) : nextMap;
+      const committedUpdates = Object.values(reconciledMap);
 
       // If a brand-new update appeared (or user checked manually), allow the reminder card again.
-      const hasNewerOffer = (result.updates ?? []).some(
+      const hasNewerOffer = committedUpdates.some(
         (u) =>
           u.updateAvailable &&
           skippedAgentVersions()[u.agentId] !== u.latestVersion &&
@@ -197,7 +324,7 @@ export function checkAgentCliUpdates(options: { manual?: boolean } = {}): Promis
       );
 
       batch(() => {
-        updatesById.set(nextMap);
+        updatesById.set(reconciledMap);
         if (result.checkedAt) lastCheckedAt.set(result.checkedAt);
         if (hasNewerOffer) dismissedForRun.set(false);
         // Adopt any persisted skipped versions from the sidecar state on disk.
@@ -209,7 +336,9 @@ export function checkAgentCliUpdates(options: { manual?: boolean } = {}): Promis
       });
 
       if (manual) {
-        const pendingCount = (result.updates ?? []).filter((u) => u.updateAvailable).length;
+        // Sync Settings → Agents version badges with any freshly re-probed local CLI versions.
+        void refreshAgentsProvider();
+        const pendingCount = committedUpdates.filter((u) => u.updateAvailable).length;
         if (pendingCount === 0) {
           toastProvider("success", tr("All enabled agent CLIs are up to date", "所有已启用的引擎 CLI 均已是最新版本"));
         } else {
@@ -239,7 +368,9 @@ export function checkAgentCliUpdates(options: { manual?: boolean } = {}): Promis
 export async function upgradeAgentCli(agentId: string): Promise<AgentCliUpgradeResult | undefined> {
   const info = updatesById()[agentId];
   const agent = agentsProvider().find((a) => a.id === agentId);
-  const binaryPath = info?.binaryPath ?? agent?.binaryPath;
+  // Prefer the latest live probed `agent.binaryPath` so an install-channel switch
+  // never invokes a stale cached path.
+  const binaryPath = agent?.binaryPath ?? info?.binaryPath;
   const runUpgrade = backend().upgradeAgentCli;
   if (!binaryPath || !runUpgrade) return undefined;
   if (upgradeStates()[agentId]?.phase === "running") return undefined;
@@ -442,6 +573,7 @@ export function setAgentCliUpdateTimingForTest(opts: { bootDelayMs?: number; wak
 export function _resetAgentCliUpdatesForTests() {
   stopAgentCliUpdateChecks();
   activeCheckPromise = undefined;
+  agentSyncGen = 0;
   bootDelayMs = DEFAULT_BOOT_DELAY_MS;
   wakeIntervalMs = DEFAULT_WAKE_INTERVAL_MS;
   batch(() => {

@@ -323,7 +323,8 @@ export const accountSuperAgents = computed<AccountSuperAgent[]>(() => {
             : ownStatus === "failed" && persona.error
               ? persona.error
               : blockedChildPrompt || cached?.pendingPromptSummary;
-        const lastPreview = persona.lastPreview || cached?.lastPreview;
+        const resetChanged = (persona.resetSeq ?? 0) !== (cached?.resetSeq ?? 0);
+        const lastPreview = resetChanged || persona.lastPreview === "" ? (persona.lastPreview || undefined) : (persona.lastPreview || cached?.lastPreview);
         activeList.push({
           sessionId: persona.id,
           title: persona.title || "Pip",
@@ -339,6 +340,7 @@ export const accountSuperAgents = computed<AccountSuperAgent[]>(() => {
           ...(cached?.avatarHash ? { avatarHash: cached.avatarHash } : {}),
           ...(persona.description ? { description: persona.description } : {}),
           ...(lastPreview ? { lastPreview } : {}),
+          ...((persona.resetSeq ?? 0) > 0 ? { resetSeq: persona.resetSeq } : {}),
           ...(pendingPromptSummary ? { pendingPromptSummary } : {}),
           activeSubtasks,
           blockedSubtasks,

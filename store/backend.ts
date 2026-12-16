@@ -83,7 +83,7 @@ export interface Backend {
   dataDir(): string;
   startPi(cwd: string): Promise<Transport>;
   startAgent?(options: StartAgentOptions): Promise<Transport>;
-  probeAgents?(options?: { overrides?: Record<string, AgentOverride>; customAgents?: CustomAgentConfig[] }): Promise<AgentHarnessStatus[]>;
+  probeAgents?(options?: { overrides?: Record<string, AgentOverride>; customAgents?: CustomAgentConfig[]; force?: boolean }): Promise<AgentHarnessStatus[]>;
   /** Connects to the session daemon directly over loopback WebSocket, starting it through the one-shot ensure helper when absent or stale. */
   connectDaemon?(callbacks: DaemonCallbacks): Promise<DaemonClient>;
   /** Super Agent memory reads through the daemon's existing `memory` tool. */
@@ -248,7 +248,11 @@ const system: Backend = {
   async probeAgents(options) {
     if (activeDaemonClient) {
       try {
-        return await activeDaemonClient.probeAgents({ overrides: options?.overrides, customAgents: options?.customAgents });
+        return await activeDaemonClient.probeAgents({
+          overrides: options?.overrides,
+          customAgents: options?.customAgents,
+          ...(options?.force ? { force: true } : {}),
+        });
       } catch {}
     }
     try {

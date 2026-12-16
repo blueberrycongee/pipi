@@ -101,6 +101,12 @@ import {
   updateLastActive,
   MAX_HOPS,
 } from "./groups.mjs";
+import {
+  findGroupMentions,
+  groupMentionInsertToken,
+  parseGroupMentions,
+  resolveExplicitGroupMentions,
+} from "./group-mentions.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DAEMON_FINGERPRINT = sidecarFingerprint(__dirname);
@@ -1301,6 +1307,7 @@ function sessionInfo(session) {
     cwd: session.cwd,
     file: session.file,
     ...(Array.isArray(session.lineage) && session.lineage.length ? { lineage: session.lineage } : {}),
+    ...(Number.isSafeInteger(session.resetSeq) && session.resetSeq > 0 ? { resetSeq: session.resetSeq } : {}),
     agentId: session.agentId,
     agentName: session.agentName,
     driver: session.driver,
@@ -1729,6 +1736,9 @@ function persistedSessionInfo(session, info = sessionInfo(session), options = {}
   // live-client fields, not registry facts.  A boot/shutdown snapshot keeps the
   // coarse clock (so restart ordering survives) but never the streaming churn.
   delete persisted.activity;
+  if (session.lastResetFiles?.size) {
+    persisted.clearedFiles = [...session.lastResetFiles].slice(-32);
+  }
   if (options.snapshot !== true) delete persisted.lastActive;
   return persisted;
 }
@@ -2322,11 +2332,11 @@ function sanitizeGroupHandoffTitle(text) {
   return clipped;
 }
 
-function summarizeGroupHandoffBubble(body, targetTitle, targetPersonaId) {
+function summarizeGroupHandoffBubble(body, targetTitle, targetPersonaId, groupMembers) {
   const stripped = stripLeadingGroupMention(body, targetTitle, targetPersonaId);
   const topic = firstReadableHandoffTopic(stripped) || extractPersonaSpecialty(stripped, GROUP_HANDOFF_SUMMARY_MAX_CHARS);
   const summary = clipRosterBrief(topic, GROUP_HANDOFF_SUMMARY_MAX_CHARS);
-  return ensureLeadingGroupMention(summary, targetTitle, targetPersonaId);
+  return ensureLeadingGroupMention(summary, targetTitle, targetPersonaId, groupMembers);
 }
 
 function safeGroupPathSegment(raw, fallback) {
@@ -2397,26 +2407,76 @@ function dedupeGroupAttachmentPaths(paths) {
   return out;
 }
 
-function ensureLeadingGroupMention(body, targetTitle, targetPersonaId) {
+function personaDisplayTitle(personaId) {
+  const pid = normalizePersonaId(personaId);
+  const session = personaSessionFor(pid);
+  if (typeof session?.title === "string" && session.title.trim()) return session.title.trim();
+  const dir = personaDirFor(pid);
+  const manifest = readPersonaManifest(dir);
+  return (
+    cleanPersonaName(manifest?.title) ||
+    personaName(readPersonaFile("PERSONA.md", dir), pid === DEFAULT_PERSONA_ID ? "Pip" : pid)
+  );
+}
+
+function groupMentionMembers(group) {
+  if (!group || !Array.isArray(group.memberPersonaIds)) return [];
+  return group.memberPersonaIds.map((personaId) => ({
+    personaId,
+    title: personaDisplayTitle(personaId),
+  }));
+}
+
+/**
+ * Resolves authoritative `@mention` targets for `group_send`.
+ *
+ * - Returns early without touching disk when `body` contains no `@` and no
+ *   explicit `rawMentions` were provided.
+ * - Parses `body` with the same longest-prefix matcher as the UI so omitted,
+ *   empty, or truncated client `mentions` never misroute explicit `@Member`
+ *   messages.
+ * - When `body` has no `@mention`, accepts only exact member `personaId`,
+ *   unambiguous normalized `title`, or explicit `pip`/`default` aliases via
+ *   `resolveExplicitGroupMentions` (no lossy slug guessing).
+ * - Returns the resolved `members` list when computed so `group_send` can
+ *   reuse it for `buildGroupRosterContext` without redundant disk reads.
+ */
+function resolveGroupSendMentions(group, body, rawMentions, cachedMembers) {
+  const hasAt = typeof body === "string" && body.includes("@");
+  const hasRawMentions = Array.isArray(rawMentions) && rawMentions.length > 0;
+  if (!hasAt && !hasRawMentions) return { mentions: undefined, members: cachedMembers };
+  const members = cachedMembers ?? groupMentionMembers(group);
+  const parsed = hasAt ? parseGroupMentions(body, members) : [];
+  if (parsed.length > 0) return { mentions: parsed, members };
+  if (!hasRawMentions) return { mentions: undefined, members };
+  const explicit = resolveExplicitGroupMentions(rawMentions, members, DEFAULT_PERSONA_ID);
+  return { mentions: explicit.length > 0 ? explicit : undefined, members };
+}
+
+function ensureLeadingGroupMention(body, targetTitle, targetPersonaId, groupMembers) {
   const text = String(body || "").trim();
   const display = String(targetTitle || targetPersonaId || "").trim();
-  const prefix = display ? `@${display}` : "";
+  const targetId = typeof targetPersonaId === "string" && targetPersonaId.trim() ? targetPersonaId.trim() : display;
+  const members =
+    Array.isArray(groupMembers) && groupMembers.length > 0
+      ? groupMembers
+      : [{ personaId: targetId, title: display }];
+  const targetMember = members.find((member) => member.personaId === targetId) ?? { personaId: targetId, title: display };
+  const insertName = groupMentionInsertToken(targetMember, members) || display;
+  const prefix = insertName ? `@${insertName}` : "";
   if (!text) return prefix;
-  const candidates = [targetTitle, targetPersonaId].filter((value) => typeof value === "string" && value.trim());
-  const lower = text.toLowerCase();
-  for (const candidate of candidates) {
-    const tag = `@${candidate.trim().toLowerCase()}`;
-    if (lower === tag || (lower.startsWith(tag) && /^[\s,:;，：；.!?！？\-—]/.test(text.slice(tag.length)))) {
-      return text;
-    }
-  }
+  const matches = findGroupMentions(text, members);
+  if (matches[0]?.start === 0 && matches[0]?.personaId === targetId) return text;
   return prefix ? `${prefix} ${text}` : text;
 }
 
-function buildGroupRosterContext(group, hopCount, body, label = "User message", fromLabel) {
+function buildGroupRosterContext(group, hopCount, body, label = "User message", fromLabel, cachedMembers) {
+  const cachedTitleById = Array.isArray(cachedMembers)
+    ? new Map(cachedMembers.map((member) => [member.personaId, member.title]))
+    : undefined;
   const members = group.memberPersonaIds.map((pid) => {
     const s = [...sessions.values()].find((sess) => sess.persona && (sess.personaId || DEFAULT_PERSONA_ID) === pid);
-    const name = s?.title || pid;
+    const name = s?.title || cachedTitleById?.get(pid) || personaDisplayTitle(pid);
     const cap = resolvePersonaRosterBrief(pid, s);
     return `${name}(${pid}: ${cap})`;
   }).join(", ");
@@ -2779,6 +2839,13 @@ function buildSession(spec) {
     cwd: spec.cwd || process.cwd(),
     file: spec.file,
     lineage: initialLineage.length ? initialLineage : undefined,
+    resetSeq: Number.isSafeInteger(spec.resetSeq) && spec.resetSeq > 0 ? Math.floor(spec.resetSeq) : 0,
+    explicitReset: spec.explicitReset === true && !spec.file,
+    lastResetFiles: Array.isArray(spec.clearedFiles) && spec.clearedFiles.length
+      ? new Set(spec.clearedFiles.filter((f) => typeof f === "string" && f).slice(-32))
+      : undefined,
+    pendingNewSessions: new Set(),
+    pendingAnonymousNewSessions: 0,
     agentId: spec.agentId || "pi",
     agentName: spec.agentName || spec.agentId || "Pi",
     driver: spec.driver || (spec.agentId === "pi" || !spec.agentId ? "pi" : spec.agentId),
@@ -2880,7 +2947,10 @@ function setFile(session, file) {
   }
   if (session.file && sessionsByFile.get(session.file) === session.id) sessionsByFile.delete(session.file);
   session.file = next;
-  if (next) sessionsByFile.set(next, session.id);
+  if (next) {
+    sessionsByFile.set(next, session.id);
+    session.explicitReset = false;
+  }
   const updateInfo = { file: next ?? null };
   if (next && Array.isArray(session.lineage) && session.lineage.some((seg) => seg.file === next)) {
     const cleaned = sanitizeSessionLineage(session.lineage, next);
@@ -2890,6 +2960,7 @@ function setFile(session, file) {
   persist({ type: "session_update", id: session.id, info: updateInfo });
   syncTitle(session);
   pushSession(session);
+  if (session.persona && next) writePersonaManifest(session);
 }
 
 function setStatus(session, status) {
@@ -3864,7 +3935,7 @@ function withPersona(session, line) {
   } catch {
     return line;
   }
-  if (SWITCHES_CONVERSATION.has(record?.type)) session.personaDue = undefined;
+  if (record?.type === "switch_session" || record?.type === "fork") session.personaDue = undefined;
   if (record?.type !== "prompt" || typeof record.message !== "string") return line;
   session.personaDue ??= !conversationStarted(session.file);
   if (record.message.startsWith("/")) return line;
@@ -4847,6 +4918,8 @@ function onSessionExit(session, code, signal, expected) {
   session.tailRequests?.clear();
   session.commandRoutes?.clear();
   session.pendingPrompts?.clear();
+  session.pendingNewSessions?.clear();
+  session.pendingAnonymousNewSessions = 0;
   clearPendingDialogs(session, { notify: true });
   clearIdleSessionTurnBuffers(session);
   if (session.status === "working" || session.status === "blocked") {
@@ -5410,6 +5483,18 @@ function handleChildRecord(session, line) {
   const rawRecordId = record && typeof record.id === "string" ? record.id : undefined;
   if (record?.type === "response" && rawRecordId) {
     session.pendingPrompts?.delete(rawRecordId);
+  }
+  if (record?.type === "response" && record.command === "new_session") {
+    let matched = false;
+    if (rawRecordId && session.pendingNewSessions?.delete(rawRecordId)) {
+      matched = true;
+    } else if (!rawRecordId && (session.pendingAnonymousNewSessions || 0) > 0) {
+      session.pendingAnonymousNewSessions--;
+      matched = true;
+    }
+    if (matched && record.success === true && record.data?.cancelled !== true) {
+      commitNewSessionReset(session);
+    }
   }
   let lineRewritten = false;
   const commandRoute = rawRecordId ? session.commandRoutes?.get(rawRecordId) : undefined;
@@ -6485,6 +6570,65 @@ function removePendingDialog(session, id, writer, line) {
   }
 }
 
+/**
+ * Atomically commits a confirmed `new_session` reset after the underlying engine
+ * acknowledges `success: true` (and `cancelled !== true`). Clears transcript
+ * file, cross-engine lineage, stale previews, and live replay buffers in one
+ * registry update, advances `resetSeq`, and marks `persona.json` explicitly reset.
+ */
+function commitNewSessionReset(session) {
+  const clearedFiles = new Set(session.lastResetFiles ?? []);
+  if (session.file) {
+    clearedFiles.add(session.file);
+    if (sessionsByFile.get(session.file) === session.id) sessionsByFile.delete(session.file);
+  }
+  if (Array.isArray(session.lineage)) {
+    for (const seg of session.lineage) {
+      if (typeof seg?.file === "string" && seg.file) clearedFiles.add(seg.file);
+    }
+  }
+  const boundedCleared = clearedFiles.size ? [...clearedFiles].slice(-32) : [];
+  resetLiveReplay(session, false);
+  session.editRevision = (session.editRevision || 0) + 1;
+  session.editingMessage = false;
+  session.editBlocked = false;
+  session.editUserEchoed = false;
+  session.editUserText = undefined;
+  session.personaDue = undefined;
+  session.pendingQueue = { steering: [], followUp: [] };
+  session.lastAnswer = "";
+  session.lastPromptText = "";
+  session.turnAnswer = "";
+  session.lastPreview = undefined;
+  session.lastVisibleReplyPreview = "";
+  session.visibleReplyKind = undefined;
+  session.file = undefined;
+  session.lineage = undefined;
+  session.resetSeq = (Number.isSafeInteger(session.resetSeq) && session.resetSeq >= 0 ? Math.floor(session.resetSeq) : 0) + 1;
+  session.explicitReset = true;
+  session.lastResetFiles = boundedCleared.length ? new Set(boundedCleared) : undefined;
+
+  const updateInfo = {
+    file: null,
+    lineage: null,
+    lastPreview: null,
+    resetSeq: session.resetSeq,
+    ...(boundedCleared.length ? { clearedFiles: boundedCleared } : {}),
+  };
+  if (session.persona) {
+    updateInfo.editBlocked = false;
+  } else if (session.title !== "New session" || session.titleLocked) {
+    // Pip stays Pip across its conversations.
+    session.title = "New session";
+    session.titleLocked = false;
+    updateInfo.title = session.title;
+    updateInfo.titleLocked = false;
+  }
+  persist({ type: "session_update", id: session.id, info: updateInfo });
+  pushSession(session);
+  if (session.persona) writePersonaManifest(session, { explicitReset: true });
+}
+
 function observeWrite(session, line, writer) {
   let record;
   try {
@@ -6509,7 +6653,18 @@ function observeWrite(session, line, writer) {
     removePendingDialog(session, record.id, writer, line);
     return;
   }
-  if (SWITCHES_CONVERSATION.has(record.type) || record.type === "clone") {
+  if (record.type === "new_session") {
+    // Defer destructive state reset until the engine confirms `new_session` succeeded
+    // without cancellation (`handleStdoutLine` → `commitNewSessionReset`).
+    if (typeof record.id === "string" && record.id) {
+      session.pendingNewSessions ??= new Set();
+      session.pendingNewSessions.add(record.id);
+    } else {
+      session.pendingAnonymousNewSessions = (session.pendingAnonymousNewSessions || 0) + 1;
+    }
+    return;
+  }
+  if (record.type === "switch_session" || record.type === "fork" || record.type === "clone") {
     resetLiveReplay(session, false);
     session.editRevision = (session.editRevision || 0) + 1;
     session.editingMessage = false;
@@ -6518,21 +6673,12 @@ function observeWrite(session, line, writer) {
     session.editUserText = undefined;
     if (session.persona) persist({ type: "session_update", id: session.id, info: { editBlocked: false } });
   }
-  if (record.type === "new_session") {
-    session.pendingQueue = { steering: [], followUp: [] };
-    setFile(session, undefined);
-    // Pip stays Pip across its conversations.
-    if (!session.persona && (session.title !== "New session" || session.titleLocked)) {
-      session.title = "New session";
-      session.titleLocked = false;
-      persist({ type: "session_update", id: session.id, info: { title: session.title, titleLocked: false } });
-      pushSession(session);
-    }
-    return;
-  }
   if (record.type === "switch_session") {
     session.pendingQueue = { steering: [], followUp: [] };
-    if (typeof record.sessionPath === "string" && record.sessionPath) setFile(session, record.sessionPath);
+    if (typeof record.sessionPath === "string" && record.sessionPath) {
+      session.lastResetFiles?.delete(record.sessionPath);
+      setFile(session, record.sessionPath);
+    }
     return;
   }
   if (record.type === "clone" || record.type === "fork") {
@@ -7760,7 +7906,7 @@ const SESSION_TOOLS = [
         avatar: { type: "string", description: "Optional custom avatar image: a local png/jpg/jpeg/webp/gif path (file:// and ~ are accepted) or a direct http(s) image URL. Downloaded/copied into the persona folder under a cache-busting name." },
         coat: {
           type: "string",
-          enum: ["ghost", "cow", "calico", "ginger", "black", "blue", "siamese", "shiba", "husky", "border", "shepherd", "golden", "rottweiler", "dalmatian"],
+          enum: ["ghost", "cow", "calico", "ginger", "black", "blue", "siamese", "shiba", "husky", "border", "shepherd", "golden", "rottweiler", "dalmatian", "classic"],
           description: "Optional mascot coat. When omitted, pipi picks an unused coat distinct from existing Super Agents.",
         },
         agent: { type: "string", description: "Optional engine id from agents_list. Defaults to the calling Super Agent's engine." },
@@ -7789,7 +7935,7 @@ const SESSION_TOOLS = [
         clearAvatar: { type: "boolean", description: "Set true to remove the custom image and return to the mascot coat. Do not combine with avatar." },
         coat: {
           type: "string",
-          enum: ["ghost", "cow", "calico", "ginger", "black", "blue", "siamese", "shiba", "husky", "border", "shepherd", "golden", "rottweiler", "dalmatian"],
+          enum: ["ghost", "cow", "calico", "ginger", "black", "blue", "siamese", "shiba", "husky", "border", "shepherd", "golden", "rottweiler", "dalmatian", "classic"],
           description: "Optional mascot coat. A custom avatar still takes visual priority unless clearAvatar is true.",
         },
         description: { type: "string", description: "Short 1–2 sentence role summary shown in the interface. An empty string clears it." },
@@ -8492,7 +8638,7 @@ function knownWorkspaces() {
   return [...known.values()].sort((a, b) => Number(b.open) - Number(a.open) || b.lastActive - a.lastActive);
 }
 
-const PERSONA_COATS = ["ghost", "cow", "calico", "ginger", "black", "blue", "siamese", "shiba", "husky", "border", "shepherd", "golden", "rottweiler", "dalmatian"];
+const PERSONA_COATS = ["ghost", "cow", "calico", "ginger", "black", "blue", "siamese", "shiba", "husky", "border", "shepherd", "golden", "rottweiler", "dalmatian", "classic"];
 const ASSIGNABLE_PERSONA_COATS = ["ginger", "shiba", "siamese", "husky", "blue", "golden", "cow", "border", "black", "shepherd", "calico", "dalmatian", "rottweiler"];
 const PERSONA_THINKING_LEVELS = new Set(["off", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"]);
 
@@ -9139,13 +9285,14 @@ async function callSessionTool(caller, name, args = {}, options = {}) {
           ? [...attachments.images.map((item) => item.path), ...attachments.files.map((item) => item.path)]
           : [];
         const inlineMediaPaths = extractExistingLocalMediaPaths(cleanGroupBody, caller?.cwd || target.cwd);
+        const handoffMembers = groupMentionMembers(groupHandoff);
         let bubbleText;
         let handoffMdPath;
         if (isLongGroupHandoffMessage(cleanGroupBody)) {
           handoffMdPath = writeGroupHandoffMarkdown(groupHandoff.id, msgId, cleanGroupBody, targetTitle, targetPersonaId);
-          bubbleText = summarizeGroupHandoffBubble(cleanGroupBody, targetTitle, targetPersonaId);
+          bubbleText = summarizeGroupHandoffBubble(cleanGroupBody, targetTitle, targetPersonaId, handoffMembers);
         } else {
-          bubbleText = ensureLeadingGroupMention(cleanGroupBody, targetTitle, targetPersonaId);
+          bubbleText = ensureLeadingGroupMention(cleanGroupBody, targetTitle, targetPersonaId, handoffMembers);
         }
         const bubbleAttachments = dedupeGroupAttachmentPaths([
           ...explicitPaths,
@@ -9986,6 +10133,7 @@ async function flushExternalFile(file) {
 const agentProbeRpcCache = new Map();
 const agentProbeRpcInflight = new Map();
 const AGENT_PROBE_RPC_TTL_MS = 30_000;
+let agentProbeRpcGen = 0;
 
 function agentProbeCacheKey(input) {
   return JSON.stringify({ overrides: input?.overrides || {}, customAgents: Array.isArray(input?.customAgents) ? input.customAgents : [] });
@@ -9993,19 +10141,36 @@ function agentProbeCacheKey(input) {
 
 /** Agent installation facts change rarely; the daemon absorbs them once, then serves reads warm. */
 async function probeAgentsRpc(input) {
+  const force = input?.force === true;
   const normalized = { overrides: input?.overrides || {}, customAgents: Array.isArray(input?.customAgents) ? input.customAgents : [] };
   const key = agentProbeCacheKey(normalized);
+  if (force) {
+    const gen = ++agentProbeRpcGen;
+    agentProbeRpcCache.delete(key);
+    agentProbeRpcInflight.delete(key);
+    const agents = await probeAgents({ ...normalized, force: true });
+    if (gen === agentProbeRpcGen) {
+      agentProbeRpcCache.set(key, { at: Date.now(), gen, agents });
+    }
+    return agents;
+  }
   const hit = agentProbeRpcCache.get(key);
   if (hit && hit.at + AGENT_PROBE_RPC_TTL_MS > Date.now()) return hit.agents;
   let pending = agentProbeRpcInflight.get(key);
   if (!pending) {
-    pending = probeAgents(normalized)
+    const gen = agentProbeRpcGen;
+    const run = probeAgents(normalized)
       .then((agents) => {
-        agentProbeRpcCache.set(key, { at: Date.now(), agents });
+        if (gen === agentProbeRpcGen) {
+          agentProbeRpcCache.set(key, { at: Date.now(), gen, agents });
+        }
         return agents;
       })
-      .finally(() => agentProbeRpcInflight.delete(key));
-    agentProbeRpcInflight.set(key, pending);
+      .finally(() => {
+        if (agentProbeRpcInflight.get(key) === run) agentProbeRpcInflight.delete(key);
+      });
+    pending = run;
+    agentProbeRpcInflight.set(key, run);
   }
   return pending;
 }
@@ -11291,10 +11456,19 @@ async function controlOp(conn, msg) {
       }
       // An explicit fresh attach reuses the record's identity but not its old transcript file.
       if (spec.fresh === true && session.file) setFile(session, undefined);
-      // Re-key fileless sessions the moment a file is named for them.
-      if (spec.file && !session.file) setFile(session, spec.file);
+      // Re-key fileless sessions the moment a file is named for them, except when an existing
+      // session was explicitly reset (`/new`) or the file was previously cleared by `/new`.
+      if (spec.file && !session.file && (created || (!session.explicitReset && !session.lastResetFiles?.has(spec.file)))) {
+        setFile(session, spec.file);
+      }
       let metaChanged = false;
-      if (!created && (!Array.isArray(session.lineage) || !session.lineage.length) && (spec.continueFrom || Array.isArray(spec.lineage))) {
+      if (
+        !created &&
+        !session.explicitReset &&
+        !(session.resetSeq > 0) &&
+        (!Array.isArray(session.lineage) || !session.lineage.length) &&
+        (spec.continueFrom || Array.isArray(spec.lineage))
+      ) {
         const adoptedLineage = await resolveRequestedLineage({
           continueFrom: spec.continueFrom,
           lineage: spec.lineage,
@@ -11467,13 +11641,22 @@ async function controlOp(conn, msg) {
         if (await deferClientPromptBehindGroup(session, conn, clientLine, streamId)) return;
         const line = routeClientCommand(session, conn, streamId, clientLine);
         observeWrite(session, line, conn);
-        writeLine(session, line);
+        if (!writeLine(session, line)) {
+          try {
+            const parsedOut = JSON.parse(line);
+            if (parsedOut?.type === "new_session") {
+              if (typeof parsedOut.id === "string" && parsedOut.id) session.pendingNewSessions?.delete(parsedOut.id);
+              else if ((session.pendingAnonymousNewSessions || 0) > 0) session.pendingAnonymousNewSessions--;
+            }
+          } catch {}
+        }
       }
       return;
     }
     case "file": {
       const session = sessions.get(msg.sessionId);
       if (session && (typeof msg.file === "string" || msg.file === null)) {
+        if (msg.file && session.lastResetFiles?.has(msg.file)) return;
         setFile(session, msg.file || undefined);
       }
       return;
@@ -11707,7 +11890,14 @@ async function controlOp(conn, msg) {
       return;
     }
     case "probe_agents": {
-      const agents = await probeAgentsRpc(msg.input && typeof msg.input === "object" ? msg.input : {});
+      const readOnly = (conn.clientScope || CLIENT_SCOPE_FULL_CONTROL) === CLIENT_SCOPE_READ_ONLY;
+      const untrusted = readOnly || conn.kind === "device";
+      const rawInput = msg.input && typeof msg.input === "object" ? msg.input : {};
+      // Read-only / remote device callers never supply arbitrary exec paths or force-spawn fresh probes.
+      const safeInput = untrusted
+        ? { overrides: config.overrides || {}, customAgents: Array.isArray(config.customAgents) ? config.customAgents : [], force: false }
+        : rawInput;
+      const agents = await probeAgentsRpc(safeInput);
       respond(conn, id, "agent_probe", { agents });
       return;
     }
@@ -11719,12 +11909,43 @@ async function controlOp(conn, msg) {
       return;
     }
     case "agent_updates_check": {
-      const agents = Array.isArray(msg.agents)
-        ? msg.agents
-        : await probeAgentsRpc(msg.input && typeof msg.input === "object" ? msg.input : {});
+      const readOnly = (conn.clientScope || CLIENT_SCOPE_FULL_CONTROL) === CLIENT_SCOPE_READ_ONLY;
+      const untrusted = readOnly || conn.kind === "device";
+      const force = !untrusted && msg.force === true;
+      const rawInput = msg.input && typeof msg.input === "object" ? msg.input : {};
+      // Never trust caller-supplied `agents[].binaryPath` or `version`: always probe
+      // only enabled built-in engines from the daemon's trusted configuration once
+      // (`onlyEnabledBuiltins: true`, `reprobeLocal: false` avoids probing disabled/custom CLIs or double probing).
+      const baseOverrides =
+        !untrusted && rawInput.overrides && typeof rawInput.overrides === "object"
+          ? rawInput.overrides
+          : config.overrides || {};
+      const effectiveOverrides = { ...baseOverrides };
+      if (!untrusted && Array.isArray(msg.agents)) {
+        for (const item of msg.agents) {
+          if (item && typeof item.id === "string" && item.enabled === false) {
+            effectiveOverrides[item.id] = { ...(effectiveOverrides[item.id] || {}), enabled: false };
+          }
+        }
+      }
+      let agents;
+      if (force) {
+        agentProbeRpcGen += 1;
+        agentProbeRpcCache.clear();
+        agentProbeRpcInflight.clear();
+        agents = await probeAgents({ overrides: effectiveOverrides, customAgents: [], force: true, onlyEnabledBuiltins: true });
+      } else {
+        const probed = await probeAgentsRpc({
+          overrides: baseOverrides,
+          customAgents: Array.isArray(config.customAgents) ? config.customAgents : [],
+          force: false,
+        });
+        agents = probed.filter((a) => !a.isCustom && effectiveOverrides[a.id]?.enabled !== false);
+      }
       const result = await checkAgentUpdates({
         agents,
-        force: msg.force === true,
+        force,
+        reprobeLocal: false,
         stateFile: AGENT_UPDATES_FILE,
       });
       respond(conn, id, "agent_updates", result);
@@ -11755,7 +11976,9 @@ async function controlOp(conn, msg) {
       });
       if (result.ok) {
         invalidateVersionCache(binaryPath);
+        agentProbeRpcGen += 1;
         agentProbeRpcCache.clear();
+        agentProbeRpcInflight.clear();
         const refreshed = await probeAgentsRpc(msg.input && typeof msg.input === "object" ? msg.input : {}).catch(() => []);
         const updatedAgent = refreshed.find((entry) => entry.id === agentId);
         if (updatedAgent) result.agent = updatedAgent;
@@ -12526,7 +12749,7 @@ async function controlOp(conn, msg) {
         const rawAttachments = Array.isArray(msg.attachments) ? msg.attachments : [];
         const validImages = sanitizeWireImages(msg.images);
         if (!body.trim() && !rawAttachments.length && !validImages.length) throw new Error("message is empty");
-        const mentions = Array.isArray(msg.mentions) ? normalizeGroupPersonaIds(msg.mentions) : undefined;
+        const { mentions, members: resolvedMembers } = resolveGroupSendMentions(group, body, msg.mentions);
         const personaStatus = (personaId) => personaSessionFor(personaId)?.status;
         const { targetPersonaId } = resolveRouteTarget(groupStore, group.id, mentions, {
           isBusy: (personaId) => personaStatus(personaId) === "working" || personaStatus(personaId) === "blocked",
@@ -12549,7 +12772,7 @@ async function controlOp(conn, msg) {
         if (!validatePromptPayload({ text: body, attachments }).ok) throw new Error("message is empty");
         const imageSupport = attachments?.images?.length ? await resolveImageSupport(target) : undefined;
         groupHopCounts.set(group.id, 0);
-        const enrichedText = buildGroupRosterContext(group, 0, body);
+        const enrichedText = buildGroupRosterContext(group, 0, body, undefined, undefined, resolvedMembers);
         trackGroupTurn(target, group.id, targetPersonaId, 0);
         publishGroupMessage(group.id, {
           role: "user",
@@ -13091,10 +13314,11 @@ function readPersonaManifest(dir) {
 }
 
 /** Atomically rewrites a persona's non-secret identity manifest, owner-only. */
-function writePersonaManifest(session) {
+function writePersonaManifest(session, options = {}) {
   if (!session?.persona) return;
   const dir = personaDirFor(session.personaId);
   const choice = committedLaunchChoice(session);
+  const explicitReset = options.explicitReset === true || (session.explicitReset === true && !session.file);
   const manifest = {
     version: 1,
     personaId: session.personaId || DEFAULT_PERSONA_ID,
@@ -13107,8 +13331,10 @@ function writePersonaManifest(session) {
     driver: session.driver,
     ...(choice && typeof choice === "object" ? { choice } : {}),
     ...(isRuntimeMode(session.runtimeMode) ? { runtimeMode: session.runtimeMode } : {}),
-    ...(session.file ? { file: session.file } : {}),
+    ...(session.file ? { file: session.file } : explicitReset ? { file: null } : {}),
     ...(Array.isArray(session.lineage) && session.lineage.length ? { lineage: session.lineage } : {}),
+    ...(Number.isSafeInteger(session.resetSeq) && session.resetSeq > 0 ? { resetSeq: session.resetSeq } : {}),
+    ...(session.lastResetFiles?.size ? { clearedFiles: [...session.lastResetFiles].slice(-32) } : {}),
     importedFrom: session.importedFrom ?? null,
     ...(typeof session.presetId === "string" && PRESET_IDS.includes(session.presetId) ? { presetId: session.presetId } : {}),
     ...(typeof session.rosterCapability === "string" && session.rosterCapability ? { rosterCapability: session.rosterCapability } : {}),
@@ -13178,8 +13404,9 @@ async function rediscoverPersonasFromDisk() {
       cleanPersonaName(manifest?.title) || personaName(readPersonaFile("PERSONA.md", dir), personaId === DEFAULT_PERSONA_ID ? "Pip" : personaId);
     const description = typeof manifest?.description === "string" && manifest.description.trim() ? manifest.description.trim() : undefined;
     const avatar = typeof manifest?.avatar === "string" && manifest.avatar ? manifest.avatar : detectPersonaAvatar(dir);
+    const explicitlyReset = manifest?.file === null;
     let file = typeof manifest?.file === "string" && manifest.file && hasSavedConversation(manifest.file) ? manifest.file : undefined;
-    if (!file) {
+    if (!file && !explicitlyReset) {
       try {
         scanIndex ??= await loadIndex();
         const found = await listSessionsForCwds([dir], scanIndex);
@@ -13202,6 +13429,9 @@ async function rediscoverPersonasFromDisk() {
       driver: typeof manifest?.driver === "string" && manifest.driver ? manifest.driver : "pi",
       cwd: dir,
       file,
+      explicitReset: explicitlyReset && !file,
+      ...(Number.isSafeInteger(manifest?.resetSeq) && manifest.resetSeq > 0 ? { resetSeq: manifest.resetSeq } : {}),
+      ...(Array.isArray(manifest?.clearedFiles) && manifest.clearedFiles.length ? { clearedFiles: manifest.clearedFiles } : {}),
       ...(Array.isArray(manifest?.lineage) && manifest.lineage.length ? { lineage: sanitizeSessionLineage(manifest.lineage, file) } : {}),
       initiator: "user",
       upstreamInitiator: "user",
@@ -13257,6 +13487,13 @@ async function loadRegistry() {
             const cleaned = sanitizeSessionLineage(info.lineage, info.file || undefined);
             return cleaned.length ? cleaned : undefined;
           })(),
+          resetSeq: Number.isSafeInteger(info.resetSeq) && info.resetSeq > 0 ? Math.floor(info.resetSeq) : 0,
+          explicitReset: Number.isSafeInteger(info.resetSeq) && info.resetSeq > 0 && !info.file,
+          lastResetFiles: Array.isArray(info.clearedFiles) && info.clearedFiles.length
+            ? new Set(info.clearedFiles.filter((f) => typeof f === "string" && f).slice(-32))
+            : undefined,
+          pendingNewSessions: new Set(),
+          pendingAnonymousNewSessions: 0,
           // Legacy/partial records may lack a clock (a daemon build that dropped
           // it on shutdown): never let an undefined/NaN reach a sort or the
           // idle-unload comparison.
@@ -13322,6 +13559,19 @@ async function loadRegistry() {
           Object.assign(session, rest);
           if (rest.choice && typeof rest.choice === "object") session.initialChoice = rest.choice;
           if (!session.file) session.file = undefined;
+          if (rest.lastPreview === null) session.lastPreview = undefined;
+          if (rest.resetSeq !== undefined) {
+            session.resetSeq = Number.isSafeInteger(rest.resetSeq) && rest.resetSeq > 0 ? Math.floor(rest.resetSeq) : 0;
+          }
+          if (Array.isArray(rest.clearedFiles)) {
+            const cleanedFiles = rest.clearedFiles.filter((f) => typeof f === "string" && f).slice(-32);
+            session.lastResetFiles = cleanedFiles.length ? new Set(cleanedFiles) : undefined;
+          }
+          if (session.file) {
+            session.explicitReset = false;
+          } else if (rest.file === null && session.resetSeq > 0) {
+            session.explicitReset = true;
+          }
           if (rest.lineage !== undefined || prevFile !== session.file) {
             const cleaned = sanitizeSessionLineage(session.lineage, session.file);
             session.lineage = cleaned.length ? cleaned : undefined;

@@ -2382,6 +2382,8 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
       if (options.probeDelay) await new Promise<void>((resolve) => setTimeout(resolve, options.probeDelay));
       const defaults = defaultAgentStatuses(probeOpts?.customAgents, probeOpts?.overrides);
       const allowed = options.availableAgentIds;
+      const mockUpdatePath = (id: string, fallback: string) =>
+        options.agentCliUpdates?.find((u) => u.agentId === id)?.binaryPath ?? fallback;
       return defaults.map((a): AgentHarnessStatus => {
         if (allowed && !allowed.includes(a.id)) return { ...a, available: false, binaryPath: undefined, version: undefined, statusText: "Not installed" };
         const upgradedVer = upgradedVersions.get(a.id);
@@ -2390,20 +2392,20 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
           return {
             ...a,
             available: true,
-            binaryPath: "/Users/pip/.nvm/versions/node/v24.13.0/bin/pi",
+            binaryPath: mockUpdatePath("pi", "/Users/pip/.nvm/versions/node/v24.13.0/bin/pi"),
             version: ver,
             statusText: `Signed in (~/.pi/agent/auth.json) · ${ver}`,
           };
         }
         if (a.id === "claude") {
           const ver = upgradedVer ? `${upgradedVer} (Claude Code)` : "2.1.302 (Claude Code)";
-          return { ...a, available: true, binaryPath: "/Users/pip/.nvm/versions/node/v24.13.0/bin/claude", version: ver, statusText: `CLI ready · ${ver}` };
+          return { ...a, available: true, binaryPath: mockUpdatePath("claude", "/Users/pip/.nvm/versions/node/v24.13.0/bin/claude"), version: ver, statusText: `CLI ready · ${ver}` };
         }
         if (a.id === "codex") {
           const ver = upgradedVer ? `codex-cli ${upgradedVer}` : "codex-cli 0.166.0";
-          return { ...a, available: true, binaryPath: "/Users/pip/.nvm/versions/node/v24.13.0/bin/codex", version: ver, statusText: `Signed in (~/.codex/auth.json) · ${ver}` };
+          return { ...a, available: true, binaryPath: mockUpdatePath("codex", "/Users/pip/.nvm/versions/node/v24.13.0/bin/codex"), version: ver, statusText: `Signed in (~/.codex/auth.json) · ${ver}` };
         }
-        if (allowed && allowed.includes(a.id)) return { ...a, available: true, binaryPath: `/usr/local/bin/${a.id}`, statusText: "CLI ready" };
+        if (allowed && allowed.includes(a.id)) return { ...a, available: true, binaryPath: mockUpdatePath(a.id, `/usr/local/bin/${a.id}`), statusText: "CLI ready" };
         if (a.isCustom) return { ...a, available: true, statusText: `${a.binaryPath ?? "acp"} · Custom ACP` };
         return { ...a, available: false, statusText: "Not installed" };
       });
@@ -2772,6 +2774,9 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
                   s.pendingQueue = { steering: [], followUp: [] };
                 } else if (record?.type === "new_session") {
                   s.file = undefined;
+                  s.lineage = undefined;
+                  s.lastPreview = undefined;
+                  s.resetSeq = (s.resetSeq ?? 0) + 1;
                   if (!s.persona) {
                     s.title = "New session";
                     s.titleLocked = false;

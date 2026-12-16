@@ -4,6 +4,8 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { tempDir } from "../tests/node-temp.mjs";
+import { buildVersionFingerprint } from "./probe-agents-core.mjs";
+import { CLIENT_SCOPE_FULL_CONTROL, CLIENT_SCOPE_READ_ONLY, controlOpAllowed, requiredControlScope } from "./remote-scope.mjs";
 import {
   AGENT_UPDATES_TTL_MS,
   checkAgentUpdates,
@@ -425,4 +427,434 @@ test("upgradeAgentCli streams sanitized progress, verifies fresh version, refuse
 
   // Log sanitizer strips ANSI escapes and control bytes.
   assert.equal(sanitizeLogLine("\u001b[1;31merror\u001b[0m\u0007 text  "), "error text");
+});
+
+test("detectInstallChannel recognizes pi-managed-install as native (`pi update`) while preserving npm, nvm, and Homebrew Pi installs", () => {
+  const resolveMock = (name) => `/mock/tools/${name}`;
+  const fakeFs = (realMap, files = {}) => ({
+    realpathSync: (p) => realMap[p] ?? p,
+    existsSync: (p) => p in files,
+    readFileSync: (p) => files[p],
+  });
+
+  const managedMarker = JSON.stringify({
+    kind: "pi-managed-install",
+    schemaVersion: 1,
+    layout: "releases-v1",
+    entrypoint: { path: "/Users/alex/.local/bin/pi" },
+  });
+
+  // 1. Standard Pi managed install (~/.local/bin/pi -> ~/.pi/agent/bin/pi)
+  const managedPi = detectInstallChannel({
+    agentId: "pi",
+    home: "/Users/alex",
+    binaryPath: "/Users/alex/.local/bin/pi",
+    fsImpl: fakeFs(
+      { "/Users/alex/.local/bin/pi": "/Users/alex/.pi/agent/bin/pi" },
+      {
+        "/Users/alex/.pi/agent/install/managed-install.json": `\uFEFF${managedMarker}`,
+        "/Users/alex/.pi/agent/install/current-version": "1.10.0\n",
+      },
+    ),
+    resolveBinaryImpl: resolveMock,
+  });
+  assert.equal(managedPi.channel, "native");
+  assert.equal(managedPi.channelLabel, "Native");
+  assert.equal(managedPi.confidence, "high");
+  assert.equal(managedPi.canAutoUpgrade, true);
+  assert.equal(managedPi.execBin, "/Users/alex/.local/bin/pi");
+  assert.deepEqual(managedPi.execArgs, ["update"]);
+  assert.equal(managedPi.upgradeCommand, "pi update");
+  assert.equal(managedPi.releaseUrl, "https://pi.dev");
+
+  // 2. Custom PI_CODING_AGENT_DIR managed install
+  const customManagedPi = detectInstallChannel({
+    agentId: "pi",
+    home: "/Users/alex",
+    env: { PI_CODING_AGENT_DIR: "/opt/custom-pi" },
+    binaryPath: "/usr/local/bin/pi",
+    fsImpl: fakeFs(
+      { "/usr/local/bin/pi": "/opt/custom-pi/bin/pi" },
+      {
+        "/opt/custom-pi/install/managed-install.json": JSON.stringify({
+          kind: "pi-managed-install",
+          schemaVersion: 1,
+          layout: "releases-v1",
+        }),
+      },
+    ),
+    resolveBinaryImpl: resolveMock,
+  });
+  assert.equal(customManagedPi.channel, "native");
+  assert.equal(customManagedPi.canAutoUpgrade, true);
+  assert.equal(customManagedPi.upgradeCommand, "pi update");
+  assert.deepEqual(customManagedPi.execArgs, ["update"]);
+
+  // 3. Windows managed install (`pi.cmd`) strips `.cmd` from display command
+  const winManagedPi = detectInstallChannel({
+    agentId: "pi",
+    home: "C:\\Users\\alex",
+    platform: "win32",
+    binaryPath: "C:\\Users\\alex\\.pi\\agent\\bin\\pi.cmd",
+    fsImpl: fakeFs(
+      {},
+      {
+        "C:\\Users\\alex\\.pi\\agent\\install\\managed-install.json": `\uFEFF${JSON.stringify({
+          kind: "pi-managed-install",
+          schemaVersion: 1,
+          layout: "releases-v1",
+          entrypoint: { path: "C:\\Users\\alex\\.pi\\agent\\bin\\pi.cmd" },
+        })}`,
+      },
+    ),
+    resolveBinaryImpl: resolveMock,
+  });
+  assert.equal(winManagedPi.channel, "native");
+  assert.equal(winManagedPi.upgradeCommand, "pi update");
+  assert.deepEqual(winManagedPi.execArgs, ["update"]);
+
+  // 4. WSL running a Windows managed install cannot auto-upgrade from Linux, but still recommends `pi update`
+  const wslManagedPi = detectInstallChannel({
+    agentId: "pi",
+    home: "/home/alex",
+    platform: "linux",
+    binaryPath: "/mnt/c/Users/alex/.pi/agent/bin/pi",
+    fsImpl: fakeFs(
+      {},
+      {
+        "/mnt/c/Users/alex/.pi/agent/install/managed-install.json": JSON.stringify({
+          kind: "pi-managed-install",
+          schemaVersion: 1,
+          layout: "releases-v1",
+          entrypoint: { path: "C:\\Users\\alex\\.pi\\agent\\bin\\pi.cmd" },
+        }),
+      },
+    ),
+    resolveBinaryImpl: resolveMock,
+  });
+  assert.equal(wslManagedPi.channel, "native");
+  assert.equal(wslManagedPi.canAutoUpgrade, false);
+  assert.equal(wslManagedPi.upgradeCommand, "pi update");
+
+  // 5. Non-managed npm/nvm/Homebrew Pi installs MUST keep their original upgrade commands
+  // even if a leftover `~/.pi/agent/install/managed-install.json` exists in HOME.
+  const leftoverManagedFiles = {
+    "/Users/alex/.pi/agent/install/managed-install.json": managedMarker,
+    "/Users/alex/.nvm/versions/node/v24.22.3/lib/node_modules/@earendil-works/pi-coding-agent/package.json": JSON.stringify({
+      name: "@earendil-works/pi-coding-agent",
+    }),
+    "/Users/alex/.nvm/versions/node/v24.22.3/bin/npm": "#!/bin/sh\n",
+  };
+  const nvmPi = detectInstallChannel({
+    agentId: "pi",
+    home: "/Users/alex",
+    binaryPath: "/Users/alex/.nvm/versions/node/v24.22.3/bin/pi",
+    fsImpl: fakeFs(
+      {
+        "/Users/alex/.nvm/versions/node/v24.22.3/bin/pi":
+          "/Users/alex/.nvm/versions/node/v24.22.3/lib/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js",
+      },
+      leftoverManagedFiles,
+    ),
+    resolveBinaryImpl: resolveMock,
+  });
+  assert.equal(nvmPi.channel, "nvm");
+  assert.equal(nvmPi.canAutoUpgrade, true);
+  assert.equal(nvmPi.upgradeCommand, "npm install -g --ignore-scripts @earendil-works/pi-coding-agent@latest");
+  assert.deepEqual(nvmPi.execArgs, ["install", "-g", "--ignore-scripts", "@earendil-works/pi-coding-agent@latest"]);
+
+  const brewPi = detectInstallChannel({
+    agentId: "pi",
+    home: "/Users/alex",
+    binaryPath: "/opt/homebrew/bin/pi",
+    fsImpl: fakeFs(
+      { "/opt/homebrew/bin/pi": "/opt/homebrew/Cellar/pi/1.9.0/bin/pi" },
+      leftoverManagedFiles,
+    ),
+    resolveBinaryImpl: resolveMock,
+  });
+  assert.equal(brewPi.channel, "homebrew");
+  assert.equal(brewPi.upgradeCommand, "brew upgrade pi");
+});
+
+test("checkAgentUpdates({ force: true }) bypasses stale pipi-probe-cache.json and stale agent versions, re-probes local binary, and persists fresh cache", async (t) => {
+  const root = tempDir("pipi-force-update-");
+  const pipiHome = path.join(root, "pipi-state");
+  const home = path.join(root, "home");
+  const localBin = path.join(home, ".local", "bin");
+  const agentBin = path.join(home, ".pi", "agent", "bin");
+  const installDir = path.join(home, ".pi", "agent", "install");
+  fs.mkdirSync(localBin, { recursive: true });
+  fs.mkdirSync(agentBin, { recursive: true });
+  fs.mkdirSync(path.join(installDir, "releases", "1.10.0"), { recursive: true });
+  fs.mkdirSync(pipiHome, { recursive: true });
+
+  const launcherPath = path.join(agentBin, "pi");
+  const linkPath = path.join(localBin, "pi");
+  fs.writeFileSync(
+    path.join(installDir, "managed-install.json"),
+    JSON.stringify({
+      kind: "pi-managed-install",
+      schemaVersion: 1,
+      layout: "releases-v1",
+      entrypoint: { path: linkPath },
+    }),
+  );
+  fs.writeFileSync(path.join(installDir, "current-version"), "1.10.0\n");
+  fs.writeFileSync(launcherPath, "#!/bin/sh\necho 1.10.0\n", { mode: 0o755 });
+  fs.symlinkSync(launcherPath, linkPath);
+
+  const prevPipiHome = process.env.PIPI_HOME;
+  const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+  process.env.PIPI_HOME = pipiHome;
+  delete process.env.PI_CODING_AGENT_DIR;
+  t.after(() => {
+    if (prevPipiHome === undefined) delete process.env.PIPI_HOME;
+    else process.env.PIPI_HOME = prevPipiHome;
+    if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+  });
+
+  // Pre-seed pipi-probe-cache.json with a poisoned/stale 1.9.0 entry matching the exact current fingerprint.
+  const fp = buildVersionFingerprint(linkPath);
+  assert.ok(fp);
+  const probeCacheFile = path.join(pipiHome, "pipi-probe-cache.json");
+  fs.writeFileSync(
+    probeCacheFile,
+    JSON.stringify({
+      version: 2,
+      bins: {
+        [linkPath]: {
+          size: fp.stat.size,
+          mtimeMs: fp.stat.mtimeMs,
+          realPath: fp.realPath,
+          fingerprint: fp.fingerprint,
+          version: "1.9.0",
+        },
+      },
+    }),
+  );
+
+  const stateFile = path.join(root, "agent-updates.json");
+  const fetchImpl = async () => ({
+    ok: true,
+    status: 200,
+    headers: { get: () => null },
+    text: async () => JSON.stringify({ version: "1.10.0" }),
+  });
+
+  // Caller still passes stale `version: "1.9.0"` from an earlier probe.
+  const res = await checkAgentUpdates({
+    agents: [
+      {
+        id: "pi",
+        name: "Pi",
+        available: true,
+        enabled: true,
+        binaryPath: linkPath,
+        version: "1.9.0",
+        statusText: "CLI ready · 1.9.0",
+      },
+    ],
+    force: true,
+    stateFile,
+    fetchImpl,
+    home,
+  });
+
+  assert.equal(res.ok, true);
+  assert.equal(res.updates.length, 1);
+  assert.equal(res.updates[0].currentVersion, "1.10.0");
+  assert.equal(res.updates[0].latestVersion, "1.10.0");
+  assert.equal(res.updates[0].updateAvailable, false);
+  assert.equal(res.updates[0].channel, "native");
+  assert.equal(res.updates[0].upgradeCommand, "pi update");
+
+  // Forced check MUST have written the fresh 1.10.0 version back to pipi-probe-cache.json.
+  const updatedCache = JSON.parse(fs.readFileSync(probeCacheFile, "utf8"));
+  assert.equal(updatedCache.bins[linkPath]?.version, "1.10.0");
+});
+
+test("upgradeAgentCli runs `pi update` natively for pi-managed-install", async () => {
+  const dir = tempDir("pipi-managed-pi-upgrade-");
+  const stateFile = path.join(dir, "agent-updates.json");
+  const calls = [];
+  const spawnImpl = (bin, args, opts) => {
+    calls.push({ bin, args, opts });
+    const child = new EventEmitter();
+    child.stdout = new EventEmitter();
+    child.stderr = new EventEmitter();
+    child.kill = () => {};
+    queueMicrotask(() => {
+      child.stdout.emit("data", "Updating managed pi installation...\nUpdated pi from 1.9.0 to 1.10.0\n");
+      child.stdout.emit("end");
+      child.stderr.emit("end");
+      child.emit("close", 0, null);
+    });
+    return child;
+  };
+
+  const res = await upgradeAgentCli({
+    agentId: "pi",
+    binaryPath: "/Users/alex/.local/bin/pi",
+    currentVersion: "1.9.0",
+    latestVersion: "1.10.0",
+    stateFile,
+    home: "/Users/alex",
+    spawnImpl,
+    readVersionImpl: async () => "1.10.0",
+    fsImpl: {
+      realpathSync: () => "/Users/alex/.pi/agent/bin/pi",
+      existsSync: (p) => p === "/Users/alex/.pi/agent/install/managed-install.json",
+      readFileSync: () =>
+        JSON.stringify({
+          kind: "pi-managed-install",
+          schemaVersion: 1,
+          layout: "releases-v1",
+          entrypoint: { path: "/Users/alex/.local/bin/pi" },
+        }),
+    },
+  });
+
+  assert.equal(res.ok, true);
+  assert.equal(res.channel, "native");
+  assert.equal(res.fallbackCommand, "pi update");
+  assert.equal(res.newVersion, "1.10.0");
+  assert.equal(res.updated, true);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].bin, "/Users/alex/.local/bin/pi");
+  assert.deepEqual(calls[0].args, ["update"]);
+  assert.equal(calls[0].opts.shell, false);
+});
+
+test("P1 regressions: sync spawn throw avoids timer TDZ, read-only RPC denies force probes, stale marker repointed to npm stays npm, and failed force reprobe preserves cache", async (t) => {
+  const dir = tempDir("pipi-p1-regressions-");
+  const stateFile = path.join(dir, "agent-updates.json");
+
+  // P1-1: Synchronous throw in spawnImpl must degrade cleanly without ReferenceError on timer TDZ.
+  const syncThrowRes = await upgradeAgentCli({
+    agentId: "pi",
+    binaryPath: "/Users/alex/.local/bin/pi",
+    currentVersion: "1.9.0",
+    latestVersion: "1.10.0",
+    stateFile,
+    home: "/Users/alex",
+    spawnImpl: () => {
+      throw new Error("EINVAL synthetic spawn failure");
+    },
+    fsImpl: {
+      realpathSync: () => "/Users/alex/.pi/agent/bin/pi",
+      existsSync: (p) => p === "/Users/alex/.pi/agent/install/managed-install.json",
+      readFileSync: () =>
+        JSON.stringify({
+          kind: "pi-managed-install",
+          schemaVersion: 1,
+          layout: "releases-v1",
+          entrypoint: { path: "/Users/alex/.local/bin/pi" },
+        }),
+    },
+  });
+  assert.equal(syncThrowRes.ok, false);
+  assert.match(syncThrowRes.error || "", /EINVAL synthetic spawn failure/);
+  assert.equal(syncThrowRes.fallbackCommand, "pi update");
+
+  // P1-2: Read-only remote scope allows cached reads but rejects forced local re-probes.
+  assert.equal(requiredControlScope({ type: "agent_updates_check" }), CLIENT_SCOPE_READ_ONLY);
+  assert.equal(controlOpAllowed(CLIENT_SCOPE_READ_ONLY, { type: "agent_updates_check", force: false }), true);
+  assert.equal(requiredControlScope({ type: "agent_updates_check", force: true }), CLIENT_SCOPE_FULL_CONTROL);
+  assert.equal(controlOpAllowed(CLIENT_SCOPE_READ_ONLY, { type: "agent_updates_check", force: true }), false);
+  assert.equal(requiredControlScope({ type: "probe_agents" }), CLIENT_SCOPE_READ_ONLY);
+  assert.equal(requiredControlScope({ type: "probe_agents", input: { force: true } }), CLIENT_SCOPE_FULL_CONTROL);
+  assert.equal(controlOpAllowed(CLIENT_SCOPE_READ_ONLY, { type: "probe_agents", input: { force: true } }), false);
+
+  // P1-3: Same `~/.local/bin/pi` later repointed to npm package while stale `managed-install.json` remains
+  // MUST classify as npm (NOT native `pi update`).
+  const repointedPi = detectInstallChannel({
+    agentId: "pi",
+    home: "/Users/alex",
+    binaryPath: "/Users/alex/.local/bin/pi",
+    fsImpl: {
+      realpathSync: (p) =>
+        p === "/Users/alex/.local/bin/pi"
+          ? "/usr/local/lib/node_modules/@earendil-works/pi-coding-agent/bin/pi.js"
+          : p,
+      existsSync: (p) =>
+        p === "/Users/alex/.pi/agent/install/managed-install.json" ||
+        p === "/usr/local/lib/node_modules/@earendil-works/pi-coding-agent/package.json",
+      readFileSync: (p) =>
+        p.endsWith("managed-install.json")
+          ? JSON.stringify({
+              kind: "pi-managed-install",
+              schemaVersion: 1,
+              layout: "releases-v1",
+              entrypoint: { path: "/Users/alex/.local/bin/pi" },
+            })
+          : JSON.stringify({ name: "@earendil-works/pi-coding-agent" }),
+    },
+    resolveBinaryImpl: (n) => `/usr/local/bin/${n}`,
+  });
+  assert.equal(repointedPi.channel, "npm");
+  assert.equal(repointedPi.upgradeCommand, "npm install -g --ignore-scripts @earendil-works/pi-coding-agent@latest");
+
+  // P1-5 & P2-11: Failed force re-probe preserves existing valid cache; `reprobeLocal: false` avoids redundant spawns.
+  const pipiHome = path.join(dir, "pipi-state");
+  const brokenBin = path.join(dir, "pi");
+  fs.mkdirSync(pipiHome, { recursive: true });
+  fs.writeFileSync(brokenBin, "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+  const fp = buildVersionFingerprint(brokenBin);
+  assert.ok(fp);
+  const probeCacheFile = path.join(pipiHome, "pipi-probe-cache.json");
+  fs.writeFileSync(
+    probeCacheFile,
+    JSON.stringify({
+      version: 2,
+      bins: {
+        [brokenBin]: {
+          size: fp.stat.size,
+          mtimeMs: fp.stat.mtimeMs,
+          realPath: fp.realPath,
+          fingerprint: fp.fingerprint,
+          version: "1.9.0",
+        },
+      },
+    }),
+  );
+
+  const prevPipiHome = process.env.PIPI_HOME;
+  process.env.PIPI_HOME = pipiHome;
+  t.after(() => {
+    if (prevPipiHome === undefined) delete process.env.PIPI_HOME;
+    else process.env.PIPI_HOME = prevPipiHome;
+  });
+
+  const fetchImpl = async () => ({
+    ok: true,
+    status: 200,
+    headers: { get: () => null },
+    text: async () => JSON.stringify({ version: "1.10.0" }),
+  });
+
+  const failProbeRes = await checkAgentUpdates({
+    agents: [{ id: "pi", name: "Pi", available: true, enabled: true, binaryPath: brokenBin, version: "1.9.0" }],
+    force: true,
+    stateFile,
+    fetchImpl,
+  });
+  assert.equal(failProbeRes.updates[0]?.currentVersion, "1.9.0");
+  const cacheAfterFail = JSON.parse(fs.readFileSync(probeCacheFile, "utf8"));
+  assert.equal(cacheAfterFail.bins[brokenBin]?.version, "1.9.0");
+
+  let reprobeCalls = 0;
+  await checkAgentUpdates({
+    agents: [{ id: "pi", name: "Pi", available: true, enabled: true, binaryPath: brokenBin, version: "1.10.0" }],
+    force: true,
+    reprobeLocal: false,
+    stateFile,
+    fetchImpl,
+    readVersionImpl: async () => {
+      reprobeCalls += 1;
+      return "1.10.0";
+    },
+  });
+  assert.equal(reprobeCalls, 0, "reprobeLocal: false must not duplicate local probing");
 });
