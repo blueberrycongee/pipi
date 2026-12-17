@@ -32,9 +32,9 @@ import {
   type WallpaperPauseMode,
   type WallpaperVideoClickAction,
 } from "../lib/wallpaper";
-import { COAT_IDS, COATS } from "../mascot/geometry";
+import { COATS, coatsForStyle, coatStyleOf, type CoatStyle } from "../mascot/geometry";
 import { Pip } from "../mascot/Pip";
-import { coatName as coatLabel } from "./persona-coat";
+import { coatDisplayName, coatName as coatLabel, coatStyleName } from "./persona-coat";
 import { LanguageSelect } from "../ui/LanguageSelect";
 import { stageCanvasClass, stageCanvasStyle } from "../ui/StageSurface";
 import { agentDir } from "../pi/credentials";
@@ -1877,6 +1877,15 @@ function FontSizeRow(props: { role: FontRole; title: string; description: string
 /** App-wide preferences only: the model, thinking and run knobs belong to a session and its harness. */
 function General() {
   const coatsOpen = signal(false);
+  const coatStyle = signal<CoatStyle>(coatStyleOf(untracked(pipCoat)));
+  let lastPipCoat = untracked(pipCoat);
+  effect(() => {
+    const current = pipCoat();
+    if (current !== lastPipCoat) {
+      lastPipCoat = current;
+      coatStyle.set(coatStyleOf(current));
+    }
+  });
   const wallpaperAdvancedOpen = signal(false);
   const fontSizesAtDefault = () =>
     uiSize() === FONT_SIZES.ui.default && readingSize() === FONT_SIZES.reading.default && codeSize() === FONT_SIZES.code.default;
@@ -2311,7 +2320,7 @@ function General() {
         <Rule />
         <SettingRow
           title={tr("Pip appearance", "Pip 形象")}
-          description={coatLabel(pipCoat())}
+          description={coatDisplayName(pipCoat())}
         >
           <View class="flex-row items-center gap-2">
             <Pip size={32} coat={pipCoat()} mood="happy" still={coatsOpen()} />
@@ -2320,35 +2329,56 @@ function General() {
               label={coatsOpen() ? tr("Done", "完成") : tr("Change", "更换")}
               stableLabels={[tr("Change", "更换"), tr("Done", "完成")]}
               size="sm"
-              onPress={() => coatsOpen.set(!coatsOpen())}
+              onPress={() => {
+                const next = !coatsOpen();
+                if (next) coatStyle.set(coatStyleOf(untracked(pipCoat)));
+                coatsOpen.set(next);
+              }}
             />
           </View>
         </SettingRow>
         <Reveal open={coatsOpen()}>
           <View class="gap-3 px-3 py-3">
-          {(["cat", "dog"] as const).map((species) => (
-            <View class="gap-1">
-              <Text class={`px-1 ${uiType("2xs")} text-subtle`}>{species === "cat" ? tr("Cats", "猫") : tr("Dogs", "狗")}</Text>
-              <View class={`flex-row flex-wrap ${platform.os === "linux" ? "gap-x-1.5 gap-y-2" : "gap-2"}`}>
-                {COAT_IDS.filter((id) => COATS[id].species === species).map((id) => {
-                  const name = () => coatLabel(id);
-                  const chosen = () => pipCoat() === id;
-                  return (
-                    <BaseButton
-                      onPress={() => setGlobalPipCoat(id)}
-                      role="radio"
-                      selected={chosen()}
-                      accessibilityLabel={name()}
-                      class={`${platform.os === "linux" ? "w-18" : "w-19"} items-center gap-1.5 rounded-lg corner-squircle border py-2.5 ${PRESS} ${FOCUS_RING} ${chosen() ? "border-hairline-hover bg-accent" : "border-transparent hover:bg-accent"}`}
-                    >
-                      <Pip size={40} coat={id} mood={chosen() ? "happy" : "idle"} still={!chosen()} />
-                      <Text class={`${uiType("xs")} ${chosen() ? "font-medium text-foreground" : "text-muted-foreground"}`}>{name()}</Text>
-                    </BaseButton>
-                  );
-                })}
-              </View>
+            <View class="flex-row items-center justify-between px-1">
+              <Segmented
+                compact
+                label={tr("Mascot style", "形象风格")}
+                value={coatStyle()}
+                options={[
+                  { value: "modern", label: coatStyleName("modern") },
+                  { value: "classic", label: coatStyleName("classic") },
+                ]}
+                onChange={(next) => coatStyle.set(next)}
+                testID="settings-coat-style"
+                optionTestID={(value) => `settings-coat-style-${value}`}
+              />
             </View>
-          ))}
+            {(["cat", "dog"] as const).map((species) => (
+              <View class="gap-1">
+                <Text class={`px-1 ${uiType("2xs")} text-subtle`}>{species === "cat" ? tr("Cats", "猫") : tr("Dogs", "狗")}</Text>
+                <View class={`flex-row flex-wrap ${platform.os === "linux" ? "gap-x-1.5 gap-y-2" : "gap-2"}`}>
+                  <Each of={coatsForStyle(coatStyle()).filter((id) => COATS[id].species === species)} key={(id) => id}>
+                    {(id) => {
+                      const name = () => coatLabel(id());
+                      const chosen = () => pipCoat() === id();
+                      return (
+                        <BaseButton
+                          testID={`settings-coat-${id()}`}
+                          onPress={() => setGlobalPipCoat(id())}
+                          role="radio"
+                          selected={chosen()}
+                          accessibilityLabel={name()}
+                          class={`${platform.os === "linux" ? "w-18" : "w-19"} items-center gap-1.5 rounded-lg corner-squircle border py-2.5 ${PRESS} ${FOCUS_RING} ${chosen() ? "border-hairline-hover bg-accent" : "border-transparent hover:bg-accent"}`}
+                        >
+                          <Pip size={40} coat={id()} mood={chosen() ? "happy" : "idle"} still={!chosen()} />
+                          <Text class={`${uiType("xs")} ${chosen() ? "font-medium text-foreground" : "text-muted-foreground"}`}>{name()}</Text>
+                        </BaseButton>
+                      );
+                    }}
+                  </Each>
+                </View>
+              </View>
+            ))}
           </View>
         </Reveal>
         <If when={platform.os === "macos"}>

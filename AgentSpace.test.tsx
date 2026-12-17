@@ -181,11 +181,24 @@ test("RightInspector handles horizontal EffortFader, 284px avatar popover, and l
   await app.waitUntil(() => app.count("id:agent-settings-engine >> text:High") === 1);
   expect(app.count("id:agent-settings-run-engine-panel")).toBe(0);
 
-  // Avatar popover opens directly from the 76px avatar with tile="sm" (284px) and closes on Escape without closing the inspector.
+  // Avatar popover opens directly from the 76px avatar with tile="sm" (284px), switches Modern <-> Classic, and closes on Escape without closing the inspector.
   await app.press("id:agent-settings-avatar");
   await app.waitFor("id:agent-settings-coat-picker");
   expect(Math.round(app.layout("id:agent-settings-coat-picker")!.width)).toBe(284);
   await app.press("id:agent-settings-coat-shiba");
+  await app.press("id:coat-style-classic");
+  await app.waitFor("id:agent-settings-coat-classic-siamese");
+  expect(app.count("id:agent-settings-coat-shiba")).toBe(0);
+  await app.press("id:agent-settings-coat-classic-siamese");
+  await app.waitUntil(() => app.accessibility("id:agent-settings-coat-classic-siamese")?.selected === true);
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => app.count("id:agent-settings-coat-picker") === 0, { timeout: 1500 });
+  expect(app.count("id:persona-inspector")).toBe(1);
+
+  // Reopening the avatar popover automatically lands on the Classic tab for classic-siamese.
+  await app.press("id:agent-settings-avatar");
+  await app.waitFor("id:agent-settings-coat-classic-siamese");
+  expect(app.accessibility("id:agent-settings-coat-classic-siamese")?.selected).toBe(true);
   await app.keyboard.press("escape");
   await app.waitUntil(() => app.count("id:agent-settings-coat-picker") === 0, { timeout: 1500 });
   expect(app.count("id:persona-inspector")).toBe(1);

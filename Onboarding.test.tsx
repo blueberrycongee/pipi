@@ -593,3 +593,32 @@ test("the optional starter squad scales or scrolls inside the footer on a narrow
   expect(strip.y + strip.height).toBeLessThanOrEqual(action.y + 1);
   expect(app.layout("id:onboarding-squad-repo-auditor")!.height).toBeLessThanOrEqual(strip.height + 1);
 });
+
+test("Step 1 switches cleanly between Modern and Classic 2x7 coat sets and persists classic-siamese", async () => {
+  const app = await launch();
+  await app.waitFor("id:onboarding-root");
+  await app.press("id:onboarding-continue");
+  await app.waitFor("text:Make pipi yours");
+
+  // Starts on Modern with 14 coats (Siamese present, Classic Siamese hidden).
+  await app.waitFor("id:onboarding-coat-style");
+  expect(app.count("id:onboarding-coat-siamese")).toBe(1);
+  expect(app.count("id:onboarding-coat-classic-siamese")).toBe(0);
+
+  // Switch to Classic line-art set: 14 classic coats appear in a 2x7 grid.
+  await app.press("id:onboarding-coat-style-classic");
+  await app.waitFor("id:onboarding-coat-classic-siamese");
+  expect(app.count("id:onboarding-coat-classic")).toBe(1);
+  expect(app.count("id:onboarding-coat-classic-dalmatian")).toBe(1);
+  expect(app.count("id:onboarding-coat-siamese")).toBe(0);
+
+  await app.press("id:onboarding-coat-classic-siamese");
+  await app.waitFor("id:onboarding-look-preview >> text:Siamese · Classic");
+  const prefs = JSON.parse(app.storage()["pipi.prefs.v1"]);
+  expect(prefs.pipCoat).toBe("classic-siamese");
+
+  // Switch back to Modern to confirm bidirectional toggle.
+  await app.press("id:onboarding-coat-style-modern");
+  await app.waitFor("id:onboarding-coat-siamese");
+  expect(app.count("id:onboarding-coat-classic-siamese")).toBe(0);
+});

@@ -7913,7 +7913,12 @@ const SESSION_TOOLS = [
         avatar: { type: "string", description: "Optional custom avatar image: a local png/jpg/jpeg/webp/gif path (file:// and ~ are accepted) or a direct http(s) image URL. Downloaded/copied into the persona folder under a cache-busting name." },
         coat: {
           type: "string",
-          enum: ["ghost", "cow", "calico", "ginger", "black", "blue", "siamese", "shiba", "husky", "border", "shepherd", "golden", "rottweiler", "dalmatian", "classic"],
+          enum: [
+            "ghost", "cow", "calico", "ginger", "black", "blue", "siamese",
+            "shiba", "husky", "border", "shepherd", "golden", "rottweiler", "dalmatian",
+            "classic", "classic-cow", "classic-calico", "classic-ginger", "classic-black", "classic-blue", "classic-siamese",
+            "classic-shiba", "classic-husky", "classic-border", "classic-shepherd", "classic-golden", "classic-rottweiler", "classic-dalmatian",
+          ],
           description: "Optional mascot coat. When omitted, pipi picks an unused coat distinct from existing Super Agents.",
         },
         agent: { type: "string", description: "Optional engine id from agents_list. Defaults to the calling Super Agent's engine." },
@@ -7942,7 +7947,12 @@ const SESSION_TOOLS = [
         clearAvatar: { type: "boolean", description: "Set true to remove the custom image and return to the mascot coat. Do not combine with avatar." },
         coat: {
           type: "string",
-          enum: ["ghost", "cow", "calico", "ginger", "black", "blue", "siamese", "shiba", "husky", "border", "shepherd", "golden", "rottweiler", "dalmatian", "classic"],
+          enum: [
+            "ghost", "cow", "calico", "ginger", "black", "blue", "siamese",
+            "shiba", "husky", "border", "shepherd", "golden", "rottweiler", "dalmatian",
+            "classic", "classic-cow", "classic-calico", "classic-ginger", "classic-black", "classic-blue", "classic-siamese",
+            "classic-shiba", "classic-husky", "classic-border", "classic-shepherd", "classic-golden", "classic-rottweiler", "classic-dalmatian",
+          ],
           description: "Optional mascot coat. A custom avatar still takes visual priority unless clearAvatar is true.",
         },
         description: { type: "string", description: "Short 1–2 sentence role summary shown in the interface. An empty string clears it." },
@@ -8645,7 +8655,12 @@ function knownWorkspaces() {
   return [...known.values()].sort((a, b) => Number(b.open) - Number(a.open) || b.lastActive - a.lastActive);
 }
 
-const PERSONA_COATS = ["ghost", "cow", "calico", "ginger", "black", "blue", "siamese", "shiba", "husky", "border", "shepherd", "golden", "rottweiler", "dalmatian", "classic"];
+const PERSONA_COATS = [
+  "ghost", "cow", "calico", "ginger", "black", "blue", "siamese",
+  "shiba", "husky", "border", "shepherd", "golden", "rottweiler", "dalmatian",
+  "classic", "classic-cow", "classic-calico", "classic-ginger", "classic-black", "classic-blue", "classic-siamese",
+  "classic-shiba", "classic-husky", "classic-border", "classic-shepherd", "classic-golden", "classic-rottweiler", "classic-dalmatian",
+];
 const ASSIGNABLE_PERSONA_COATS = ["ginger", "shiba", "siamese", "husky", "blue", "golden", "cow", "border", "black", "shepherd", "calico", "dalmatian", "rottweiler"];
 const PERSONA_THINKING_LEVELS = new Set(["off", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"]);
 

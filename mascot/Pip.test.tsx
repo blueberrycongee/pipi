@@ -528,7 +528,7 @@ test("PersonaRunningAvatar and still working Pip never start bobbing motion", ()
   expect(animated.bodyCalls).toBe(1);
 
   // Sidebar / tab compact running marks stay completely still across coats, matching static custom avatars.
-  for (const coat of ["ghost", "ginger", "cow"] as const) {
+  for (const coat of ["ghost", "ginger", "cow", "classic", "classic-siamese"] as const) {
     const mark = probeMount(() => <PersonaRunningAvatar coat={coat} size={16} />);
     expect(mark.starts).toEqual([]);
     expect(mark.bodyCalls).toBe(0);

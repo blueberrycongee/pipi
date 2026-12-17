@@ -245,6 +245,14 @@ test("persona_create is persona-only, validates inputs, dedupes disk+memory ids,
   assert.equal(second.coat, "ghost");
   assert.ok(fs.existsSync(path.join(home, "personas", "nova-2", "PERSONA.md")));
 
+  const classicSiamese = (await ctrl.call("tool", { name: "persona_create", args: { name: "Siam", agent: "pi", coat: "classic-siamese" } })).result;
+  assert.equal(classicSiamese.coat, "classic-siamese");
+  const siamSession = await ctrl.waitUntil(() => [...ctrl.sessions.values()].find((session) => session.personaId === classicSiamese.personaId));
+  assert.equal(siamSession.coat, "classic-siamese");
+  // Automatic coat assignment when `coat` is omitted remains strictly within the modern set.
+  assert.equal(created.coat.startsWith("classic"), false);
+  assert.notEqual(created.coat, "ghost");
+
   await assert.rejects(ctrl.call("tool", { name: "persona_create", args: { name: "Bad", agent: "missing" } }), /unknown agent/);
   await assert.rejects(ctrl.call("tool", { name: "persona_create", args: { name: "Bad", agent: "pi", model: "not-in-catalog" } }), /unknown model/);
   await assert.rejects(ctrl.call("tool", { name: "persona_create", args: { name: "Bad", agent: "pi", thinking: "deep" } }), /unknown thinking level/);
@@ -440,9 +448,38 @@ test("persona_update is persona-scoped, updates identity and avatars end to end,
   assert.match(denied.content?.[0]?.text ?? "", /available only to Super Agent sessions/);
 
   const pipTools = (await mcp(pipToken, "tools/list"))?.result?.tools ?? [];
+  const createTool = pipTools.find((tool) => tool.name === "persona_create");
   const updateTool = pipTools.find((tool) => tool.name === "persona_update");
+  assert.ok(createTool, "persona sessions see persona_create");
   assert.ok(updateTool, "persona sessions see persona_update");
   for (const key of ["personaId", "name", "avatar", "clearAvatar", "coat", "description", "persona"]) assert.ok(updateTool.inputSchema.properties[key], key);
+  const classicCoatIds = [
+    "classic",
+    "classic-cow",
+    "classic-calico",
+    "classic-ginger",
+    "classic-black",
+    "classic-blue",
+    "classic-siamese",
+    "classic-shiba",
+    "classic-husky",
+    "classic-border",
+    "classic-shepherd",
+    "classic-golden",
+    "classic-rottweiler",
+    "classic-dalmatian",
+  ];
+  assert.equal(createTool.inputSchema.properties.coat.enum.length, 28);
+  assert.equal(updateTool.inputSchema.properties.coat.enum.length, 28);
+  for (const id of classicCoatIds) {
+    assert.ok(createTool.inputSchema.properties.coat.enum.includes(id), `persona_create schema includes ${id}`);
+    assert.ok(updateTool.inputSchema.properties.coat.enum.includes(id), `persona_update schema includes ${id}`);
+  }
+  for (const id of classicCoatIds) {
+    const res = await callTool(pipToken, "persona_update", { coat: id });
+    assert.equal(res.isError, undefined, `persona_update accepts ${id}: ${res.content?.[0]?.text}`);
+    assert.equal(res.structuredContent.coat, id);
+  }
 
   const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==", "base64");
   const localA = path.join(home, "local-a.png");

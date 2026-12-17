@@ -201,6 +201,10 @@ test("About pairs the fixed app icon with a single-line repository link", async 
   await app.press("id:pip-coat-toggle");
   await app.waitFor("text:Cats");
   await app.press("label:Calico");
+  await app.press("id:settings-coat-style-classic");
+  await app.waitFor("id:settings-coat-classic-siamese");
+  await app.press("id:settings-coat-classic-siamese");
+  await app.waitFor("text:Siamese · Classic");
   await app.press("id:pip-coat-toggle");
   await app.press("id:settings-nav-about");
   await app.waitFor("id:about-github");

@@ -586,6 +586,14 @@ test("a split personal agent uses its own engine panel without touching the prim
   expect(panelLayout.width).toBeLessThanOrEqual(splitLayout.width);
   expect(panelLayout.x).toBeGreaterThanOrEqual(0);
   expect(panelLayout.x + panelLayout.width).toBeLessThanOrEqual(1220);
+  expect(panelLayout.y).toBeGreaterThanOrEqual(0);
+  expect(panelLayout.y + panelLayout.height).toBeLessThanOrEqual(780);
+  // Switching to Classic line-art set inside the narrow split popover keeps the 2x7 grid compact without vertical overflow.
+  await app.press("id:coat-style-classic");
+  await app.waitFor("id:persona-coat-classic-siamese");
+  await app.press("id:persona-coat-classic-siamese");
+  const classicPanelLayout = app.layout("id:persona-panel")!;
+  expect(classicPanelLayout.y + classicPanelLayout.height).toBeLessThanOrEqual(780);
   await app.press("id:split-persona-run-engine-pi");
   await app.waitFor("id:split-persona-run-apply");
   await app.press("id:split-persona-run-apply");

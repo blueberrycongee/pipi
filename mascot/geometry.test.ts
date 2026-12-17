@@ -2,9 +2,12 @@ import { expect, test } from "nsh/test";
 import {
   avatarFrame,
   BOUNDS,
+  CLASSIC_COAT_IDS,
   CLASSIC_FRAME,
   COAT_IDS,
   COATS,
+  coatStyleOf,
+  coatsForStyle,
   CUP,
   GRID,
   HEADPHONE_PAD,
@@ -12,19 +15,23 @@ import {
   HEADPHONE_SHELL,
   headphonePalette,
   headphones,
+  isClassicCoat,
   LINE_COLORS,
   LINE_PAINT,
+  MODERN_COAT_IDS,
   PORTRAIT,
   silhouette,
   tailPivot,
   pip,
   type CoatId,
+  type Ellipse,
   type Path,
 } from "./geometry";
 
-// The listening companion's headphones on every coat: inside the canvas even
-// at the entrance's lift, clear of whiskers, never part of the brand art, and
-// colored so they read on every coat against either background.
+// The listening companion's headphones and mascot geometry on every coat (14
+// modern + 14 classic line-art = 28): inside the canvas even at the entrance's
+// lift, clear of whiskers, never part of the brand art, and colored so they
+// read on every coat against either background.
 //
 //   nsh test mascot/geometry.test.ts
 
@@ -52,8 +59,25 @@ function bounds(paths: Path[]) {
 const shells = (coat: CoatId) => headphones(coat).front.filter((path) => path.fill === HEADPHONE_SHELL);
 const pads = (coat: CoatId) => headphones(coat).front.filter((path) => path.fill === HEADPHONE_PAD);
 
-test("all 15 coats wear headphones inside the canvas, even at the entrance's lift", () => {
-  expect(COAT_IDS.length).toBe(15);
+test("modern and classic coat sets expose 14 + 14 = 28 coats with accurate style helpers", () => {
+  expect(MODERN_COAT_IDS.length).toBe(14);
+  expect(CLASSIC_COAT_IDS.length).toBe(14);
+  expect(COAT_IDS.length).toBe(28);
+  expect(coatsForStyle("modern")).toEqual(MODERN_COAT_IDS);
+  expect(coatsForStyle("classic")).toEqual(CLASSIC_COAT_IDS);
+  expect(CLASSIC_COAT_IDS[0]).toBe("classic");
+  for (const id of MODERN_COAT_IDS) {
+    expect(coatStyleOf(id)).toBe("modern");
+    expect(isClassicCoat(id)).toBe(false);
+  }
+  for (const id of CLASSIC_COAT_IDS) {
+    expect(coatStyleOf(id)).toBe("classic");
+    expect(isClassicCoat(id)).toBe(true);
+  }
+});
+
+test("all 28 coats wear headphones inside the canvas, even at the entrance's lift", () => {
+  expect(COAT_IDS.length).toBe(28);
   for (const coat of COAT_IDS) {
     const { back, front } = headphones(coat);
     const all = bounds([...back, ...front]);
@@ -166,6 +190,37 @@ const HEAD: Record<CoatId, string[]> = {
   rottweiler: ["#26262E"],
   dalmatian: ["#26262E", "#FFFFFF"],
   classic: ["#FFFFFF"],
+  "classic-cow": ["#26262E"],
+  "classic-calico": ["#26262E", "#F0A04B"],
+  "classic-ginger": ["#F5B062"],
+  "classic-black": ["#26262E"],
+  "classic-blue": ["#A3ACBE"],
+  "classic-siamese": ["#5A4232", "#F4E8D6"],
+  "classic-shiba": ["#E19A4F"],
+  "classic-husky": ["#6B7686"],
+  "classic-border": ["#26262E"],
+  "classic-shepherd": ["#26262E", "#C89456"],
+  "classic-golden": ["#D09A4E"],
+  "classic-rottweiler": ["#26262E"],
+  "classic-dalmatian": ["#26262E", "#FFFFFF"],
+};
+
+/** The fur immediately behind each classic coat's eyes (face mask / blaze / base). */
+const CLASSIC_EYE_FUR: Record<(typeof CLASSIC_COAT_IDS)[number], string> = {
+  classic: "#FFFFFF",
+  "classic-cow": "#FFFFFF",
+  "classic-calico": "#FFFFFF",
+  "classic-ginger": "#F5B062",
+  "classic-black": "#26262E",
+  "classic-blue": "#A3ACBE",
+  "classic-siamese": "#5A4232",
+  "classic-shiba": "#E19A4F",
+  "classic-husky": "#F5F7F9",
+  "classic-border": "#26262E",
+  "classic-shepherd": "#C89456",
+  "classic-golden": "#E5B168",
+  "classic-rottweiler": "#26262E",
+  "classic-dalmatian": "#FFFFFF",
 };
 
 test("on every coat and in both appearances the headphones stand off the fur, the background and their own cushions", () => {
@@ -195,36 +250,54 @@ test("the blue-grey coats wear a warm colorway, not the indigo they would melt i
   for (const scheme of ["light", "dark"] as const) {
     expect(hue(headphonePalette("blue", scheme).shell)).toBe("warm");
     expect(hue(headphonePalette("husky", scheme).shell)).toBe("warm");
+    expect(hue(headphonePalette("classic-blue", scheme).shell)).toBe("warm");
+    expect(hue(headphonePalette("classic-husky", scheme).shell)).toBe("warm");
     expect(hue(headphonePalette("ghost", scheme).shell)).toBe("cool");
+    expect(hue(headphonePalette("classic", scheme).shell)).toBe("cool");
     // A dark head gets a brighter shell than a light one.
     expect(luminance(headphonePalette("black", scheme).shell)).toBeGreaterThan(luminance(headphonePalette("ghost", scheme).shell));
+    expect(luminance(headphonePalette("classic-black", scheme).shell)).toBeGreaterThan(luminance(headphonePalette("classic", scheme).shell));
   }
 });
 
-test("each saved Bot has a distinct portrait, with classic line-art cat fitting unclipped inside its square avatar frame", () => {
+test("all 28 coats have distinct portraits, exact tail pivots, unclipped frames, and strong contrast", () => {
   const designs = new Set<string>();
   for (const id of COAT_IDS) {
     const frame = silhouette(id);
     const [cx, cy] = tailPivot(id);
     const pose = pip("idle", id);
-    if (id === "classic") {
+    if (isClassicCoat(id)) {
+      const c = COATS[id];
       expect(avatarFrame(id)).toEqual(CLASSIC_FRAME);
       expect(frame.stroke).toBe(LINE_PAINT);
-      expect(Math.abs(cx - 51.4)).toBeLessThan(1e-9);
+      expect(Math.abs(cx - (30 + c.build.m + 0.4))).toBeLessThan(1e-9);
       expect(Math.abs(cy - 40.5)).toBeLessThan(1e-9);
       expect(pose[0].kind).toBe("path");
       expect((pose[0] as Path).wag).toBe(true);
-      const allPaths = pose.filter((s): s is Path => s.kind === "path");
-      const box = bounds(allPaths);
+      // Every unclipped path (tail, body outline, drop ears, whiskers, mouth) fits strictly inside 64×64.
+      const unclippedPaths = pose.filter((s): s is Path => s.kind === "path" && !s.clip);
+      const box = bounds(unclippedPaths);
       expect(box.minX).toBeGreaterThanOrEqual(CLASSIC_FRAME.x);
       expect(box.maxX).toBeLessThanOrEqual(CLASSIC_FRAME.x + CLASSIC_FRAME.w);
       expect(box.minY).toBeGreaterThanOrEqual(CLASSIC_FRAME.y);
       expect(box.maxY).toBeLessThanOrEqual(CLASSIC_FRAME.y + CLASSIC_FRAME.h);
-      // Classic outline adapts via LINE_COLORS across light & dark backgrounds, and ink eyes stand off white fur.
+      // Every ellipse (eyes, nose) fits strictly inside 64×64.
+      const ellipses = pose.filter((s): s is Ellipse => s.kind === "ellipse");
+      expect(ellipses.length).toBeGreaterThanOrEqual(2);
+      for (const el of ellipses) {
+        expect(el.cx - el.rx).toBeGreaterThanOrEqual(CLASSIC_FRAME.x);
+        expect(el.cx + el.rx).toBeLessThanOrEqual(CLASSIC_FRAME.x + CLASSIC_FRAME.w);
+        expect(el.cy - el.ry).toBeGreaterThanOrEqual(CLASSIC_FRAME.y);
+        expect(el.cy + el.ry).toBeLessThanOrEqual(CLASSIC_FRAME.y + CLASSIC_FRAME.h);
+      }
+      // Classic outline adapts via LINE_COLORS across light & dark backgrounds.
       expect(contrast(LINE_COLORS.light, BACKGROUND.light)).toBeGreaterThanOrEqual(12);
       expect(contrast(LINE_COLORS.dark, BACKGROUND.dark)).toBeGreaterThanOrEqual(12);
-      const eyeEl = pose.find((s) => s.kind === "ellipse");
-      expect(eyeEl && eyeEl.kind === "ellipse" ? contrast(eyeEl.fill, "#FFFFFF") : 0).toBeGreaterThanOrEqual(12);
+      // At least one eye layer (iris or pupil) meets WCAG AA contrast (>= 4.5) against the fur immediately behind it.
+      const lidEyes = ellipses.filter((el) => el.lid);
+      expect(lidEyes.length).toBeGreaterThanOrEqual(2);
+      const maxEyeContrast = Math.max(...lidEyes.map((el) => contrast(el.fill, CLASSIC_EYE_FUR[id])));
+      expect(maxEyeContrast).toBeGreaterThanOrEqual(4.5);
     } else {
       expect(avatarFrame(id)).toEqual(PORTRAIT);
       expect(bounds([frame])).toEqual({
@@ -240,4 +313,46 @@ test("each saved Bot has a distinct portrait, with classic line-art cat fitting 
     designs.add(JSON.stringify(pose));
   }
   expect(designs.size).toBe(COAT_IDS.length);
+});
+
+test("classic Siamese preserves tall ears, kinked tail, seal points, and squinting blue eyes with hunt dilation", () => {
+  const siamese = COATS["classic-siamese"];
+  expect(siamese.style).toBe("classic");
+  expect(siamese.species).toBe("cat");
+  expect(siamese.build).toEqual({ ears: "tall", h: 15, m: 18.5, w: 22.5 });
+  expect(siamese.tail).toBe("kink");
+  expect(siamese.base).toBe("#F4E8D6");
+
+  // Exact per-breed tail pivot (m = 18.5 -> 30 + 18.5 + 0.4 = 48.9), distinct from ghost's m = 21 (51.4).
+  const [px, py] = tailPivot("classic-siamese");
+  expect(Math.abs(px - 48.9)).toBeLessThan(1e-9);
+  expect(Math.abs(py - 40.5)).toBeLessThan(1e-9);
+
+  const idle = pip("idle", "classic-siamese");
+  const tailPath = idle[0] as Path;
+  expect(tailPath.wag).toBe(true);
+  // Kinked tail ends with two sharp linear bend segments.
+  expect(tailPath.d.filter((cmd) => cmd[0] === "L").length).toBe(2);
+
+  // Seal-point markings (#5A4232): two ear patches, face mask oval, and hem socks.
+  const sealMarks = idle.filter((s): s is Path => s.kind === "path" && s.clip === true && s.fill === "#5A4232");
+  expect(sealMarks.length).toBe(4);
+
+  // Blue irises (#8CC4FF) with ink pupils (#16161D) squinted inward by dx = 0.9 at idle.
+  const idleEyes = idle.filter((s): s is Ellipse => s.kind === "ellipse" && s.lid === true);
+  expect(idleEyes.length).toBe(4);
+  const [leftIris, leftPupil, rightIris, rightPupil] = idleEyes;
+  expect(leftIris.fill).toBe("#8CC4FF");
+  expect(rightIris.fill).toBe("#8CC4FF");
+  expect(leftPupil.fill).toBe("#16161D");
+  expect(rightPupil.fill).toBe("#16161D");
+  expect(Math.abs((leftPupil.cx - leftIris.cx) - 0.9)).toBeLessThan(1e-9);
+  expect(Math.abs((rightIris.cx - rightPupil.cx) - 0.9)).toBeLessThan(1e-9);
+
+  // At work, cat `hunt` dilates pupils and centers them (squint clears).
+  const workEyes = pip("work", "classic-siamese").filter((s): s is Ellipse => s.kind === "ellipse" && s.lid === true);
+  const [wLeftIris, wLeftPupil, wRightIris, wRightPupil] = workEyes;
+  expect(wLeftPupil.rx).toBeGreaterThan(leftPupil.rx * 1.5);
+  expect(Math.abs(wLeftPupil.cx - wLeftIris.cx)).toBeLessThan(1e-9);
+  expect(Math.abs(wRightPupil.cx - wRightIris.cx)).toBeLessThan(1e-9);
 });

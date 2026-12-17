@@ -1,12 +1,13 @@
-import { Text, View } from "nsh";
+import { effect, signal, Text, untracked, View } from "nsh";
 import { Button as BaseButton } from "nsh/base";
 import { tr } from "../lib/i18n";
-import { COAT_IDS, type CoatId } from "../mascot/geometry";
+import { coatsForStyle, coatStyleOf, type CoatId, type CoatStyle } from "../mascot/geometry";
+import { Segmented } from "../ui/Controls";
 import { Icon } from "../ui/Icon";
 import { FOCUS_RING, PRESS } from "../ui/styles";
 import { tip } from "../ui/Tip";
 import { uiHeight, uiType } from "../ui/typography";
-import { coatName } from "./persona-coat";
+import { coatName, coatStyleName } from "./persona-coat";
 import { PersonaAvatar } from "./PersonaAvatar";
 
 const COLUMNS = 7;
@@ -19,8 +20,9 @@ const TILES = {
 } as const;
 
 /**
- * One avatar choice under the current-avatar preview: the preset mascots and the
- * user's own image share a single card, and exactly one of them reads as chosen.
+ * One avatar choice under the current-avatar preview: the preset mascots (split
+ * into Modern and Classic 2×7 sets) and the user's own image share a single
+ * card, and exactly one of them reads as chosen.
  */
 export function PersonaAvatarChoices(props: {
   coat: () => CoatId;
@@ -29,6 +31,7 @@ export function PersonaAvatarChoices(props: {
   onChooseImage?: () => void;
   testID: string;
   coatTestID: (id: CoatId) => string;
+  styleTestID?: (style: CoatStyle) => string;
   imageTestID?: string;
   tile?: keyof typeof TILES;
   /** Omit the card's own border/fill when hosted inside a `Popover` that owns the outer frame. */
@@ -37,32 +40,58 @@ export function PersonaAvatarChoices(props: {
   const tile = TILES[props.tile ?? "sm"];
   const gridWidth = COLUMNS * tile.box + (COLUMNS - 1) * GAP + INSET * 2;
   const hasImage = () => Boolean(props.image?.());
+  const style = signal<CoatStyle>(coatStyleOf(untracked(props.coat)));
+  let lastCoat = untracked(props.coat);
+  effect(() => {
+    const current = props.coat();
+    if (current !== lastCoat) {
+      lastCoat = current;
+      style.set(coatStyleOf(current));
+    }
+  });
 
   return (
     <View
       class={props.frameless ? "overflow-hidden" : "overflow-hidden rounded-2xl corner-squircle border-[0.5px] border-hairline bg-muted/45 dark:bg-muted/32"}
       style={{ width: props.frameless ? gridWidth : gridWidth + 1 }}
     >
+      <View class="px-1.5 pt-1.5 pb-0.5" style={{ width: gridWidth }}>
+        <Segmented
+          compact
+          fullWidth
+          label={tr("Mascot style", "形象风格")}
+          value={style()}
+          options={[
+            { value: "modern", label: coatStyleName("modern") },
+            { value: "classic", label: coatStyleName("classic") },
+          ]}
+          onChange={(next) => style.set(next)}
+          testID={`${props.testID}-style`}
+          optionTestID={(value) => (props.styleTestID ? props.styleTestID(value) : `coat-style-${value}`)}
+        />
+      </View>
       <View testID={props.testID} class="flex-row flex-wrap gap-1" style={{ width: gridWidth, padding: INSET }}>
-        {COAT_IDS.map((id) => {
-          const selected = () => !hasImage() && props.coat() === id;
-          const label = () => coatName(id);
-          return (
-            <BaseButton
-              testID={props.coatTestID(id)}
-              role="radio"
-              selected={selected()}
-              accessibilityLabel={label()}
-              tooltip={tip(label())}
-              onPress={() => props.onChooseCoat(id)}
-              class={`${tile.class} items-center justify-center rounded-xl corner-squircle border ${PRESS} ${FOCUS_RING} ${
-                selected() ? "border-hairline-hover bg-card shadow-raised" : "border-transparent hover:bg-accent"
-              }`}
-            >
-              <PersonaAvatar size={tile.mascot} coat={id} mood={selected() ? "happy" : "idle"} still={!selected()} accessibilityLabel={label()} />
-            </BaseButton>
-          );
-        })}
+        <Each of={coatsForStyle(style())} key={(id) => id}>
+          {(id) => {
+            const selected = () => !hasImage() && props.coat() === id();
+            const label = () => coatName(id());
+            return (
+              <BaseButton
+                testID={props.coatTestID(id())}
+                role="radio"
+                selected={selected()}
+                accessibilityLabel={label()}
+                tooltip={tip(label())}
+                onPress={() => props.onChooseCoat(id())}
+                class={`${tile.class} items-center justify-center rounded-xl corner-squircle border ${PRESS} ${FOCUS_RING} ${
+                  selected() ? "border-hairline-hover bg-card shadow-raised" : "border-transparent hover:bg-accent"
+                }`}
+              >
+                <PersonaAvatar size={tile.mascot} coat={id()} mood={selected() ? "happy" : "idle"} still={!selected()} accessibilityLabel={label()} />
+              </BaseButton>
+            );
+          }}
+        </Each>
       </View>
       <If when={Boolean(props.onChooseImage)}>
         <>

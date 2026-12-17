@@ -11,6 +11,12 @@ Format guidelines for contributors and agents are defined in `AGENTS.md` (`## Re
 
 ### Fixed
 
+## v0.3.21 (2026-12-17)
+
+### New
+
+- **Full 14-coat classic mascot set & style switcher**: Restored all 14 original classic line-art cat and dog coats (including Classic Siamese) and added a `Modern` / `Classic` style switcher across `Settings → Pip appearance`, the Super Agent avatar picker, and onboarding.
+
 ## v0.3.20 (2026-12-17)
 
 ### New

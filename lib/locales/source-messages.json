@@ -1,7 +1,7 @@
 {
   "generatedBy": "scripts/extract-i18n.mjs",
   "description": "Statically extracted English source messages and their Simplified Chinese baseline. Keys are exact English source strings; values are the existing zh translation.",
-  "count": 2399,
+  "count": 2401,
   "messages": {
     "  in {place}": "  于 {place}",
     " · selection": " · 选中的内容",
@@ -448,7 +448,7 @@
     "Choose wallpaper folder": "选择壁纸文件夹",
     "Choose your language": "选择你的语言",
     "Choose…": "选择…",
-    "Classic cat": "经典小猫",
+    "Classic": "经典线条",
     "Clean": "纯净",
     "Clean up": "一键清理",
     "Cleaned up {folders} missing folders and {runs} stale runs": "已清理 {folders} 个不存在的文件夹和 {runs} 条临时记录",
@@ -1201,6 +1201,7 @@
     "Manifest": "Manifest",
     "Manifest copied": "已复制 Manifest",
     "Markdown": "Markdown",
+    "Mascot style": "形象风格",
     "Match wallpaper colors": "匹配壁纸配色",
     "Matches pattern": "匹配正则",
     "Max": "极高",
@@ -1246,6 +1247,7 @@
     "Model, agent, and developer-tooling shifts worth acting on.": "值得关注的大模型、Agent 与开发工具演进。",
     "Models": "模型",
     "Models load once you switch to {name}.": "切换到 {name} 后将自动加载可用模型",
+    "Modern": "新版",
     "More": "更多",
     "More actions": "更多操作",
     "More targets…": "更多目标…",

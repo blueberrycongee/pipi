@@ -12,10 +12,10 @@ import {
   WALLPAPER_PRESETS,
   type WallpaperPreset,
 } from "../lib/wallpaper";
-import { COAT_IDS, type CoatId } from "../mascot/geometry";
+import { coatsForStyle, coatStyleOf, type CoatId, type CoatStyle } from "../mascot/geometry";
 import { Pip } from "../mascot/Pip";
 import type { Mood } from "../mascot/Pip";
-import { coatName } from "./persona-coat";
+import { coatDisplayName, coatName, coatStyleName } from "./persona-coat";
 import {
   adoptPersonalAgentPreset,
   availableAgents,
@@ -52,6 +52,7 @@ import {
   type Appearance,
 } from "../store/prefs";
 import { AgentLogo } from "../ui/AgentLogo";
+import { Segmented } from "../ui/Controls";
 import { Icon } from "../ui/Icon";
 import { LanguageSelect } from "../ui/LanguageSelect";
 import { EASING } from "../ui/motion";
@@ -169,6 +170,15 @@ export function Onboarding() {
   const workspaceFolder = signal<string | undefined>(undefined);
   const personaPick = signal<PersonaFormValue | undefined>(undefined);
   const stepCoatPick = signal<CoatId | undefined>(undefined);
+  const coatStyle = signal<CoatStyle>(coatStyleOf(untracked(pipCoat)));
+  let lastPipCoat = untracked(pipCoat);
+  effect(() => {
+    const current = pipCoat();
+    if (current !== lastPipCoat) {
+      lastPipCoat = current;
+      coatStyle.set(coatStyleOf(current));
+    }
+  });
   const stepEnginePick = signal<string | undefined>(undefined);
   const agentChoiceTouched = signal(false);
   const rescanning = signal(false);
@@ -210,6 +220,7 @@ export function Onboarding() {
         workspaceFolder.set(undefined);
         personaPick.set(undefined);
         stepCoatPick.set(undefined);
+        coatStyle.set(coatStyleOf(untracked(pipCoat)));
         stepEnginePick.set(undefined);
         resetOnboardingPersonaValue();
         importStepLock.set(undefined);
@@ -603,7 +614,7 @@ export function Onboarding() {
       <View testID="onboarding-look-preview" class="mt-3 flex-row items-center gap-3.5 rounded-2xl corner-squircle border-[0.5px] border-hairline bg-card/80 py-1.5 pl-3 pr-5 shadow-sheet dark:shadow-sheet-dark">
         <Pip size={54} coat={pipCoat()} mood="idle" still={reduceMotion()} />
         <View class="gap-0.5">
-          <Text testID="onboarding-look-caption" class={`${uiType("sm")} text-muted-foreground`}>{coatName(pipCoat())}</Text>
+          <Text testID="onboarding-look-caption" class={`${uiType("sm")} text-muted-foreground`}>{coatDisplayName(pipCoat())}</Text>
         </View>
       </View>
       <Card class="mt-3">
@@ -629,13 +640,31 @@ export function Onboarding() {
         </If>
         <Rule />
         <View class="gap-2.5 px-5 py-3">
-          <Text class={`${uiType("sm")} font-medium text-foreground`}>Pip</Text>
+          <View class="flex-row items-center justify-between gap-2">
+            <Text class={`${uiType("sm")} font-medium text-foreground`}>Pip</Text>
+            <Segmented
+              compact
+              label={tr("Mascot style", "形象风格")}
+              value={coatStyle()}
+              options={[
+                { value: "modern", label: coatStyleName("modern") },
+                { value: "classic", label: coatStyleName("classic") },
+              ]}
+              onChange={(next) => coatStyle.set(next)}
+              testID="onboarding-coat-style"
+              optionTestID={(value) => `onboarding-coat-style-${value}`}
+            />
+          </View>
           <View class="w-full gap-1.5">
-            {chunkRows(COAT_IDS, 5).map((row) => (
-              <View class="w-full flex-row gap-1.5">
-                {row.map(coatTile)}
-              </View>
-            ))}
+            <Each of={chunkRows(coatsForStyle(coatStyle()), 7)} key={(_, index) => String(index)}>
+              {(row) => (
+                <View class="w-full flex-row gap-1.5">
+                  <Each of={row()} key={(id) => id}>
+                    {(id) => coatTile(id())}
+                  </Each>
+                </View>
+              )}
+            </Each>
           </View>
         </View>
       </Card>

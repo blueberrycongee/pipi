@@ -3,6 +3,18 @@
  * The app icon is separate artwork in scripts/logo.mjs.
  */
 
+import {
+  CLASSIC_COATS,
+  classicPip,
+  classicSheet,
+  classicTailPivot,
+  type ClassicBuild,
+  type ClassicCoat,
+  type ClassicCoatId,
+} from "./classic.ts";
+
+export { CLASSIC_LINE, type ClassicBuild, type ClassicCoat, type ClassicCoatId, type Mouth, type Tail } from "./classic.ts";
+
 /** The side of the square grid Pip is drawn on. */
 export const GRID = 64;
 
@@ -62,11 +74,9 @@ export type Species = "cat" | "dog";
 /** Horizontal axis of the portrait, aligned with the headphone band. */
 const AX = 30;
 export const PORTRAIT = { x: AX - 25, y: 7, w: 50, h: 50 } as const;
-/** Full 64×64 square frame used when the classic line-art cat renders inside a square avatar slot. */
+/** Full 64×64 square frame used when classic line-art coats render inside a square avatar slot. */
 export const CLASSIC_FRAME = { x: 0, y: 0, w: 64, h: 64 } as const;
-const CLASSIC_LINE = 3.2;
 type Point = [number, number];
-type Curve = [number, number, number, number, number, number];
 
 /** A shape mirrored about the body's axis. */
 function mirror<S extends Shape>(shape: S): S {
@@ -155,10 +165,12 @@ const polygon = (fill: Paint, ...pts: Point[]): Path =>
 const spot = (fill: Paint, x: number, y: number, r: number): Path =>
   ({ ...capsule(x, y, r, r, fill), clip: true });
 
-export interface Coat {
+export type CoatStyle = "modern" | "classic";
+
+export interface ModernCoat {
   name: { en: string; zh: string };
   species: Species;
-  style?: "memphis" | "classic";
+  style: "modern";
   build: Build;
   base: Paint;
   ground: Paint;
@@ -170,24 +182,26 @@ export interface Coat {
   tongue?: boolean;
 }
 
+export type Coat = ModernCoat | ClassicCoat;
+
 const CAT: Build = { ears: "cat", h: 16.5 };
 const DOG: Build = { ears: "prick", h: 17 };
 const DROP: Build = { ears: "drop", h: 16 };
 
 // Order is persisted indirectly by the stable fallback for unassigned Bots.
-export const COATS = {
+const MODERN_COATS = {
   ghost: {
-    name: { en: "Ghost", zh: "小白" }, species: "cat", build: CAT,
+    name: { en: "Ghost", zh: "小白" }, species: "cat", style: "modern", build: CAT,
     base: WHITE, ground: CORAL, accent: COBALT, motif: "zigzag",
     markings: [polygon(ROSE, [14, 21], [15, 27], [19, 25])],
   },
   cow: {
-    name: { en: "Cow cat", zh: "奶牛猫" }, species: "cat", build: CAT,
+    name: { en: "Cow cat", zh: "奶牛猫" }, species: "cat", style: "modern", build: CAT,
     base: SOOT, ground: MINT, accent: CORAL, motif: "spark", iris: LEMON,
     markings: [cut(WHITE, ["M", 25, 60], ["Q", 35, 42, 30, 36], ["L", 29, 28], ["L", 37, 38], ["Q", 32, 46, 44, 60])],
   },
   calico: {
-    name: { en: "Calico", zh: "三花" }, species: "cat", build: CAT,
+    name: { en: "Calico", zh: "三花" }, species: "cat", style: "modern", build: CAT,
     base: WHITE, ground: GOLD, accent: JADE, motif: "dots",
     markings: [
       cut(GINGER, ["M", 13, 17], ["L", 28, 25], ["L", 18, 32], ["Q", 12.5, 26, 13, 17]),
@@ -196,7 +210,7 @@ export const COATS = {
     ],
   },
   ginger: {
-    name: { en: "Ginger", zh: "橘猫" }, species: "cat", build: { ears: "round", h: 18 },
+    name: { en: "Ginger", zh: "橘猫" }, species: "cat", style: "modern", build: { ears: "round", h: 18 },
     base: "#F5B062", ground: SKY, accent: COBALT, motif: "disc",
     markings: [
       polygon(RUST, [24, 20], [30, 19], [35, 18], [34, 24], [32, 21], [30, 25], [28, 22], [26, 25]),
@@ -204,16 +218,16 @@ export const COATS = {
     ],
   },
   black: {
-    name: { en: "Black cat", zh: "黑猫" }, species: "cat", build: { ears: "tall", h: 15 },
+    name: { en: "Black cat", zh: "黑猫" }, species: "cat", style: "modern", build: { ears: "tall", h: 15 },
     base: SOOT, ground: ROSE, accent: LEMON, motif: "zigzag", iris: LEMON, markings: [],
   },
   blue: {
-    name: { en: "British blue", zh: "蓝猫" }, species: "cat", build: { ears: "round", h: 18 },
+    name: { en: "British blue", zh: "蓝猫" }, species: "cat", style: "modern", build: { ears: "round", h: 18 },
     base: "#A3ACBE", ground: JADE, accent: GOLD, motif: "spark", iris: GINGER,
     markings: [polygon(SOOT, [15, 19], [22, 23], [16, 26])],
   },
   siamese: {
-    name: { en: "Siamese", zh: "暹罗" }, species: "cat", build: { ears: "tall", h: 15 },
+    name: { en: "Siamese", zh: "暹罗" }, species: "cat", style: "modern", build: { ears: "tall", h: 15 },
     base: "#F4E8D6", ground: COBALT, accent: ROSE, motif: "dots", iris: SKY,
     markings: [
       polygon(SEAL, [14, 16], [24, 22.4], [16, 27]),
@@ -222,124 +236,62 @@ export const COATS = {
     ],
   },
   shiba: {
-    name: { en: "Shiba", zh: "柴犬" }, species: "dog", build: DOG,
+    name: { en: "Shiba", zh: "柴犬" }, species: "dog", style: "modern", build: DOG,
     base: "#E19A4F", ground: MINT, accent: COBALT, motif: "disc",
     markings: [spot(CREAM, 22, 21, 1.8), spot(CREAM, 36, 21, 1.8)],
   },
   husky: {
-    name: { en: "Husky", zh: "哈士奇" }, species: "dog", build: DOG,
+    name: { en: "Husky", zh: "哈士奇" }, species: "dog", style: "modern", build: DOG,
     base: "#6B7686", ground: GOLD, accent: COBALT, motif: "zigzag", tongue: true,
     markings: [polygon(WHITE, [14, 23], [23, 22], [29, 27], [36, 21], [45, 23], [39, 33], [23, 38], [17, 32])],
   },
   border: {
-    name: { en: "Collie", zh: "边牧" }, species: "dog", build: { ears: "tipped", h: 16 },
+    name: { en: "Collie", zh: "边牧" }, species: "dog", style: "modern", build: { ears: "tipped", h: 16 },
     base: SOOT, ground: SKY, accent: CORAL, motif: "spark", iris: GOLD,
     markings: [polygon(WHITE, [24, 18], [31, 17], [31, 25], [36, 34], [21, 35], [27, 26])],
   },
   shepherd: {
-    name: { en: "Shepherd", zh: "德牧" }, species: "dog", build: { ears: "big", h: 16 },
+    name: { en: "Shepherd", zh: "德牧" }, species: "dog", style: "modern", build: { ears: "big", h: 16 },
     base: "#C89456", ground: ROSE, accent: JADE, motif: "dots",
     markings: [polygon(SOOT, [14, 12], [24, 19], [16, 22]), polygon(SOOT, [34, 18], [43, 10], [44, 23])],
   },
   golden: {
-    name: { en: "Golden", zh: "金毛" }, species: "dog", build: DROP,
+    name: { en: "Golden", zh: "金毛" }, species: "dog", style: "modern", build: DROP,
     base: "#E5B168", ground: COBALT, accent: LEMON, motif: "spark", ear: "#D09A4E", tongue: true,
     markings: [],
   },
   rottweiler: {
-    name: { en: "Rottweiler", zh: "罗威纳" }, species: "dog", build: DROP,
+    name: { en: "Rottweiler", zh: "罗威纳" }, species: "dog", style: "modern", build: DROP,
     base: SOOT, ground: CORAL, accent: MINT, motif: "disc", ear: INK, iris: GOLD,
     markings: [spot(TAN, 22, 22, 2), spot(TAN, 36, 22, 2)],
   },
   dalmatian: {
-    name: { en: "Dalmatian", zh: "斑点狗" }, species: "dog", build: DROP,
+    name: { en: "Dalmatian", zh: "斑点狗" }, species: "dog", style: "modern", build: DROP,
     base: WHITE, ground: LEMON, accent: COBALT, motif: "zigzag", ear: SOOT,
     markings: [spot(SOOT, 29, 20, 3.3), spot(SOOT, 40, 33, 2.5), spot(SOOT, 36, 51, 3.4)],
   },
-  classic: {
-    name: { en: "Classic cat", zh: "经典小猫" }, species: "cat", style: "classic", build: CAT,
-    base: WHITE, ground: WHITE, accent: INK, motif: "zigzag",
-    markings: [],
-  },
+} satisfies Record<string, ModernCoat>;
+
+export type ModernCoatId = keyof typeof MODERN_COATS;
+
+export const COATS = {
+  ...MODERN_COATS,
+  ...CLASSIC_COATS,
 } satisfies Record<string, Coat>;
 
 export type CoatId = keyof typeof COATS;
+export const MODERN_COAT_IDS = Object.keys(MODERN_COATS) as ModernCoatId[];
+export const CLASSIC_COAT_IDS = Object.keys(CLASSIC_COATS) as ClassicCoatId[];
 export const COAT_IDS = Object.keys(COATS) as CoatId[];
 export const isCoat = (id: unknown): id is CoatId => typeof id === "string" && id in COATS;
+export const isClassicCoat = (coat: CoatId): coat is ClassicCoatId => COATS[coat].style === "classic";
+export const coatStyleOf = (coat: CoatId): CoatStyle => COATS[coat].style;
+export const coatsForStyle = (style: CoatStyle): readonly CoatId[] =>
+  style === "classic" ? CLASSIC_COAT_IDS : MODERN_COAT_IDS;
 
 /** Square viewport used when rendering a coat inside a 1:1 avatar slot. */
 export const avatarFrame = (coat: CoatId = "ghost") =>
-  (COATS[coat] as Coat).style === "classic" ? CLASSIC_FRAME : PORTRAIT;
-
-/** Original pre-redesign line-art ghost cat sheet (`81908c58^`), kept for the optional `classic` look. */
-function classicSheet(): Path {
-  const h = 16.5;
-  const m = 21;
-  const w = 25;
-  const top = 13.9;
-  const lobe = (w - 4.6) / 2;
-  const half: Curve[] = [
-    [2.6, 13.9, 4.2, 14.1, 5.6, 14.7],
-    [7.6, 11.6, h - 6.4, 8.7, h - 4.1, 9.4],
-    [h - 1.5, 10.3, h - 0.4, 16, h, 22],
-    [h + 2.6, 24.8, m - 0.6, 30, m, 35.5],
-    [m + 0.6, 41, w - 1, 44, w, 46.6],
-    [w + 1, 49.4, w - 1.4, 52, w - 4.6, 51.2],
-    [w - 9, 50.2, lobe + 5, 54.2, lobe, 54.2],
-    [lobe - 5, 54.2, 4.6, 50.4, 0, 50.4],
-  ];
-  const d: Cmd[] = [["M", AX, top], ...half.map((c): Cmd => ["C", AX + c[0], c[1], AX + c[2], c[3], AX + c[4], c[5]])];
-  const ends: Point[] = [[0, top], ...half.map((c): Point => [c[4], c[5]])];
-  for (let i = half.length - 1; i >= 0; i--) {
-    const [ax, ay, bx, by] = half[i];
-    d.push(["C", AX - bx, by, AX - ax, ay, AX - ends[i][0], ends[i][1]]);
-  }
-  d.push(["Z"]);
-  return { kind: "path", stroke: LINE_PAINT, width: CLASSIC_LINE, d };
-}
-
-function classicTail(): Path {
-  const o = AX + 21;
-  const b = AX + 25;
-  return {
-    kind: "path",
-    stroke: LINE_PAINT,
-    width: CLASSIC_LINE,
-    wag: true,
-    d: [
-      ["M", o + 0.3, 37],
-      ["C", o + 2.5, 33.4, o + 8.7, 33.6, o + 8.5, 38.6],
-      ["C", o + 8.3, 42.2, b + 2.6, 44.4, b + 0.4, 46],
-    ],
-  };
-}
-
-function classicWhiskers(): Path[] {
-  return both({
-    kind: "path",
-    stroke: INK,
-    width: 2,
-    d: [
-      ["M", AX + 12.6, 29.4],
-      ["L", AX + 16.2, 28.8],
-      ["M", AX + 12.6, 31.8],
-      ["L", AX + 15.9, 33],
-    ],
-  });
-}
-
-function classicCat(mood: Mood): Shape[] {
-  const body = silhouette("classic");
-  const slit: Eye = [{ rx: 2.9, ry: 4.5, fill: INK }];
-  return [
-    classicTail(),
-    { ...body, fill: WHITE, stroke: undefined },
-    body,
-    ...eye(mood, [AX - 5.8, 30.5], slit, -1, true),
-    ...eye(mood, [AX + 5.8, 30.5], slit, 1, true),
-    ...classicWhiskers(),
-  ];
-}
+  isClassicCoat(coat) ? CLASSIC_FRAME : PORTRAIT;
 
 // The circular field and its Memphis motif rotate together on the former tail
 // layer. The rim is concentric with the pivot, so only the motif appears to move.
@@ -347,18 +299,21 @@ const fields = new Map<CoatId, Path>();
 export function silhouette(coat: CoatId = "ghost"): Path {
   let field = fields.get(coat);
   if (!field) {
-    field = (COATS[coat] as Coat).style === "classic"
-      ? classicSheet()
-      : { ...capsule(AX, 32, 25, 25, COATS[coat].ground), wag: true };
+    const c: Coat = COATS[coat];
+    field = c.style === "classic"
+      ? classicSheet(c.build)
+      : { ...capsule(AX, 32, 25, 25, c.ground), wag: true };
     fields.set(coat, field);
   }
   return field;
 }
 
-export const tailPivot = (coat: CoatId = "ghost"): readonly [number, number] =>
-  (COATS[coat] as Coat).style === "classic" ? [AX + 21 + 0.4, 40.5] : [AX, 32];
+export const tailPivot = (coat: CoatId = "ghost"): readonly [number, number] => {
+  const c: Coat = COATS[coat];
+  return c.style === "classic" ? classicTailPivot(c) : [AX, 32];
+};
 
-function backdrop(c: Coat): Path[] {
+function backdrop(c: ModernCoat): Path[] {
   const color = c.ground === LEMON || c.ground === GOLD ? SOOT : WHITE;
   let marks: Path[];
   switch (c.motif) {
@@ -378,7 +333,7 @@ function backdrop(c: Coat): Path[] {
   return marks.map((s) => ({ ...s, wag: true, clip: true }));
 }
 
-function collar(c: Coat): Path[] {
+function collar(c: ModernCoat): Path[] {
   if (c.motif === "dots" || c.motif === "disc") {
     return [polygon(c.accent, [20, 43], [41, 40], [42, 44], [28, 52])];
   }
@@ -388,7 +343,7 @@ function collar(c: Coat): Path[] {
   ];
 }
 
-function catPortrait(c: Coat, mood: Mood): Shape[] {
+function catPortrait(c: ModernCoat, mood: Mood): Shape[] {
   const wide = c.build.ears === "round";
   const tall = c.build.ears === "tall";
   const head = wide
@@ -422,7 +377,7 @@ function catPortrait(c: Coat, mood: Mood): Shape[] {
   return parts;
 }
 
-function dogPortrait(id: CoatId, c: Coat, mood: Mood): Shape[] {
+function dogPortrait(id: ModernCoatId, c: ModernCoat, mood: Mood): Shape[] {
   const { ears } = c.build;
   const parts: Shape[] = [cut(c.base, ["M", 16, 59], ["Q", 29, 45, 25, 34], ["L", 37, 33], ["Q", 35, 42, 52, 59])];
   if (ears === "drop" || ears === "tipped") {
@@ -477,9 +432,9 @@ export function pip(mood: Mood = "idle", coat: CoatId = "ghost"): Shape[] {
   if (!shapes) {
     const c: Coat = COATS[coat];
     if (c.style === "classic") {
-      shapes = classicCat(mood);
+      shapes = classicPip(mood, c, silhouette(coat));
     } else {
-      const portrait = c.species === "cat" ? catPortrait(c, mood) : dogPortrait(coat, c, mood);
+      const portrait = c.species === "cat" ? catPortrait(c, mood) : dogPortrait(coat as ModernCoatId, c, mood);
       shapes = [silhouette(coat), ...backdrop(c), ...portrait];
     }
     PIPS.set(key, shapes);
@@ -528,6 +483,16 @@ const HEADPHONE_TONE: Partial<Record<CoatId, "brand" | "night" | "warm">> = {
   shepherd: "night",
   rottweiler: "night",
   dalmatian: "night",
+  "classic-blue": "warm",
+  "classic-husky": "warm",
+  "classic-cow": "night",
+  "classic-calico": "night",
+  "classic-black": "night",
+  "classic-siamese": "night",
+  "classic-border": "night",
+  "classic-shepherd": "night",
+  "classic-rottweiler": "night",
+  "classic-dalmatian": "night",
 };
 
 const HEADPHONE_COLORS: Record<Scheme, Record<"brand" | "night" | "warm", Omit<HeadphonePalette, "note">>> = {
