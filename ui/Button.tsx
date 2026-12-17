@@ -58,6 +58,7 @@ export function Button(props: {
   disabled?: boolean;
   /** Every label this button can swap to in place: their widest width is the button's width. */
   stableLabels?: readonly string[];
+  tooltip?: string;
   class?: string;
   testID?: string;
 }) {
@@ -66,6 +67,7 @@ export function Button(props: {
   return (
     <BaseButton
       testID={props.testID}
+      tooltip={platform.desktop && props.tooltip ? tip(props.tooltip) : undefined}
       onPress={() => {
         hapticLight();
         props.onPress();

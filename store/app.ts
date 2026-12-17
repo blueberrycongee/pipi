@@ -432,7 +432,7 @@ export function setViewChat() {
   });
 }
 /** What stands under the window: the view itself, or — while a stage is over it — the base surface it covers. */
-export const underlyingView = computed<BaseView>(() => {
+export const underlyingView = computed<BaseView>((): BaseView => {
   const v = view();
   return isBaseView(v) ? v : (returnTarget() ?? { name: "chat" });
 });

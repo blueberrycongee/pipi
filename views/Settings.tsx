@@ -145,7 +145,11 @@ import {
   cliUpdatesChecking,
   cliUpdatesLastCheckedAt,
   cliUpgradeStateFor,
+  ignoredAgentUpdateIds,
+  isAgentCliUpdateIgnored,
+  isAgentCliUpdateSupported,
   isCliVersionSkipped,
+  setAgentCliUpdateIgnored,
   skipAgentCliUpdate,
   upgradeAgentCli,
   upgradeAllAgentClis,
@@ -522,7 +526,10 @@ function AgentHarnessRow(props: { agent: AgentHarnessStatus; editing: boolean; o
   const manualUpdateOpen = signal(false);
   const copiedUpgrade = signal(false);
   const meta = () => formatAgentMeta(props.agent, backend().home());
-  const cliUpdate = () => (props.agent.available && enabled() && !props.agent.isCustom ? cliUpdateFor(props.agent.id) : undefined);
+  const supportsCliUpdates = () => !props.agent.isCustom && isAgentCliUpdateSupported(props.agent.id);
+  const isBuiltinReady = () => Boolean(props.agent.available && enabled() && supportsCliUpdates());
+  const ignored = () => supportsCliUpdates() && isAgentCliUpdateIgnored(props.agent.id);
+  const cliUpdate = () => (isBuiltinReady() && !ignored() ? cliUpdateFor(props.agent.id) : undefined);
   const hasUpdate = () => Boolean(cliUpdate()?.updateAvailable);
   const skippedUpdate = () => Boolean(hasUpdate() && cliUpdate() && isCliVersionSkipped(props.agent.id, cliUpdate()!.latestVersion));
   const upgradeState = () => cliUpgradeStateFor(props.agent.id);
@@ -596,6 +603,14 @@ function AgentHarnessRow(props: { agent: AgentHarnessStatus; editing: boolean; o
             <If when={hasOverride()}>
               <Text class={`shrink-0 ${uiType("xs")} text-subtle`}>{`· ${tr("Custom", "已定制")}`}</Text>
             </If>
+            <If when={isBuiltinReady() && ignored()}>
+              <Text
+                testID={`agent-update-ignored-badge-${props.agent.id}`}
+                class={`shrink-0 ${uiType("xs")} text-subtle`}
+              >
+                {`· ${tr("Updates skipped", "已跳过更新")}`}
+              </Text>
+            </If>
             <If when={meta().displayPath}>
               {(shortPath) => (
                 <View
@@ -640,10 +655,31 @@ function AgentHarnessRow(props: { agent: AgentHarnessStatus; editing: boolean; o
               onPress={() => manualUpdateOpen.set(!manualUpdateOpen())}
             />
           </If>
+          <If when={!upgrading() && hasUpdate() && !ignored()}>
+            <Button
+              testID={`agent-update-skip-engine-${props.agent.id}`}
+              label={tr("Skip", "跳过")}
+              tooltip={tf("Skip updates for {name}", "跳过 {name} 的更新检查", { name: props.agent.name })}
+              size="sm"
+              variant="ghost"
+              onPress={() => setAgentCliUpdateIgnored(props.agent.id, true)}
+            />
+          </If>
+          <If when={!upgrading() && isBuiltinReady() && ignored()}>
+            <Button
+              testID={`agent-update-resume-${props.agent.id}`}
+              label={tr("Resume updates", "恢复检查")}
+              tooltip={tf("Resume update checks for {name}", "恢复检查 {name} 的更新", { name: props.agent.name })}
+              size="sm"
+              variant="ghost"
+              onPress={() => setAgentCliUpdateIgnored(props.agent.id, false)}
+            />
+          </If>
           <If when={managesProviders(props.agent)}>
             <Button label={tr("Providers", "服务商")} size="sm" icon="plug" onPress={() => showAgentSettings(props.agent.id)} />
           </If>
           <IconButton
+            testID={`agent-configure-${props.agent.id}`}
             icon="sliders"
             label={tf("Configure {name}", "配置 {name}", {"name": props.agent.name})}
             onPress={() => {
@@ -809,6 +845,17 @@ function AgentHarnessRow(props: { agent: AgentHarnessStatus; editing: boolean; o
                 </View>
               </View>
             )}
+          </If>
+          <If when={supportsCliUpdates()}>
+            <View class="flex-row items-center justify-between gap-3 py-0.5">
+              <Text class={`${uiType("sm")} text-foreground`}>{tr("Check for updates", "检查此引擎更新")}</Text>
+              <Switch
+                testID={`agent-update-check-switch-${props.agent.id}`}
+                label={tf("Check for updates for {name}", "检查 {name} 的更新", { name: props.agent.name })}
+                checked={!ignored()}
+                onChange={(on) => setAgentCliUpdateIgnored(props.agent.id, !on)}
+              />
+            </View>
           </If>
           <If when={!props.agent.isCustom}>
             <TextField
@@ -1176,26 +1223,41 @@ function AgentsPage(props: { focus?: string }) {
 
   const readyCount = computed(() => availableAgents().filter((a) => a.available).length);
   const autoUpgradableCount = computed(() => allPendingCliUpdates().filter((u) => u.canAutoUpgrade).length);
+  const ignoredReadyBuiltinCount = computed(() => {
+    const ignoredSet = new Set(ignoredAgentUpdateIds());
+    if (ignoredSet.size === 0) return 0;
+    return availableAgents().filter(
+      (a) => a.available && a.enabled !== false && !a.isCustom && isAgentCliUpdateSupported(a.id) && ignoredSet.has(a.id),
+    ).length;
+  });
   const cliUpdatesStatusText = computed(() => {
     const checked = cliUpdatesLastCheckedAt();
     const pending = allPendingCliUpdates().length;
+    const skippedCount = ignoredReadyBuiltinCount();
+    const skippedSuffix =
+      skippedCount > 0
+        ? ` · ${tp(skippedCount, "{count} engine skipped", "{count} engines skipped", "已跳过 {count} 个引擎")}`
+        : "";
     if (cliUpdatesChecking()) return tr("Checking installed and enabled engines for updates…", "正在检查已安装且启用的引擎更新…");
     if (pending > 0) {
       const base =
         pending === 1
           ? tr("1 installed engine has a newer version", "1 个已安装的引擎有新版本可用")
           : tf("{count} installed engines have newer versions", "{count} 个已安装的引擎有新版本可用", { count: pending });
-      return checked ? `${base} · ${tf("Checked {time}", "上次检查：{time}", { time: relativeTime(checked, Date.now(), activeLanguage()) })}` : base;
+      const checkedPart = checked
+        ? ` · ${tf("Checked {time}", "上次检查：{time}", { time: relativeTime(checked, Date.now(), activeLanguage()) })}`
+        : "";
+      return `${base}${checkedPart}${skippedSuffix}`;
     }
     if (checked) {
-      return tf("Checks installed and enabled engines in the background · Checked {time}", "后台静默检查已安装且启用的引擎 · 上次检查：{time}", {
+      return `${tf("Checks installed and enabled engines in the background · Checked {time}", "后台静默检查已安装且启用的引擎 · 上次检查：{time}", {
         time: relativeTime(checked, Date.now(), activeLanguage()),
-      });
+      })}${skippedSuffix}`;
     }
-    return tr(
+    return `${tr(
       "Quietly checks installed and enabled engines in the background. Uninstalled or disabled engines are never queried.",
       "在后台静默检查已安装且启用的引擎更新；未安装或已禁用的引擎不会联网检查。",
-    );
+    )}${skippedSuffix}`;
   });
 
   const probe = async () => {

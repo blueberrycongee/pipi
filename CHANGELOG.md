@@ -11,6 +11,16 @@ Format guidelines for contributors and agents are defined in `AGENTS.md` (`## Re
 
 ### Fixed
 
+## v0.3.20 (2026-12-17)
+
+### New
+
+- **Per-engine CLI update skip**: Skip and resume CLI update checks and update prompts per engine persistently—from `Settings → Agents` rows, the agent config drawer, or individual chips in the floating update capsule—with one-click resume.
+
+### Improved
+
+- **nsh v0.10.0 toolchain upgrade**: Upgraded the runtime toolchain, `nsh-extra` dependency, and CI release pipeline to `nsh v0.10.0` (with QuickJS-JIT 0.15.0 and full dual-architecture Apple Silicon + Intel macOS builds).
+
 ## v0.3.19 (2026-12-16)
 
 ### New

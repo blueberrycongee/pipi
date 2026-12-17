@@ -251,7 +251,7 @@ function askPip(text: string) {
 export function Palette() {
   const query = signal("");
   const highlighted = signal<string | null>(null);
-  const actions = computed<Action[]>(() => {
+  const actions = computed<Action[]>((): Action[] => {
     const model = sessionState()?.model;
     const current = model ? `${model.provider}/${model.id}` : "";
     const sessionGroup = tr("Session", "会话");

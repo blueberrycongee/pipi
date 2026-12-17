@@ -1,8 +1,8 @@
 {
   "name": "pipi",
   "id": "dev.pipi.app",
-  "version": "0.3.19",
-  "build": 113,
+  "version": "0.3.20",
+  "build": 114,
   "icon": "icon.png",
   "theme": "theme.json",
   "schemes": ["pipi"],
@@ -138,7 +138,7 @@
     "openUrl": { "schemes": ["https", "http", "mailto", "tailscale"] }
   },
   "dependencies": {
-    "nsh-extra": { "version": "^0.9", "features": ["push", "speech"] }
+    "nsh-extra": { "version": "^0.10", "features": ["push", "speech"] }
   },
   "ios": {
     "infoPlist": {

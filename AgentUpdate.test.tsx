@@ -10,9 +10,14 @@ import {
   bindAgentCliUpdateHooks,
   checkAgentCliUpdates,
   cliUpdateFor,
+  isAgentCliUpdateIgnored,
   reconcileAgentUpdatesWithProbedAgents,
+  setAgentCliUpdateIgnored,
+  upgradeAgentCli,
+  upgradeAllAgentClis,
 } from "./store/agent-updates";
 import { backend, useBackend } from "./store/backend";
+import { setAgentUpdateIgnoredPref } from "./store/prefs";
 
 const OUT = ".nsh/shots/agent-updates";
 
@@ -565,6 +570,555 @@ test("manual checkAgentCliUpdates trusts fresh local versions even while agentsP
     expect(cliUpdateFor("pi")?.updateAvailable).toBe(false);
     expect(toasts.some((t) => t.tone === "success")).toBe(true);
   } finally {
+    _resetAgentCliUpdatesForTests();
+    useBackend(prevBackend);
+  }
+});
+
+test("floating island per-chip × skips only that single engine, keeps remaining engine, and switches Update all to Update", async () => {
+  const app = await open("./Harness.tsx", {
+    width: 1180,
+    height: 780,
+    platform: "macos",
+    locale: "en-US",
+    reducedMotion: true,
+    clock: {},
+    storage: {
+      "harness.scenario": "welcome",
+      "harness.agentCliUpdates": JSON.stringify(SAMPLE_UPDATES),
+      "harness.agentCliUpdateDelay": "20",
+    },
+  });
+
+  await app.waitFor("id:agent-update-card");
+  expect(app.count("id:agent-update-chip-codex")).toBe(1);
+  expect(app.count("id:agent-update-chip-claude")).toBe(1);
+  expect(app.count("id:agent-update-chip-skip-codex")).toBe(1);
+  expect(app.texts()).toContain("Update all");
+
+  // Hovering the per-chip skip button explains skipping updates for that single engine.
+  await app.hover("id:agent-update-chip-skip-codex");
+  await app.wait(800);
+  await app.waitFor("text:Skip updates for Codex");
+
+  // Skipping Codex leaves Claude intact and switches primary CTA from "Update all" to "Update".
+  await app.press("id:agent-update-chip-skip-codex");
+  await app.waitUntil(() => app.count("id:agent-update-chip-codex") === 0);
+  expect(app.count("id:agent-update-card")).toBe(1);
+  expect(app.count("id:agent-update-chip-claude")).toBe(1);
+  expect(app.texts()).toContain("Update");
+  expect(app.texts()).not.toContain("Update all");
+
+  const savedPrefs = JSON.parse((await app.storage())["pipi.prefs.v1"] ?? "{}") as {
+    ignoredAgentUpdates?: string[];
+  };
+  expect(savedPrefs.ignoredAgentUpdates).toEqual(["codex"]);
+
+  // Skipping the final remaining engine naturally dismisses the floating island.
+  await app.press("id:agent-update-chip-skip-claude");
+  await app.waitUntil(() => app.count("id:agent-update-card") === 0);
+});
+
+test("Settings → Agents supports skipping a single engine, persists across reload, resumes checking, and exposes Check for updates in the edit drawer", async () => {
+  // 1. Start in Settings → Agents with updates available for both Codex and Claude.
+  const app = await open("./Harness.tsx", {
+    width: 1180,
+    height: 780,
+    platform: "macos",
+    locale: "en-US",
+    reducedMotion: true,
+    storage: {
+      "harness.scenario": "welcome",
+      "harness.settings": "agents",
+      "harness.agentCliUpdates": JSON.stringify(SAMPLE_UPDATES),
+      "harness.agentCliUpdateDelay": "20",
+    },
+  });
+
+  await app.waitFor("id:agent-update-badge-codex");
+  expect(app.count("id:agent-update-badge-claude")).toBe(1);
+  expect(app.count("id:agent-update-skip-engine-codex")).toBe(1);
+  expect(app.count("id:agents-update-all")).toBe(1);
+
+  // Skip Codex from its row: badge clears, "Updates skipped" + "Resume updates" appear, Claude stays unaffected.
+  await app.press("id:agent-update-skip-engine-codex");
+  await app.waitFor("id:agent-update-ignored-badge-codex");
+  expect(app.count("id:agent-update-badge-codex")).toBe(0);
+  expect(app.count("id:agent-update-resume-codex")).toBe(1);
+  expect(app.count("id:agent-update-badge-claude")).toBe(1);
+  expect(app.count("id:agents-update-all")).toBe(0);
+  expect(app.texts()).toContain("· Updates skipped");
+  expect(app.texts()).toContain("Resume updates");
+  expect(app.texts().some((t) => t.includes("1 engine skipped"))).toBe(true);
+
+  const prefsAfterSkip = JSON.parse((await app.storage())["pipi.prefs.v1"] ?? "{}") as {
+    ignoredAgentUpdates?: string[];
+  };
+  expect(prefsAfterSkip.ignoredAgentUpdates).toEqual(["codex"]);
+
+  // 2. Reload with persisted `ignoredAgentUpdates: ["codex"]`: Codex stays skipped, Claude still surfaces,
+  // and clicking "Resume updates" + "Check now" detects Codex again.
+  const reloaded = await open("./Harness.tsx", {
+    width: 1180,
+    height: 780,
+    platform: "macos",
+    locale: "en-US",
+    reducedMotion: true,
+    storage: {
+      "harness.scenario": "welcome",
+      "harness.settings": "agents",
+      "pipi.prefs.v1": JSON.stringify({ onboardingCompleted: true, ignoredAgentUpdates: ["codex"] }),
+      "harness.agentCliUpdates": JSON.stringify(SAMPLE_UPDATES),
+      "harness.agentCliUpdateDelay": "20",
+    },
+  });
+
+  await reloaded.waitFor("id:agent-update-badge-claude");
+  expect(reloaded.count("id:agent-update-badge-codex")).toBe(0);
+  expect(reloaded.count("id:agent-update-ignored-badge-codex")).toBe(1);
+  expect(reloaded.count("id:agent-update-resume-codex")).toBe(1);
+
+  await reloaded.press("id:agent-update-resume-codex");
+  await reloaded.waitUntil(() => reloaded.count("id:agent-update-ignored-badge-codex") === 0);
+  const prefsAfterResume = JSON.parse((await reloaded.storage())["pipi.prefs.v1"] ?? "{}") as {
+    ignoredAgentUpdates?: string[];
+  };
+  expect(prefsAfterResume.ignoredAgentUpdates).toEqual([]);
+
+  await reloaded.press("id:agents-check-updates-now");
+  await reloaded.waitFor("id:agent-update-badge-codex");
+  expect(reloaded.count("id:agent-update-badge-claude")).toBe(1);
+
+  // 3. Edit drawer exposes "Check for updates" switch even when no updates are pending.
+  const drawerApp = await open("./Harness.tsx", {
+    width: 1180,
+    height: 780,
+    platform: "macos",
+    locale: "en-US",
+    reducedMotion: true,
+    storage: {
+      "harness.scenario": "welcome",
+      "harness.settings": "agents",
+      "harness.agentCliUpdates": JSON.stringify([]),
+      "harness.agentCliUpdateDelay": "20",
+    },
+  });
+
+  await drawerApp.waitFor("id:agent-configure-codex");
+  await drawerApp.press("id:agent-configure-codex");
+  await drawerApp.waitFor("id:agent-update-check-switch-codex");
+  await drawerApp.press("id:agent-update-check-switch-codex");
+
+  const prefsAfterDrawerOff = JSON.parse((await drawerApp.storage())["pipi.prefs.v1"] ?? "{}") as {
+    ignoredAgentUpdates?: string[];
+  };
+  expect(prefsAfterDrawerOff.ignoredAgentUpdates).toEqual(["codex"]);
+  expect(drawerApp.count("id:agent-update-ignored-badge-codex")).toBe(1);
+
+  await drawerApp.press("id:agent-update-check-switch-codex");
+  const prefsAfterDrawerOn = JSON.parse((await drawerApp.storage())["pipi.prefs.v1"] ?? "{}") as {
+    ignoredAgentUpdates?: string[];
+  };
+  expect(prefsAfterDrawerOn.ignoredAgentUpdates).toEqual([]);
+  expect(drawerApp.count("id:agent-update-ignored-badge-codex")).toBe(0);
+});
+
+test("manual checkAgentCliUpdates reports an info toast without hitting the backend when all installed engines are skipped", async () => {
+  const prevBackend = backend();
+  const toasts: Array<{ tone: string; text: string }> = [];
+  let backendCalls = 0;
+  const onlyCodex: AgentHarnessStatus = {
+    id: "codex",
+    name: "Codex",
+    driver: "codex",
+    protocol: "cli",
+    description: "",
+    available: true,
+    enabled: true,
+    binaryPath: "/opt/homebrew/bin/codex",
+    version: "0.166.0",
+    statusText: "CLI ready · 0.166.0",
+    models: [],
+    supportedRuntimeModes: ["full-access"],
+    supportsWorktree: true,
+    supportsResume: true,
+    category: "featured",
+  };
+
+  try {
+    _resetAgentCliUpdatesForTests();
+    useBackend({
+      ...prevBackend,
+      async checkAgentCliUpdates() {
+        backendCalls += 1;
+        return { ok: true as const, checkedAt: Date.now(), cached: false, updates: [], skippedVersions: {}, ignoredAgents: [] };
+      },
+      async setAgentCliUpdateIgnored(agentId, ignored) {
+        return { ok: true, ignoredAgents: ignored ? [agentId] : [] };
+      },
+    });
+    bindAgentCliUpdateHooks({
+      agents: () => [onlyCodex],
+      refreshAgents: async () => undefined,
+      toast: (tone, text) => toasts.push({ tone, text }),
+    });
+
+    setAgentCliUpdateIgnored("codex", true);
+    await checkAgentCliUpdates({ manual: true });
+
+    expect(backendCalls).toBe(0);
+    expect(toasts.some((t) => t.tone === "info" && t.text.includes("skipped"))).toBe(true);
+    expect(toasts.some((t) => t.tone === "success")).toBe(false);
+  } finally {
+    setAgentUpdateIgnoredPref("codex", false);
+    _resetAgentCliUpdatesForTests();
+    useBackend(prevBackend);
+  }
+});
+
+test("P1-3: upgradeAllAgentClis skips an engine ignored mid-flight and upgradeAgentCli blocks ignored engines", async () => {
+  const prevBackend = backend();
+  const upgradeCalls: string[] = [];
+  let releaseCodexUpgrade!: () => void;
+  let codexUpgradeStarted!: () => void;
+  const codexGate = new Promise<void>((resolve) => {
+    releaseCodexUpgrade = resolve;
+  });
+  const codexStartedPromise = new Promise<void>((resolve) => {
+    codexUpgradeStarted = resolve;
+  });
+  const agents: AgentHarnessStatus[] = [
+    {
+      id: "codex",
+      name: "Codex",
+      driver: "codex",
+      protocol: "cli",
+      description: "",
+      available: true,
+      enabled: true,
+      binaryPath: "/opt/homebrew/bin/codex",
+      version: "0.166.0",
+      statusText: "CLI ready · 0.166.0",
+      models: [],
+      supportedRuntimeModes: ["full-access"],
+      supportsWorktree: true,
+      supportsResume: true,
+      category: "featured",
+    },
+    {
+      id: "claude",
+      name: "Claude Code",
+      driver: "claude",
+      protocol: "cli",
+      description: "",
+      available: true,
+      enabled: true,
+      binaryPath: "/Users/pip/.local/bin/claude",
+      version: "2.1.302",
+      statusText: "CLI ready · 2.1.302",
+      models: [],
+      supportedRuntimeModes: ["full-access"],
+      supportsWorktree: true,
+      supportsResume: true,
+      category: "featured",
+    },
+  ];
+
+  try {
+    _resetAgentCliUpdatesForTests();
+    setAgentUpdateIgnoredPref("codex", false);
+    setAgentUpdateIgnoredPref("claude", false);
+    useBackend({
+      ...prevBackend,
+      async checkAgentCliUpdates() {
+        return {
+          ok: true as const,
+          checkedAt: Date.now(),
+          cached: false,
+          updates: SAMPLE_UPDATES,
+          skippedVersions: {},
+          ignoredAgents: [],
+        };
+      },
+      async setAgentCliUpdateIgnored(agentId, ignored) {
+        return { ok: true, ignoredAgents: ignored ? [agentId] : [] };
+      },
+      async upgradeAgentCli(input) {
+        upgradeCalls.push(input.agentId);
+        if (input.agentId === "codex") {
+          codexUpgradeStarted();
+          await codexGate;
+        }
+        return {
+          ok: true,
+          agentId: input.agentId,
+          previousVersion: input.currentVersion,
+          newVersion: input.latestVersion,
+          updated: true,
+          channel: "homebrew" as const,
+          channelLabel: "Homebrew",
+          fallbackCommand: "brew upgrade codex",
+          logs: [],
+        };
+      },
+    });
+    bindAgentCliUpdateHooks({
+      agents: () => agents,
+      refreshAgents: async () => undefined,
+      toast: () => undefined,
+    });
+
+    await checkAgentCliUpdates({ manual: false });
+    const runAll = upgradeAllAgentClis();
+    await codexStartedPromise;
+
+    // Ignore Claude while Codex is mid-upgrade; neither the queued upgradeAll nor a direct call may upgrade Claude.
+    setAgentCliUpdateIgnored("claude", true);
+    const directRes = await upgradeAgentCli("claude");
+    expect(directRes).toBeUndefined();
+
+    releaseCodexUpgrade();
+    await runAll;
+
+    expect(upgradeCalls).toEqual(["codex"]);
+  } finally {
+    setAgentUpdateIgnoredPref("codex", false);
+    setAgentUpdateIgnoredPref("claude", false);
+    _resetAgentCliUpdatesForTests();
+    useBackend(prevBackend);
+  }
+});
+
+test("P1-2 & P2-7: failed ignore persistence rolls back local pref with a warning toast, and partial-skip manual check reports skipped count honestly", async () => {
+  const prevBackend = backend();
+  const toasts: Array<{ tone: string; text: string }> = [];
+  const agents: AgentHarnessStatus[] = [
+    {
+      id: "codex",
+      name: "Codex",
+      driver: "codex",
+      protocol: "cli",
+      description: "",
+      available: true,
+      enabled: true,
+      binaryPath: "/opt/homebrew/bin/codex",
+      version: "0.166.0",
+      statusText: "CLI ready · 0.166.0",
+      models: [],
+      supportedRuntimeModes: ["full-access"],
+      supportsWorktree: true,
+      supportsResume: true,
+      category: "featured",
+    },
+    {
+      id: "claude",
+      name: "Claude Code",
+      driver: "claude",
+      protocol: "cli",
+      description: "",
+      available: true,
+      enabled: true,
+      binaryPath: "/Users/pip/.local/bin/claude",
+      version: "2.1.320",
+      statusText: "CLI ready · 2.1.320",
+      models: [],
+      supportedRuntimeModes: ["full-access"],
+      supportsWorktree: true,
+      supportsResume: true,
+      category: "featured",
+    },
+  ];
+
+  try {
+    _resetAgentCliUpdatesForTests();
+    setAgentUpdateIgnoredPref("codex", false);
+    setAgentUpdateIgnoredPref("claude", false);
+
+    let failPersist = true;
+    useBackend({
+      ...prevBackend,
+      async checkAgentCliUpdates(req) {
+        const ignoredSet = new Set(req?.ignoredAgents ?? []);
+        const updates = [
+          SAMPLE_UPDATES[0],
+          { ...SAMPLE_UPDATES[1], currentVersion: "2.1.320", latestVersion: "2.1.320", updateAvailable: false },
+        ].filter((u) => !ignoredSet.has(u.agentId));
+        return {
+          ok: true as const,
+          checkedAt: Date.now(),
+          cached: false,
+          updates,
+          skippedVersions: {},
+          ignoredAgents: [...ignoredSet],
+        };
+      },
+      async setAgentCliUpdateIgnored(agentId, ignored) {
+        if (failPersist) {
+          return { ok: false, ignoredAgents: [], error: "EACCES: read-only filesystem" };
+        }
+        return { ok: true, ignoredAgents: ignored ? [agentId] : [] };
+      },
+    });
+    bindAgentCliUpdateHooks({
+      agents: () => agents,
+      refreshAgents: async () => undefined,
+      toast: (tone, text) => toasts.push({ tone, text }),
+    });
+
+    await checkAgentCliUpdates({ manual: false });
+    expect(cliUpdateFor("codex")?.updateAvailable).toBe(true);
+
+    // P1-2: Backend returns ok: false -> rolls back optimistic skip & restores update with warning toast.
+    setAgentCliUpdateIgnored("codex", true);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(isAgentCliUpdateIgnored("codex")).toBe(false);
+    expect(cliUpdateFor("codex")?.updateAvailable).toBe(true);
+    expect(toasts.some((t) => t.tone === "warning" && t.text.includes("Codex"))).toBe(true);
+
+    // P2-7: When persistence succeeds for Codex and Claude is up to date, manual check reports skipped count honestly.
+    failPersist = false;
+    toasts.length = 0;
+    setAgentCliUpdateIgnored("codex", true);
+    await checkAgentCliUpdates({ manual: true });
+    expect(isAgentCliUpdateIgnored("codex")).toBe(true);
+    expect(toasts.some((t) => t.tone === "info" && t.text.includes("1 skipped"))).toBe(true);
+    expect(toasts.some((t) => t.tone === "success")).toBe(false);
+  } finally {
+    setAgentUpdateIgnoredPref("codex", false);
+    setAgentUpdateIgnoredPref("claude", false);
+    _resetAgentCliUpdatesForTests();
+    useBackend(prevBackend);
+  }
+});
+
+test("P2-6: Settings → Agents hides Check for updates switch on built-in engines without CLI update specs", async () => {
+  const app = await open("./Harness.tsx", {
+    width: 1180,
+    height: 780,
+    platform: "macos",
+    locale: "en-US",
+    reducedMotion: true,
+    storage: {
+      "harness.scenario": "welcome",
+      "harness.settings": "agents",
+      "harness.agents": JSON.stringify(["pi", "codex", "cursor"]),
+      "harness.agentCliUpdates": JSON.stringify([]),
+      "harness.agentCliUpdateDelay": "20",
+    },
+  });
+
+  await app.waitFor("id:agent-configure-cursor");
+  await app.press("id:agent-configure-cursor");
+  await app.wait(40);
+  expect(app.count("id:agent-update-check-switch-cursor")).toBe(0);
+
+  await app.press("id:agent-configure-codex");
+  await app.waitFor("id:agent-update-check-switch-codex");
+  expect(app.count("id:agent-update-check-switch-codex")).toBe(1);
+});
+
+test("consecutive failed skip → resume rolls back to last confirmed state, and manual check updates checked versions via adoptAgent without full refreshAgents", async () => {
+  const prevBackend = backend();
+  const toasts: Array<{ tone: string; text: string }> = [];
+  let refreshCalls = 0;
+  const adopted: AgentHarnessStatus[] = [];
+  const agents: AgentHarnessStatus[] = [
+    {
+      id: "codex",
+      name: "Codex",
+      driver: "codex",
+      protocol: "cli",
+      description: "",
+      available: true,
+      enabled: true,
+      binaryPath: "/opt/homebrew/bin/codex",
+      version: "0.166.0",
+      statusText: "CLI ready · 0.166.0",
+      models: [],
+      supportedRuntimeModes: ["full-access"],
+      supportsWorktree: true,
+      supportsResume: true,
+      category: "featured",
+    },
+    {
+      id: "claude",
+      name: "Claude Code",
+      driver: "claude",
+      protocol: "cli",
+      description: "",
+      available: true,
+      enabled: true,
+      binaryPath: "/Users/pip/.local/bin/claude",
+      version: "2.1.300",
+      statusText: "CLI ready · 2.1.300",
+      models: [],
+      supportedRuntimeModes: ["full-access"],
+      supportsWorktree: true,
+      supportsResume: true,
+      category: "featured",
+    },
+  ];
+
+  try {
+    _resetAgentCliUpdatesForTests();
+    setAgentUpdateIgnoredPref("codex", false);
+    setAgentUpdateIgnoredPref("claude", false);
+
+    let failPersist = true;
+    useBackend({
+      ...prevBackend,
+      async checkAgentCliUpdates(req) {
+        const ignoredSet = new Set(req?.ignoredAgents ?? []);
+        const updates = [
+          SAMPLE_UPDATES[0],
+          { ...SAMPLE_UPDATES[1], currentVersion: "2.1.320", latestVersion: "2.1.320", updateAvailable: false },
+        ].filter((u) => !ignoredSet.has(u.agentId));
+        return {
+          ok: true as const,
+          checkedAt: Date.now(),
+          cached: false,
+          updates,
+          skippedVersions: {},
+          ignoredAgents: [...ignoredSet],
+        };
+      },
+      async setAgentCliUpdateIgnored(agentId, ignored) {
+        await new Promise((r) => setTimeout(r, 5));
+        if (failPersist) return { ok: false, ignoredAgents: [], error: "EIO" };
+        return { ok: true, ignoredAgents: ignored ? [agentId] : [] };
+      },
+    });
+    bindAgentCliUpdateHooks({
+      agents: () => agents,
+      refreshAgents: async () => {
+        refreshCalls += 1;
+      },
+      adoptAgent: (agent) => adopted.push(agent),
+      toast: (tone, text) => toasts.push({ tone, text }),
+    });
+
+    await checkAgentCliUpdates({ manual: false });
+    expect(cliUpdateFor("codex")?.updateAvailable).toBe(true);
+
+    // Consecutive failed skip → failed resume must converge back to initial confirmed state (`false`),
+    // NOT the intermediate unconfirmed optimistic `true`.
+    setAgentCliUpdateIgnored("codex", true);
+    setAgentCliUpdateIgnored("codex", false);
+    await new Promise((r) => setTimeout(r, 35));
+    expect(isAgentCliUpdateIgnored("codex")).toBe(false);
+    expect(cliUpdateFor("codex")?.updateAvailable).toBe(true);
+    expect(toasts.some((t) => t.tone === "warning")).toBe(true);
+
+    // Now persist skip for codex, then run manual check: must NOT call full refreshAgentsProvider,
+    // and must adopt only the freshly checked claude version (2.1.300 → 2.1.320).
+    failPersist = false;
+    setAgentCliUpdateIgnored("codex", true);
+    await checkAgentCliUpdates({ manual: true });
+    expect(refreshCalls).toBe(0);
+    expect(adopted.map((a) => `${a.id}@${a.version}`)).toEqual(["claude@2.1.320"]);
+  } finally {
+    setAgentUpdateIgnoredPref("codex", false);
+    setAgentUpdateIgnoredPref("claude", false);
     _resetAgentCliUpdatesForTests();
     useBackend(prevBackend);
   }

@@ -179,6 +179,8 @@ interface Prefs {
   agentAutoUpdateCheck: boolean;
   /** Per-agent skipped target CLI versions (persisted until a newer version is released). */
   skippedAgentVersions: Record<string, string>;
+  /** Built-in agent ids whose CLI update checks are persistently skipped. */
+  ignoredAgentUpdates: string[];
   /** User-configured custom ACP / CLI coding agents. */
   customAgents: CustomAgentConfig[];
   /** Per-agent last model + thinking picks, restored onto each fresh session. */
@@ -260,6 +262,7 @@ const DEFAULTS: Prefs = {
   agentOverrides: {},
   agentAutoUpdateCheck: true,
   skippedAgentVersions: {},
+  ignoredAgentUpdates: [],
   customAgents: [],
   agentSessionChoices: {},
   personaSessionChoices: {},
@@ -371,6 +374,17 @@ function normalizeSkippedAgentVersions(raw: unknown): Record<string, string> {
     }
   }
   return out;
+}
+
+function normalizeIgnoredAgentUpdates(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (typeof item !== "string") continue;
+    const id = item.trim();
+    if (id) seen.add(id);
+  }
+  return [...seen].sort();
 }
 
 /** Open projects, with pipi's temporary task checkouts folded back onto the repository they branched from. */
@@ -624,6 +638,7 @@ export async function loadPrefs() {
         agentOverrides: parsed.agentOverrides ?? {},
         agentAutoUpdateCheck: typeof parsed.agentAutoUpdateCheck === "boolean" ? parsed.agentAutoUpdateCheck : true,
         skippedAgentVersions: normalizeSkippedAgentVersions(parsed.skippedAgentVersions),
+        ignoredAgentUpdates: normalizeIgnoredAgentUpdates(parsed.ignoredAgentUpdates),
         customAgents: Array.isArray(parsed.customAgents) ? parsed.customAgents : [],
         workspaces: normalizedWorkspaces,
         // A polluted active folder falls back to the first real one, as removing it would.
@@ -849,6 +864,7 @@ export const sendMode = computed(() => prefs().sendMode);
 export const storedAgentOverrides = computed(() => prefs().agentOverrides);
 export const agentAutoUpdateCheck = computed(() => prefs().agentAutoUpdateCheck);
 export const skippedAgentVersions = computed(() => prefs().skippedAgentVersions);
+export const ignoredAgentUpdates = computed(() => prefs().ignoredAgentUpdates);
 export const storedCustomAgents = computed(() => prefs().customAgents);
 const storedSessionChoicesMap = computed(() => prefs().agentSessionChoices);
 export const storedSessionChoice = (agentId: string): AgentSessionChoice | undefined => storedSessionChoicesMap()[agentId];
@@ -1138,6 +1154,21 @@ export function clearSkippedAgentVersionPref(agentId: string) {
   const next = { ...prefs().skippedAgentVersions };
   delete next[agentId];
   change({ skippedAgentVersions: next });
+}
+
+export function isAgentUpdateIgnoredPref(agentId: string): boolean {
+  const id = agentId.trim();
+  return Boolean(id && prefs().ignoredAgentUpdates.includes(id));
+}
+
+export function setAgentUpdateIgnoredPref(agentId: string, ignored: boolean) {
+  const id = agentId.trim();
+  if (!id) return;
+  const current = prefs().ignoredAgentUpdates;
+  const exists = current.includes(id);
+  if (ignored === exists) return;
+  const next = ignored ? [...current, id].sort() : current.filter((entry) => entry !== id);
+  change({ ignoredAgentUpdates: next });
 }
 
 export function setAgentOverride(agentId: string, override: AgentOverride) {

@@ -19,6 +19,7 @@ import {
   cliUpdateReminderVisible,
   cliUpgradeStateFor,
   remindLaterCliUpdates,
+  setAgentCliUpdateIgnored,
   skipVisibleCliUpdates,
   upgradeAgentCli,
   upgradeAllAgentClis,
@@ -102,9 +103,18 @@ function AgentUpdateChip(props: { item: AgentCliUpdateInfo }) {
   const chipSurface = () => {
     if (running()) return "bg-brand-soft";
     if (succeeded()) return "bg-success/10";
-    if (failed()) return "bg-warning/12 hover:bg-warning/18 active:bg-warning/22";
-    return "bg-foreground/[0.05] hover:bg-foreground/[0.09] active:bg-foreground/[0.12] dark:bg-foreground/[0.08] dark:hover:bg-foreground/[0.13] dark:active:bg-foreground/[0.17]";
+    if (failed()) return "bg-warning/12";
+    return "bg-foreground/[0.05] dark:bg-foreground/[0.08]";
   };
+
+  const chipPressHover = () => {
+    if (running() || succeeded()) return "";
+    if (failed()) return "hover:bg-warning/10 active:bg-warning/16";
+    return "hover:bg-foreground/[0.06] active:bg-foreground/[0.1] dark:hover:bg-foreground/[0.08] dark:active:bg-foreground/[0.12]";
+  };
+
+  const skipEngineTip = () =>
+    tf("Skip updates for {name}", "跳过 {name} 的更新检查", { name: props.item.agentName });
 
   const onPress = () => {
     if (running()) return;
@@ -122,31 +132,44 @@ function AgentUpdateChip(props: { item: AgentCliUpdateInfo }) {
   };
 
   return (
-    <BaseButton
-      testID={`agent-update-chip-${props.item.agentId}`}
-      accessibilityLabel={tipText()}
-      tooltip={platform.desktop ? tip(tipText(), undefined, "bottom") : undefined}
-      onPress={onPress}
-      class={`${uiHeight(24)} shrink-0 flex-row items-center gap-1.5 rounded-full pl-1.5 pr-2 ${chipSurface()} ${PRESS} ${PRESS_SCALE} ${FOCUS_RING}`}
-    >
-      <AgentLogo id={props.item.agentId} size={14} tone="foreground" />
-      <Text class={`font-mono ${uiType("xs")} font-medium text-foreground`}>{props.item.latestVersion}</Text>
-      <If when={copied()}>
-        <Icon name="check" size={11} tone="success" />
+    <View class={`${uiHeight(24)} shrink-0 flex-row items-center rounded-full ${chipSurface()}`}>
+      <BaseButton
+        testID={`agent-update-chip-${props.item.agentId}`}
+        accessibilityLabel={tipText()}
+        tooltip={platform.desktop ? tip(tipText(), undefined, "bottom") : undefined}
+        onPress={onPress}
+        class={`h-full shrink-0 flex-row items-center gap-1.5 ${running() ? "rounded-full pl-1.5 pr-2" : "rounded-l-full pl-1.5 pr-1"} ${chipPressHover()} ${PRESS} ${FOCUS_RING}`}
+      >
+        <AgentLogo id={props.item.agentId} size={14} tone="foreground" />
+        <Text class={`font-mono ${uiType("xs")} font-medium text-foreground`}>{props.item.latestVersion}</Text>
+        <If when={copied()}>
+          <Icon name="check" size={11} tone="success" />
+        </If>
+        <If when={!copied() && running()}>
+          <DotMatrixSpinner size={10} />
+        </If>
+        <If when={!copied() && !running() && succeeded()}>
+          <Icon name="check" size={11} tone="success" />
+        </If>
+        <If when={!copied() && !running() && failed()}>
+          <Icon name="alert" size={11} tone="warning" />
+        </If>
+        <If when={!copied() && !running() && !succeeded() && !failed() && manualOnly() && Boolean(command())}>
+          <Icon name="copy" size={10} tone="subtle" />
+        </If>
+      </BaseButton>
+      <If when={!running()}>
+        <BaseButton
+          testID={`agent-update-chip-skip-${props.item.agentId}`}
+          accessibilityLabel={skipEngineTip()}
+          tooltip={platform.desktop ? tip(skipEngineTip(), undefined, "bottom") : undefined}
+          onPress={() => setAgentCliUpdateIgnored(props.item.agentId, true)}
+          class={`mr-0.5 size-4 shrink-0 items-center justify-center rounded-full ${PRESS} active:scale-[0.9] ${FOCUS_RING} hover:bg-foreground/[0.09] active:bg-foreground/[0.15] dark:hover:bg-foreground/[0.14] dark:active:bg-foreground/[0.2]`}
+        >
+          <Icon name="x" size={9} tone="subtle" />
+        </BaseButton>
       </If>
-      <If when={!copied() && running()}>
-        <DotMatrixSpinner size={10} />
-      </If>
-      <If when={!copied() && !running() && succeeded()}>
-        <Icon name="check" size={11} tone="success" />
-      </If>
-      <If when={!copied() && !running() && failed()}>
-        <Icon name="alert" size={11} tone="warning" />
-      </If>
-      <If when={!copied() && !running() && !succeeded() && !failed() && manualOnly() && Boolean(command())}>
-        <Icon name="copy" size={10} tone="subtle" />
-      </If>
-    </BaseButton>
+    </View>
   );
 }
 
@@ -275,8 +298,10 @@ export function AgentUpdateCard() {
   };
 
   const runPrimary = () => {
-    if (upgrading()) return;
-    const targets = autoUpgradable();
+    if (!open() || upgrading()) return;
+    const live = updates();
+    if (live.length === 0) return;
+    const targets = live.filter((item) => item.canAutoUpgrade);
     if (targets.length === 1) {
       void upgradeAgentCli(targets[0].agentId);
       return;
@@ -310,7 +335,7 @@ export function AgentUpdateCard() {
         >
           <View
             testID="agent-update-card"
-            class={`pointer-events-auto gap-2 rounded-[20px] px-3 py-2.5 ${GLASS_ISLAND_SURFACE} ${
+            class={`gap-2 rounded-[20px] px-3 py-2.5 ${GLASS_ISLAND_SURFACE} ${
               compactLayout()
                 ? "w-full"
                 : items().length === 1 && !upgrading()

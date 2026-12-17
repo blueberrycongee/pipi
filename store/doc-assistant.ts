@@ -793,7 +793,7 @@ export function ensureDocAssistant(path: string): DocAssistant {
     return m && m.provider !== "unknown" ? m.name || m.id : undefined;
   });
 
-  const levelsList = computed<ThinkingLevel[]>(() => {
+  const levelsList = computed<ThinkingLevel[]>((): ThinkingLevel[] => {
     const local = s.thinkingLevels();
     if (local !== undefined) return local;
     const m = currentModel();

@@ -181,6 +181,7 @@ export interface AgentCliUpdateCheckResult {
   cached: boolean;
   updates: AgentCliUpdateInfo[];
   skippedVersions: Record<string, string>;
+  ignoredAgents?: string[];
 }
 
 /** Streaming progress frame broadcast by the daemon during `agent_update_run`. */

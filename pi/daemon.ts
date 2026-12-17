@@ -1027,18 +1027,31 @@ export class DaemonClient {
   }
 
   /** Checks installed, enabled external agent CLIs for newer releases via the daemon. */
-  async checkAgentCliUpdates(options?: { force?: boolean; agents?: AgentHarnessStatus[] }): Promise<AgentCliUpdateCheckResult> {
+  async checkAgentCliUpdates(options?: {
+    force?: boolean;
+    agents?: AgentHarnessStatus[];
+    ignoredAgents?: string[];
+  }): Promise<AgentCliUpdateCheckResult> {
     return this.call<AgentCliUpdateCheckResult>(
       "agent_updates_check",
-      { force: options?.force === true, ...(options?.agents ? { agents: options.agents } : {}) },
+      {
+        force: options?.force === true,
+        ...(options?.agents ? { agents: options.agents } : {}),
+        ...(options?.ignoredAgents ? { ignoredAgents: options.ignoredAgents } : {}),
+      },
       false,
       25_000,
     );
   }
 
   /** Persists a skipped target version for one external agent CLI. */
-  async skipAgentCliUpdate(agentId: string, version: string): Promise<{ ok: boolean; skippedVersions: Record<string, string> }> {
-    return this.call<{ ok: boolean; skippedVersions: Record<string, string> }>("agent_update_skip", { agentId, version });
+  async skipAgentCliUpdate(agentId: string, version: string): Promise<{ ok: boolean; skippedVersions: Record<string, string>; error?: string }> {
+    return this.call<{ ok: boolean; skippedVersions: Record<string, string>; error?: string }>("agent_update_skip", { agentId, version });
+  }
+
+  /** Persists whether update checks are skipped for an entire external agent CLI. */
+  async setAgentCliUpdateIgnored(agentId: string, ignored: boolean): Promise<{ ok: boolean; ignoredAgents: string[]; error?: string }> {
+    return this.call<{ ok: boolean; ignoredAgents: string[]; error?: string }>("agent_update_ignore", { agentId, ignored });
   }
 
   /** Runs a high-confidence safe upgrade for one external agent CLI and re-probes it. */

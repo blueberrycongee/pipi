@@ -3,6 +3,7 @@ import fs from "node:fs";
 import test from "node:test";
 
 const workflow = fs.readFileSync(new URL("../.github/workflows/release.yml", import.meta.url), "utf8");
+const prCheck = fs.readFileSync(new URL("../.github/workflows/pr-check.yml", import.meta.url), "utf8");
 
 test("release workflow marks semver prerelease tags as non-latest GitHub prereleases", () => {
   assert.match(workflow, /release_flags=\(\)/);
@@ -53,4 +54,12 @@ test("invariants job runs release and runtime unit suites", () => {
   assert.match(invBlock, /scripts\/fetch-node-runtime\.test\.mjs/);
   assert.match(invBlock, /scripts\/release-notes\.test\.mjs/);
   assert.match(invBlock, /scripts\/macos-arch-release\.test\.mjs/);
+});
+
+test("release and PR check workflows pin a single consistent NSH_VERSION (v0.10.0)", () => {
+  const releasePins = [...workflow.matchAll(/NSH_VERSION:\s*(\S+)/g)].map((m) => m[1]);
+  const prPins = [...prCheck.matchAll(/NSH_VERSION:\s*(\S+)/g)].map((m) => m[1]);
+  assert.equal(releasePins.length, 5);
+  assert.equal(prPins.length, 1);
+  assert.deepEqual([...new Set([...releasePins, ...prPins])], ["v0.10.0"]);
 });

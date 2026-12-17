@@ -1,4 +1,5 @@
 import { batch, computed, signal } from "nsh";
+import { supportsAgentCliUpdates } from "../agents/catalog";
 import type {
   AgentCliUpdateInfo,
   AgentCliUpgradeProgress,
@@ -11,6 +12,9 @@ import { backend } from "./backend";
 import {
   agentAutoUpdateCheck,
   clearSkippedAgentVersionPref,
+  ignoredAgentUpdates,
+  isAgentUpdateIgnoredPref,
+  setAgentUpdateIgnoredPref,
   skipAgentVersionPref,
   skippedAgentVersions,
   storedAgentOverrides,
@@ -71,6 +75,17 @@ export const cliUpdatesMap = () => updatesById();
 export const cliUpdatesLastCheckedAt = () => lastCheckedAt();
 export const cliUpdatesChecking = () => checking();
 export const cliUpgradeStatesMap = () => upgradeStates();
+export const ignoredAgentUpdateIds = computed(() =>
+  ignoredAgentUpdates().filter((id) => supportsAgentCliUpdates(id)),
+);
+
+export function isAgentCliUpdateSupported(agentId: string): boolean {
+  return supportsAgentCliUpdates(agentId);
+}
+
+export function isAgentCliUpdateIgnored(agentId: string): boolean {
+  return supportsAgentCliUpdates(agentId) && isAgentUpdateIgnoredPref(agentId);
+}
 
 export function cliUpdateFor(agentId: string): AgentCliUpdateInfo | undefined {
   return updatesById()[agentId];
@@ -176,6 +191,13 @@ export function reconcileAgentUpdatesWithProbedAgents(
 }
 
 let agentSyncGen = 0;
+let ignoredSyncGen = 0;
+const locallyTouchedIgnored = new Set<string>();
+const ignoredOpSeqById = new Map<string, number>();
+const confirmedIgnoredById = new Map<string, boolean>();
+const rollbackUpdateById = new Map<string, AgentCliUpdateInfo>();
+const rollbackUpgradeStateById = new Map<string, AgentCliUpgradeState>();
+let ignoreSyncTail: Promise<void> = Promise.resolve();
 
 /** Reconciles `updatesById` and non-running upgrade state against freshly probed `agents`. */
 export function syncAgentCliUpdatesWithAgents(probedAgents: readonly AgentHarnessStatus[]) {
@@ -200,18 +222,27 @@ export function syncAgentCliUpdatesWithAgents(probedAgents: readonly AgentHarnes
   });
 }
 
-/** True when `agentId` is currently installed, enabled, and non-custom. */
+/** True when `agentId` is currently installed, enabled, update-supported, non-custom, and not skipped for updates. */
 function isAgentEligible(agentId: string): boolean {
   const agent = agentsProvider().find((a) => a.id === agentId);
-  return Boolean(agent && agent.available === true && agent.enabled !== false && !agent.isCustom);
+  return Boolean(
+    agent &&
+      agent.available === true &&
+      agent.enabled !== false &&
+      !agent.isCustom &&
+      supportsAgentCliUpdates(agent.id) &&
+      !isAgentCliUpdateIgnored(agent.id),
+  );
 }
 
-/** All installed, enabled engines that currently have a newer CLI version available (including skipped). */
+/** All installed, enabled, update-supported, non-ignored engines that currently have a newer CLI version available (including version-skipped). */
 export const allPendingCliUpdates = computed<AgentCliUpdateInfo[]>(() => {
   const map = updatesById();
+  const ignored = new Set(ignoredAgentUpdateIds());
   const list: AgentCliUpdateInfo[] = [];
   for (const agent of agentsProvider()) {
-    if (!agent.available || agent.enabled === false || agent.isCustom) continue;
+    if (!agent.available || agent.enabled === false || agent.isCustom || !supportsAgentCliUpdates(agent.id)) continue;
+    if (ignored.has(agent.id)) continue;
     const info = map[agent.id];
     if (info && info.updateAvailable) list.push(info);
   }
@@ -284,9 +315,21 @@ export function checkAgentCliUpdates(options: { manual?: boolean } = {}): Promis
   if (!check) return Promise.resolve();
   if (activeCheckPromise) return activeCheckPromise;
 
-  const eligibleAgents = agentsProvider().filter((a) => a.available && a.enabled !== false && !a.isCustom);
-  if (eligibleAgents.length === 0) {
+  const installedBuiltins = agentsProvider().filter(
+    (a) => a.available && a.enabled !== false && !a.isCustom && supportsAgentCliUpdates(a.id),
+  );
+  if (installedBuiltins.length === 0) {
     if (manual) toastProvider("info", tr("No installed engines to check", "没有已安装的引擎可检查"));
+    return Promise.resolve();
+  }
+
+  const ignoredAtStart = ignoredAgentUpdateIds();
+  const ignoredSetAtStart = new Set(ignoredAtStart);
+  const eligibleAgents = installedBuiltins.filter((a) => !ignoredSetAtStart.has(a.id));
+  if (eligibleAgents.length === 0) {
+    if (manual) {
+      toastProvider("info", tr("All installed engines are skipped for updates", "所有已安装引擎均已跳过更新检查"));
+    }
     return Promise.resolve();
   }
 
@@ -295,7 +338,20 @@ export function checkAgentCliUpdates(options: { manual?: boolean } = {}): Promis
   const run = (async () => {
     checking.set(true);
     try {
-      const result = await check({ force: manual, agents: eligibleAgents });
+      await ignoreSyncTail;
+      if (backend() !== owningBackend) return;
+      const currentIgnored = ignoredAgentUpdateIds();
+      const currentIgnoredSet = new Set(currentIgnored);
+      const agentsToCheck = eligibleAgents.filter((a) => !currentIgnoredSet.has(a.id));
+      if (agentsToCheck.length === 0) {
+        if (manual) {
+          toastProvider("info", tr("All installed engines are skipped for updates", "所有已安装引擎均已跳过更新检查"));
+        }
+        return;
+      }
+
+      const ignoredGenAtCall = ignoredSyncGen;
+      const result = await check({ force: manual, agents: agentsToCheck, ignoredAgents: currentIgnored });
       if (backend() !== owningBackend) return;
       if (!result || !result.ok) return;
 
@@ -304,8 +360,19 @@ export function checkAgentCliUpdates(options: { manual?: boolean } = {}): Promis
           .filter((u) => u.updateAvailable)
           .map((u) => `${u.agentId}@${u.latestVersion}`),
       );
+      const adoptedIgnored: string[] = [];
+      if (ignoredSyncGen === ignoredGenAtCall && Array.isArray(result.ignoredAgents)) {
+        for (const rawId of result.ignoredAgents) {
+          const id = typeof rawId === "string" ? rawId.trim() : "";
+          if (id && supportsAgentCliUpdates(id) && !locallyTouchedIgnored.has(id) && !isAgentUpdateIgnoredPref(id)) {
+            adoptedIgnored.push(id);
+          }
+        }
+      }
+      const finalIgnoredSet = new Set([...ignoredAgentUpdateIds(), ...adoptedIgnored]);
       const nextMap: Record<string, AgentCliUpdateInfo> = {};
       for (const item of result.updates ?? []) {
+        if (finalIgnoredSet.has(item.agentId)) continue;
         nextMap[item.agentId] = item;
       }
       // Only reconcile against `agentsProvider()` if a newer Re-scan actually landed
@@ -319,11 +386,15 @@ export function checkAgentCliUpdates(options: { manual?: boolean } = {}): Promis
       const hasNewerOffer = committedUpdates.some(
         (u) =>
           u.updateAvailable &&
+          !finalIgnoredSet.has(u.agentId) &&
           skippedAgentVersions()[u.agentId] !== u.latestVersion &&
           !prevAvailableKeys.has(`${u.agentId}@${u.latestVersion}`),
       );
 
       batch(() => {
+        for (const id of adoptedIgnored) {
+          setAgentUpdateIgnoredPref(id, true);
+        }
         updatesById.set(reconciledMap);
         if (result.checkedAt) lastCheckedAt.set(result.checkedAt);
         if (hasNewerOffer) dismissedForRun.set(false);
@@ -336,11 +407,40 @@ export function checkAgentCliUpdates(options: { manual?: boolean } = {}): Promis
       });
 
       if (manual) {
-        // Sync Settings → Agents version badges with any freshly re-probed local CLI versions.
-        void refreshAgentsProvider();
-        const pendingCount = committedUpdates.filter((u) => u.updateAvailable).length;
-        if (pendingCount === 0) {
-          toastProvider("success", tr("All enabled agent CLIs are up to date", "所有已启用的引擎 CLI 均已是最新版本"));
+        // Update version metadata only for checked engines whose version changed,
+        // without triggering a full `refreshAgentsProvider()` probe on skipped engines.
+        const byId = new Map(agentsProvider().map((a) => [a.id, a]));
+        for (const u of committedUpdates) {
+          if (finalIgnoredSet.has(u.agentId) || !u.currentVersion) continue;
+          const existing = byId.get(u.agentId);
+          if (!existing) continue;
+          const existingVer = extractSemverSimple(existing.version || existing.statusText);
+          if (existingVer === u.currentVersion && existing.version) continue;
+          adoptAgentProvider({
+            ...existing,
+            version: u.currentVersion,
+            statusText:
+              existing.statusText && existingVer && existing.statusText.includes(existingVer)
+                ? existing.statusText.replace(existingVer, u.currentVersion)
+                : existing.statusText,
+          });
+        }
+        const checkedRemaining = agentsToCheck.filter((a) => !finalIgnoredSet.has(a.id));
+        const skippedSupportedCount = installedBuiltins.filter((a) => finalIgnoredSet.has(a.id)).length;
+        const pendingCount = committedUpdates.filter((u) => u.updateAvailable && !finalIgnoredSet.has(u.agentId)).length;
+        if (checkedRemaining.length === 0) {
+          toastProvider("info", tr("All installed engines are skipped for updates", "所有已安装引擎均已跳过更新检查"));
+        } else if (pendingCount === 0) {
+          if (skippedSupportedCount > 0) {
+            toastProvider(
+              "info",
+              tf("Checked agent CLIs are up to date ({count} skipped)", "已检查的引擎 CLI 均为最新版本（已跳过 {count} 个）", {
+                count: skippedSupportedCount,
+              }),
+            );
+          } else {
+            toastProvider("success", tr("All enabled agent CLIs are up to date", "所有已启用的引擎 CLI 均已是最新版本"));
+          }
         } else {
           toastProvider(
             "info",
@@ -366,6 +466,7 @@ export function checkAgentCliUpdates(options: { manual?: boolean } = {}): Promis
 
 /** Runs a safe, high-confidence one-click upgrade for one installed agent CLI. */
 export async function upgradeAgentCli(agentId: string): Promise<AgentCliUpgradeResult | undefined> {
+  if (!agentId || isAgentCliUpdateIgnored(agentId)) return undefined;
   const info = updatesById()[agentId];
   const agent = agentsProvider().find((a) => a.id === agentId);
   // Prefer the latest live probed `agent.binaryPath` so an install-channel switch
@@ -483,8 +584,103 @@ export async function upgradeAgentCli(agentId: string): Promise<AgentCliUpgradeR
 export async function upgradeAllAgentClis(): Promise<void> {
   const targets = availableCliUpdates().filter((item) => item.canAutoUpgrade && isAgentEligible(item.agentId));
   for (const target of targets) {
+    if (isAgentCliUpdateIgnored(target.agentId)) continue;
+    const liveInfo = updatesById()[target.agentId];
+    if (!liveInfo?.updateAvailable || !liveInfo.canAutoUpgrade || !isAgentEligible(target.agentId)) continue;
     await upgradeAgentCli(target.agentId);
   }
+}
+
+/** Persists whether update checks are skipped for one engine (`ignored: true`) or resumed (`ignored: false`). */
+export function setAgentCliUpdateIgnored(agentId: string, ignored: boolean) {
+  const id = agentId.trim();
+  if (!id || !supportsAgentCliUpdates(id)) return;
+  if (!confirmedIgnoredById.has(id)) {
+    confirmedIgnoredById.set(id, isAgentUpdateIgnoredPref(id));
+  }
+  const currentUpdate = updatesById()[id];
+  if (ignored && currentUpdate && !rollbackUpdateById.has(id)) {
+    rollbackUpdateById.set(id, currentUpdate);
+  }
+  const currentUpgradeState = upgradeStates()[id];
+  if (ignored && currentUpgradeState && currentUpgradeState.phase !== "running" && !rollbackUpgradeStateById.has(id)) {
+    rollbackUpgradeStateById.set(id, currentUpgradeState);
+  }
+  const owningBackend = backend();
+  const opSeq = (ignoredOpSeqById.get(id) ?? 0) + 1;
+  ignoredOpSeqById.set(id, opSeq);
+  ignoredSyncGen += 1;
+  locallyTouchedIgnored.add(id);
+  batch(() => {
+    setAgentUpdateIgnoredPref(id, ignored);
+    if (ignored) {
+      updatesById.update((prev) => {
+        if (!(id in prev)) return prev;
+        const next = { ...prev };
+        delete next[id];
+        return next;
+      });
+      upgradeStates.update((prev) => {
+        const st = prev[id];
+        if (!st || st.phase === "running") return prev;
+        const next = { ...prev };
+        delete next[id];
+        return next;
+      });
+    }
+  });
+  const sync = owningBackend.setAgentCliUpdateIgnored;
+  if (!sync) {
+    confirmedIgnoredById.set(id, ignored);
+    rollbackUpdateById.delete(id);
+    rollbackUpgradeStateById.delete(id);
+    return;
+  }
+  ignoreSyncTail = ignoreSyncTail
+    .catch(() => undefined)
+    .then(async () => {
+      let ok = false;
+      try {
+        const res = await sync(id, ignored);
+        ok = Boolean(res && res.ok === true);
+      } catch {
+        ok = false;
+      }
+      if (ok) {
+        if (backend() === owningBackend) {
+          confirmedIgnoredById.set(id, ignored);
+          if (ignoredOpSeqById.get(id) === opSeq) {
+            rollbackUpdateById.delete(id);
+            rollbackUpgradeStateById.delete(id);
+          }
+        }
+        return;
+      }
+      // Roll back to the last backend-confirmed state only if no newer toggle superseded this write.
+      if (backend() !== owningBackend || ignoredOpSeqById.get(id) !== opSeq) return;
+      const confirmed = confirmedIgnoredById.get(id) ?? false;
+      const savedUpdate = rollbackUpdateById.get(id);
+      const savedUpgradeState = rollbackUpgradeStateById.get(id);
+      rollbackUpdateById.delete(id);
+      rollbackUpgradeStateById.delete(id);
+      ignoredSyncGen += 1;
+      batch(() => {
+        setAgentUpdateIgnoredPref(id, confirmed);
+        if (!confirmed && savedUpdate && !updatesById()[id]) {
+          updatesById.update((prev) => ({ ...prev, [id]: savedUpdate }));
+        }
+        if (!confirmed && savedUpgradeState && savedUpgradeState.phase !== "running" && !upgradeStates()[id]) {
+          upgradeStates.update((prev) => ({ ...prev, [id]: savedUpgradeState }));
+        }
+      });
+      const name = agentsProvider().find((a) => a.id === id)?.name ?? savedUpdate?.agentName ?? id;
+      toastProvider(
+        "warning",
+        ignored
+          ? tf("Could not save skipped update setting for {name}", "无法保存 {name} 的跳过更新设置", { name })
+          : tf("Could not resume update checks for {name}", "无法恢复 {name} 的更新检查", { name }),
+      );
+    });
 }
 
 /** Persists a skip for `(agentId, latestVersion)` so this version won't prompt again. */
@@ -574,6 +770,13 @@ export function _resetAgentCliUpdatesForTests() {
   stopAgentCliUpdateChecks();
   activeCheckPromise = undefined;
   agentSyncGen = 0;
+  ignoredSyncGen = 0;
+  locallyTouchedIgnored.clear();
+  ignoredOpSeqById.clear();
+  confirmedIgnoredById.clear();
+  rollbackUpdateById.clear();
+  rollbackUpgradeStateById.clear();
+  ignoreSyncTail = Promise.resolve();
   bootDelayMs = DEFAULT_BOOT_DELAY_MS;
   wakeIntervalMs = DEFAULT_WAKE_INTERVAL_MS;
   batch(() => {

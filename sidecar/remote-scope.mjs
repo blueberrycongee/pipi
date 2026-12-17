@@ -27,7 +27,8 @@ export const READ_ONLY_CONTROL_OPS = new Set([
   "probe_agents",
   // The official ACP registry: a public read, cached in the daemon home.
   "acp_registry",
-  // External agent CLI update checks: read-only version lookup + local cache.
+  // External agent CLI update checks: read-only version lookup + local cache
+  // (mutating ops `agent_update_skip`, `agent_update_ignore`, `agent_update_run` require full-control).
   "agent_updates_check",
   "worktree_status",
   "editors_probe",

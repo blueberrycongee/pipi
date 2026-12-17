@@ -911,7 +911,7 @@ export function createSplitChatController(target: Extract<SplitTarget, { kind: "
     return "think";
   });
 
-  const slashCommandsList = computed<ComposerCommand[]>(() =>
+  const slashCommandsList = computed<ComposerCommand[]>((): ComposerCommand[] =>
     s.commands().map((cmd) => ({
       name: cmd.name,
       description: cmd.description,

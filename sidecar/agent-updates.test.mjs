@@ -7,14 +7,17 @@ import { tempDir } from "../tests/node-temp.mjs";
 import { buildVersionFingerprint } from "./probe-agents-core.mjs";
 import { CLIENT_SCOPE_FULL_CONTROL, CLIENT_SCOPE_READ_ONLY, controlOpAllowed, requiredControlScope } from "./remote-scope.mjs";
 import {
+  AGENT_UPDATE_SPECS,
   AGENT_UPDATES_TTL_MS,
   checkAgentUpdates,
   compareSemver,
   detectInstallChannel,
   extractSemver,
   isUpdateAvailable,
+  isValidAgentUpdateId,
   readUpdateState,
   sanitizeLogLine,
+  setAgentUpdateIgnored,
   skipAgentUpdateVersion,
   upgradeAgentCli,
 } from "./agent-updates.mjs";
@@ -857,4 +860,289 @@ test("P1 regressions: sync spawn throw avoids timer TDZ, read-only RPC denies fo
     },
   });
   assert.equal(reprobeCalls, 0, "reprobeLocal: false must not duplicate local probing");
+});
+
+test("setAgentUpdateIgnored persists per-engine skips, skips local reprobe and network fetch without affecting other engines, resumes cleanly, and enforces RPC scope & agentId validation", async () => {
+  const dir = tempDir("pipi-agent-ignore-");
+  const stateFile = path.join(dir, "agent-updates.json");
+
+  // 1. Remote scope enforcement (INV-23): agent_update_ignore mutates disk state and requires full-control.
+  assert.equal(requiredControlScope({ type: "agent_update_ignore" }), CLIENT_SCOPE_FULL_CONTROL);
+  assert.equal(controlOpAllowed(CLIENT_SCOPE_READ_ONLY, { type: "agent_update_ignore", agentId: "codex", ignored: true }), false);
+  assert.equal(controlOpAllowed(CLIENT_SCOPE_FULL_CONTROL, { type: "agent_update_ignore", agentId: "codex", ignored: true }), true);
+
+  // 2. agentId & ignored flag validation rejects malformed, empty, traversal, prototype-pollution, and unsupported engine values.
+  assert.equal(isValidAgentUpdateId("codex"), true);
+  assert.equal(isValidAgentUpdateId("claude"), true);
+  assert.equal(isValidAgentUpdateId("cursor"), false, "built-in engines without CLI update specs must be rejected");
+  assert.equal(isValidAgentUpdateId("antigravity"), false, "built-in engines without CLI update specs must be rejected");
+  for (const badId of ["", "   ", "../codex", "codex;rm", "Codex", "__proto__", "constructor", "prototype", "cursor", "antigravity", "a".repeat(80), 123, null]) {
+    const res = await setAgentUpdateIgnored(badId, true, { stateFile });
+    assert.equal(res.ok, false, `bad agentId ${JSON.stringify(badId)} must be rejected`);
+  }
+  const badFlag = await setAgentUpdateIgnored("codex", "yes", { stateFile });
+  assert.equal(badFlag.ok, false, "non-boolean ignored flag must be rejected");
+
+  // 3. Seed both codex and claude with available updates, then ignore codex only.
+  const fetchedUrls = [];
+  const reprobedPaths = [];
+  const remoteVersions = {
+    "@openai/codex": "0.172.0",
+    "@anthropic-ai/claude-code": "2.1.320",
+  };
+  const fetchImpl = async (url) => {
+    fetchedUrls.push(String(url));
+    const match = /registry\.npmjs\.org\/([^/]+)\/latest$/.exec(String(url));
+    const pkg = match ? decodeURIComponent(match[1]) : "";
+    const version = remoteVersions[pkg];
+    if (!version) return { ok: false, status: 404, headers: { get: () => null }, text: async () => "{}" };
+    return {
+      ok: true,
+      status: 200,
+      headers: { get: () => null },
+      text: async () => JSON.stringify({ version }),
+    };
+  };
+  const fakeFs = {
+    realpathSync: (p) =>
+      p.includes("codex")
+        ? "/opt/homebrew/Cellar/codex/0.171.0/bin/codex"
+        : "/Users/dev/.local/share/claude/versions/2.1.300",
+    existsSync: () => false,
+    readFileSync: () => "",
+  };
+  const agents = [
+    { id: "codex", name: "Codex", available: true, enabled: true, binaryPath: "/opt/homebrew/bin/codex", version: "0.171.0" },
+    { id: "claude", name: "Claude Code", available: true, enabled: true, binaryPath: "/Users/dev/.local/bin/claude", version: "2.1.300" },
+  ];
+
+  const initial = await checkAgentUpdates({
+    agents,
+    force: true,
+    reprobeLocal: false,
+    now: 1_700_000_000_000,
+    stateFile,
+    fetchImpl,
+    fsImpl: fakeFs,
+    resolveBinaryImpl: (n) => `/opt/homebrew/bin/${n}`,
+  });
+  assert.equal(initial.updates.length, 2);
+  assert.deepEqual(initial.ignoredAgents, []);
+
+  // Ignore codex and confirm persistence on disk (and removal of cached entry).
+  const ignoreRes = await setAgentUpdateIgnored("codex", true, { stateFile });
+  assert.equal(ignoreRes.ok, true);
+  assert.deepEqual(ignoreRes.ignoredAgents, ["codex"]);
+  const persistedIgnored = await readUpdateState(stateFile);
+  assert.deepEqual(persistedIgnored.ignoredAgents, ["codex"]);
+  assert.equal(persistedIgnored.entries.codex, undefined, "ignored engine cached entry should be cleared");
+
+  // Force check while codex is ignored: zero local reprobe and zero network request for codex; claude still checked.
+  fetchedUrls.length = 0;
+  reprobedPaths.length = 0;
+  const whileIgnored = await checkAgentUpdates({
+    agents,
+    force: true,
+    reprobeLocal: true,
+    now: 1_700_000_100_000,
+    stateFile,
+    fetchImpl,
+    readVersionImpl: async (bin) => {
+      reprobedPaths.push(bin);
+      return bin.includes("claude") ? "2.1.300" : "0.171.0";
+    },
+    fsImpl: fakeFs,
+    resolveBinaryImpl: (n) => `/opt/homebrew/bin/${n}`,
+  });
+  assert.equal(whileIgnored.ok, true);
+  assert.deepEqual(whileIgnored.ignoredAgents, ["codex"]);
+  assert.deepEqual(reprobedPaths, ["/Users/dev/.local/bin/claude"], "ignored codex must not be locally reprobed");
+  assert.equal(fetchedUrls.length, 1, "ignored codex must not trigger remote network fetch");
+  assert.match(fetchedUrls[0], /anthropic-ai%2fclaude-code\/latest/i);
+  assert.deepEqual(
+    whileIgnored.updates.map((u) => u.agentId),
+    ["claude"],
+    "only non-ignored claude should appear in updates",
+  );
+
+  // Passing additional caller-side ignoredAgents merges without mutating disk state and skips all engines cleanly.
+  fetchedUrls.length = 0;
+  const bothIgnored = await checkAgentUpdates({
+    agents,
+    force: true,
+    reprobeLocal: false,
+    ignoredAgents: ["claude"],
+    now: 1_700_000_200_000,
+    stateFile,
+    fetchImpl,
+    fsImpl: fakeFs,
+    resolveBinaryImpl: (n) => `/opt/homebrew/bin/${n}`,
+  });
+  assert.equal(bothIgnored.ok, true);
+  assert.deepEqual(bothIgnored.updates, []);
+  assert.deepEqual(bothIgnored.ignoredAgents, ["claude", "codex"]);
+  assert.equal(fetchedUrls.length, 0, "no network traffic when all installed engines are ignored");
+
+  // Resume codex: clears disk persistence and subsequent check detects codex update again.
+  const resumeRes = await setAgentUpdateIgnored("codex", false, { stateFile });
+  assert.equal(resumeRes.ok, true);
+  assert.deepEqual(resumeRes.ignoredAgents, []);
+  const persistedResumed = await readUpdateState(stateFile);
+  assert.deepEqual(persistedResumed.ignoredAgents, []);
+
+  fetchedUrls.length = 0;
+  const afterResume = await checkAgentUpdates({
+    agents,
+    force: true,
+    reprobeLocal: false,
+    now: 1_700_000_300_000,
+    stateFile,
+    fetchImpl,
+    fsImpl: fakeFs,
+    resolveBinaryImpl: (n) => `/opt/homebrew/bin/${n}`,
+  });
+  assert.equal(afterResume.ok, true);
+  assert.deepEqual(afterResume.ignoredAgents, []);
+  assert.deepEqual(
+    afterResume.updates.map((u) => u.agentId).sort(),
+    ["claude", "codex"],
+    "resumed codex must be detected again",
+  );
+  assert.equal(afterResume.updates.find((u) => u.agentId === "codex")?.updateAvailable, true);
+});
+
+test("P1-1, P1-2, P2-6 regressions: serialized state mutations prevent stale-snapshot overwrites, write errors report ok: false, and catalog parity holds", async () => {
+  const dir = tempDir("pipi-agent-ignore-race-");
+  const stateFile = path.join(dir, "agent-updates.json");
+
+  // P2-6: CLI_UPDATE_SUPPORTED_AGENT_IDS in agents/catalog.ts MUST stay in strict parity with AGENT_UPDATE_SPECS.
+  const catalogSrc = fs.readFileSync(new URL("../agents/catalog.ts", import.meta.url), "utf8");
+  const arrayMatch = /export const CLI_UPDATE_SUPPORTED_AGENT_IDS\s*:\s*readonly string\[\]\s*=\s*\[([\s\S]*?)\]\s*as const;/.exec(catalogSrc);
+  assert.ok(arrayMatch, "CLI_UPDATE_SUPPORTED_AGENT_IDS must be exported from agents/catalog.ts");
+  const catalogIds = [...arrayMatch[1].matchAll(/"([a-z0-9_-]+)"/g)].map((m) => m[1]).sort();
+  assert.deepEqual(catalogIds, Object.keys(AGENT_UPDATE_SPECS).sort(), "CLI_UPDATE_SUPPORTED_AGENT_IDS must match AGENT_UPDATE_SPECS");
+
+  // P1-2: Unwritable stateFile must return { ok: false, error } instead of silently succeeding.
+  const blockerFile = path.join(dir, "not-a-dir");
+  fs.writeFileSync(blockerFile, "file");
+  const unwritableStateFile = path.join(blockerFile, "agent-updates.json");
+  const failedIgnore = await setAgentUpdateIgnored("codex", true, { stateFile: unwritableStateFile });
+  assert.equal(failedIgnore.ok, false);
+  assert.ok(typeof failedIgnore.error === "string" && failedIgnore.error.length > 0);
+  const failedSkip = await skipAgentUpdateVersion({ agentId: "codex", version: "0.172.0", stateFile: unwritableStateFile });
+  assert.equal(failedSkip.ok, false);
+  assert.ok(typeof failedSkip.error === "string" && failedSkip.error.length > 0);
+
+  // P1-1 (Case A): codex is skipped -> claude check starts in flight -> user resumes codex -> claude check finishes -> disk ignoredAgents stays [].
+  await setAgentUpdateIgnored("codex", true, { stateFile });
+  assert.deepEqual((await readUpdateState(stateFile)).ignoredAgents, ["codex"]);
+
+  let releaseFetchA;
+  let fetchAStarted;
+  const fetchAGate = new Promise((resolve) => {
+    releaseFetchA = resolve;
+  });
+  const fetchAStartedPromise = new Promise((resolve) => {
+    fetchAStarted = resolve;
+  });
+
+  const fakeFs = {
+    realpathSync: (p) =>
+      p.includes("codex")
+        ? "/opt/homebrew/Cellar/codex/0.171.0/bin/codex"
+        : "/Users/dev/.local/share/claude/versions/2.1.300",
+    existsSync: () => false,
+    readFileSync: () => "",
+  };
+  const agents = [
+    { id: "codex", name: "Codex", available: true, enabled: true, binaryPath: "/opt/homebrew/bin/codex", version: "0.171.0" },
+    { id: "claude", name: "Claude Code", available: true, enabled: true, binaryPath: "/Users/dev/.local/bin/claude", version: "2.1.300" },
+  ];
+
+  const inflightCheckA = checkAgentUpdates({
+    agents,
+    force: true,
+    reprobeLocal: false,
+    now: 1_700_001_000_000,
+    stateFile,
+    fetchImpl: async () => {
+      fetchAStarted();
+      await fetchAGate;
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: () => null },
+        text: async () => JSON.stringify({ version: "2.1.320" }),
+      };
+    },
+    fsImpl: fakeFs,
+    resolveBinaryImpl: (n) => `/opt/homebrew/bin/${n}`,
+  });
+
+  await fetchAStartedPromise;
+  const resumeDuringCheck = await setAgentUpdateIgnored("codex", false, { stateFile });
+  assert.equal(resumeDuringCheck.ok, true);
+  assert.deepEqual(resumeDuringCheck.ignoredAgents, []);
+
+  releaseFetchA();
+  const resA = await inflightCheckA;
+  assert.equal(resA.ok, true);
+  assert.deepEqual(resA.ignoredAgents, [], "completed check must reflect latest disk ignoredAgents");
+  const diskAfterA = await readUpdateState(stateFile);
+  assert.deepEqual(diskAfterA.ignoredAgents, [], "in-flight check must NOT clobber resumed codex back into ignoredAgents");
+  assert.equal(diskAfterA.entries.claude?.latestVersion, "2.1.320");
+
+  // P1-1 (Case B): claude check starts in flight -> user ignores claude mid-flight -> claude is excluded from returned updates & disk cache.
+  let releaseFetchB;
+  let fetchBStarted;
+  const fetchBGate = new Promise((resolve) => {
+    releaseFetchB = resolve;
+  });
+  const fetchBStartedPromise = new Promise((resolve) => {
+    fetchBStarted = resolve;
+  });
+
+  const inflightCheckB = checkAgentUpdates({
+    agents: [agents[1]],
+    force: true,
+    reprobeLocal: false,
+    now: 1_700_002_000_000,
+    stateFile,
+    fetchImpl: async () => {
+      fetchBStarted();
+      await fetchBGate;
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: () => null },
+        text: async () => JSON.stringify({ version: "2.1.330" }),
+      };
+    },
+    fsImpl: fakeFs,
+    resolveBinaryImpl: (n) => `/opt/homebrew/bin/${n}`,
+  });
+
+  await fetchBStartedPromise;
+  const ignoreDuringCheck = await setAgentUpdateIgnored("claude", true, { stateFile });
+  assert.equal(ignoreDuringCheck.ok, true);
+  assert.deepEqual(ignoreDuringCheck.ignoredAgents, ["claude"]);
+
+  releaseFetchB();
+  const resB = await inflightCheckB;
+  assert.equal(resB.ok, true);
+  assert.deepEqual(resB.updates, [], "engine ignored mid-flight must be excluded from returned updates");
+  assert.deepEqual(resB.ignoredAgents, ["claude"]);
+  const diskAfterB = await readUpdateState(stateFile);
+  assert.deepEqual(diskAfterB.ignoredAgents, ["claude"]);
+  assert.equal(diskAfterB.entries.claude, undefined, "engine ignored mid-flight must not be cached on disk");
+
+  // Cross-process lockfile: stale lock (>15s) is cleaned automatically and lockfile is removed after mutation.
+  const lockFile = `${stateFile}.lock`;
+  fs.writeFileSync(lockFile, "999999\n");
+  const staleTime = new Date(Date.now() - 30_000);
+  fs.utimesSync(lockFile, staleTime, staleTime);
+  const afterStaleLock = await setAgentUpdateIgnored("claude", false, { stateFile });
+  assert.equal(afterStaleLock.ok, true);
+  assert.deepEqual(afterStaleLock.ignoredAgents, []);
+  assert.equal(fs.existsSync(lockFile), false, "lockfile must be removed after mutation");
 });

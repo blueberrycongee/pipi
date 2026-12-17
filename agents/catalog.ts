@@ -653,3 +653,32 @@ export function resolveRuntimeMode(
   return allowed[0] ?? "approval-required";
 }
 
+/**
+ * Built-in agent IDs with an authoritative CLI update specification in `sidecar/agent-updates.mjs` (`AGENT_UPDATE_SPECS`).
+ * Strict parity is verified in `sidecar/agent-updates.test.mjs`.
+ */
+export const CLI_UPDATE_SUPPORTED_AGENT_IDS: readonly string[] = [
+  "auggie",
+  "claude",
+  "cline",
+  "codex",
+  "copilot",
+  "devin",
+  "dsh",
+  "gemini",
+  "goose",
+  "grok",
+  "kilo",
+  "minimax",
+  "omp",
+  "opencode",
+  "pi",
+  "qwen",
+] as const;
+
+const CLI_UPDATE_SUPPORTED_SET = new Set<string>(CLI_UPDATE_SUPPORTED_AGENT_IDS);
+
+export function supportsAgentCliUpdates(agentId: string | undefined): boolean {
+  return Boolean(agentId && CLI_UPDATE_SUPPORTED_SET.has(agentId));
+}
+

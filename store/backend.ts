@@ -154,9 +154,11 @@ export interface Backend {
   /** The official Agent Client Protocol registry, fetched and normalized by the daemon (never by the UI). */
   acpRegistry?(options?: { refresh?: boolean }): Promise<AcpRegistryResult>;
   /** Checks installed & enabled external coding-agent CLIs for newer versions via the daemon/sidecar. */
-  checkAgentCliUpdates?(options?: { force?: boolean; agents?: AgentHarnessStatus[] }): Promise<AgentCliUpdateCheckResult>;
+  checkAgentCliUpdates?(options?: { force?: boolean; agents?: AgentHarnessStatus[]; ignoredAgents?: string[] }): Promise<AgentCliUpdateCheckResult>;
   /** Persists a skipped update version for one external agent CLI. */
-  skipAgentCliUpdate?(agentId: string, version: string): Promise<{ ok: boolean; skippedVersions: Record<string, string> }>;
+  skipAgentCliUpdate?(agentId: string, version: string): Promise<{ ok: boolean; skippedVersions: Record<string, string>; error?: string }>;
+  /** Persists whether update checks are skipped for an entire external agent CLI. */
+  setAgentCliUpdateIgnored?(agentId: string, ignored: boolean): Promise<{ ok: boolean; ignoredAgents: string[]; error?: string }>;
   /** Executes a safe, high-confidence upgrade for one external agent CLI. */
   upgradeAgentCli?(input: {
     agentId: string;
@@ -626,6 +628,7 @@ const system: Backend = {
         JSON.stringify({
           force: options?.force === true,
           agents: options?.agents ?? [],
+          ...(options?.ignoredAgents ? { ignoredAgents: options.ignoredAgents } : {}),
           stateFile: `${home}/agent-updates.json`,
         }),
       ]);
@@ -634,7 +637,7 @@ const system: Backend = {
         return parsed as AgentCliUpdateCheckResult;
       }
     } catch {}
-    return { ok: true, checkedAt: Date.now(), cached: true, updates: [], skippedVersions: {} };
+    return { ok: true, checkedAt: Date.now(), cached: true, updates: [], skippedVersions: {}, ignoredAgents: [] };
   },
   async skipAgentCliUpdate(agentId, version) {
     if (activeDaemonClient) {
@@ -654,6 +657,25 @@ const system: Backend = {
       }
     } catch {}
     return { ok: false, skippedVersions: {} };
+  },
+  async setAgentCliUpdateIgnored(agentId, ignored) {
+    if (activeDaemonClient) {
+      try {
+        return await activeDaemonClient.setAgentCliUpdateIgnored(agentId, ignored);
+      } catch {}
+    }
+    try {
+      const home = await daemonHome(system.dataDir());
+      const out = await runHelper("agent-updates.mjs", [
+        "ignore",
+        JSON.stringify({ agentId, ignored, stateFile: `${home}/agent-updates.json` }),
+      ]);
+      const parsed: unknown = JSON.parse(out || "");
+      if (parsed && typeof parsed === "object" && "ok" in parsed) {
+        return parsed as { ok: boolean; ignoredAgents: string[] };
+      }
+    } catch {}
+    return { ok: false, ignoredAgents: [] };
   },
   async upgradeAgentCli(input) {
     if (activeDaemonClient) {

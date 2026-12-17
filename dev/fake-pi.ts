@@ -43,10 +43,16 @@ export const fakeDaemonHarness: { updateSession?: (id: string, patch: Partial<Da
 export const fakeAudioHarness: { setPlaying?: (playing: boolean) => void; probes: number } = { probes: 0 };
 /** How many times the scripted ACP registry was read: Settings must stay lazy until its panel opens. */
 export const fakeAcpRegistryHarness: { calls: number } = { calls: 0 };
-export const fakeAgentCliUpdatesHarness: { checkCalls: number; upgradeCalls: number; skipped: Record<string, string> } = {
+export const fakeAgentCliUpdatesHarness: {
+  checkCalls: number;
+  upgradeCalls: number;
+  skipped: Record<string, string>;
+  ignored: string[];
+} = {
   checkCalls: 0,
   upgradeCalls: 0,
   skipped: {},
+  ignored: [],
 };
 
 export interface FakeOptions {
@@ -3743,13 +3749,18 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
           fakeAgentCliUpdatesHarness.checkCalls = 0;
           fakeAgentCliUpdatesHarness.upgradeCalls = 0;
           fakeAgentCliUpdatesHarness.skipped = {};
+          fakeAgentCliUpdatesHarness.ignored = [];
           const failIds = new Set(options.agentCliUpgradeFailIds ?? []);
           return {
-            async checkAgentCliUpdates(req: { force?: boolean; agents?: AgentHarnessStatus[] } = {}) {
+            async checkAgentCliUpdates(req: { force?: boolean; agents?: AgentHarnessStatus[]; ignoredAgents?: string[] } = {}) {
               fakeAgentCliUpdatesHarness.checkCalls += 1;
+              const ignoredSet = new Set([
+                ...fakeAgentCliUpdatesHarness.ignored,
+                ...(Array.isArray(req.ignoredAgents) ? req.ignoredAgents : []),
+              ]);
               const enabledIds = req.agents ? new Set(req.agents.map((a) => a.id)) : undefined;
               const updates = (options.agentCliUpdates ?? [])
-                .filter((u) => !enabledIds || enabledIds.has(u.agentId))
+                .filter((u) => !ignoredSet.has(u.agentId) && (!enabledIds || enabledIds.has(u.agentId)))
                 .map((u) => {
                   const upgraded = upgradedVersions.get(u.agentId);
                   if (upgraded) {
@@ -3766,11 +3777,19 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
                 cached: !req.force,
                 updates,
                 skippedVersions: { ...fakeAgentCliUpdatesHarness.skipped },
+                ignoredAgents: [...ignoredSet].sort(),
               };
             },
             async skipAgentCliUpdate(agentId: string, version: string) {
               fakeAgentCliUpdatesHarness.skipped[agentId] = version;
               return { ok: true, skippedVersions: { ...fakeAgentCliUpdatesHarness.skipped } };
+            },
+            async setAgentCliUpdateIgnored(agentId: string, ignored: boolean) {
+              const next = new Set(fakeAgentCliUpdatesHarness.ignored);
+              if (ignored) next.add(agentId);
+              else next.delete(agentId);
+              fakeAgentCliUpdatesHarness.ignored = [...next].sort();
+              return { ok: true, ignoredAgents: [...fakeAgentCliUpdatesHarness.ignored] };
             },
             async upgradeAgentCli(input: { agentId: string; binaryPath: string; currentVersion?: string; latestVersion?: string }) {
               fakeAgentCliUpdatesHarness.upgradeCalls += 1;

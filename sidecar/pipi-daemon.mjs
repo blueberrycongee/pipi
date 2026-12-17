@@ -59,7 +59,14 @@ import { extendSessionLineage, isSessionTranscriptPath, sanitizeSessionLineage }
 import { listSessionsForCwds } from "./list-sessions-core.mjs";
 import { invalidateVersionCache, probeAgents, versionFor } from "./probe-agents-core.mjs";
 import { loadAcpRegistry } from "./acp-registry.mjs";
-import { AGENT_UPDATES_STATE_FILE, checkAgentUpdates, skipAgentUpdateVersion, upgradeAgentCli } from "./agent-updates.mjs";
+import {
+  AGENT_UPDATES_STATE_FILE,
+  checkAgentUpdates,
+  readUpdateState,
+  setAgentUpdateIgnored,
+  skipAgentUpdateVersion,
+  upgradeAgentCli,
+} from "./agent-updates.mjs";
 import { cachedDiffWorktree, evictWorktreeDiffCache, isGitRepository as probeIsGitRepository, worktreeStatus as probeWorktreeStatus } from "./worktree-core.mjs";
 import { probeEditors } from "./editors.mjs";
 import { discoverBots } from "./discover-bots.mjs";
@@ -11913,6 +11920,13 @@ async function controlOp(conn, msg) {
       const untrusted = readOnly || conn.kind === "device";
       const force = !untrusted && msg.force === true;
       const rawInput = msg.input && typeof msg.input === "object" ? msg.input : {};
+      // Exclude persistently ignored engines before probing so even `force: true` never spawns them.
+      const persistedUpdateState = await readUpdateState(AGENT_UPDATES_FILE);
+      const callerIgnored = !untrusted && Array.isArray(msg.ignoredAgents) ? msg.ignoredAgents : [];
+      const ignoredSet = new Set([
+        ...(persistedUpdateState.ignoredAgents || []),
+        ...callerIgnored.filter((entry) => typeof entry === "string" && entry.trim()).map((entry) => entry.trim()),
+      ]);
       // Never trust caller-supplied `agents[].binaryPath` or `version`: always probe
       // only enabled built-in engines from the daemon's trusted configuration once
       // (`onlyEnabledBuiltins: true`, `reprobeLocal: false` avoids probing disabled/custom CLIs or double probing).
@@ -11928,6 +11942,9 @@ async function controlOp(conn, msg) {
           }
         }
       }
+      for (const ignoredId of ignoredSet) {
+        effectiveOverrides[ignoredId] = { ...(effectiveOverrides[ignoredId] || {}), enabled: false };
+      }
       let agents;
       if (force) {
         agentProbeRpcGen += 1;
@@ -11935,17 +11952,24 @@ async function controlOp(conn, msg) {
         agentProbeRpcInflight.clear();
         agents = await probeAgents({ overrides: effectiveOverrides, customAgents: [], force: true, onlyEnabledBuiltins: true });
       } else {
-        const probed = await probeAgentsRpc({
+        // Reuse a warm daemon probe cache if present; when cold, probe only non-ignored enabled built-ins
+        // so skipped engines never trigger local CLI probes while preserving full Re-scan behavior.
+        const warmKey = agentProbeCacheKey({
           overrides: baseOverrides,
           customAgents: Array.isArray(config.customAgents) ? config.customAgents : [],
-          force: false,
         });
-        agents = probed.filter((a) => !a.isCustom && effectiveOverrides[a.id]?.enabled !== false);
+        const warmHit = agentProbeRpcCache.get(warmKey);
+        if (warmHit && warmHit.at + AGENT_PROBE_RPC_TTL_MS > Date.now()) {
+          agents = warmHit.agents.filter((a) => !a.isCustom && effectiveOverrides[a.id]?.enabled !== false);
+        } else {
+          agents = await probeAgents({ overrides: effectiveOverrides, customAgents: [], force: false, onlyEnabledBuiltins: true });
+        }
       }
       const result = await checkAgentUpdates({
         agents,
         force,
         reprobeLocal: false,
+        ignoredAgents: callerIgnored,
         stateFile: AGENT_UPDATES_FILE,
       });
       respond(conn, id, "agent_updates", result);
@@ -11958,6 +11982,15 @@ async function controlOp(conn, msg) {
         stateFile: AGENT_UPDATES_FILE,
       });
       respond(conn, id, "agent_update_skip", result);
+      return;
+    }
+    case "agent_update_ignore": {
+      const result = await setAgentUpdateIgnored({
+        agentId: typeof msg.agentId === "string" ? msg.agentId : "",
+        ignored: typeof msg.ignored === "boolean" ? msg.ignored : undefined,
+        stateFile: AGENT_UPDATES_FILE,
+      });
+      respond(conn, id, "agent_update_ignore", result);
       return;
     }
     case "agent_update_run": {

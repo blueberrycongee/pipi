@@ -1,9 +1,10 @@
 // External coding-agent CLI update detection, install-channel recognition,
 // and safe one-click upgrade runner (`sidecar/agent-updates.mjs`):
 //
-//   node sidecar/agent-updates.mjs check '{"agents":[...],"force":false}'
-//   node sidecar/agent-updates.mjs skip  '{"agentId":"codex","version":"0.172.0"}'
-//   node sidecar/agent-updates.mjs run   '{"agentId":"codex","binaryPath":"/opt/homebrew/bin/codex"}'
+//   node sidecar/agent-updates.mjs check  '{"agents":[...],"force":false,"ignoredAgents":[...]}'
+//   node sidecar/agent-updates.mjs skip   '{"agentId":"codex","version":"0.172.0"}'
+//   node sidecar/agent-updates.mjs ignore '{"agentId":"codex","ignored":true}'
+//   node sidecar/agent-updates.mjs run    '{"agentId":"codex","binaryPath":"/opt/homebrew/bin/codex"}'
 //
 // Zero external dependencies. Runs inside the session daemon (or as a helper
 // fallback) so the UI renderer stays off the network (`nsh.json` loopback-only).
@@ -40,6 +41,8 @@ const FETCH_CONCURRENCY = 4;
 
 const SAFE_NPM_PACKAGE_RE = /^(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/i;
 const SAFE_BREW_NAME_RE = /^[a-z0-9][a-z0-9@+._-]*$/i;
+const SAFE_AGENT_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+const FORBIDDEN_AGENT_IDS = new Set(["__proto__", "constructor", "prototype"]);
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]", "::1"]);
 // eslint-disable-next-line no-control-regex
 const ANSI_ESCAPE_RE = /\u001b\[[0-9;?]*[ -/]*[@-~]|\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)/g;
@@ -666,8 +669,33 @@ export function defaultAgentUpdatesStatePath() {
   return path.join(pipiStateDir(), AGENT_UPDATES_STATE_FILE);
 }
 
+export function isValidAgentUpdateId(value) {
+  if (typeof value !== "string") return false;
+  const trimmed = value.trim();
+  return (
+    trimmed.length > 0 &&
+    trimmed === value &&
+    SAFE_AGENT_ID_RE.test(trimmed) &&
+    !FORBIDDEN_AGENT_IDS.has(trimmed) &&
+    Object.prototype.hasOwnProperty.call(AGENT_UPDATE_SPECS, trimmed)
+  );
+}
+
+function normalizeIgnoredAgents(raw) {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set();
+  for (const item of raw) {
+    if (typeof item !== "string") continue;
+    const id = item.trim();
+    if (isValidAgentUpdateId(id)) {
+      seen.add(id);
+    }
+  }
+  return [...seen].sort();
+}
+
 export async function readUpdateState(stateFile = defaultAgentUpdatesStatePath()) {
-  const empty = { version: 1, lastCheckedAt: 0, entries: {}, skippedVersions: {} };
+  const empty = { version: 1, lastCheckedAt: 0, entries: {}, skippedVersions: {}, ignoredAgents: [] };
   if (!stateFile) return empty;
   try {
     const raw = JSON.parse(await fsp.readFile(stateFile, "utf8"));
@@ -692,36 +720,170 @@ export async function readUpdateState(stateFile = defaultAgentUpdatesStatePath()
         if (clean) skippedVersions[id] = clean;
       }
     }
+    const ignoredAgents = normalizeIgnoredAgents(raw.ignoredAgents);
     return {
       version: 1,
       lastCheckedAt: Number.isFinite(raw.lastCheckedAt) ? raw.lastCheckedAt : 0,
       entries,
       skippedVersions,
+      ignoredAgents,
     };
   } catch {
     return empty;
   }
 }
 
+const stateWriteQueues = new Map();
+let stateTmpSeq = 0;
+const STATE_LOCK_RETRY_MS = 15;
+const STATE_LOCK_TIMEOUT_MS = 2_000;
+const STATE_LOCK_STALE_MS = 15_000;
+
+async function acquireStateFileLock(stateFile) {
+  if (!stateFile) return { ok: false, error: "State file path is missing." };
+  const lockFile = `${stateFile}.lock`;
+  try {
+    await fsp.mkdir(path.dirname(stateFile), { recursive: true, mode: 0o700 });
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : String(error) };
+  }
+  const deadline = Date.now() + STATE_LOCK_TIMEOUT_MS;
+  while (true) {
+    try {
+      const fd = fs.openSync(lockFile, "wx", 0o600);
+      try {
+        fs.writeFileSync(fd, `${process.pid}\n`);
+      } finally {
+        fs.closeSync(fd);
+      }
+      return {
+        ok: true,
+        release: () => fsp.rm(lockFile, { force: true }).catch(() => undefined),
+      };
+    } catch (error) {
+      const code = error && typeof error === "object" ? error.code : undefined;
+      if (code !== "EEXIST") {
+        return { ok: false, error: error instanceof Error ? error.message : String(error) };
+      }
+      try {
+        const stat = await fsp.stat(lockFile);
+        if (Date.now() - stat.mtimeMs > STATE_LOCK_STALE_MS) {
+          await fsp.rm(lockFile, { force: true }).catch(() => undefined);
+          continue;
+        }
+      } catch {
+        continue;
+      }
+      if (Date.now() >= deadline) {
+        return { ok: false, error: `Timed out waiting for update state lock (${lockFile}).` };
+      }
+      await new Promise((resolve) => setTimeout(resolve, STATE_LOCK_RETRY_MS));
+    }
+  }
+}
+
 export async function writeUpdateState(stateFile, state) {
-  if (!stateFile) return;
-  const tmp = `${stateFile}.${process.pid}.${Date.now()}.tmp`;
+  if (!stateFile) return { ok: false, error: "State file path is missing." };
+  const tmp = `${stateFile}.${process.pid}.${Date.now()}.${++stateTmpSeq}.tmp`;
   try {
     await fsp.mkdir(path.dirname(stateFile), { recursive: true, mode: 0o700 });
     await fsp.writeFile(tmp, JSON.stringify({ version: 1, ...state }, null, 2), { mode: 0o600 });
     await fsp.rename(tmp, stateFile);
-  } catch {
+    return { ok: true };
+  } catch (error) {
     await fsp.rm(tmp, { force: true }).catch(() => undefined);
+    return { ok: false, error: error instanceof Error ? error.message : String(error) };
   }
+}
+
+/**
+ * Serializes read-modify-write mutations per `stateFile` (in-process queue + atomic
+ * cross-process `.lock` file) so concurrent operations never overwrite each other's
+ * latest disk state with stale snapshots.
+ * Return `false` from `mutator` to skip writing when no disk update is needed.
+ */
+export function mutateUpdateState(stateFile, mutator) {
+  const key = stateFile ? path.resolve(stateFile) : "";
+  const prev = stateWriteQueues.get(key) ?? Promise.resolve();
+  const run = prev
+    .catch(() => undefined)
+    .then(async () => {
+      const lock = await acquireStateFileLock(stateFile);
+      if (!lock.ok) {
+        const current = await readUpdateState(stateFile);
+        return { ok: false, state: current, written: false, error: lock.error };
+      }
+      try {
+        const current = await readUpdateState(stateFile);
+        const mutated = await mutator(current);
+        if (mutated === false) {
+          return { ok: true, state: current, written: false };
+        }
+        const nextState = mutated && typeof mutated === "object" ? mutated : current;
+        const writeRes = await writeUpdateState(stateFile, nextState);
+        if (!writeRes.ok) {
+          return { ok: false, state: current, written: false, error: writeRes.error };
+        }
+        return { ok: true, state: nextState, written: true };
+      } finally {
+        await lock.release();
+      }
+    });
+  const tail = run.then(() => undefined, () => undefined);
+  stateWriteQueues.set(key, tail);
+  void tail.finally(() => {
+    if (stateWriteQueues.get(key) === tail) stateWriteQueues.delete(key);
+  });
+  return run;
 }
 
 export async function skipAgentUpdateVersion({ agentId, version, stateFile = defaultAgentUpdatesStatePath() } = {}) {
   const clean = extractSemver(version);
-  if (!agentId || !clean) return { ok: false, skippedVersions: {} };
-  const state = await readUpdateState(stateFile);
-  state.skippedVersions[agentId] = clean;
-  await writeUpdateState(stateFile, state);
-  return { ok: true, skippedVersions: state.skippedVersions };
+  if (!isValidAgentUpdateId(agentId) || !clean) {
+    const existing = await readUpdateState(stateFile);
+    return { ok: false, skippedVersions: { ...existing.skippedVersions } };
+  }
+  const res = await mutateUpdateState(stateFile, (state) => {
+    state.skippedVersions[agentId] = clean;
+    return state;
+  });
+  if (!res.ok) {
+    return { ok: false, skippedVersions: { ...res.state.skippedVersions }, error: res.error };
+  }
+  return { ok: true, skippedVersions: { ...res.state.skippedVersions } };
+}
+
+/**
+ * Persists whether update checks are skipped for a single built-in engine (`agentId`).
+ * Accepts either `(agentId, ignored, { stateFile })` or `({ agentId, ignored, stateFile })`.
+ */
+export async function setAgentUpdateIgnored(agentIdOrOpts, ignoredArg, optionsArg = {}) {
+  const opts =
+    agentIdOrOpts && typeof agentIdOrOpts === "object"
+      ? agentIdOrOpts
+      : { agentId: agentIdOrOpts, ignored: ignoredArg, stateFile: optionsArg?.stateFile };
+  const stateFile = opts.stateFile === undefined ? defaultAgentUpdatesStatePath() : opts.stateFile;
+  if (!isValidAgentUpdateId(opts.agentId) || typeof opts.ignored !== "boolean") {
+    const existing = await readUpdateState(stateFile);
+    return { ok: false, ignoredAgents: [...existing.ignoredAgents] };
+  }
+  const id = opts.agentId;
+  const res = await mutateUpdateState(stateFile, (state) => {
+    const next = new Set(state.ignoredAgents);
+    if (opts.ignored) {
+      next.add(id);
+      // Drop cached entry so an ignored engine leaves no stale update metadata behind.
+      delete state.entries[id];
+    } else {
+      next.delete(id);
+    }
+    state.ignoredAgents = [...next].sort();
+    return state;
+  });
+  if (!res.ok) {
+    return { ok: false, ignoredAgents: [...res.state.ignoredAgents], error: res.error };
+  }
+  return { ok: true, ignoredAgents: [...res.state.ignoredAgents] };
 }
 
 // ── Lightweight Remote Version Fetching ──────────────────────────────────────
@@ -840,6 +1002,7 @@ export async function checkAgentUpdates({
   agents = [],
   force = false,
   reprobeLocal = force,
+  ignoredAgents,
   now = Date.now(),
   ttlMs = AGENT_UPDATES_TTL_MS,
   stateFile = defaultAgentUpdatesStatePath(),
@@ -855,12 +1018,16 @@ export async function checkAgentUpdates({
   env = process.env,
 } = {}) {
   const effectiveNow = typeof now === "function" ? now() : Number.isFinite(now) ? now : Date.now();
+  const callerIgnored = normalizeIgnoredAgents(ignoredAgents);
   const state = await readUpdateState(stateFile);
+  const effectiveIgnoredSet = new Set([...state.ignoredAgents, ...callerIgnored]);
+  const effectiveIgnored = [...effectiveIgnoredSet].sort();
 
-  // Strict eligibility gate: installed, enabled, built-in, known spec, parseable version.
+  // Strict eligibility gate: installed, enabled, built-in, non-ignored, known spec, parseable version.
   const candidates = [];
   for (const agent of Array.isArray(agents) ? agents : []) {
     if (!agent || agent.available !== true || agent.enabled === false || agent.isCustom === true) continue;
+    if (effectiveIgnoredSet.has(agent.id)) continue;
     const spec = AGENT_UPDATE_SPECS[agent.id];
     if (!spec) continue;
     if (!agent.binaryPath || typeof agent.binaryPath !== "string") continue;
@@ -905,10 +1072,10 @@ export async function checkAgentUpdates({
     eligible.push({ agent, spec, currentVersion, detection });
   }
 
-  const buildUpdateInfo = ({ agent, spec, currentVersion, detection }, cachedEntry) => {
+  const buildUpdateInfo = ({ agent, spec, currentVersion, detection }, cachedEntry, stateView = state) => {
     if (!cachedEntry?.latestVersion) return undefined;
     const updateAvailable = isUpdateAvailable(currentVersion, cachedEntry.latestVersion);
-    const skipped = updateAvailable && state.skippedVersions[agent.id] === cachedEntry.latestVersion;
+    const skipped = updateAvailable && stateView.skippedVersions[agent.id] === cachedEntry.latestVersion;
     return {
       agentId: agent.id,
       agentName: agent.name || spec.name,
@@ -924,7 +1091,7 @@ export async function checkAgentUpdates({
       canAutoUpgrade: detection.canAutoUpgrade,
       upgradeCommand: detection.upgradeCommand,
       releaseUrl: cachedEntry.releaseUrl || detection.releaseUrl || spec.releaseUrl,
-      checkedAt: cachedEntry.checkedAt || state.lastCheckedAt || effectiveNow,
+      checkedAt: cachedEntry.checkedAt || stateView.lastCheckedAt || effectiveNow,
     };
   };
 
@@ -935,6 +1102,7 @@ export async function checkAgentUpdates({
       cached: !force,
       updates: [],
       skippedVersions: { ...state.skippedVersions },
+      ignoredAgents: effectiveIgnored,
     };
   }
 
@@ -943,7 +1111,7 @@ export async function checkAgentUpdates({
   const allCovered = withinTtl && eligible.every((item) => Boolean(state.entries[item.agent.id]?.latestVersion));
   if (allCovered) {
     const updates = eligible
-      .map((item) => buildUpdateInfo(item, state.entries[item.agent.id]))
+      .map((item) => buildUpdateInfo(item, state.entries[item.agent.id], state))
       .filter(Boolean);
     return {
       ok: true,
@@ -951,13 +1119,14 @@ export async function checkAgentUpdates({
       cached: true,
       updates,
       skippedVersions: { ...state.skippedVersions },
+      ignoredAgents: effectiveIgnored,
     };
   }
 
   const activeFetch = fetchImpl ?? proxiedFetch(childEnv());
-  let anyFetched = false;
+  const fetchedEntries = new Map();
 
-  const fetched = await mapWithConcurrency(eligible, FETCH_CONCURRENCY, async (item) => {
+  await mapWithConcurrency(eligible, FETCH_CONCURRENCY, async (item) => {
     const remote = await fetchLatestVersion(item.spec, {
       packageName: item.detection.packageName,
       channel: item.detection.channel,
@@ -967,27 +1136,51 @@ export async function checkAgentUpdates({
       ...(githubApiBase ? { githubApiBase } : {}),
     });
     if (remote?.latestVersion) {
-      anyFetched = true;
-      state.entries[item.agent.id] = {
+      fetchedEntries.set(item.agent.id, {
         latestVersion: remote.latestVersion,
         checkedAt: effectiveNow,
         ...(remote.releaseUrl ? { releaseUrl: remote.releaseUrl } : {}),
-      };
+      });
     }
-    return buildUpdateInfo(item, state.entries[item.agent.id]);
   });
 
+  const anyFetched = fetchedEntries.size > 0;
+  let latestState = state;
   if (anyFetched) {
-    state.lastCheckedAt = effectiveNow;
-    await writeUpdateState(stateFile, state);
+    const mergeRes = await mutateUpdateState(stateFile, (diskState) => {
+      const diskIgnoredSet = new Set([...diskState.ignoredAgents, ...callerIgnored]);
+      let mergedAny = false;
+      for (const [id, entry] of fetchedEntries.entries()) {
+        if (diskIgnoredSet.has(id)) {
+          delete diskState.entries[id];
+          continue;
+        }
+        diskState.entries[id] = entry;
+        mergedAny = true;
+      }
+      if (!mergedAny) return false;
+      diskState.lastCheckedAt = Math.max(diskState.lastCheckedAt || 0, effectiveNow);
+      return diskState;
+    });
+    latestState = mergeRes.state;
+  } else {
+    latestState = await readUpdateState(stateFile);
   }
+
+  const finalIgnoredSet = new Set([...latestState.ignoredAgents, ...callerIgnored]);
+  const finalIgnored = [...finalIgnoredSet].sort();
+  const updates = eligible
+    .filter((item) => !finalIgnoredSet.has(item.agent.id))
+    .map((item) => buildUpdateInfo(item, latestState.entries[item.agent.id] ?? fetchedEntries.get(item.agent.id), latestState))
+    .filter(Boolean);
 
   return {
     ok: true,
-    checkedAt: anyFetched ? effectiveNow : state.lastCheckedAt || effectiveNow,
+    checkedAt: anyFetched ? effectiveNow : latestState.lastCheckedAt || effectiveNow,
     cached: !anyFetched,
-    updates: fetched.filter(Boolean),
-    skippedVersions: { ...state.skippedVersions },
+    updates,
+    skippedVersions: { ...latestState.skippedVersions },
+    ignoredAgents: finalIgnored,
   };
 }
 
@@ -1191,16 +1384,20 @@ export async function upgradeAgentCli({
   const newVersion = extractSemver(freshRaw) || previousVersion;
   const updated = Boolean(newVersion && previousVersion && compareSemver(previousVersion, newVersion) === -1);
 
-  // Clear skippedVersion for this agent if we reached or passed it.
+  // Clear skippedVersion for this agent if we reached or passed it (serialized against concurrent state writes).
   if (stateFile && newVersion) {
-    const state = await readUpdateState(stateFile);
-    if (state.skippedVersions[agentId] && compareSemver(newVersion, state.skippedVersions[agentId]) >= 0) {
-      delete state.skippedVersions[agentId];
-    }
-    if (latestVersion && state.entries[agentId] && compareSemver(newVersion, state.entries[agentId].latestVersion) > 0) {
-      state.entries[agentId].latestVersion = newVersion;
-    }
-    await writeUpdateState(stateFile, state);
+    await mutateUpdateState(stateFile, (state) => {
+      let changed = false;
+      if (state.skippedVersions[agentId] && compareSemver(newVersion, state.skippedVersions[agentId]) >= 0) {
+        delete state.skippedVersions[agentId];
+        changed = true;
+      }
+      if (latestVersion && state.entries[agentId] && compareSemver(newVersion, state.entries[agentId].latestVersion) > 0) {
+        state.entries[agentId].latestVersion = newVersion;
+        changed = true;
+      }
+      return changed ? state : false;
+    });
   }
 
   onProgress?.({ agentId, phase: "done", channel: detection.channel, channelLabel: detection.channelLabel, newVersion });
@@ -1228,6 +1425,7 @@ async function main() {
     return checkAgentUpdates({
       agents: Array.isArray(payload.agents) ? payload.agents : [],
       force: payload.force === true,
+      ignoredAgents: Array.isArray(payload.ignoredAgents) ? payload.ignoredAgents : undefined,
       stateFile: typeof payload.stateFile === "string" ? payload.stateFile : undefined,
     });
   }
@@ -1235,6 +1433,13 @@ async function main() {
     return skipAgentUpdateVersion({
       agentId: typeof payload.agentId === "string" ? payload.agentId : "",
       version: typeof payload.version === "string" ? payload.version : "",
+      stateFile: typeof payload.stateFile === "string" ? payload.stateFile : undefined,
+    });
+  }
+  if (action === "ignore") {
+    return setAgentUpdateIgnored({
+      agentId: typeof payload.agentId === "string" ? payload.agentId : "",
+      ignored: typeof payload.ignored === "boolean" ? payload.ignored : undefined,
       stateFile: typeof payload.stateFile === "string" ? payload.stateFile : undefined,
     });
   }
