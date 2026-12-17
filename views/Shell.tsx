@@ -23,6 +23,8 @@ import {
   isPaletteOpen,
   isPersonaSession,
   isStageView,
+  isBashRunning,
+  isRunning,
   isRenaming,
   canStop,
   isStopping,
@@ -37,6 +39,7 @@ import {
   setPaletteOpen,
   showChat,
   showSettings,
+  shutdownDaemonIfIdleOnQuit,
   stop,
   stopAllDaemonSessions,
   toggleArchiveCurrentSession,
@@ -310,9 +313,11 @@ async function confirmExit(how: "quit" | "close") {
     showMainWindow();
     return;
   }
-  const count = activeDaemonSessionCount();
+  const daemonCount = activeDaemonSessionCount();
+  const count = daemonCount > 0 ? daemonCount : isRunning() || isBashRunning() ? 1 : 0;
   if (runInBackground() || count === 0) {
     await flushDocsSafely();
+    if (!runInBackground()) await shutdownDaemonIfIdleOnQuit();
     if (how === "quit") Application.quit();
     else activeMainWindow()?.close();
     return;
@@ -341,12 +346,16 @@ async function confirmExit(how: "quit" | "close") {
     if (action === "background") {
       setRunInBackground(true);
     } else if (action === "stop") {
-      await stopAllDaemonSessions();
+      await Promise.race([
+        stopAllDaemonSessions(),
+        new Promise<void>((resolve) => setTimeout(resolve, 3_000)),
+      ]);
     } else {
       return;
     }
     approved = true;
     await flushDocsSafely();
+    if (!runInBackground()) await shutdownDaemonIfIdleOnQuit();
     if (how === "quit") Application.quit();
     else activeMainWindow()?.close();
   } finally {

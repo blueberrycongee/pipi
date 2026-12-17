@@ -265,12 +265,18 @@ function toolResultMessageForPersistence(message) {
   return changed ? { ...message, content } : message;
 }
 
-export function createExternalAgentSession(config = {}, { emit: emitHookOption, onExit: onExitHook, onStderr: onStderrHook } = {}) {
+export function createExternalAgentSession(config = {}, { emit: emitHookOption, onExit: onExitHook, onStderr: onStderrHook, onChildProcess: onChildProcessHook } = {}) {
   const emitHook = typeof emitHookOption === "function" ? emitHookOption : () => {};
   const reportStderr = (text) => {
     if (typeof onStderrHook !== "function") return;
     try {
       onStderrHook(String(text));
+    } catch {}
+  };
+  const reportChildProcess = (action, child) => {
+    if (typeof onChildProcessHook !== "function" || !Number.isInteger(child?.pid) || child.pid <= 0) return;
+    try {
+      onChildProcessHook({ action, pid: child.pid, pgid: child.pid });
     } catch {}
   };
   let closed = false;
@@ -4156,6 +4162,11 @@ let acpModelWaitAttempted = false; // true once bounded readiness gate ran witho
 let acpSessionExpectsModels = false; // true when this session is expected to advertise a model catalog
 let acpSessionPromptCount = 0; // prompts dispatched since cold session negotiation (0 = cold first turn)
 let acpLateSyncInFlight = false; // re-entrancy guard for idle late `config_option_update` sync
+let configQueue = Promise.resolve(); // per-session serialized queue for set_model / set_thinking_level / set_model_config
+let configChangeInFlight = 0; // active serialized config mutations (pauses background late sync)
+let suppressAcpConfigEmits = 0; // defers intermediate models_changed/catalog broadcasts during atomic model+effort switches
+let deferredAcpModelsEmit = false;
+let deferredAcpCatalogEmit = false;
 let acpLastDropMessage = undefined; // most recent peer exit/drop detail for waking negotiation waiters
 const acpModelReadyWaiters = new Set(); // event-driven waiters for model catalog arrival / abort / peer drop
 let acpEffortConfig = undefined; // advertised `reasoning_effort`/`thought_level` select {id, values, hasProviderDefault, currentValue}
@@ -5932,7 +5943,7 @@ function adoptModelConfigOption(modelOpt) {
   availableModels.splice(0, availableModels.length, ...discovered);
   const cur = acpModelValueParts(acpModelConfigCurrent);
   currentModel = wanted || discovered.find((m) => m.id === cur.model && (!cur.provider || m.provider === cur.provider)) || discovered.find((m) => m.id === cur.model) || discovered[0];
-  emit({ type: "models_changed" });
+  emitAcpConfigUpdate({ models: true });
   wakeAcpModelReadyWaiters();
 }
 
@@ -5960,8 +5971,8 @@ function adoptConfigOptions(options) {
   cachedThinkingLevels = undefined;
   syncAcpModelReasoning();
   syncAcpThinkingFromEngine();
-  if (!modelOpt) emit({ type: "models_changed" });
-  emitCatalogSnapshot();
+  if (!modelOpt) emitAcpConfigUpdate({ models: true });
+  emitAcpConfigUpdate({ catalog: true });
   const modeOpts = options.filter((o) => o && o.category === "mode" && Array.isArray(o.options) && o.options.length);
   const preferred = new Set(Object.values(ACP_MODE_PREFERENCE).flat());
   const modeScore = (opt) => {
@@ -6067,6 +6078,26 @@ function resolveValidAcpModelTarget() {
   return undefined;
 }
 
+/** Returns the catalog model matching the ACP server's currently confirmed selection, when valid. */
+function currentAcpServerModel() {
+  if (acpModelConfigId && acpModelValues && acpModelValues.size > 0 && acpModelConfigCurrent) {
+    const valueOf = (model) =>
+      model && model.id !== "default"
+        ? acpModelValues.get(`${model.provider}/${model.id}`) ?? acpModelValues.get(`${agentId}/${model.id}`)
+        : undefined;
+    const cur = acpModelValueParts(acpModelConfigCurrent);
+    return (
+      availableModels.find((m) => valueOf(m) === acpModelConfigCurrent) ||
+      availableModels.find((m) => m.id === cur.model && (!cur.provider || m.provider === cur.provider)) ||
+      availableModels.find((m) => m.id === cur.model)
+    );
+  }
+  if (acpSpecModels && acpSpecModelCurrent) {
+    return availableModels.find((m) => m.id === acpSpecModelCurrent);
+  }
+  return undefined;
+}
+
 /** True when the peer's model selection is blank, retired, or out of sync with pipi's valid pick. */
 function acpModelNeedsPush() {
   if (!acpSessionId || acpReset || !acpModelsReady()) return false;
@@ -6074,6 +6105,46 @@ function acpModelNeedsPush() {
   if (!target) return false;
   if (!isAcpServerModelValid()) return true;
   return target.kind === "config" ? target.value !== acpModelConfigCurrent : target.value !== acpSpecModelCurrent;
+}
+
+function emitAcpConfigUpdate({ models = false, catalog = false } = {}) {
+  if (suppressAcpConfigEmits > 0) {
+    if (models) deferredAcpModelsEmit = true;
+    if (catalog) deferredAcpCatalogEmit = true;
+    return;
+  }
+  if (models) emit({ type: "models_changed" });
+  if (catalog) emitCatalogSnapshot();
+}
+
+function flushDeferredAcpConfigEmits({ forceModels = false, forceCatalog = false } = {}) {
+  const sendModels = forceModels || deferredAcpModelsEmit;
+  const sendCatalog = forceCatalog || deferredAcpCatalogEmit;
+  deferredAcpModelsEmit = false;
+  deferredAcpCatalogEmit = false;
+  if (sendModels) emit({ type: "models_changed" });
+  if (sendCatalog) emitCatalogSnapshot();
+}
+
+function enqueueConfigChange(fn) {
+  // Capture sessionEpoch synchronously at enqueue time so a backlog of config
+  // requests queued before `switch_session`/`new_session` never mutates the
+  // newly opened session once it reaches the head of the queue.
+  const enqueuedEpoch = sessionEpoch;
+  const invoke = async () => {
+    if (closed || sessionEpoch !== enqueuedEpoch) {
+      throw new Error("Session changed while updating configuration");
+    }
+    configChangeInFlight++;
+    try {
+      return await fn(enqueuedEpoch);
+    } finally {
+      configChangeInFlight--;
+    }
+  };
+  const run = configQueue.then(invoke, invoke);
+  configQueue = run.catch(() => undefined);
+  return run;
 }
 
 /** Reconciles a restored/cached model choice against the live ACP model catalog once it arrives. */
@@ -6085,12 +6156,12 @@ function reconcileRestoredAcpModel(restoredModel, hadInitialModel) {
   if (matched && (matched.id !== currentModel?.id || matched.provider !== currentModel?.provider)) {
     currentModel = matched;
     syncAcpModelReasoning();
-    emit({ type: "models_changed" });
+    emitAcpConfigUpdate({ models: true });
   }
 }
 
 /** Pushes the selected valid model through whichever channel the agent advertised. Returns true if an RPC ran. */
-async function pushAcpModel({ force = false } = {}) {
+async function pushAcpModel({ force = false, skipEffort = false } = {}) {
   // `acpReset` marks the session id as stale (new/switch/clone): the pick is
   // re-applied after the next negotiation, never on the session being left.
   if (!acpSessionId || acpReset || !acpModelsReady()) return false;
@@ -6099,17 +6170,22 @@ async function pushAcpModel({ force = false } = {}) {
   if (currentModel?.id !== target.model.id || currentModel?.provider !== target.model.provider) {
     currentModel = target.model;
     syncAcpModelReasoning();
-    emit({ type: "models_changed" });
+    emitAcpConfigUpdate({ models: true });
   }
   const serverValid = isAcpServerModelValid();
+  const reqEpoch = sessionEpoch;
+  const reqSessionId = acpSessionId;
+  const reqStale = () => closed || sessionEpoch !== reqEpoch || acpReset || acpSessionId !== reqSessionId;
   if (target.kind === "config") {
     if (force || !serverValid || target.value !== acpModelConfigCurrent) {
-      const res = await acpRequest("session/set_config_option", { sessionId: acpSessionId, configId: acpModelConfigId, value: target.value }, 10_000);
+      const res = await acpRequest("session/set_config_option", { sessionId: reqSessionId, configId: acpModelConfigId, value: target.value }, 10_000);
+      if (reqStale()) return false;
       if (Array.isArray(res?.configOptions) && res.configOptions.length > 0) adoptConfigOptions(res.configOptions);
       else acpModelConfigCurrent = target.value;
       // Devin resets thought_level to the newly selected model's default. Put the
       // user's abstract pick back (clamped to what this model advertises).
-      await pushAcpEffort();
+      if (!skipEffort) await pushAcpEffort();
+      if (reqStale()) return false;
       acpSessionModelsSynced = true;
       return true;
     }
@@ -6118,9 +6194,11 @@ async function pushAcpModel({ force = false } = {}) {
   }
   if (target.kind === "spec") {
     if (force || !serverValid || target.value !== acpSpecModelCurrent) {
-      await acpRequest("session/set_model", { sessionId: acpSessionId, modelId: target.value }, 10_000);
+      await acpRequest("session/set_model", { sessionId: reqSessionId, modelId: target.value }, 10_000);
+      if (reqStale()) return false;
       acpSpecModelCurrent = target.value;
-      await pushAcpEffort();
+      if (!skipEffort) await pushAcpEffort();
+      if (reqStale()) return false;
       acpSessionModelsSynced = true;
       return true;
     }
@@ -6128,6 +6206,105 @@ async function pushAcpModel({ force = false } = {}) {
     return false;
   }
   return false;
+}
+
+/** Best-effort model push during session negotiation: recovers cleanly if a stale restored model is rejected. */
+async function pushRestoredAcpModelSafely() {
+  try {
+    await pushAcpModel();
+  } catch (err) {
+    const fallbackModel = currentAcpServerModel();
+    if (!err?.acpTimeout && acpChild && acpSessionId && fallbackModel && isAcpServerModelValid()) {
+      pendingInitialModel = undefined;
+      currentModel = fallbackModel;
+      syncAcpModelReasoning();
+      syncAcpThinkingFromEngine();
+      emitAcpConfigUpdate({ models: true, catalog: true });
+      acpSessionModelsSynced = true;
+      return;
+    }
+    throw err;
+  }
+}
+
+/**
+ * Compensating rollback when a `set_model` switched the remote engine's model
+ * successfully but a follow-up effort step failed. Attempts to restore the
+ * remote engine to `prevServerModelValue`, previous thinking level, and any
+ * changed `model_config` entries (`speed`, etc.); reports honestly if any
+ * restoration step fails so local state never lies about the engine's live state.
+ */
+async function compensateAcpModelRollback({
+  prevModel,
+  prevServerModelValue,
+  prevThinkingLevel,
+  prevThinkingLevelSet,
+  prevAcpThinkingWanted,
+  prevModelConfigs = [],
+  stale,
+}) {
+  if (stale()) return { restored: false, stale: true };
+  const compensationErrors = [];
+  if (prevServerModelValue && acpChild && acpSessionId && !acpReset) {
+    try {
+      if (acpModelConfigId) {
+        const res = await acpRequest("session/set_config_option", { sessionId: acpSessionId, configId: acpModelConfigId, value: prevServerModelValue }, 10_000);
+        if (stale()) return { restored: false, stale: true };
+        if (Array.isArray(res?.configOptions) && res.configOptions.length > 0) adoptConfigOptions(res.configOptions);
+        else acpModelConfigCurrent = prevServerModelValue;
+      } else if (acpSpecModels) {
+        await acpRequest("session/set_model", { sessionId: acpSessionId, modelId: prevServerModelValue }, 10_000);
+        if (stale()) return { restored: false, stale: true };
+        acpSpecModelCurrent = prevServerModelValue;
+      }
+      const restoredServerValue = acpModelConfigId ? acpModelConfigCurrent : acpSpecModels ? acpSpecModelCurrent : undefined;
+      if (restoredServerValue !== prevServerModelValue) {
+        compensationErrors.push(`engine remained on ${currentAcpServerModel()?.id || restoredServerValue || "unknown"}`);
+      } else {
+        currentModel = prevModel;
+        thinkingLevel = prevThinkingLevel;
+        thinkingLevelSet = prevThinkingLevelSet;
+        acpThinkingWanted = prevAcpThinkingWanted;
+        try {
+          await pushAcpEffort();
+        } catch (effortError) {
+          compensationErrors.push(`effort restore failed: ${effortError instanceof Error ? effortError.message : String(effortError)}`);
+        }
+        if (stale()) return { restored: false, stale: true };
+        for (const prevCfg of prevModelConfigs) {
+          const liveCfg = sessionModelConfigs.find((item) => item.id === prevCfg.id);
+          if (!liveCfg || liveCfg.currentValue === prevCfg.currentValue) continue;
+          try {
+            await pushAcpModelConfig(prevCfg.id, prevCfg.currentValue);
+          } catch (cfgError) {
+            compensationErrors.push(`${prevCfg.id} restore failed: ${cfgError instanceof Error ? cfgError.message : String(cfgError)}`);
+          }
+          if (stale()) return { restored: false, stale: true };
+        }
+        syncAcpModelReasoning();
+        syncAcpThinkingFromEngine();
+        if (compensationErrors.length === 0) {
+          return { restored: true, stale: false };
+        }
+      }
+    } catch (modelError) {
+      compensationErrors.push(modelError instanceof Error ? modelError.message : String(modelError));
+    }
+  } else {
+    compensationErrors.push("ACP peer unavailable for rollback");
+  }
+  if (stale()) return { restored: false, stale: true };
+  currentModel = currentAcpServerModel() || currentModel || prevModel;
+  syncAcpModelReasoning();
+  syncAcpThinkingFromEngine();
+  thinkingLevelSet = false;
+  acpThinkingWanted = thinkingLevel;
+  return {
+    restored: false,
+    stale: false,
+    liveModelId: currentModel?.id,
+    compensationDetail: compensationErrors.join("; "),
+  };
 }
 
 /** Maps a pipi thinking level onto the session's advertised `reasoning_effort` choices. */
@@ -6164,7 +6341,7 @@ function acpEffortNeedsPush() {
 
 /** Syncs model & effort once when a late `config_option_update` lands while the session is idle. */
 function maybeScheduleLateAcpConfigSync() {
-  if (acpLateSyncInFlight || !acpChild || !acpSessionId || acpReset || acpAttaching) return;
+  if (acpLateSyncInFlight || configChangeInFlight > 0 || !acpChild || !acpSessionId || acpReset || acpAttaching) return;
   if (acpEnsurePromise || acpRoundEpoch !== undefined || sessionChange) return;
   if (isStreaming || acpStream || acpWakeTurn || abortRequested) return;
   if (!acpModelNeedsPush() && !acpEffortNeedsPush()) return;
@@ -6192,8 +6369,11 @@ async function pushAcpEffort() {
   if (!wanted) return;
   const value = acpEffortValueFor(wanted);
   if (value === undefined) return;
+  const reqEpoch = sessionEpoch;
+  const reqSessionId = acpSessionId;
   if (value !== cfg.currentValue) {
-    const res = await acpRequest("session/set_config_option", { sessionId: acpSessionId, configId: cfg.id, value }, 10_000);
+    const res = await acpRequest("session/set_config_option", { sessionId: reqSessionId, configId: cfg.id, value }, 10_000);
+    if (closed || sessionEpoch !== reqEpoch || acpReset || acpSessionId !== reqSessionId) return;
     if (res?.configOptions) adoptConfigOptions(res.configOptions);
   }
   syncAcpThinkingFromEngine();
@@ -6203,9 +6383,12 @@ async function pushAcpEffort() {
 async function pushAcpModelConfig(configId, value) {
   const cfg = sessionModelConfigs.find((item) => item.id === configId);
   if (!acpSessionId || acpReset || !cfg) throw new Error(`Model config not found: ${configId}`);
-  const params = { sessionId: acpSessionId, configId, value };
+  const reqEpoch = sessionEpoch;
+  const reqSessionId = acpSessionId;
+  const params = { sessionId: reqSessionId, configId, value };
   if (cfg.type === "boolean") params.type = "boolean";
   const res = await acpRequest("session/set_config_option", params, 10_000);
+  if (closed || sessionEpoch !== reqEpoch || acpReset || acpSessionId !== reqSessionId) return;
   if (res?.configOptions) adoptConfigOptions(res.configOptions);
 }
 
@@ -6639,6 +6822,13 @@ function spawnAcp(bin) {
     detached: process.platform !== "win32",
   });
   guardStdin(child);
+  reportChildProcess("started", child);
+  let childExitReported = false;
+  const markChildExited = () => {
+    if (childExitReported) return;
+    childExitReported = true;
+    reportChildProcess("exited", child);
+  };
   acpChild = child;
   activeChild = child;
   acpOutBuf = "";
@@ -6695,6 +6885,7 @@ function spawnAcp(bin) {
     acpOutBuf = detachRemainder(buf, pos);
   });
   const drop = (cause, signal) => {
+    markChildExited();
     if (acpChild !== child) return;
     acpChild = undefined;
     acpAgentInfo = undefined;
@@ -6791,9 +6982,10 @@ function dropAcpPeer(reason = "ACP agent reset") {
  * Concurrent callers share one negotiation — the model list and a first prompt
  * must never open two sessions on the same peer.
  */
-function ensureAcp(bin) {
+function ensureAcp(bin, options = {}) {
+  const skipInitialModelPush = options?.skipInitialModelPush === true;
   if (!acpEnsurePromise) {
-    acpEnsurePromise = ensureAcpSession(bin)
+    acpEnsurePromise = ensureAcpSession(bin, { skipInitialModelPush })
       .then((id) => {
         acpCatalogCooldownUntil = 0;
         return id;
@@ -6809,7 +7001,7 @@ function ensureAcp(bin) {
   return acpEnsurePromise;
 }
 
-async function ensureAcpSession(bin) {
+async function ensureAcpSession(bin, options = {}) {
   // A session change (`sessionEpoch`) mid-handshake does not wait for it: the
   // round in flight is left stale and negotiation runs again for the session
   // now open — a stale round's failure (its peer dropped) is not the caller's.
@@ -6820,7 +7012,7 @@ async function ensureAcpSession(bin) {
     const epoch = sessionEpoch;
     acpRoundEpoch = epoch;
     try {
-      const id = await negotiateAcpRound(bin, epoch);
+      const id = await negotiateAcpRound(bin, epoch, options);
       if (id !== undefined) return id;
     } catch (err) {
       if (sessionEpoch === epoch) throw err;
@@ -6916,7 +7108,8 @@ async function acpRequestWithAuthRetry(method, params, timeoutMs) {
 }
 
 /** One handshake for the session open at `epoch`; `undefined` when a session change made it stale. */
-async function negotiateAcpRound(bin, epoch) {
+async function negotiateAcpRound(bin, epoch, options = {}) {
+  const skipInitialModelPush = options?.skipInitialModelPush === true;
   if (!acpChild) {
     await ensureAcpInitialized(bin);
   } else if (acpInitPromise) {
@@ -7009,7 +7202,7 @@ async function negotiateAcpRound(bin, epoch) {
         if (!acpChild) throw new Error(acpLastDropMessage || "ACP agent exited during session negotiation");
         if (!abortRequested) acpModelWaitAttempted = true;
       }
-      reconcileRestoredAcpModel(restoredModel, hadInitialModel);
+      if (!skipInitialModelPush) reconcileRestoredAcpModel(restoredModel, hadInitialModel);
       if (!begun && isAntigravityAcp()) {
         const swarm = agySwarmWorkerStatus(acpSessionId);
         if (swarm && swarm.activeWorkers > 0) {
@@ -7021,8 +7214,12 @@ async function negotiateAcpRound(bin, epoch) {
         await saveExternalSession().catch(() => undefined);
       }
       if (abortRequested) return acpSessionId;
-      await pushAcpModel();
-      await Promise.all([pushAcpMode(), pushAcpEffort()]);
+      if (!skipInitialModelPush) {
+        await pushRestoredAcpModelSafely();
+        await Promise.all([pushAcpMode(), pushAcpEffort().catch(() => undefined)]);
+      } else {
+        await pushAcpMode();
+      }
       if (stale()) return undefined;
     } catch (err) {
       // Do not retain a half-negotiated peer. A failed session/new or config
@@ -7042,11 +7239,11 @@ async function negotiateAcpRound(bin, epoch) {
       if (stale()) return undefined;
       if (!acpChild) throw new Error(acpLastDropMessage || "ACP agent exited during session negotiation");
       if (!abortRequested) acpModelWaitAttempted = true;
-      reconcileRestoredAcpModel(restoredModel, hadInitialModel);
+      if (!skipInitialModelPush) reconcileRestoredAcpModel(restoredModel, hadInitialModel);
     }
-    if (!abortRequested && !stale() && acpModelsReady() && (!acpSessionModelsSynced || acpModelNeedsPush())) {
-      await pushAcpModel();
-      await Promise.all([pushAcpMode(), pushAcpEffort()]);
+    if (!skipInitialModelPush && !abortRequested && !stale() && acpModelsReady() && (!acpSessionModelsSynced || acpModelNeedsPush())) {
+      await pushRestoredAcpModelSafely();
+      await Promise.all([pushAcpMode(), pushAcpEffort().catch(() => undefined)]);
     }
     if (stale()) return undefined;
   }
@@ -7976,66 +8173,167 @@ async function handleCommand(cmd) {
       });
       return { cancelled: false };
     case "set_model": {
-      pendingInitialModel = undefined;
-      if (driver === "acp") {
-        const bin = resolveDriverBinary();
-        if (!bin) throw new Error("ACP agent binary not found");
-        await ensureAcp(bin);
-      } else await discoverCatalog();
-      const ref = looseModelRef(cmd.provider, cmd.modelId);
-      const resolved = resolveModelReference(availableModels, ref, { devin: driver === "acp" && isDevinAcp() });
-      const found = resolved?.model;
-      const aliasEffort = resolved?.aliasEffort;
-      if (!found) throw new Error(`Model not found: ${ref.provider ? `${ref.provider}/${ref.id}` : ref.id}`);
-      currentModel = found;
-      if (driver === "codex") syncCodexModelConfigs();
-      if (driver === "acp") {
-        await pushAcpModel();
-        if (aliasEffort) {
-          if (!acpEffortLevels().includes(aliasEffort)) throw new Error(`Thinking level not supported: ${aliasEffort}`);
-          acpThinkingWanted = aliasEffort;
-          thinkingLevelSet = true;
-          await pushAcpEffort();
+      return enqueueConfigChange(async (opEpoch) => {
+        if (sessionChange) await sessionChange.catch(() => undefined);
+        if (closed || sessionEpoch !== opEpoch) throw new Error("Session changed while updating model");
+        pendingInitialModel = undefined;
+        if (driver === "acp") {
+          const bin = resolveDriverBinary();
+          if (!bin) throw new Error("ACP agent binary not found");
+          await ensureAcp(bin, { skipInitialModelPush: true });
+        } else await discoverCatalog();
+        if (closed || sessionEpoch !== opEpoch) throw new Error("Session changed while updating model");
+        const opAcpSessionId = acpSessionId;
+        const stale = () => closed || sessionEpoch !== opEpoch || (Boolean(opAcpSessionId) && Boolean(acpSessionId) && acpSessionId !== opAcpSessionId);
+        const ref = looseModelRef(cmd.provider, cmd.modelId);
+        const resolved = resolveModelReference(availableModels, ref, { devin: driver === "acp" && isDevinAcp() });
+        const found = resolved?.model;
+        const aliasEffort = resolved?.aliasEffort;
+        if (!found) throw new Error(`Model not found: ${ref.provider ? `${ref.provider}/${ref.id}` : ref.id}`);
+        const prevModel = currentModel;
+        const prevThinkingLevel = thinkingLevel;
+        const prevThinkingLevelSet = thinkingLevelSet;
+        const prevAcpThinkingWanted = acpThinkingWanted;
+        const prevModelConfigs = sessionModelConfigs.map((cfg) => ({ id: cfg.id, type: cfg.type, currentValue: cfg.currentValue }));
+        const prevServerModelValue = acpModelConfigId ? acpModelConfigCurrent : acpSpecModels ? acpSpecModelCurrent : undefined;
+        currentModel = found;
+        if (driver === "codex") syncCodexModelConfigs();
+        if (driver === "acp") {
+          suppressAcpConfigEmits++;
+          try {
+            await pushAcpModel({ skipEffort: Boolean(aliasEffort) });
+            if (stale()) throw new Error("Session changed while updating model");
+            if (aliasEffort) {
+              if (!acpEffortLevels().includes(aliasEffort)) throw new Error(`Thinking level not supported: ${aliasEffort}`);
+              acpThinkingWanted = aliasEffort;
+              thinkingLevelSet = true;
+              await pushAcpEffort();
+              if (stale()) throw new Error("Session changed while updating model");
+            }
+            if (currentModel?.id !== found.id || currentModel?.provider !== found.provider) {
+              throw new Error(`Engine did not select model: ${cmd.provider}/${cmd.modelId}`);
+            }
+          } catch (error) {
+            if (stale()) {
+              deferredAcpModelsEmit = false;
+              deferredAcpCatalogEmit = false;
+              throw error;
+            }
+            const currentServerModelValue = acpModelConfigId ? acpModelConfigCurrent : acpSpecModels ? acpSpecModelCurrent : undefined;
+            if (currentServerModelValue === prevServerModelValue) {
+              currentModel = prevModel;
+              thinkingLevel = prevThinkingLevel;
+              thinkingLevelSet = prevThinkingLevelSet;
+              acpThinkingWanted = prevAcpThinkingWanted;
+              syncAcpModelReasoning();
+              syncAcpThinkingFromEngine();
+              deferredAcpModelsEmit = false;
+              deferredAcpCatalogEmit = false;
+              throw error;
+            }
+            // The engine already switched models before a follow-up effort step failed:
+            // attempt full compensating rollback (model + effort + modelConfigs) and report honestly on failure.
+            const comp = await compensateAcpModelRollback({
+              prevModel,
+              prevServerModelValue,
+              prevThinkingLevel,
+              prevThinkingLevelSet,
+              prevAcpThinkingWanted,
+              prevModelConfigs,
+              stale,
+            });
+            if (comp.stale) {
+              deferredAcpModelsEmit = false;
+              deferredAcpCatalogEmit = false;
+              throw error;
+            }
+            if (comp.restored) {
+              suppressAcpConfigEmits--;
+              flushDeferredAcpConfigEmits({ forceModels: true, forceCatalog: true });
+              suppressAcpConfigEmits++;
+              throw error;
+            }
+            suppressAcpConfigEmits--;
+            flushDeferredAcpConfigEmits({ forceModels: true, forceCatalog: true });
+            emit({ type: "thinking_level_changed", level: thinkingLevel });
+            suppressAcpConfigEmits++;
+            const reason = error instanceof Error ? error.message : String(error);
+            const detail = comp.compensationDetail ? `; ${comp.compensationDetail}` : "";
+            throw new Error(`${reason} (model rollback failed; engine remains on ${comp.liveModelId || currentModel?.id || found.id}${detail})`);
+          } finally {
+            suppressAcpConfigEmits = Math.max(0, suppressAcpConfigEmits - 1);
+          }
+          if (!stale()) flushDeferredAcpConfigEmits();
         }
-        if (currentModel?.id !== found.id || currentModel?.provider !== found.provider) throw new Error(`Engine did not select model: ${cmd.provider}/${cmd.modelId}`);
-      }
-      if (sessionFile) await saveExternalSession();
-      return currentModel;
+        if (!stale() && sessionFile) await saveExternalSession();
+        return currentModel;
+      });
     }
-    case "set_thinking_level":
-      if (driver === "acp") {
-        const bin = resolveDriverBinary();
-        if (!bin) throw new Error("ACP agent binary not found");
-        await ensureAcp(bin);
-      }
-      thinkingLevel = cmd.level || "medium";
-      thinkingLevelSet = true;
-      acpThinkingWanted = thinkingLevel;
-      if (driver === "acp") {
-        await pushAcpEffort();
-        syncAcpThinkingFromEngine();
-      }
-      emit({ type: "thinking_level_changed", level: thinkingLevel });
-      if (sessionFile) await saveExternalSession();
-      return undefined;
-    case "set_model_config":
-      if (driver === "codex") {
-        const configId = String(cmd.configId || "");
-        if (configId !== CODEX_SERVICE_TIER_CONFIG_ID || typeof cmd.value !== "string" || !cmd.value.trim()) {
-          throw new Error(`Model config not found: ${configId}`);
+    case "set_thinking_level": {
+      return enqueueConfigChange(async (opEpoch) => {
+        if (sessionChange) await sessionChange.catch(() => undefined);
+        if (closed || sessionEpoch !== opEpoch) throw new Error("Session changed while updating thinking level");
+        if (driver === "acp") {
+          const bin = resolveDriverBinary();
+          if (!bin) throw new Error("ACP agent binary not found");
+          await ensureAcp(bin);
         }
-        const known = sessionModelConfigs.find((item) => item.id === configId);
-        if (known && !known.options?.some((option) => option.value === cmd.value)) {
-          throw new Error(`Model config value not supported: ${cmd.value}`);
+        if (closed || sessionEpoch !== opEpoch) throw new Error("Session changed while updating thinking level");
+        const opAcpSessionId = acpSessionId;
+        const stale = () => closed || sessionEpoch !== opEpoch || (Boolean(opAcpSessionId) && Boolean(acpSessionId) && acpSessionId !== opAcpSessionId);
+        const prevThinkingLevel = thinkingLevel;
+        const prevThinkingLevelSet = thinkingLevelSet;
+        const prevAcpThinkingWanted = acpThinkingWanted;
+        thinkingLevel = cmd.level || "medium";
+        thinkingLevelSet = true;
+        acpThinkingWanted = thinkingLevel;
+        if (driver === "acp") {
+          try {
+            await pushAcpEffort();
+            if (stale()) throw new Error("Session changed while updating thinking level");
+            syncAcpThinkingFromEngine();
+          } catch (error) {
+            if (!stale()) {
+              thinkingLevel = prevThinkingLevel;
+              thinkingLevelSet = prevThinkingLevelSet;
+              acpThinkingWanted = prevAcpThinkingWanted;
+              syncAcpThinkingFromEngine();
+            }
+            throw error;
+          }
         }
-        codexServiceTier = cmd.value.trim();
-        syncCodexModelConfigs();
+        if (stale()) throw new Error("Session changed while updating thinking level");
+        emit({ type: "thinking_level_changed", level: thinkingLevel });
         if (sessionFile) await saveExternalSession();
         return undefined;
-      }
-      if (driver !== "acp") throw new Error(`unsupported command "${cmd.type}"`);
-      await pushAcpModelConfig(String(cmd.configId || ""), cmd.value);
-      return undefined;
+      });
+    }
+    case "set_model_config":
+      return enqueueConfigChange(async (opEpoch) => {
+        if (sessionChange) await sessionChange.catch(() => undefined);
+        if (closed || sessionEpoch !== opEpoch) throw new Error("Session changed while updating model config");
+        if (driver === "codex") {
+          const configId = String(cmd.configId || "");
+          if (configId !== CODEX_SERVICE_TIER_CONFIG_ID || typeof cmd.value !== "string" || !cmd.value.trim()) {
+            throw new Error(`Model config not found: ${configId}`);
+          }
+          const known = sessionModelConfigs.find((item) => item.id === configId);
+          if (known && !known.options?.some((option) => option.value === cmd.value)) {
+            throw new Error(`Model config value not supported: ${cmd.value}`);
+          }
+          codexServiceTier = cmd.value.trim();
+          syncCodexModelConfigs();
+          if (sessionFile) await saveExternalSession();
+          return undefined;
+        }
+        if (driver !== "acp") throw new Error(`unsupported command "${cmd.type}"`);
+        const opAcpSessionId = acpSessionId;
+        await pushAcpModelConfig(String(cmd.configId || ""), cmd.value);
+        if (closed || sessionEpoch !== opEpoch || (Boolean(opAcpSessionId) && Boolean(acpSessionId) && acpSessionId !== opAcpSessionId)) {
+          throw new Error("Session changed while updating model config");
+        }
+        return undefined;
+      });
     case "set_session_name":
       sessionName = String(cmd.name || "").trim() || undefined;
       await saveExternalSession().catch(() => undefined);

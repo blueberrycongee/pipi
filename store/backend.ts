@@ -51,7 +51,7 @@ import {
   type SessionSummary,
 } from "../pi/sessions";
 import { usageStats, type UsageStats } from "../pi/usage";
-import { daemonHome, ensureDaemonOnce, hasBundledNodeRuntime, readDaemonInstance, runHelper, spawnHelperTransport, startAgent, startPi, uiSidecarFingerprint } from "../pi/sidecar";
+import { daemonHome, daemonNeedsSessionEnsure, ensureDaemonOnce, hasBundledNodeRuntime, readDaemonInstance, runHelper, spawnHelperTransport, startAgent, startPi, uiMacosLoginSessionId, uiSidecarFingerprint } from "../pi/sidecar";
 import type { GitDiffOptions, GitDiffResult } from "../sidecar/git-diff.mjs";
 
 /**
@@ -271,14 +271,33 @@ const system: Backend = {
     // loopback WebSocket control endpoint directly; a one-shot ensure helper
     // starts/replaces it only when needed and never stays resident.
     const home = await daemonHome(system.dataDir());
-    let transport: DaemonWebSocketTransport | undefined;
+    const expectedLoginSessionId = await uiMacosLoginSessionId();
+    const isMacDesktop = process.platform === "macos";
+    let client: DaemonClient | undefined;
     let lastError: unknown;
-    for (let attempt = 0; attempt < 2 && !transport; attempt++) {
+    let ensuredOnce = false;
+    const runEnsureOnce = async () => {
+      ensuredOnce = true;
+      const result = await ensureDaemonOnce(home);
+      if (result?.staleLoginSession) {
+        console.warn(
+          `pipi: daemon login session remained mismatched after rebuild (daemon=${result.daemonLoginSessionId ?? "unknown"}, expected=${result.expectedLoginSessionId ?? expectedLoginSessionId ?? "unknown"})`,
+        );
+      } else if (result?.staleDaemon) {
+        console.warn(`pipi: daemon remained stale after rebuild (fingerprint=${result.fingerprint ?? "unknown"})`);
+      }
+      return result;
+    };
+    for (let attempt = 0; attempt < 2 && !client; attempt++) {
+      let transport: DaemonWebSocketTransport | undefined;
       try {
         const expectedFingerprint = await uiSidecarFingerprint();
         let instance = await readDaemonInstance(home);
-        if (!instance || instance.fingerprint !== expectedFingerprint) {
-          await ensureDaemonOnce(home);
+        const needsSessionEnsure =
+          !ensuredOnce &&
+          (daemonNeedsSessionEnsure(instance, expectedLoginSessionId) || (isMacDesktop && !expectedLoginSessionId && Boolean(instance?.loginSessionId)));
+        if (!instance || instance.fingerprint !== expectedFingerprint || needsSessionEnsure) {
+          await runEnsureOnce();
           instance = await readDaemonInstance(home);
         }
         const port = instance?.httpPort ?? instance?.mcpPort;
@@ -291,12 +310,33 @@ const system: Backend = {
           frameChunk: true,
           fingerprint: expectedFingerprint,
         });
+        const connected = await DaemonClient.connect(transport, {
+          ...callbacks,
+          onExit: () => {
+            if (activeDaemonClient === connected) activeDaemonClient = undefined;
+            callbacks.onExit?.();
+          },
+        });
+        const handshakeSession = connected.loginSessionId();
+        if (expectedLoginSessionId && handshakeSession && handshakeSession !== expectedLoginSessionId) {
+          connected.close();
+          if (!ensuredOnce) {
+            await runEnsureOnce();
+            continue;
+          }
+          throw new Error(
+            `session daemon remained in an older macOS login session (${handshakeSession}, expected ${expectedLoginSessionId}); quit and reopen pipi or stop the stale daemon`,
+          );
+        }
+        client = connected;
       } catch (error) {
         lastError = error;
-        transport = undefined;
-        if (attempt === 0) {
+        try {
+          transport?.kill();
+        } catch {}
+        if (attempt === 0 && !ensuredOnce) {
           try {
-            await ensureDaemonOnce(home);
+            await runEnsureOnce();
           } catch (ensureError) {
             lastError = ensureError;
             break;
@@ -304,14 +344,7 @@ const system: Backend = {
         }
       }
     }
-    if (!transport) throw lastError instanceof Error ? lastError : new Error(String(lastError || "could not connect to daemon"));
-    const client = await DaemonClient.connect(transport, {
-      ...callbacks,
-      onExit: () => {
-        if (activeDaemonClient === client) activeDaemonClient = undefined;
-        callbacks.onExit?.();
-      },
-    });
+    if (!client) throw lastError instanceof Error ? lastError : new Error(String(lastError || "could not connect to daemon"));
     activeDaemonClient = client;
     return client;
   },

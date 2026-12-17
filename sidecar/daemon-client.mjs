@@ -17,6 +17,7 @@ import path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { expandedPathEnv, pipiNodeExecutable } from "./env-paths.mjs";
+import { currentMacosLoginSessionId, isMacosLoginSessionMismatch } from "./macos-session.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DAEMON = path.join(__dirname, "pipi-daemon.mjs");
@@ -30,6 +31,7 @@ const FINGERPRINT_FILES = [
   "mobile-beta.mjs",
   "daemon-client.mjs",
   "daemon-link.mjs",
+  "macos-session.mjs",
   "message-edits.mjs",
   "message-edits-core.mjs",
   "sync-log.mjs",
@@ -609,13 +611,31 @@ async function probeAndMaybeUpgrade(conn, data, home, kind, helloExtras, raw = f
  * before returning — a UI connect is always an app restart boundary, the one
  * moment interrupting runs is expected.
  */
-export async function connectDaemon({ home, kind = "ui", timeoutMs = 8000, clientScope, syncEvents, raw = false, signal } = {}) {
-  const resolvedHome = daemonHome(home);
-  const expectedFingerprint = kind === "ui" && clientScope !== "read-only" ? sidecarFingerprint(__dirname) : undefined;
+export async function connectDaemon({ home, kind = "ui", timeoutMs = 8000, clientScope, syncEvents, persistent, raw = false, signal } = {}) {
   const deadline = Date.now() + timeoutMs;
+  const sessionProbeBudgetMs = () => Math.min(deadline, Date.now() + 1500);
+  const resolvedHome = daemonHome(home);
+  const fullControlUi = kind === "ui" && clientScope !== "read-only";
+  const expectedFingerprint = fullControlUi ? sidecarFingerprint(__dirname) : undefined;
+  const expectedLoginSessionId = fullControlUi ? currentMacosLoginSessionId({ deadlineMs: sessionProbeBudgetMs() }) : undefined;
   const helloExtras = {
     ...(clientScope !== undefined ? { clientScope } : {}),
     ...(syncEvents !== undefined ? { syncEvents } : {}),
+    ...(persistent === true ? { persistent: true } : {}),
+  };
+  const needsReplace = (candidate) => {
+    if (!candidate) return { fingerprintMismatch: false, sessionMismatch: false };
+    const fingerprintMismatch = Boolean(expectedFingerprint && candidate.fingerprint !== expectedFingerprint);
+    const sessionMismatch = Boolean(
+      expectedLoginSessionId &&
+        isMacosLoginSessionMismatch({
+          clientSessionId: expectedLoginSessionId,
+          daemonSessionId: candidate.loginSessionId,
+          daemonPid: candidate.pid,
+          deadlineMs: sessionProbeBudgetMs(),
+        }),
+    );
+    return { fingerprintMismatch, sessionMismatch };
   };
   let data = await readInstance(resolvedHome);
   let spawned = false;
@@ -636,18 +656,37 @@ export async function connectDaemon({ home, kind = "ui", timeoutMs = 8000, clien
             conn.destroy();
             throw connectAbortError();
           }
-          if (expectedFingerprint && !upgradedOnce && data.fingerprint !== expectedFingerprint) {
+          const { fingerprintMismatch, sessionMismatch } = needsReplace(data);
+          if ((fingerprintMismatch || sessionMismatch) && !upgradedOnce) {
             upgradedOnce = true;
+            if (sessionMismatch) {
+              process.stderr.write(
+                `daemon-client: macOS login session changed (daemon=${data.loginSessionId || `pid:${data.pid ?? "?"}`}, client=${expectedLoginSessionId}); restarting daemon safely\n`,
+              );
+            }
             const res = await probeAndMaybeUpgrade(conn, data, resolvedHome, kind, helloExtras, raw);
             if (res.upgraded) {
               data = await readInstance(resolvedHome);
-              if (!data || data.fingerprint !== expectedFingerprint) {
+              const nextState = needsReplace(data);
+              if (!data || nextState.fingerprintMismatch || nextState.sessionMismatch) {
                 data = undefined;
                 spawned = false;
               }
               continue;
             }
-            return markStaleDaemon(raw ? res.channel : attachReplayBuffer(res.channel, res.replay), data, expectedFingerprint);
+            return markStaleDaemon(
+              raw ? res.channel : attachReplayBuffer(res.channel, res.replay),
+              data,
+              expectedFingerprint,
+              sessionMismatch ? expectedLoginSessionId : undefined,
+            );
+          }
+          if (sessionMismatch && upgradedOnce) {
+            process.stderr.write(
+              `daemon-client: macOS login session still mismatched after daemon restart (daemon=${data.loginSessionId || `pid:${data.pid ?? "?"}`}, client=${expectedLoginSessionId}); keeping connection to avoid restart loop\n`,
+            );
+            const ch = raw ? await wireRaw(conn, data.token, kind, helloExtras) : wire(conn, data.token, kind, helloExtras);
+            return markStaleDaemon(ch, data, expectedFingerprint, expectedLoginSessionId);
           }
           return raw ? wireRaw(conn, data.token, kind, helloExtras) : wire(conn, data.token, kind, helloExtras);
         } catch (error) {
@@ -660,6 +699,28 @@ export async function connectDaemon({ home, kind = "ui", timeoutMs = 8000, clien
         if (!spawnLockOwner) spawnLockOwner = await acquireSpawnLock(resolvedHome);
         if (spawnLockOwner) {
           throwIfConnectAborted(signal);
+          // Re-check disk under the spawn lock before spawning: probe ANY live
+          // instance first so we never spawn a second daemon alongside one a
+          // racing client already started. If it is healthy we reuse it; if it
+          // is still stale/mismatched we route back through graceful replace
+          // (or stop at the single-rebuild cap) instead of double-spawning.
+          const latest = await readInstance(resolvedHome);
+          if (latest) {
+            const live = await tryConnect(latest).then(
+              (probe) => {
+                probe.destroy();
+                return true;
+              },
+              () => false,
+            );
+            if (live) {
+              const owner = spawnLockOwner;
+              spawnLockOwner = undefined;
+              await releaseSpawnLock(resolvedHome, owner);
+              data = latest;
+              continue;
+            }
+          }
           spawnDaemon(resolvedHome);
           spawned = true;
         }
@@ -678,10 +739,15 @@ export async function connectDaemon({ home, kind = "ui", timeoutMs = 8000, clien
   }
 }
 
-function markStaleDaemon(channel, data, expectedFingerprint) {
+function markStaleDaemon(channel, data, expectedFingerprint, expectedLoginSessionId) {
   channel.staleDaemon = true;
   channel.daemonFingerprint = data.fingerprint;
   channel.expectedFingerprint = expectedFingerprint;
+  if (expectedLoginSessionId) {
+    channel.staleLoginSession = true;
+    channel.daemonLoginSessionId = data.loginSessionId;
+    channel.expectedLoginSessionId = expectedLoginSessionId;
+  }
   return channel;
 }
 
@@ -793,7 +859,11 @@ async function ensureMain() {
         mcpPort: instance?.mcpPort,
         httpPort: instance?.httpPort ?? instance?.mcpPort,
         fingerprint: instance?.fingerprint,
+        ...(instance?.loginSessionId ? { loginSessionId: instance.loginSessionId } : {}),
         staleDaemon: channel.staleDaemon === true,
+        ...(channel.staleLoginSession ? { staleLoginSession: true } : {}),
+        ...(channel.daemonLoginSessionId ? { daemonLoginSessionId: channel.daemonLoginSessionId } : {}),
+        ...(channel.expectedLoginSessionId ? { expectedLoginSessionId: channel.expectedLoginSessionId } : {}),
       })}\n`,
     );
   } catch (error) {

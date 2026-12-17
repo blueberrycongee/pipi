@@ -1176,7 +1176,7 @@ async function ensureDaemonControl() {
   if (daemonControlChannel && !daemonControlChannel.conn.destroyed) return daemonControlChannel;
   if (daemonControlPromise) return daemonControlPromise;
   daemonControlPromise = (async () => {
-    const channel = await connectDaemon({ home: path.join(dataDir, "daemon"), kind: "cli", syncEvents: true, timeoutMs: 10_000 });
+    const channel = await connectDaemon({ home: path.join(dataDir, "daemon"), kind: "cli", persistent: true, syncEvents: true, timeoutMs: 10_000 });
     daemonControlChannel = channel;
     channel.onLine(handleDaemonControlMessage);
     let helloTimer;

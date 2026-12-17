@@ -101,6 +101,17 @@ function openSession(sessionId, config, instanceId) {
         onExit(code, signal) {
           sendExit(entry, code, signal);
         },
+        onChildProcess(event) {
+          if (!event || !Number.isInteger(event.pid) || event.pid <= 0) return;
+          write({
+            type: "child_process",
+            sessionId,
+            instanceId,
+            action: event.action === "exited" ? "exited" : "started",
+            pid: event.pid,
+            pgid: Number.isInteger(event.pgid) && event.pgid > 0 ? event.pgid : event.pid,
+          });
+        },
       });
     });
   } catch (error) {

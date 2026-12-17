@@ -298,6 +298,8 @@ export interface DaemonCallbacks {
   onExit?(): void;
   /** When true, compact hello defers `hydrateCompactHello()` until the caller triggers it after first paint. */
   deferCompactHydrate?: boolean;
+  /** Maximum time to wait for the initial `hello` record after transport open (defaults to 8000ms). */
+  helloTimeoutMs?: number;
 }
 
 const triggersSnapshot = (value: unknown): TriggersSnapshot | undefined => {
@@ -419,6 +421,7 @@ export class DaemonClient {
   private sessionControlOps: Array<{ type: "update"; session: DaemonSession } | { type: "remove"; sessionId: string }> = [];
   private sessionControlFlushQueued = false;
   private staleDaemon = false;
+  private daemonLoginSessionId?: string;
   private restartExpected = false;
   private compactHello = false;
   private hydratingCompactHello = false;
@@ -430,8 +433,37 @@ export class DaemonClient {
 
   static async connect(transport: Transport, callbacks: DaemonCallbacks): Promise<DaemonClient> {
     const client = new DaemonClient(transport, callbacks);
+    const helloTimeoutMs = callbacks.helloTimeoutMs ?? 8_000;
+    let helloTimer: ReturnType<typeof setTimeout> | undefined;
+    const clearHelloTimer = () => {
+      if (helloTimer !== undefined) {
+        clearTimeout(helloTimer);
+        helloTimer = undefined;
+      }
+    };
     const ready = new Promise<void>((resolve, reject) => {
-      client._hello = { resolve, reject };
+      client._hello = {
+        resolve: () => {
+          clearHelloTimer();
+          resolve();
+        },
+        reject: (error) => {
+          clearHelloTimer();
+          reject(error);
+        },
+      };
+      if (helloTimeoutMs > 0) {
+        helloTimer = setTimeout(() => {
+          helloTimer = undefined;
+          const waiting = client._hello;
+          if (!waiting) return;
+          client._hello = undefined;
+          try {
+            transport.kill();
+          } catch {}
+          waiting.reject(new Error("daemon hello timed out"));
+        }, helloTimeoutMs);
+      }
     });
     const splitter = createLineSplitter((line) => {
       try {
@@ -569,6 +601,7 @@ export class DaemonClient {
         const list = (msg.sessions as DaemonSession[]) ?? [];
         const catalogs = msg.catalogs && typeof msg.catalogs === "object" ? (msg.catalogs as Record<string, AgentCatalog>) : undefined;
         this.compactHello = msg.compact === true;
+        this.daemonLoginSessionId = typeof msg.loginSessionId === "string" && msg.loginSessionId ? msg.loginSessionId : undefined;
         this.sessions = new Map(list.map((s) => [s.id, s]));
         const triggers = triggersSnapshot(msg.triggers);
         const channels = channelsMapSnapshot(msg.channels);
@@ -928,9 +961,14 @@ export class DaemonClient {
     return this.staleDaemon;
   }
 
-  async restartIfIdle(): Promise<boolean> {
+  loginSessionId(): string | undefined {
+    return this.daemonLoginSessionId;
+  }
+
+  async restartIfIdle(options?: { respectTriggers?: boolean; timeoutMs?: number }): Promise<boolean> {
     try {
-      const res = await this.call<{ shuttingDown?: boolean }>("shutdown_if_idle", {}, false, 1500);
+      const payload = options?.respectTriggers ? { respectTriggers: true } : {};
+      const res = await this.call<{ shuttingDown?: boolean }>("shutdown_if_idle", payload, false, options?.timeoutMs ?? 1500);
       if (res.shuttingDown !== true) return false;
       this.restartExpected = true;
       return true;

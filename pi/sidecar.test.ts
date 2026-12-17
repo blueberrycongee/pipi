@@ -8,10 +8,12 @@ import { PROVIDERS } from "./providers";
 import {
   COPY_RUNTIME_SCRIPT,
   DIRECT_NODE_COMMANDS,
+  daemonNeedsSessionEnsure,
   fileUrlToLocalPath,
   SIDECAR_ASSETS,
   SidecarError,
   materializeSidecarFiles,
+  parseMacosLoginSessionProbe,
   preferredNodeLauncher,
   runtimeLeafName,
   runtimeTargetForPlatform,
@@ -160,6 +162,7 @@ test("the sidecar asset manifest maps each helper to its own bundled asset URL",
   for (const name of [
     "daemon-link.mjs",
     "daemon-client.mjs",
+    "macos-session.mjs",
     "pipi-daemon.mjs",
     "external-agent.mjs",
     "launch-pi.mjs",
@@ -292,4 +295,17 @@ test("openUrl manifest schemes include https and tailscale for zero-relay mobile
 test("the runtime copy helper remains one valid node -e script", () => {
   expect(COPY_RUNTIME_SCRIPT).not.toContain("\n");
   expect(COPY_RUNTIME_SCRIPT).toContain("'\\n'");
+});
+
+test("macOS login session probe parses Aqua audit session IDs and skips non-Aqua sessions", () => {
+  const aquaProbe = "Aqua\n---\npid/500 = {\n\tsecurity context = {\n\t\tuid = 501\n\t\tasid = 100021\n\t}\n}\n";
+  const backgroundProbe = "Background\n---\npid/500 = {\n\tsecurity context = {\n\t\tuid = 501\n\t\tasid = 100053\n\t}\n}\n";
+  const strayAsidProbe = "Aqua\n---\npid/500 = {\n\tasid = 999999\n\tsecurity context = {\n\t\tuid = 501\n\t}\n}\n";
+  expect(parseMacosLoginSessionProbe(aquaProbe)).toBe("aqua:100021");
+  expect(parseMacosLoginSessionProbe(backgroundProbe)).toBe(undefined);
+  expect(parseMacosLoginSessionProbe(strayAsidProbe)).toBe(undefined);
+  expect(daemonNeedsSessionEnsure({ loginSessionId: "aqua:100021" }, "aqua:100021")).toBe(false);
+  expect(daemonNeedsSessionEnsure({ loginSessionId: "aqua:100021" }, "aqua:100042")).toBe(true);
+  expect(daemonNeedsSessionEnsure({}, "aqua:100042")).toBe(true);
+  expect(daemonNeedsSessionEnsure({ loginSessionId: "aqua:100021" }, undefined)).toBe(false);
 });

@@ -34,7 +34,7 @@ import http from "node:http";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { StringDecoder } from "node:string_decoder";
 import { EventEmitter } from "node:events";
 import { fileURLToPath } from "node:url";
@@ -45,6 +45,7 @@ import { createFileFactsCache, DEFAULT_MEDIA_CACHE_MAX_BYTES, materializeMediaCa
 import { pipiProjectListPath, pipiWorktreeBaseCwd } from "./worktree-path.mjs";
 import { isEphemeralWorkspacePath, normalizeWorkspaceDir, workspaceListPath } from "./workspace-path.mjs";
 import { daemonHome, sidecarFingerprint } from "./daemon-client.mjs";
+import { currentMacosLoginSessionId, normalizeMacosLoginSessionId } from "./macos-session.mjs";
 import { cursorOffset, indexEntry, loadIndex, readIndexedAnswer, readSessionFileFull, readSessionFromIndex, saveIndex, titleWords } from "./session-index.mjs";
 import { isCanonicalTurnBoundary, tailMessagesByTurns } from "./session-heal-core.mjs";
 import {
@@ -117,6 +118,10 @@ import {
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DAEMON_FINGERPRINT = sidecarFingerprint(__dirname);
+const DAEMON_LOGIN_SESSION_ID =
+  typeof process.env.PIPI_DAEMON_LOGIN_SESSION_ID === "string"
+    ? normalizeMacosLoginSessionId(process.env.PIPI_DAEMON_LOGIN_SESSION_ID)
+    : currentMacosLoginSessionId();
 const PI_EXTENSION = path.join(__dirname, "pipi-orchestrator-extension.mjs");
 const EXTERNAL_AGENT = path.join(__dirname, "external-agent.mjs");
 const EXTERNAL_BRIDGE_HOST = path.join(__dirname, "external-bridge-host.mjs");
@@ -167,7 +172,8 @@ const positiveEnvNumber = (name, fallback) => {
 export const IDLE_UNLOAD_MS = positiveEnvNumber("PIPI_DAEMON_IDLE_UNLOAD_MS", 8 * 60_000);
 export const CHILD_IDLE_UNLOAD_MS = positiveEnvNumber("PIPI_DAEMON_CHILD_IDLE_UNLOAD_MS", 75_000);
 export const IDLE_UNLOAD_SWEEP_MS = Math.min(30_000, IDLE_UNLOAD_MS, CHILD_IDLE_UNLOAD_MS);
-const WINDOWLESS_EXIT_MS = positiveEnvNumber("PIPI_DAEMON_IDLE_EXIT_MS", 2 * 60_000);
+const WINDOWLESS_EXIT_MS = positiveEnvNumber("PIPI_DAEMON_IDLE_EXIT_MS", 15_000);
+const CONTROL_HANDSHAKE_TIMEOUT_MS = positiveEnvNumber("PIPI_DAEMON_HANDSHAKE_TIMEOUT_MS", 10_000);
 const HOME_WATCHDOG_MS = positiveEnvNumber("PIPI_DAEMON_HOME_WATCHDOG_MS", 60_000);
 const MAX_LOADED_PER_TREE = Math.floor(positiveEnvNumber("PIPI_DAEMON_MAX_LOADED_PER_TREE", 4));
 const MAX_LOADED_IDLE = Math.floor(positiveEnvNumber("PIPI_DAEMON_MAX_LOADED_IDLE", 6));
@@ -211,7 +217,7 @@ const config = {
   worktreeDefault: false,
   meshAutoTrust: true, // same-account computers may discover and trust one another as mesh peers
   mobileBeta: initialMobileBeta, // fail-closed unless env/config explicitly unlocks the desktop mesh
-  linger: false, // default follows the last window: exit 2 min after windows close & runs finish
+  linger: false, // default follows the last window: exit promptly after windows close & runs finish
   workspaces: [], // the project folders open in the app's sidebar, for workspaces_list
   sessionChoices: {}, // per-agent last model/thinking choice, pre-applied onto fresh/standby sessions
   autoRetry: undefined,
@@ -2657,13 +2663,16 @@ function clearGroupTurnsForGroupPersona(groupId, personaId) {
 }
 
 function dropGroupDeliveries(groupId, sessionFilter) {
+  let dropped = false;
   for (const session of sessions.values()) {
     if (sessionFilter && !sessionFilter(session)) continue;
     const kept = session.deliverQueue.filter((item) => groupInitiatorId(item.initiator) !== groupId);
     if (kept.length === session.deliverQueue.length) continue;
     session.deliverQueue.splice(0, session.deliverQueue.length, ...kept);
     persistDeliveries(session);
+    dropped = true;
   }
+  if (dropped) checkWindowlessExit();
 }
 
 function normalizeGroupPersonaIds(input) {
@@ -2901,6 +2910,7 @@ function buildSession(spec) {
     internalPending: new Map(),
     pendingDialogs: new Map(),
     pendingPrompts: new Set(),
+    runningBash: new Set(),
     commandRoutes: new Map(),
     pendingQueue: { steering: [], followUp: [] },
     liveReplay: [],
@@ -4093,6 +4103,7 @@ let externalBridgeInstanceSeq = 0;
 const externalBridgeHost = {
   proc: undefined,
   sessions: new Map(), // sessionId -> { proc }
+  trackedChildGroups: new Map(), // pgid -> { pid, pgid, sessionId, instanceId }
   errBuf: "",
 };
 
@@ -4199,6 +4210,22 @@ function handleExternalBridgeHostFrame(line) {
     return;
   }
   const sessionId = typeof frame.sessionId === "string" ? frame.sessionId : "";
+  if (frame.type === "child_process") {
+    const pid = Number(frame.pid);
+    const pgid = Number(frame.pgid || frame.pid);
+    if (Number.isInteger(pid) && pid > 0 && Number.isInteger(pgid) && pgid > 0) {
+      if (frame.action === "exited") {
+        // Keep tracking the process group while owned descendants are still alive
+        // so daemon shutdown or bridge-host crash can still reap the whole group.
+        if (!ownedProcessGroupAlive(pgid)) {
+          externalBridgeHost.trackedChildGroups.delete(pgid);
+        }
+      } else {
+        externalBridgeHost.trackedChildGroups.set(pgid, { pid, pgid, sessionId, instanceId: frame.instanceId });
+      }
+    }
+    return;
+  }
   const entry = externalBridgeHost.sessions.get(sessionId);
   if (!entry) return;
   if (frame.instanceId !== undefined && entry.instanceId !== frame.instanceId) return;
@@ -4253,6 +4280,9 @@ function ensureExternalBridgeHost(env) {
   });
   child.on("exit", (code, signal) => {
     if (externalBridgeHost.proc === child) externalBridgeHost.proc = undefined;
+    const orphanedGroups = [...externalBridgeHost.trackedChildGroups.values()];
+    externalBridgeHost.trackedChildGroups.clear();
+    if (orphanedGroups.length) reapTrackedBridgeChildGroups(orphanedGroups);
     const tail = externalBridgeHost.errBuf.trim();
     externalBridgeHost.outBuf = "";
     externalBridgeHost.errBuf = "";
@@ -4298,10 +4328,14 @@ function openSharedExternalProcess(session, spec, env) {
 
 function shutdownExternalBridgeHost() {
   const host = externalBridgeHost.proc;
-  if (!host || host.killed) return;
+  if (!host || host.killed) return undefined;
   try {
     sendExternalBridgeHost({ op: "shutdown" });
   } catch {}
+  try {
+    host.stdin?.end?.();
+  } catch {}
+  return host;
 }
 
 /** Spawns (or revives) the session's agent process (single-flight across concurrent callers). */
@@ -4414,6 +4448,7 @@ async function startProcess(session) {
         session.errBuf = "";
         session.exitExpected = false;
         session.pendingPrompts?.clear();
+        session.runningBash?.clear();
         for (const entry of session.internalPending.values()) {
           clearTimeout(entry.timer);
           entry.resolve(undefined);
@@ -4428,6 +4463,7 @@ async function startProcess(session) {
       session.backgroundWatch = false;
       clearPendingDialogs(session, { notify: true });
       session.pendingPrompts?.clear();
+      session.runningBash?.clear();
       session.commandRoutes?.clear();
       session.tailRequests?.clear();
       session.pendingQueue = { steering: [], followUp: [] };
@@ -4477,6 +4513,7 @@ async function startProcess(session) {
       // only after `starting` is cleared; otherwise they would bypass the queue
       // (or sit in it forever when this start was not itself a revive).
       flushDeliveries(session);
+      checkWindowlessExit();
     }
   }
 }
@@ -4503,12 +4540,75 @@ function discoverFile(session) {
   return p;
 }
 
+/**
+ * Verifies on POSIX that process group `pgid` still has live processes owned
+ * by this user before signalling `-pgid`, preventing blind negative-PID kills
+ * against an already-empty or reused process group.
+ */
+function ownedProcessGroupAlive(pgid) {
+  if (process.platform === "win32" || !Number.isInteger(pgid) || pgid <= 0) return false;
+  const selfUid = typeof process.getuid === "function" ? process.getuid() : undefined;
+  try {
+    const out = execFileSync("/bin/ps", ["-o", "pid=,pgid=,uid=", "-g", String(pgid)], {
+      encoding: "utf8",
+      timeout: 500,
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    for (const raw of out.split(/\r?\n/)) {
+      const cols = raw.trim().split(/\s+/);
+      if (cols.length < 3) continue;
+      const pid = Number(cols[0]);
+      const grp = Number(cols[1]);
+      const uid = Number(cols[2]);
+      if (grp !== pgid || !Number.isInteger(pid) || pid <= 0 || pid === process.pid) continue;
+      if (selfUid !== undefined && uid !== selfUid) continue;
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+function reapTrackedBridgeChildGroups(entries) {
+  for (const entry of entries) {
+    const pgid = Number(entry?.pgid || entry?.pid);
+    const pid = Number(entry?.pid);
+    if (!Number.isInteger(pgid) || pgid <= 0) continue;
+    if (process.platform === "win32") {
+      if (Number.isInteger(pid) && pid > 0) {
+        try {
+          const systemRoot = process.env.SystemRoot || process.env.SYSTEMROOT || process.env.windir;
+          const taskkillCommand = systemRoot ? path.win32.join(systemRoot, "System32", "taskkill.exe") : "taskkill.exe";
+          const taskkill = spawn(taskkillCommand, ["/pid", String(pid), "/T", "/F"], { stdio: "ignore", windowsHide: true });
+          taskkill.on("error", () => {});
+          taskkill.unref();
+        } catch {}
+      }
+      continue;
+    }
+    if (!ownedProcessGroupAlive(pgid)) continue;
+    try {
+      process.kill(-pgid, "SIGKILL");
+    } catch {}
+  }
+}
+
 function signalProcessTree(proc, signal) {
   if (!proc) return;
   if (process.platform === "win32") {
     try {
       proc.kill(signal);
     } catch {}
+    return;
+  }
+  const exited = processExited(proc);
+  if (exited) {
+    if (proc.pid && ownedProcessGroupAlive(proc.pid)) {
+      try {
+        process.kill(-proc.pid, signal);
+      } catch {}
+    }
     return;
   }
   try {
@@ -4522,14 +4622,17 @@ function signalProcessTree(proc, signal) {
 }
 
 function killProcessTreeHard(proc) {
+  if (!proc) return;
   if (process.platform === "win32" && proc?.pid) {
-    try {
-      const systemRoot = process.env.SystemRoot || process.env.SYSTEMROOT || process.env.windir;
-      const taskkillCommand = systemRoot ? path.win32.join(systemRoot, "System32", "taskkill.exe") : "taskkill.exe";
-      const taskkill = spawn(taskkillCommand, ["/pid", String(proc.pid), "/T", "/F"], { stdio: "ignore", windowsHide: true });
-      taskkill.on("error", () => {});
-      taskkill.unref();
-    } catch {}
+    if (!processExited(proc)) {
+      try {
+        const systemRoot = process.env.SystemRoot || process.env.SYSTEMROOT || process.env.windir;
+        const taskkillCommand = systemRoot ? path.win32.join(systemRoot, "System32", "taskkill.exe") : "taskkill.exe";
+        const taskkill = spawn(taskkillCommand, ["/pid", String(proc.pid), "/T", "/F"], { stdio: "ignore", windowsHide: true });
+        taskkill.on("error", () => {});
+        taskkill.unref();
+      } catch {}
+    }
   }
   signalProcessTree(proc, "SIGKILL");
 }
@@ -4852,6 +4955,7 @@ function setStopping(session, stopping) {
   if (session.stopping === stopping) return;
   session.stopping = stopping;
   pushSession(session);
+  if (!stopping) checkWindowlessExit();
 }
 
 /** Tell the trigger engine how a turn its events woke ended, once per turn. */
@@ -5488,8 +5592,16 @@ function handleChildRecord(session, line) {
     record = undefined;
   }
   const rawRecordId = record && typeof record.id === "string" ? record.id : undefined;
-  if (record?.type === "response" && rawRecordId) {
-    session.pendingPrompts?.delete(rawRecordId);
+  if (record?.type === "response") {
+    let workCleared = false;
+    const isPromptCommand = record.command === "prompt" || record.command === "steer" || record.command === "follow_up";
+    const clearsPendingPrompt = !isPromptCommand || record.success === false || record.data?.disposition === "handled";
+    if (rawRecordId && clearsPendingPrompt && session.pendingPrompts?.delete(rawRecordId)) workCleared = true;
+    if (rawRecordId && session.runningBash?.delete(rawRecordId)) workCleared = true;
+    if (record.command === "bash" && session.runningBash?.delete("__anon_bash__")) workCleared = true;
+    if (workCleared) checkWindowlessExit();
+  } else if (record?.type === "agent_start") {
+    session.pendingPrompts?.clear();
   }
   if (record?.type === "response" && record.command === "new_session") {
     let matched = false;
@@ -6697,13 +6809,18 @@ function observeWrite(session, line, writer) {
     session.pendingQueue = { steering: [], followUp: [] };
     return;
   }
+  if (record.type === "bash") {
+    const key = typeof record.id === "string" && record.id ? record.id : "__anon_bash__";
+    session.runningBash?.add(key);
+    return;
+  }
   if (record.type === "prompt" || record.type === "steer" || record.type === "follow_up") {
     // New work ends the durable intentional-stop marker, whoever wrote it.
     if (session.stopRequested) {
       session.stopRequested = false;
       pushSession(session);
     }
-    if (typeof record.id === "string") session.pendingPrompts?.add(record.id);
+    session.pendingPrompts?.add(typeof record.id === "string" && record.id ? record.id : "__anon_prompt__");
     // A prompt written by an attached client (the UI) or the daemon itself.
     if (!String(record.id ?? "").startsWith(INTERNAL_PREFIX)) {
       noteHumanIntervention(session.id, record.message);
@@ -6742,6 +6859,7 @@ function silentBackgroundAck(session, answer) {
 
 function onSettled(session, record) {
   setStopping(session, false);
+  session.pendingPrompts?.clear();
   clearPendingDialogs(session, { notify: true });
   session.pendingQueue = { steering: [], followUp: [] };
   session.l2RepairAttemptedThisTurn = false;
@@ -7189,6 +7307,7 @@ function flushDeliveries(session) {
     if (rest.length) session.deliverQueue.unshift(...rest);
     persistDeliveries(session);
     if (session.deliverQueue.length) flushDeliveries(session);
+    else checkWindowlessExit();
     return;
   }
   if (!writePrompt(session, text, initiator, images, causes)) {
@@ -9710,7 +9829,13 @@ function sessionsInTree(caller) {
 }
 
 function stopSettled(target) {
-  return target.status !== "working" && target.status !== "blocked" && !target.starting && !(target.pendingPrompts?.size > 0);
+  return (
+    target.status !== "working" &&
+    target.status !== "blocked" &&
+    !target.starting &&
+    !(target.pendingPrompts?.size > 0) &&
+    !(target.runningBash?.size > 0)
+  );
 }
 
 /** Waits for the run itself — not merely the abort command's acknowledgement — to yield. */
@@ -9746,6 +9871,8 @@ function hardStopTarget(target) {
   target.suppressStopDelivery = true;
   clearPendingDialogs(target, { notify: true });
   target.pendingQueue = { steering: [], followUp: [] };
+  target.pendingPrompts?.clear();
+  target.runningBash?.clear();
   target.backgroundWatch = false;
   target.loaded = false;
   setStopping(target, false);
@@ -9753,6 +9880,7 @@ function hardStopTarget(target) {
   pushSession(target);
   resolveWaiters(target);
   killProcess(target, { force: true });
+  checkWindowlessExit();
 }
 
 function clearDeliveriesForStop(target, groupId) {
@@ -9762,11 +9890,13 @@ function clearDeliveriesForStop(target, groupId) {
     const removed = target.deliverQueue.length - kept.length;
     target.deliverQueue.splice(0, target.deliverQueue.length, ...kept);
     persistDeliveries(target);
+    checkWindowlessExit();
     return removed;
   }
   const removed = target.deliverQueue.length;
   if (removed) target.deliverQueue.length = 0;
   persistDeliveries(target);
+  if (removed) checkWindowlessExit();
   return removed;
 }
 
@@ -10862,6 +10992,7 @@ function websocketControlConnection(socket, head = Buffer.alloc(0)) {
   // Bytes the upgrade already read belong to the frame stream, in order.
   if (head.length) reader.push(head);
   socket.on("data", (chunk) => reader.push(chunk));
+  socket.on("end", () => conn.destroy());
   socket.on("close", () => {
     if (!conn.destroyed) {
       conn.destroyed = true;
@@ -11666,9 +11797,16 @@ async function controlOp(conn, msg) {
         if (!writeLine(session, line)) {
           try {
             const parsedOut = JSON.parse(line);
+            const outId = typeof parsedOut?.id === "string" && parsedOut.id ? parsedOut.id : undefined;
             if (parsedOut?.type === "new_session") {
-              if (typeof parsedOut.id === "string" && parsedOut.id) session.pendingNewSessions?.delete(parsedOut.id);
+              if (outId) session.pendingNewSessions?.delete(outId);
               else if ((session.pendingAnonymousNewSessions || 0) > 0) session.pendingAnonymousNewSessions--;
+            } else if (parsedOut?.type === "prompt" || parsedOut?.type === "steer" || parsedOut?.type === "follow_up") {
+              session.pendingPrompts?.delete(outId ?? "__anon_prompt__");
+              checkWindowlessExit();
+            } else if (parsedOut?.type === "bash") {
+              session.runningBash?.delete(outId ?? "__anon_bash__");
+              checkWindowlessExit();
             }
           } catch {}
         }
@@ -12688,11 +12826,14 @@ async function controlOp(conn, msg) {
         respondError(conn, id, "ui client required");
         return;
       }
-      if (!hasActiveRuns()) {
+      const respectTriggers = msg.respectTriggers === true;
+      if (canShutdownIfIdle(conn, { respectTriggers })) {
         respond(conn, id, "ok", { shuttingDown: true });
-        setTimeout(() => shutdownDaemon(), 25).unref?.();
+        setTimeout(() => {
+          if (canShutdownIfIdle(conn, { respectTriggers })) shutdownDaemon();
+        }, 25).unref?.();
       } else {
-        pendingUpgrade = true;
+        if (!respectTriggers) pendingUpgrade = true;
         respond(conn, id, "ok", { shuttingDown: false, deferred: true });
       }
       return;
@@ -12868,13 +13009,40 @@ let shutdownDaemon = () => process.exit(0);
 
 function hasActiveRuns() {
   for (const s of sessions.values()) {
-    if ((s.loaded && (s.status === "working" || s.status === "blocked" || s.backgroundWatch)) || s.deliverQueue.length > 0 || s.starting) return true;
+    if (
+      (s.loaded && (s.status === "working" || s.status === "blocked" || s.backgroundWatch)) ||
+      s.stopping === true ||
+      (s.pendingPrompts?.size ?? 0) > 0 ||
+      (s.runningBash?.size ?? 0) > 0 ||
+      s.deliverQueue.length > 0 ||
+      s.starting
+    ) {
+      return true;
+    }
   }
   return false;
 }
 
 function hasInFlightWork() {
   return hasActiveRuns() || activeMcpRequests > 0;
+}
+
+function hasOtherLiveWatchers(excludeConn) {
+  for (const other of controlClients) {
+    if (other === excludeConn) continue;
+    if (other.kind === "ui" || other.kind === "device" || other.persistent === true) return true;
+  }
+  return false;
+}
+
+function canShutdownIfIdle(requestingConn, { respectTriggers = false } = {}) {
+  if (hasInFlightWork()) return false;
+  if (!respectTriggers) return true;
+  if (config.linger) return false;
+  if (pendingControlConnections.size > 0) return false;
+  if (hasOtherLiveWatchers(requestingConn)) return false;
+  if (triggerEngine.active()) return false;
+  return true;
 }
 
 function clearWindowlessTimer() {
@@ -12949,6 +13117,19 @@ async function controlConnection(conn) {
   conn.setEncoding("utf8");
   let buf = "";
   let greeted = false;
+  let handshakeTimer = setTimeout(() => {
+    handshakeTimer = undefined;
+    if (greeted) return;
+    try {
+      conn.destroy();
+    } catch {}
+  }, CONTROL_HANDSHAKE_TIMEOUT_MS);
+  handshakeTimer.unref?.();
+  const clearHandshakeTimer = () => {
+    if (!handshakeTimer) return;
+    clearTimeout(handshakeTimer);
+    handshakeTimer = undefined;
+  };
   conn.attachedSessions = new Set();
   conn.viewingSessions = new Set();
   conn.viewingPrefs = new Map();
@@ -12986,7 +13167,9 @@ async function controlConnection(conn) {
           return;
         }
         greeted = true;
+        clearHandshakeTimer();
         conn.kind = msg.kind === "cli" || msg.kind === "device" ? msg.kind : "ui";
+        conn.persistent = msg.persistent === true;
         conn.clientScope = clientScope;
         conn.wantsSyncEvents = msg.syncEvents === true;
         conn.compactHello = msg.compactHello === true;
@@ -13008,6 +13191,7 @@ async function controlConnection(conn) {
           config: publicConfig(),
           ...(compact ? {} : { catalogs: publicCatalogs() }),
           clientScope,
+          ...(DAEMON_LOGIN_SESSION_ID ? { loginSessionId: DAEMON_LOGIN_SESSION_ID } : {}),
           sync: { epoch: syncLog.epoch, cursor: syncLog.cursor(), capacity: syncLog.capacity },
           triggers: triggersSnapshot(conn),
           wechat: channelRegistry.cachedStatus("wechat", clientScope),
@@ -13031,6 +13215,7 @@ async function controlConnection(conn) {
   const drop = () => {
     if (dropped) return;
     dropped = true;
+    clearHandshakeTimer();
     clearOutBatches(conn);
     for (const sessionId of conn.attachedSessions ?? []) {
       const held = sessions.get(sessionId);
@@ -13560,6 +13745,7 @@ async function loadRegistry() {
           internalPending: new Map(),
           pendingDialogs: new Map(),
           pendingPrompts: new Set(),
+          runningBash: new Set(),
           commandRoutes: new Map(),
           pendingQueue: { steering: [], followUp: [] },
           deliverQueue: [],
@@ -13781,6 +13967,7 @@ export function isUnloadableIdleSession(s) {
     !s.backgroundWatch &&
     s.attached.size === 0 &&
     !(s.pendingPrompts?.size > 0) &&
+    !(s.runningBash?.size > 0) &&
     s.deliverQueue.length === 0
   );
 }
@@ -13905,6 +14092,7 @@ async function main() {
     token: CONTROL_TOKEN,
     started: now(),
     fingerprint: DAEMON_FINGERPRINT,
+    ...(DAEMON_LOGIN_SESSION_ID ? { loginSessionId: DAEMON_LOGIN_SESSION_ID } : {}),
     sidecarDir: __dirname,
   };
   // daemon.json carries the control token — full session authority; owner-read only.
@@ -13979,11 +14167,20 @@ async function main() {
         }
         atomicWriteFileSync(REGISTRY_FILE, snapshotLines.length ? `${snapshotLines.join("\n")}\n` : `${REGISTRY_EMPTY_MARKER}\n`);
       } catch {}
+      const bridgeHost = shutdownExternalBridgeHost();
+      if (bridgeHost) shutdownProcs.push(bridgeHost);
+      const trackedBridgeGroups = [...externalBridgeHost.trackedChildGroups.values()];
       await reapShutdownProcesses(shutdownProcs);
-      shutdownExternalBridgeHost();
+      if (trackedBridgeGroups.length) {
+        externalBridgeHost.trackedChildGroups.clear();
+        reapTrackedBridgeChildGroups(trackedBridgeGroups);
+      }
       await shutdownMemoryStorage();
       try {
-        fs.rmSync(INSTANCE_FILE, { force: true });
+        const current = JSON.parse(fs.readFileSync(INSTANCE_FILE, "utf8"));
+        if (current?.pid === process.pid && current?.controlPort === controlPort && current?.token === CONTROL_TOKEN) {
+          fs.rmSync(INSTANCE_FILE, { force: true });
+        }
       } catch {}
       process.exit(0);
     })();
@@ -14008,7 +14205,7 @@ async function main() {
   }
 
   homeWatchdogTimer = setInterval(() => {
-    checkDaemonHomeWatchdog();
+    if (!checkDaemonHomeWatchdog()) checkWindowlessExit();
   }, HOME_WATCHDOG_MS);
   homeWatchdogTimer.unref?.();
   if (!checkDaemonHomeWatchdog()) checkWindowlessExit();

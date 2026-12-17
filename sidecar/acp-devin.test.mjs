@@ -329,3 +329,188 @@ test("Devin session/load AUTH_REQUIRED authenticates and retries the same thread
   assert.equal(calls.includes("session/new"), false, `must not blank the saved thread through session/new: ${calls.join(",")}`);
   assert.equal(calls.at(-1), "session/prompt");
 });
+
+test("failed set_model and set_thinking_level roll back currentModel and thinkingLevel so subsequent calls stay on the healthy model", async (t) => {
+  const fusionId = "fusion-claude-opus-5-5-medium-sidekick-swe-2-high";
+  const bridge = startBridge(t, {
+    FAKE_DEVIN_DEFAULT_MODEL: "swe-2-1-medium",
+    FAKE_DEVIN_REJECT_MODEL: fusionId,
+    FAKE_DEVIN_REJECT_EFFORT: "xhigh",
+  });
+  await bridge.ok({ type: "get_available_models" });
+  await bridge.ok({ type: "set_thinking_level", level: "high" });
+  let state = await bridge.ok({ type: "get_state" });
+  assert.equal(state.model.id, "swe-2-1-medium");
+  assert.equal(state.thinkingLevel, "high");
+
+  // Switching to Fusion fails at AssignModel; currentModel & thinkingLevel must roll back.
+  const failedModel = await bridge.send({ type: "set_model", provider: "devin", modelId: fusionId });
+  assert.equal(failedModel.success, false);
+  assert.match(failedModel.error, /Could not determine pairing/);
+
+  state = await bridge.ok({ type: "get_state" });
+  assert.equal(state.model.id, "swe-2-1-medium", "currentModel must roll back to the previous working model");
+  assert.equal(state.thinkingLevel, "high", "thinkingLevel must remain unchanged after failed set_model");
+
+  // A rejected set_thinking_level must also roll back cleanly.
+  const failedEffort = await bridge.send({ type: "set_thinking_level", level: "xhigh" });
+  assert.equal(failedEffort.success, false);
+  assert.match(failedEffort.error, /Rejected thinking level/);
+  state = await bridge.ok({ type: "get_state" });
+  assert.equal(state.thinkingLevel, "high", "thinkingLevel must roll back after failed set_thinking_level");
+
+  // Adjusting thinking level and sending a prompt afterwards continue using the original healthy model.
+  await bridge.ok({ type: "set_thinking_level", level: "max" });
+  state = await bridge.ok({ type: "get_state" });
+  assert.equal(state.model.id, "swe-2-1-medium");
+  assert.equal(state.thinkingLevel, "max");
+
+  await bridge.ok({ type: "prompt", message: "verify healthy model" });
+  const deadline = Date.now() + 5000;
+  let echoed;
+  while (Date.now() < deadline) {
+    const update = bridge.records.find(
+      (r) => r.type === "message_update" && r.assistantMessageEvent?.type === "text_delta" && r.assistantMessageEvent.delta?.includes("verify healthy model"),
+    );
+    if (update) {
+      echoed = JSON.parse(update.assistantMessageEvent.delta);
+      break;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  assert.ok(echoed, "prompt succeeded on the original healthy model");
+  assert.equal(echoed.model, "swe-2-1-medium", "prompt must run on the rolled-back healthy model, never the failed Fusion model");
+  assert.equal(echoed.effort, "max");
+});
+
+test("partial set_model failure (model succeeds, effort rejected) compensates back to previous model, effort, and speed config", async (t) => {
+  const bridge = startBridge(t, {
+    FAKE_DEVIN_DEFAULT_MODEL: "gpt-6-sol-medium",
+    FAKE_DEVIN_REJECT_EFFORT: "xhigh",
+  });
+  await bridge.ok({ type: "get_available_models" });
+  await bridge.ok({ type: "set_thinking_level", level: "high" });
+  await bridge.ok({ type: "set_model_config", configId: "speed", value: "fast" });
+  let state = await bridge.ok({ type: "get_state" });
+  assert.equal(state.model.id, "gpt-6-sol-medium");
+  assert.equal(state.thinkingLevel, "high");
+  assert.equal(state.modelConfigs.find((c) => c.id === "speed")?.currentValue, "fast");
+  const beforeModelsChanged = bridge.records.filter((r) => r.type === "models_changed").length;
+
+  // Switching to claude-fable-5-2 with alias effort `xhigh` succeeds on model switch (resetting speed to standard),
+  // then fails on thought_level=xhigh. Compensating rollback must restore model, effort, AND speed=fast!
+  const res = await bridge.send({ type: "set_model", provider: "devin", modelId: "claude-fable-5-2-xhigh" });
+  assert.equal(res.success, false);
+  assert.match(res.error, /Rejected thinking level xhigh/);
+
+  state = await bridge.ok({ type: "get_state" });
+  assert.equal(state.model.id, "gpt-6-sol-medium", "compensating rollback restores previous model");
+  assert.equal(state.thinkingLevel, "high", "compensating rollback restores previous thinking level");
+  assert.equal(state.modelConfigs.find((c) => c.id === "speed")?.currentValue, "fast", "compensating rollback restores speed=fast");
+  const afterModelsChanged = bridge.records.filter((r) => r.type === "models_changed").length;
+  assert.ok(afterModelsChanged - beforeModelsChanged <= 1, "intermediate switched model must not leak extra models_changed broadcasts");
+
+  await bridge.ok({ type: "prompt", message: "confirm compensated server model" });
+  const deadline = Date.now() + 5000;
+  let echoed;
+  while (Date.now() < deadline) {
+    const update = bridge.records.find(
+      (r) => r.type === "message_update" && r.assistantMessageEvent?.type === "text_delta" && r.assistantMessageEvent.delta?.includes("confirm compensated server model"),
+    );
+    if (update) {
+      echoed = JSON.parse(update.assistantMessageEvent.delta);
+      break;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  assert.equal(echoed?.model, "gpt-6-sol-medium", "remote engine itself rolled back to gpt-6-sol-medium");
+  assert.equal(echoed?.effort, "high");
+  assert.equal(echoed?.speed, "fast", "remote engine itself restored speed=fast");
+});
+
+test("partial set_model rollback failure reports truthfully and keeps local state synced to live engine model", async (t) => {
+  const bridge = startBridge(t, {
+    FAKE_DEVIN_DEFAULT_MODEL: "swe-2-1-medium",
+    // Reject switching BACK to swe-2-1-medium during compensation, and reject effort xhigh.
+    FAKE_DEVIN_REJECT_MODEL: "swe-2-1-medium",
+    FAKE_DEVIN_REJECT_EFFORT: "xhigh",
+  });
+  await bridge.ok({ type: "get_available_models" });
+  const res = await bridge.send({ type: "set_model", provider: "devin", modelId: "gpt-6-sol-xhigh" });
+  assert.equal(res.success, false);
+  assert.match(res.error, /model rollback failed; engine remains on gpt-6-sol-medium/);
+  const state = await bridge.ok({ type: "get_state" });
+  assert.equal(state.model.id, "gpt-6-sol-medium", "local state must truthfully match the live engine model when rollback fails");
+});
+
+test("concurrent failing set_model calls serialize cleanly and switch_session guards stale commits/rollbacks", async (t) => {
+  const fusionId = "fusion-claude-opus-5-5-medium-sidekick-swe-2-high";
+  const bridge = startBridge(t, {
+    FAKE_DEVIN_DEFAULT_MODEL: "swe-2-1-medium",
+    FAKE_DEVIN_REJECT_MODEL: `${fusionId},claude-fable-5-2-medium`,
+    FAKE_DEVIN_MODEL_DELAY_MS: "60",
+  });
+  await bridge.ok({ type: "get_available_models" });
+
+  // Concurrent failing set_model(B) + set_model(C): both reject and leave model A intact.
+  const [resB, resC] = await Promise.all([
+    bridge.send({ type: "set_model", provider: "devin", modelId: fusionId }),
+    bridge.send({ type: "set_model", provider: "devin", modelId: "claude-fable-5-2-medium" }),
+  ]);
+  assert.equal(resB.success, false);
+  assert.equal(resC.success, false);
+  assert.equal((await bridge.ok({ type: "get_state" })).model.id, "swe-2-1-medium");
+
+  // Switching session while BOTH an in-flight set_model AND a queued backlog set_model
+  // exist must reject both stale calls without polluting the newly switched session.
+  const work = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-devin-epoch-"));
+  t.after(() => fs.rmSync(work, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
+  const otherSession = path.join(work, "other.pipi-agent.jsonl");
+  fs.writeFileSync(
+    otherSession,
+    `${JSON.stringify({ type: "pipi_external_session", version: 2, id: "other", driver: "acp", agentId: "devin", cwd: work, model: { provider: "devin", id: "gemini-4-carbon-medium" } })}\n`,
+  );
+  const inFlight = bridge.send({ type: "set_model", provider: "devin", modelId: "gpt-6-sol-medium" });
+  const queuedBacklog = bridge.send({ type: "set_model", provider: "devin", modelId: "adaptive" });
+  await new Promise((resolve) => setTimeout(resolve, 15));
+  await bridge.ok({ type: "switch_session", sessionPath: otherSession });
+  const [staleRes, backlogRes] = await Promise.all([inFlight, queuedBacklog]);
+  assert.equal(staleRes.success, false, "in-flight set_model across switch_session must reject instead of committing");
+  assert.equal(backlogRes.success, false, "queued backlog set_model enqueued before switch_session must reject on dequeue");
+  assert.equal((await bridge.ok({ type: "get_state" })).model.id, "gemini-4-carbon-medium", "new session keeps its own model untouched");
+});
+
+test("cold-restored bad model never deadlocks explicit set_model or catalog recovery", async (t) => {
+  const fusionId = "fusion-claude-opus-5-5-medium-sidekick-swe-2-high";
+  const work = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-devin-bad-restore-"));
+  t.after(() => fs.rmSync(work, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
+  const badSession = path.join(work, "bad-fusion.pipi-agent.jsonl");
+  fs.writeFileSync(
+    badSession,
+    `${JSON.stringify({ type: "pipi_external_session", version: 2, id: "bad", driver: "acp", agentId: "devin", cwd: work, model: { provider: "devin", id: fusionId } })}\n`,
+  );
+
+  // Path 1: Cold-restored broken Fusion model -> user immediately switches to healthy GPT-6 Sol.
+  {
+    const bridge = startBridge(t, {
+      FAKE_DEVIN_DEFAULT_MODEL: "swe-2-1-medium",
+      FAKE_DEVIN_REJECT_MODEL: fusionId,
+    });
+    await bridge.ok({ type: "switch_session", sessionPath: badSession });
+    const chosen = await bridge.ok({ type: "set_model", provider: "devin", modelId: "gpt-6-sol-medium" });
+    assert.equal(chosen.id, "gpt-6-sol-medium", "explicit set_model must succeed even when the restored model is rejected");
+    assert.equal((await bridge.ok({ type: "get_state" })).model.id, "gpt-6-sol-medium");
+  }
+
+  // Path 2: Cold-restored broken Fusion model -> catalog load self-heals to engine's confirmed default.
+  {
+    const bridge = startBridge(t, {
+      FAKE_DEVIN_DEFAULT_MODEL: "swe-2-1-medium",
+      FAKE_DEVIN_REJECT_MODEL: fusionId,
+    });
+    await bridge.ok({ type: "switch_session", sessionPath: badSession });
+    const { models } = await bridge.ok({ type: "get_available_models" });
+    assert.ok(models.length > 0);
+    assert.equal((await bridge.ok({ type: "get_state" })).model.id, "swe-2-1-medium", "self-heals to engine default model");
+  }
+});

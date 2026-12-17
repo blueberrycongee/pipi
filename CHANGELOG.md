@@ -11,6 +11,14 @@ Format guidelines for contributors and agents are defined in `AGENTS.md` (`## Re
 
 ### Fixed
 
+## v0.3.22 (2026-12-17)
+
+### Fixed
+
+- **macOS login-session daemon recycle & bridge cleanup**: Detect macOS Aqua audit session mismatches after logout/re-login and safely recycle stale daemons (preserving all sessions and reaping detached `external-bridge-host`/ACP process groups), preventing `OSStatus -26276` trustd connection failures.
+- **Background-off quit & logout cleanup**: Gracefully shut down idle daemons when quitting with background mode off (protecting active runs, remote monitors, and enabled triggers) and tighten windowless logout cleanup grace period to 15s.
+- **ACP model & thinking rollback**: Serialize per-session model/thinking/config switches and atomically roll back or re-sync on rejection so failed switches never poison subsequent prompts or lock out recovery from bad saved models.
+
 ## v0.3.21 (2026-12-17)
 
 ### New

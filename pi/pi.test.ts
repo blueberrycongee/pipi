@@ -5654,3 +5654,41 @@ test("group turns are hidden whole from persona timelines in both envelope forma
     }
   }
 });
+
+test("DaemonClient.connect rejects on helloTimeoutMs and records daemon loginSessionId from hello", async () => {
+  let killed = false;
+  const silentTransport = {
+    write: () => {},
+    onStdout: () => {},
+    onStderr: () => {},
+    onExit: () => {},
+    end: () => {},
+    kill: () => {
+      killed = true;
+    },
+  };
+  await expect(
+    DaemonClient.connect(silentTransport, {
+      onSession: () => {},
+      helloTimeoutMs: 40,
+    }),
+  ).rejects.toThrow("daemon hello timed out");
+  expect(killed).toBe(true);
+
+  let emitStdout: ((chunk: string) => void) | undefined;
+  const greetingTransport = {
+    write: () => {},
+    onStdout: (fn: (chunk: string) => void) => {
+      emitStdout = fn;
+    },
+    onStderr: () => {},
+    onExit: () => {},
+    end: () => {},
+    kill: () => {},
+  };
+  const connectPromise = DaemonClient.connect(greetingTransport, { onSession: () => {}, helloTimeoutMs: 1000 });
+  emitStdout?.(`${JSON.stringify({ type: "hello", sessions: [], loginSessionId: "aqua:100042" })}\n`);
+  const client = await connectPromise;
+  expect(client.loginSessionId()).toBe("aqua:100042");
+  client.close();
+});

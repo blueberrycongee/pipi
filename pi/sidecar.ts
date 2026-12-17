@@ -36,6 +36,7 @@ import launchPiAsset from "../sidecar/launch-pi.mjs?url";
 import listSessionsAsset from "../sidecar/list-sessions.mjs?url";
 import listSessionsCoreAsset from "../sidecar/list-sessions-core.mjs?url";
 import localPathAsset from "../sidecar/local-path.mjs?url";
+import macosSessionAsset from "../sidecar/macos-session.mjs?url";
 import mediaCacheAsset from "../sidecar/media-cache.mjs?url";
 import memoryDbAsset from "../sidecar/memory-db.mjs?url";
 import messageEditsAsset from "../sidecar/message-edits.mjs?url";
@@ -102,6 +103,7 @@ export const SIDECAR_ASSETS: Record<string, string> = {
   "list-sessions.mjs": listSessionsAsset,
   "list-sessions-core.mjs": listSessionsCoreAsset,
   "local-path.mjs": localPathAsset,
+  "macos-session.mjs": macosSessionAsset,
   "media-cache.mjs": mediaCacheAsset,
   "memory-db.mjs": memoryDbAsset,
   "message-edits.mjs": messageEditsAsset,
@@ -548,6 +550,7 @@ export const SIDECAR_FINGERPRINT_FILES = [
   "mobile-beta.mjs",
   "daemon-client.mjs",
   "daemon-link.mjs",
+  "macos-session.mjs",
   "message-edits.mjs",
   "message-edits-core.mjs",
   "sync-log.mjs",
@@ -638,7 +641,68 @@ export interface DaemonInstance {
   httpPort?: number;
   token?: string;
   fingerprint?: string;
+  loginSessionId?: string;
   sidecarDir?: string;
+}
+
+export interface EnsureDaemonResult {
+  ok: boolean;
+  home?: string;
+  pid?: number;
+  controlPort?: number;
+  mcpPort?: number;
+  httpPort?: number;
+  fingerprint?: string;
+  loginSessionId?: string;
+  staleDaemon?: boolean;
+  staleLoginSession?: boolean;
+  daemonLoginSessionId?: string;
+  expectedLoginSessionId?: string;
+}
+
+const MACOS_AQUA_SESSION_RE = /^aqua:([1-9]\d*)$/;
+
+/** Parses combined `launchctl managername` + `launchctl print pid/<pid>` output into `aqua:<asid>`. */
+export function parseMacosLoginSessionProbe(stdout: string): string | undefined {
+  if (!stdout) return undefined;
+  const marker = "\n---\n";
+  const at = stdout.indexOf(marker);
+  const manager = (at >= 0 ? stdout.slice(0, at) : "")
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .find(Boolean);
+  const body = at >= 0 ? stdout.slice(at + marker.length) : stdout;
+  const sessionType = manager || /^\s*session\s*=\s*(\S+)\s*$/m.exec(body)?.[1];
+  if (sessionType !== "Aqua") return undefined;
+  const procinfo = /^\s*audit session id\s*=\s*([1-9]\d*)\s*$/m.exec(body);
+  if (procinfo) return `aqua:${procinfo[1]}`;
+  const securityBlock = /security context\s*=\s*\{([\s\S]*?)\}/m.exec(body);
+  const asid = securityBlock ? /^\s*asid\s*=\s*([1-9]\d*)\s*$/m.exec(securityBlock[1])?.[1] : undefined;
+  return asid ? `aqua:${asid}` : undefined;
+}
+
+/** True when a macOS Aqua UI should invoke the ensure helper to verify/rebuild a cross-session daemon. */
+export function daemonNeedsSessionEnsure(instance: DaemonInstance | undefined, expectedLoginSessionId: string | undefined): boolean {
+  if (!expectedLoginSessionId || !MACOS_AQUA_SESSION_RE.test(expectedLoginSessionId)) return false;
+  if (!instance) return true;
+  if (!instance.loginSessionId) return true;
+  return instance.loginSessionId !== expectedLoginSessionId;
+}
+
+/** Current macOS Aqua login session ID for this UI process, or `undefined` off macOS / outside Aqua. */
+export async function uiMacosLoginSessionId(): Promise<string | undefined> {
+  if (!isMac) return undefined;
+  try {
+    const out = await process.run(
+      "sh",
+      ["-c", '/bin/launchctl managername; printf "\\n---\\n"; exec /bin/launchctl print "pid/$PPID"'],
+      { timeoutMs: 1000 },
+    );
+    if (out.code !== 0) return undefined;
+    return parseMacosLoginSessionProbe(out.stdout);
+  } catch {
+    return undefined;
+  }
 }
 
 /** The daemon instance file when it carries a control token and ports. */
@@ -652,9 +716,16 @@ export async function readDaemonInstance(home: string): Promise<DaemonInstance |
   }
 }
 
-/** Runs the one-shot daemon ensure helper; it exits immediately after the daemon is up. */
-export async function ensureDaemonOnce(home: string): Promise<void> {
-  await runHelper("daemon-client.mjs", ["--ensure", "--home", home]);
+/** Runs the one-shot daemon ensure helper and returns its structured result; it exits immediately after the daemon is up. */
+export async function ensureDaemonOnce(home: string): Promise<EnsureDaemonResult | undefined> {
+  const stdout = await runHelper("daemon-client.mjs", ["--ensure", "--home", home]);
+  try {
+    const parsed: unknown = JSON.parse(stdout.trim());
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return parsed as EnsureDaemonResult;
+    }
+  } catch {}
+  return undefined;
 }
 
 const isWindows = process.platform === "windows";

@@ -8597,6 +8597,19 @@ export async function stopAllDaemonSessions() {
   await attempt(tr("Could not stop", "无法停止"), () => daemonClient?.stopAll() ?? Promise.resolve());
 }
 
+/**
+ * Best-effort graceful daemon shutdown on explicit Quit when "Keep running in
+ * the background" is off. Defers automatically when another window/device, an
+ * active run, or an enabled automation still needs the daemon, and stays
+ * strictly bounded so quitting never hangs.
+ */
+export async function shutdownDaemonIfIdleOnQuit(): Promise<void> {
+  if (runInBackground() || !daemonClient) return;
+  try {
+    await daemonClient.restartIfIdle({ respectTriggers: true, timeoutMs: 500 });
+  } catch {}
+}
+
 /** Opens a daemon session — by its saved transcript file when present, else by attaching its daemon id directly. */
 export function openDaemonSession(sessionId: string) {
   const session = daemonSessionOfId(sessionId);

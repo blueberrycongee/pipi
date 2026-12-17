@@ -80,17 +80,34 @@ process.stdin.on("data", (chunk) => {
       if (!s) replyErr(msg.id, -32602, "unknown session");
       else if (p.configId === "model") {
         const model = byValue.get(p.value);
-        if (!model) replyErr(msg.id, -32602, "unknown model");
-        else {
-          s.model = p.value;
-          s.effort = model.defaultEffort;
-          s.speed = "standard";
-          reply(msg.id, { configOptions: configOptions(s) });
-        }
+        const rejectedModels = String(process.env.FAKE_DEVIN_REJECT_MODEL || "")
+          .split(",")
+          .map((item) => item.trim())
+          .filter(Boolean);
+        const respondModel = () => {
+          if (!model) replyErr(msg.id, -32602, "unknown model");
+          else if (rejectedModels.includes(p.value)) {
+            replyErr(msg.id, -32000, `Could not determine pairing for ${p.value}; model unchanged`);
+          } else {
+            s.model = p.value;
+            s.effort = model.defaultEffort;
+            s.speed = "standard";
+            reply(msg.id, { configOptions: configOptions(s) });
+          }
+        };
+        const delayMs = Number(process.env.FAKE_DEVIN_MODEL_DELAY_MS || 0);
+        if (delayMs > 0) setTimeout(respondModel, delayMs);
+        else respondModel();
       } else if (p.configId === "thought_level") {
         const model = byValue.get(s.model);
+        const rejectedEfforts = String(process.env.FAKE_DEVIN_REJECT_EFFORT || "")
+          .split(",")
+          .map((item) => item.trim())
+          .filter(Boolean);
         if (!model?.efforts.includes(p.value)) replyErr(msg.id, -32602, "Invalid params");
-        else {
+        else if (rejectedEfforts.includes(p.value)) {
+          replyErr(msg.id, -32000, `Rejected thinking level ${p.value}`);
+        } else {
           s.effort = p.value;
           reply(msg.id, { configOptions: configOptions(s) });
         }
