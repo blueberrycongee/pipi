@@ -4,8 +4,10 @@
 import { effect, Storage } from "nsh";
 import { expect, test } from "nsh/test";
 import {
+  _resetPrefsForTests,
   applyActiveTheme,
   archivedSessions,
+  autoDownloadUpdates,
   collapsedWorkspaces,
   cycleSidebar,
   docRankOverrides,
@@ -13,6 +15,7 @@ import {
   ensureWorkspaceListed,
   externalEditor,
   flushPrefsNow,
+  installUpdatesOnQuit,
   isGroupCollapsed,
   isSessionArchived,
   isWorkspaceCollapsed,
@@ -21,6 +24,8 @@ import {
   personaOrder,
   storedPinnedPersonalAgentIds,
   setAccentColor,
+  setAutoDownloadUpdates,
+  setInstallUpdatesOnQuit,
   setPinnedPersonalAgentIds,
   recentRankOverrides,
   recentWorkspaces,
@@ -536,4 +541,62 @@ test("default no-override theme resets apply once and then dedupe", async () => 
   applyActiveTheme();
   expect(themeApplyMetrics.setThemeCalls).toBe(beforeRepeats);
   expect(themeApplyMetrics.skippedDefaultResets).toBe(skippedBefore + 2);
+});
+
+test("app update prefs default to true, isolate reactivity, persist across loads, and reset cleanly", async () => {
+  await Storage.setItem("pipi.prefs.v1", JSON.stringify({}));
+  await loadPrefs();
+  expect(autoDownloadUpdates()).toBe(true);
+  expect(installUpdatesOnQuit()).toBe(true);
+
+  // Malformed values fall back safely to true.
+  await Storage.setItem("pipi.prefs.v1", JSON.stringify({ autoDownloadUpdates: "no", installUpdatesOnQuit: 0 }));
+  await loadPrefs();
+  expect(autoDownloadUpdates()).toBe(true);
+  expect(installUpdatesOnQuit()).toBe(true);
+
+  const autoProbe = track(() => autoDownloadUpdates());
+  const quitProbe = track(() => installUpdatesOnQuit());
+  const tabsProbe = track(() => storedOpenTabs());
+  autoProbe.reset();
+  quitProbe.reset();
+  tabsProbe.reset();
+
+  setAutoDownloadUpdates(false);
+  expect(autoDownloadUpdates()).toBe(false);
+  expect(autoProbe.runs).toBe(1);
+  expect(quitProbe.runs).toBe(0);
+  expect(tabsProbe.runs).toBe(0);
+
+  // No-op write does not notify subscribers.
+  autoProbe.reset();
+  setAutoDownloadUpdates(false);
+  expect(autoProbe.runs).toBe(0);
+
+  setInstallUpdatesOnQuit(false);
+  expect(installUpdatesOnQuit()).toBe(false);
+  expect(quitProbe.runs).toBe(1);
+  expect(autoProbe.runs).toBe(0);
+
+  await flushPrefsNow();
+  const persisted = JSON.parse((await Storage.getItem("pipi.prefs.v1")) ?? "{}") as {
+    autoDownloadUpdates?: boolean;
+    installUpdatesOnQuit?: boolean;
+  };
+  expect(persisted.autoDownloadUpdates).toBe(false);
+  expect(persisted.installUpdatesOnQuit).toBe(false);
+
+  // Reset restores defaults in memory; loadPrefs hydrates stored values back.
+  _resetPrefsForTests();
+  expect(autoDownloadUpdates()).toBe(true);
+  expect(installUpdatesOnQuit()).toBe(true);
+
+  await loadPrefs();
+  expect(autoDownloadUpdates()).toBe(false);
+  expect(installUpdatesOnQuit()).toBe(false);
+
+  // Clean up for subsequent tests.
+  _resetPrefsForTests();
+  await Storage.setItem("pipi.prefs.v1", JSON.stringify({}));
+  await loadPrefs();
 });

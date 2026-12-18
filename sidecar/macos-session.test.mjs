@@ -663,3 +663,175 @@ test("background-off daemon lifecycle protects persistent monitors, triggers, li
     await waitUntil(() => !processAlive(inst.pid), 4000);
   }
 });
+
+test("shutdown_now requires full-control UI, overrides linger and triggers, and cleanly reaps bridge host and ACP children", async (t) => {
+  const tmp = tempDir("pipi-shutdown-now-");
+  const home = path.join(tmp, "home");
+  const workDir = path.join(tmp, "work");
+  fs.mkdirSync(workDir, { recursive: true });
+  const prevLoginEnv = process.env.PIPI_MACOS_LOGIN_SESSION_ID;
+  process.env.PIPI_MACOS_LOGIN_SESSION_ID = "";
+  t.after(async () => {
+    if (prevLoginEnv === undefined) delete process.env.PIPI_MACOS_LOGIN_SESSION_ID;
+    else process.env.PIPI_MACOS_LOGIN_SESSION_ID = prevLoginEnv;
+    await removeTmp(tmp);
+  });
+
+  const pidInfoFile = path.join(tmp, "acp-pids.json");
+  const fakeWrapper = path.join(tmp, "fake-devin-shutdown-wrapper.mjs");
+  fs.writeFileSync(
+    fakeWrapper,
+    `import fs from "node:fs";\nfs.writeFileSync(${JSON.stringify(pidInfoFile)}, JSON.stringify({ acpPid: process.pid, bridgeHostPid: process.ppid }));\nawait import(${JSON.stringify(FAKE_DEVIN)});\n`,
+  );
+
+  const daemon = spawn(process.execPath, [DAEMON_SCRIPT, "--home", home], {
+    env: { ...process.env, HOME: tmp, PIPI_DAEMON_POOL: "0", PIPI_DAEMON_IDLE_EXIT_MS: "10000" },
+    stdio: "ignore",
+  });
+  t.after(() => {
+    try {
+      daemon.kill("SIGTERM");
+    } catch {}
+  });
+  await waitUntil(() => Boolean(readInstance(home)));
+  const inst = readInstance(home);
+
+  const ui = await connectDaemon({ home, kind: "ui", timeoutMs: 5000 });
+  t.after(() => ui.close());
+  await waitHello(ui);
+
+  // Non-UI client is rejected.
+  const cli = await connectDaemon({ home, kind: "cli", persistent: true, timeoutMs: 5000 });
+  t.after(() => cli.close());
+  await waitHello(cli);
+  await assert.rejects(() => sendCall(cli, "shutdown_now"), /ui client required/);
+
+  // Configure linger=true, enable a schedule trigger, and boot an ACP session under external-bridge-host.
+  await sendCall(ui, "config", {
+    linger: true,
+    agents: [{ id: "devin", name: "Devin", driver: "acp", available: true, enabled: true }],
+    customAgents: [{ id: "devin", name: "Devin", command: process.execPath, args: [fakeWrapper] }],
+  });
+  await sendCall(ui, "create_trigger", {
+    trigger: {
+      name: "Complete quit override test",
+      source: { type: "schedule", cron: "0 0 1 1 *" },
+      target: { type: "persona" },
+      prompt: "ping",
+    },
+  });
+  const attached = await sendCall(ui, "attach", {
+    session: {
+      title: "Shutdown now ACP session",
+      cwd: workDir,
+      agentId: "devin",
+      agentName: "Devin",
+      driver: "acp",
+      runtimeMode: "full-access",
+      customAgent: { id: "devin", name: "Devin", command: process.execPath, args: [fakeWrapper] },
+    },
+  });
+  const ready = waitSessionResponse(ui, attached.session.id, "m_ready");
+  ui.send({ type: "in", sessionId: attached.session.id, line: JSON.stringify({ id: "m_ready", type: "get_available_models" }) });
+  await ready;
+
+  const { acpPid, bridgeHostPid } = JSON.parse(fs.readFileSync(pidInfoFile, "utf8"));
+  assert.equal(processAlive(bridgeHostPid), true);
+  assert.equal(processAlive(acpPid), true);
+
+  // Normal quit (`shutdown_if_idle`) stays deferred under linger + trigger + monitor.
+  const deferred = await sendCall(ui, "shutdown_if_idle", { respectTriggers: true });
+  assert.equal(deferred.shuttingDown, false);
+
+  // Complete quit (`shutdown_now`) overrides linger, trigger, and persistent monitor, and reaps daemon + bridge + ACP child.
+  const res = await sendCall(ui, "shutdown_now");
+  assert.equal(res.shuttingDown, true);
+  await waitUntil(() => !processAlive(inst.pid), 5000);
+  await waitUntil(() => !processAlive(bridgeHostPid), 5000);
+  await waitUntil(() => !processAlive(acpPid), 5000);
+  assert.equal(processAlive(inst.pid), false, "daemon exited cleanly on shutdown_now");
+  assert.equal(processAlive(bridgeHostPid), false, "external-bridge-host was reaped on shutdown_now");
+  assert.equal(processAlive(acpPid), false, "ACP child was reaped on shutdown_now");
+  assert.equal(fs.existsSync(path.join(home, "daemon.json")), false, "daemon.json file removed after clean shutdown_now");
+});
+
+test("shutdown_now rejects late attach/prewarm/session_start work and leaves no orphan child processes", async (t) => {
+  const tmp = tempDir("pipi-shutdown-drain-");
+  const home = path.join(tmp, "home");
+  const workDir = path.join(tmp, "work");
+  fs.mkdirSync(workDir, { recursive: true });
+  const prevLoginEnv = process.env.PIPI_MACOS_LOGIN_SESSION_ID;
+  process.env.PIPI_MACOS_LOGIN_SESSION_ID = "";
+  t.after(async () => {
+    if (prevLoginEnv === undefined) delete process.env.PIPI_MACOS_LOGIN_SESSION_ID;
+    else process.env.PIPI_MACOS_LOGIN_SESSION_ID = prevLoginEnv;
+    await removeTmp(tmp);
+  });
+
+  const lateSpawnMarker = path.join(tmp, "late-spawn-pid.json");
+  const fakeWrapper = path.join(tmp, "fake-devin-late-wrapper.mjs");
+  fs.writeFileSync(
+    fakeWrapper,
+    `import fs from "node:fs";\nfs.writeFileSync(${JSON.stringify(lateSpawnMarker)}, JSON.stringify({ acpPid: process.pid, bridgeHostPid: process.ppid }));\nawait import(${JSON.stringify(FAKE_DEVIN)});\n`,
+  );
+
+  const daemon = spawn(process.execPath, [DAEMON_SCRIPT, "--home", home], {
+    env: { ...process.env, HOME: tmp, PIPI_DAEMON_POOL: "1", PIPI_DAEMON_POOL_DELAY_MS: "20", PIPI_DAEMON_IDLE_EXIT_MS: "10000" },
+    stdio: "ignore",
+  });
+  t.after(() => {
+    try {
+      daemon.kill("SIGTERM");
+    } catch {}
+  });
+  await waitUntil(() => Boolean(readInstance(home)));
+  const inst = readInstance(home);
+
+  const ui = await connectDaemon({ home, kind: "ui", timeoutMs: 5000 });
+  t.after(() => ui.close());
+  await waitHello(ui);
+  await sendCall(ui, "config", {
+    linger: true,
+    agents: [{ id: "devin", name: "Devin", driver: "acp", available: true, enabled: true }],
+    customAgents: [{ id: "devin", name: "Devin", command: process.execPath, args: [fakeWrapper] }],
+  });
+
+  // Trigger shutdown_now and immediately fire late attach, prewarm, and session_start tool requests during the drain window.
+  const shutdownReq = sendCall(ui, "shutdown_now");
+  const lateAttach = sendCall(ui, "attach", {
+    session: {
+      title: "Late attach during shutdown",
+      cwd: workDir,
+      agentId: "devin",
+      agentName: "Devin",
+      driver: "acp",
+      runtimeMode: "full-access",
+      customAgent: { id: "devin", name: "Devin", command: process.execPath, args: [fakeWrapper] },
+    },
+  });
+  const latePrewarm = sendCall(ui, "prewarm", {
+    session: {
+      cwd: workDir,
+      agentId: "devin",
+      agentName: "Devin",
+      driver: "acp",
+      runtimeMode: "full-access",
+      customAgent: { id: "devin", name: "Devin", command: process.execPath, args: [fakeWrapper] },
+    },
+  });
+  const lateTool = sendCall(ui, "tool", {
+    name: "session_start",
+    args: { agent: "devin", cwd: workDir, prompt: "hello" },
+  });
+
+  const shutdownRes = await shutdownReq;
+  assert.equal(shutdownRes.shuttingDown, true);
+  await assert.rejects(() => lateAttach, /daemon shutting down/);
+  await assert.rejects(() => latePrewarm, /daemon shutting down/);
+  await assert.rejects(() => lateTool, /daemon shutting down/);
+
+  await waitUntil(() => !processAlive(inst.pid), 5000);
+  await sleep(150);
+  assert.equal(fs.existsSync(path.join(home, "daemon.json")), false, "daemon.json file removed after shutdown_now drain");
+  assert.equal(fs.existsSync(lateSpawnMarker), false, "no late ACP child process was spawned during shutdown drain");
+});

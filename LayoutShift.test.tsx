@@ -189,6 +189,7 @@ test("the update action keeps one frame through download, ready, and install", a
     platform: "macos",
     locale: "en-US",
     storage: {
+      "pipi.prefs.v1": JSON.stringify({ autoDownloadUpdates: false }),
       "harness.update": JSON.stringify({ version: "0.3.0", notes: "Stability fixes.", bytes: 3000, rate: 1 }),
     },
   });

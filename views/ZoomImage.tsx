@@ -1,16 +1,21 @@
-import { cleanup, createAnimatedValue, effect, Image, platform, reduceMotion, Scroll, signal, Text, untracked, View, windowSize } from "nsh";
-import type { GestureResponderEvent, KeyEvent, PinchEvent, PressEvent, ViewRef, ViewStyle, WheelEvent } from "nsh";
+import { cleanup, createAnimatedValue, effect, Image, keymap, platform, reduceMotion, Scroll, signal, Text, untracked, View, windowSize } from "nsh";
+import type { ContextMenuEvent, GestureResponderEvent, KeyEvent, PinchEvent, PressEvent, ViewRef, ViewStyle, WheelEvent } from "nsh";
 import { Button as BaseButton } from "nsh/base";
+import { Menu } from "nsh/desktop";
 import { tr, tf } from "../lib/i18n";
 import { fitImageBox, type ImageDimensions } from "../lib/image-size";
 import { clampPan, clampZoom, maxZoom, sampleBezier, stepZoom, toggleZoom, wheelScale, zoomAtPoint, zoomPercent } from "../lib/image-zoom";
+import { fileUriToPath } from "../lib/media";
 import { glassDuringResize } from "../lib/resize";
+import { copyImage, type ImageSource } from "../store/image-actions";
 import { IconButton } from "../ui/Button";
 import { Icon } from "../ui/Icon";
+import { LayerActive } from "../ui/Reveal";
 import { FOCUS_RING, GLASS_PILL_SURFACE, PLATFORM_GLASS_CLEAR, PRESS, PRESS_SCALE } from "../ui/styles";
 import { tip } from "../ui/Tip";
 import { uiType } from "../ui/typography";
 import { LIGHTBOX_HUD_INTERACTIVE, LIGHTBOX_HUD_SURFACE, setZoomStagePanning, zoomStageSafeY } from "../ui/Zoom";
+import { copyLocationItems, imageMenuItems, openMediaItems } from "./MediaMenu";
 
 /**
  * The zoom layer's image viewer: either a fixed-box viewport (for standalone
@@ -61,6 +66,7 @@ function estimateStageSize(): ImageDimensions {
 }
 
 export function ZoomImage(props: {
+  item?: ImageSource;
   src: string;
   title?: string;
   natural?: ImageDimensions;
@@ -217,12 +223,16 @@ export function ZoomImage(props: {
     queueMicrotask(() => viewportRef?.focus());
   }
 
+  function zoomAtCenter(scale: number) {
+    const c = center();
+    applyZoom(scale, c.x, c.y, true);
+    focusViewport();
+  }
+
   function stepBy(dir: 1 | -1) {
     const z1 = stepZoom(z, dir, untracked(naturalScale), untracked(maxZ));
     if (z1 === z) return;
-    const c = center();
-    applyZoom(z1, c.x, c.y, true);
-    focusViewport();
+    zoomAtCenter(z1);
   }
 
   function resetToFit() {
@@ -230,6 +240,34 @@ export function ZoomImage(props: {
     interrupt();
     land(clampPan({ z: 1, tx: 0, ty: 0 }, untracked(contentBox), untracked(viewBox)), true);
     focusViewport();
+  }
+
+  function currentImage(): ImageSource {
+    const { item, src, title } = props;
+    const path = item?.path ?? fileUriToPath(src) ?? (/^(?:\/|[a-z]:[\\/])/i.test(src) ? src : undefined);
+    const remoteUrl = item?.remoteUrl ?? (/^https:\/\//i.test(src) ? src : undefined);
+    return { ...item, src, title, path, remoteUrl };
+  }
+
+  function onContextMenu(e: ContextMenuEvent) {
+    const item = currentImage();
+    const open = openMediaItems(item);
+    const actual = naturalScale();
+    void Menu.popup([
+      ...imageMenuItems(item),
+      ...copyLocationItems(item),
+      open.length > 0 && { type: "separator" },
+      ...open,
+      { type: "separator" },
+      { label: tr("Zoom In", "放大"), disabled: z >= maxZ(), onSelect: () => stepBy(1) },
+      { label: tr("Zoom Out", "缩小"), disabled: z <= 1.001, onSelect: () => stepBy(-1) },
+      {
+        label: tr("Actual Size", "实际大小"),
+        disabled: !natural() || actual < 1 || Math.abs(z - actual) < 0.001,
+        onSelect: () => zoomAtCenter(naturalScale()),
+      },
+      { label: tr("Fit to Window", "适应窗口"), disabled: z <= 1.001, onSelect: resetToFit },
+    ], e.pagePosition);
   }
 
   // Reset zoom cleanly when switching images, while keeping `viewportRef` mounted & focused.
@@ -440,11 +478,16 @@ export function ZoomImage(props: {
   // The keyboard plays on the viewport: it takes the focus as the layer opens.
   // The window's own focus chain is only ready a beat after mount (an earlier
   // `focus()` reports yet types nowhere), so the ask repeats until it lands.
-  let focused = false;
+  const focused = signal(false);
+  const active = LayerActive();
+  effect(() => {
+    if (!platform.desktop || !active() || !focused()) return;
+    cleanup(keymap.bind("mod+c", () => void copyImage(currentImage()), { forFocus: true, when: "notEditing" }));
+  });
   effect(() => {
     const timers = [0, 80, 200, 400].map((ms) =>
       setTimeout(() => {
-        if (!focused) viewportRef?.focus();
+        if (!focused()) viewportRef?.focus();
       }, ms),
     );
     cleanup(() => timers.forEach(clearTimeout));
@@ -560,12 +603,13 @@ export function ZoomImage(props: {
           onTouchMove={onTouchMove}
           onTouchEnd={onTouchEnd}
           onTouchCancel={onTouchEnd}
+          onContextMenu={platform.desktop ? onContextMenu : undefined}
           onKeyDown={onKeyDown}
           onFocus={() => {
-            focused = true;
+            focused.set(true);
           }}
           onBlur={() => {
-            focused = false;
+            focused.set(false);
           }}
         >
           <View
@@ -643,12 +687,13 @@ export function ZoomImage(props: {
         onTouchMove={onTouchMove}
         onTouchEnd={onTouchEnd}
         onTouchCancel={onTouchEnd}
+        onContextMenu={platform.desktop ? onContextMenu : undefined}
         onKeyDown={onKeyDown}
         onFocus={() => {
-          focused = true;
+          focused.set(true);
         }}
         onBlur={() => {
-          focused = false;
+          focused.set(false);
         }}
       >
         <View

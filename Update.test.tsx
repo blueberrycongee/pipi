@@ -26,13 +26,15 @@ const UPDATE = {
   rate: 7_000,
 };
 
+const MANUAL_UPDATE_PREFS = JSON.stringify({ autoDownloadUpdates: false });
+
 test("update card: found, downloading, ready", async () => {
   const app = await open("./Harness.tsx", {
     width: 1180,
     height: 780,
     platform: "macos",
     locale: "en-US",
-    storage: { "harness.update": JSON.stringify(UPDATE) },
+    storage: { "pipi.prefs.v1": MANUAL_UPDATE_PREFS, "harness.update": JSON.stringify(UPDATE) },
   });
   await app.waitFor("text:What are we building?");
 
@@ -68,7 +70,7 @@ test("update card: the code package is the download the check prefers", async ()
     locale: "en-US",
     // The manifest offers both: the 48 MB archive and a 480 KB signed package of
     // the code. A shell that runs packages takes the small one.
-    storage: { "harness.update": JSON.stringify({ ...UPDATE, package: true, bytes: 480_000, rate: 200 }) },
+    storage: { "pipi.prefs.v1": MANUAL_UPDATE_PREFS, "harness.update": JSON.stringify({ ...UPDATE, package: true, bytes: 480_000, rate: 200 }) },
   });
   await app.waitFor("text:What are we building?");
 
@@ -118,7 +120,7 @@ test("update card: indeterminate track", async () => {
     height: 780,
     platform: "macos",
     locale: "en-US",
-    storage: { "harness.update": JSON.stringify({ ...UPDATE, unknownSize: true }) },
+    storage: { "pipi.prefs.v1": MANUAL_UPDATE_PREFS, "harness.update": JSON.stringify({ ...UPDATE, unknownSize: true }) },
   });
   await app.waitFor("text:What are we building?");
   await app.waitFor("text:pipi 0.3.0 is available", { timeout: 8000 });

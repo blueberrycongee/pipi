@@ -124,6 +124,7 @@ import {
   stopAgentCliUpdateChecks,
   syncAgentCliUpdatesWithAgents,
 } from "./agent-updates";
+import { syncAppIconFromPrefs } from "./app-icon";
 import { receiveMemoryChanged } from "./memory";
 import { receiveTriggers } from "./triggers";
 import {
@@ -4554,15 +4555,16 @@ effect(() => {
  */
 async function ensureDaemon(): Promise<DaemonClient | undefined> {
   if (daemonClient) return daemonClient;
+  const owningBackend = backend();
+  const connect = owningBackend.connectDaemon;
+  if (!connect) return undefined;
   if (!daemonStarting) {
     let starting!: Promise<DaemonClient | undefined>;
+    let settled = false;
     starting = (async () => {
-      const owningBackend = backend();
       try {
         daemonHydrated = false;
         resetDaemonNotificationBaselines();
-        const connect = owningBackend.connectDaemon;
-        if (!connect) return undefined;
         const current = () => backend() === owningBackend;
         const started = await connect({
           onSession: (session) => {
@@ -4664,10 +4666,11 @@ async function ensureDaemon(): Promise<DaemonClient | undefined> {
         }
         return undefined;
       } finally {
+        settled = true;
         if (daemonStarting === starting) daemonStarting = undefined;
       }
     })();
-    daemonStarting = starting;
+    if (!settled) daemonStarting = starting;
   }
   return daemonStarting;
 }
@@ -5448,7 +5451,10 @@ export async function boot() {
   unlistenWorkspaces = onWorkspacesChange(pushWorkspaces);
 
   await Promise.all([
-    loadPrefs().then(() => markBoot("boot:prefs")),
+    loadPrefs().then(() => {
+      markBoot("boot:prefs");
+      void syncAppIconFromPrefs();
+    }),
     loadPipInteractions().then(() => markBoot("boot:pipInteractions")),
   ]);
   batch(() => {
@@ -8603,11 +8609,59 @@ export async function stopAllDaemonSessions() {
  * active run, or an enabled automation still needs the daemon, and stays
  * strictly bounded so quitting never hangs.
  */
-export async function shutdownDaemonIfIdleOnQuit(): Promise<void> {
+export async function shutdownDaemonIfIdleOnQuit(timeoutMs = 800): Promise<void> {
   if (runInBackground() || !daemonClient) return;
   try {
-    await daemonClient.restartIfIdle({ respectTriggers: true, timeoutMs: 500 });
+    await Promise.race([
+      daemonClient.restartIfIdle({ respectTriggers: true, timeoutMs }),
+      new Promise<void>((resolve) => setTimeout(resolve, timeoutMs)),
+    ]);
   } catch {}
+}
+
+export type DaemonShutdownOutcome = "stopped" | "no_daemon" | "failed";
+
+/** Whether the app currently holds or is establishing a daemon connection that a complete quit would stop. */
+export function hasLiveDaemonForQuit(): boolean {
+  return Boolean(daemonClient || daemonStarting);
+}
+
+/**
+ * Unconditional bounded daemon shutdown for explicit "Quit pipi Completely"
+ * (⌥⌘Q / Ctrl+Shift+Q). Ignores `runInBackground` and active triggers so the
+ * daemon, its sessions, channels, and external bridges exit cleanly, while
+ * remaining strictly bounded so quitting never hangs if the daemon is unreachable.
+ *
+ * Never spawns a fresh daemon: if one is currently connecting (`daemonStarting`),
+ * shares the same bounded timeout budget to wait for it before sending `shutdown_now`.
+ */
+export async function shutdownDaemonNowOnQuit(timeoutMs = 800): Promise<DaemonShutdownOutcome> {
+  const deadline = Date.now() + timeoutMs;
+  let client = daemonClient;
+  if (!client) {
+    const pending = daemonStarting;
+    if (!pending) return "no_daemon";
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) return "failed";
+    const settled = await Promise.race<DaemonClient | undefined | "timeout">([
+      pending.catch(() => undefined),
+      new Promise<"timeout">((resolve) => setTimeout(() => resolve("timeout"), remaining)),
+    ]);
+    if (settled === "timeout") return "failed";
+    client = daemonClient ?? settled;
+    if (!client) return "failed";
+  }
+  const remaining = deadline - Date.now();
+  if (remaining <= 0) return "failed";
+  try {
+    const stopped = await Promise.race<boolean>([
+      client.shutdownNow({ timeoutMs: remaining }),
+      new Promise<boolean>((resolve) => setTimeout(() => resolve(false), remaining)),
+    ]);
+    return stopped ? "stopped" : "failed";
+  } catch {
+    return "failed";
+  }
 }
 
 /** Opens a daemon session — by its saved transcript file when present, else by attaching its daemon id directly. */

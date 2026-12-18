@@ -10,6 +10,7 @@ import {
   DIRECT_NODE_COMMANDS,
   daemonNeedsSessionEnsure,
   fileUrlToLocalPath,
+  isAppTranslocated,
   SIDECAR_ASSETS,
   SidecarError,
   materializeSidecarFiles,
@@ -308,4 +309,22 @@ test("macOS login session probe parses Aqua audit session IDs and skips non-Aqua
   expect(daemonNeedsSessionEnsure({ loginSessionId: "aqua:100021" }, "aqua:100042")).toBe(true);
   expect(daemonNeedsSessionEnsure({}, "aqua:100042")).toBe(true);
   expect(daemonNeedsSessionEnsure({ loginSessionId: "aqua:100021" }, undefined)).toBe(false);
+});
+
+test("macOS App Translocation detection matches only real AppTranslocation mounts on macOS", () => {
+  const translocated = "/private/var/folders/12/34/T/AppTranslocation/ABCD-1234/d/pipi.app/Contents/Resources/nsh";
+  const varTranslocated = "/var/folders/12/34/T/AppTranslocation/ABCD-1234/d/pipi.app";
+  expect(isAppTranslocated(translocated, "macos")).toBe(true);
+  expect(isAppTranslocated(varTranslocated, "macos")).toBe(true);
+  expect(isAppTranslocated(translocated, "darwin")).toBe(true);
+  expect(isAppTranslocated("/Applications/pipi.app/Contents/Resources/nsh", "macos")).toBe(false);
+  expect(isAppTranslocated("/Users/pip/MyAppTranslocation/pipi.app/Contents/Resources/nsh", "macos")).toBe(false);
+  expect(isAppTranslocated("/Users/pip/work/AppTranslocation/pipi", "macos")).toBe(false);
+  expect(isAppTranslocated("/Users/pip/AppTranslocation/pipi.app/Contents/Resources/nsh", "macos")).toBe(false);
+  expect(isAppTranslocated(undefined, "macos")).toBe(false);
+  expect(isAppTranslocated("", "macos")).toBe(false);
+  expect(isAppTranslocated(translocated, "windows")).toBe(false);
+  expect(isAppTranslocated(translocated, "linux")).toBe(false);
+  expect(isAppTranslocated(translocated, "ios")).toBe(false);
+  expect(isAppTranslocated(translocated, "android")).toBe(false);
 });

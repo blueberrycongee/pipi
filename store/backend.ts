@@ -6,8 +6,10 @@ import {
   downloadPackage,
   downloadUpdate,
   installAndRestart,
+  installOnQuit,
   restartToPackage,
   type AppUpdate,
+  type DownloadUpdateOptions,
   type PackageUpdate,
   type UpdateProgress,
 } from "nsh/updater";
@@ -29,7 +31,7 @@ import type { EditorInfo } from "../lib/editors";
 import type { DiscoveredBot } from "../lib/bot-import";
 import { parsePmsetAudioAssertions, type SystemAudioProbeResult } from "../lib/audio-probe";
 import { setWorkspaceHomeProvider } from "../lib/workspace-path";
-import { tr } from "../lib/i18n";
+import { activeLanguage, tr } from "../lib/i18n";
 import { type CredentialKind, removeCredential, saveApiKey, storedCredentials } from "../pi/credentials";
 import {
   DaemonClient,
@@ -51,7 +53,7 @@ import {
   type SessionSummary,
 } from "../pi/sessions";
 import { usageStats, type UsageStats } from "../pi/usage";
-import { daemonHome, daemonNeedsSessionEnsure, ensureDaemonOnce, hasBundledNodeRuntime, readDaemonInstance, runHelper, spawnHelperTransport, startAgent, startPi, uiMacosLoginSessionId, uiSidecarFingerprint } from "../pi/sidecar";
+import { daemonHome, daemonNeedsSessionEnsure, ensureDaemonOnce, hasBundledNodeRuntime, isAppTranslocated, readDaemonInstance, runHelper, spawnHelperTransport, startAgent, startPi, uiMacosLoginSessionId, uiSidecarFingerprint } from "../pi/sidecar";
 import type { GitDiffOptions, GitDiffResult } from "../sidecar/git-diff.mjs";
 
 /**
@@ -171,19 +173,23 @@ export interface Backend {
   /** Opens a local file in one of the editors `probeEditors` found. */
   openInEditor?(editor: EditorInfo, path: string): Promise<void>;
   /** Asks the app's update source (`nsh.json` → `updater`) for a newer version; `null` when up to date or updates don't apply here. */
-  checkAppUpdate?(): Promise<AppUpdate | null>;
+  checkAppUpdate?(options?: { locale?: string | null }): Promise<AppUpdate | null>;
   /** Downloads the update the last check found; rejects when there is none or it cannot install here. */
-  downloadAppUpdate?(onProgress?: (progress: UpdateProgress) => void): Promise<void>;
+  downloadAppUpdate?(onProgress?: (progress: UpdateProgress) => void, options?: DownloadUpdateOptions): Promise<void>;
   /** Replaces the app with the downloaded update and relaunches; settles only on failure. */
   installAppUpdate?(): Promise<void>;
+  /** Stages the downloaded full-app update to install automatically when pipi quits (without relaunching). */
+  installAppUpdateOnQuit?(): Promise<void>;
   /** Asks the update source for a signed package of the app's code (the small, incremental update); `null` when the app trusts no package roots, none is newer, or this runtime cannot run it. */
-  checkAppPackage?(): Promise<PackageUpdate | null>;
+  checkAppPackage?(options?: { locale?: string | null }): Promise<PackageUpdate | null>;
   /** Downloads and verifies the package the last package check found; it runs from the app's next start. */
   downloadAppPackage?(onProgress?: (progress: UpdateProgress) => void): Promise<void>;
   /** Restarts the app into the downloaded package; settles only on failure. */
   restartToPackage?(): Promise<void>;
   /** Whether the embedded Node runtime is present (or not applicable outside a packaged install). */
   hasBundledNodeRuntime?(): Promise<boolean>;
+  /** macOS only: whether the app bundle is running from a read-only Gatekeeper App Translocation path. */
+  isAppTranslocated?(): boolean;
   /** macOS only: whether the Mac is playing music, from `coreaudiod`'s power assertions (no permission, no prompt). Rejects when the probe fails. */
   probeSystemAudio?(): Promise<SystemAudioProbeResult>;
 }
@@ -739,13 +745,15 @@ const system: Backend = {
       error: tr("Could not parse the upgrade result.", "无法解析更新结果。"),
     };
   },
-  checkAppUpdate: () => checkForUpdate(),
-  downloadAppUpdate: (onProgress) => downloadUpdate(onProgress),
+  checkAppUpdate: (options) => checkForUpdate(options ?? { locale: activeLanguage() }),
+  downloadAppUpdate: (onProgress, options) => downloadUpdate(onProgress, options),
   installAppUpdate: () => installAndRestart(),
-  checkAppPackage: () => checkForPackage(),
+  installAppUpdateOnQuit: () => installOnQuit(),
+  checkAppPackage: (options) => checkForPackage(options ?? { locale: activeLanguage() }),
   downloadAppPackage: (onProgress) => downloadPackage(onProgress),
   restartToPackage: () => restartToPackage(),
   hasBundledNodeRuntime,
+  isAppTranslocated: () => isAppTranslocated(),
   // Absent off macOS: nothing polls there at all.
   ...(process.platform === "macos"
     ? {

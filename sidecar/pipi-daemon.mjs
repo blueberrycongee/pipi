@@ -4242,6 +4242,7 @@ function handleExternalBridgeHostFrame(line) {
 }
 
 function ensureExternalBridgeHost(env) {
+  if (shuttingDown) throw new Error("daemon shutting down");
   const existing = externalBridgeHost.proc;
   if (existing && !existing.killed && existing.exitCode === null && existing.signalCode === null) return existing;
   const hostEnv = { ...env, ...sidecarHandoffEnv() };
@@ -4290,7 +4291,7 @@ function ensureExternalBridgeHost(env) {
     externalBridgeHost.sessions.clear();
     const reopen = [];
     for (const [sessionId, entry] of entries) {
-      const cleanIdleExit = code === 0 && !signal && (entry.reopenAttempts || 0) < 1 && entry.proc.canReopenAfterIdleExit();
+      const cleanIdleExit = !shuttingDown && code === 0 && !signal && (entry.reopenAttempts || 0) < 1 && entry.proc.canReopenAfterIdleExit();
       if (cleanIdleExit) reopen.push([sessionId, entry]);
       else {
         if (tail) entry.proc.stderr.emit("data", `${tail}\n`);
@@ -4301,6 +4302,10 @@ function ensureExternalBridgeHost(env) {
     // Until the host's `opened` acknowledgement, input is still queued locally,
     // so exactly one transparent reopen loses no frame.
     for (const [sessionId, entry] of reopen) {
+      if (shuttingDown) {
+        entry.proc.hostExit(code, signal);
+        continue;
+      }
       entry.reopenAttempts = (entry.reopenAttempts || 0) + 1;
       ensureExternalBridgeHost(entry.env);
       externalBridgeHost.sessions.set(sessionId, entry);
@@ -4340,7 +4345,7 @@ function shutdownExternalBridgeHost() {
 
 /** Spawns (or revives) the session's agent process (single-flight across concurrent callers). */
 async function startProcess(session) {
-  if (session.removed) return false;
+  if (shuttingDown || session.removed) return false;
   if (session.starting) return session.starting;
   if (session.proc && !session.proc.killed && !session.exitExpected) return ensurePiLaunchChoice(session);
   const startGeneration = session.stopGeneration || 0;
@@ -4348,9 +4353,9 @@ async function startProcess(session) {
     // The login PATH is read off the event loop and handed to the process: it
     // would otherwise stop to read the rc files before its first command.
     await freshLoginShellPath();
-    if (session.removed || (session.stopGeneration || 0) !== startGeneration) return false;
+    if (shuttingDown || session.removed || (session.stopGeneration || 0) !== startGeneration) return false;
     if (session.persona) await warmPersonaMemory(session.personaId || DEFAULT_PERSONA_ID);
-    if (session.removed || (session.stopGeneration || 0) !== startGeneration) return false;
+    if (shuttingDown || session.removed || (session.stopGeneration || 0) !== startGeneration) return false;
     const spec = launchArgs(session);
     if (spec.missingError) {
       failSession(session, spec.missingError);
@@ -4358,13 +4363,14 @@ async function startProcess(session) {
     }
     if (session.driver === "pi") {
       const tooOld = await piTooOld(spec.command);
-      if (session.removed || (session.stopGeneration || 0) !== startGeneration) return false;
+      if (shuttingDown || session.removed || (session.stopGeneration || 0) !== startGeneration) return false;
       if (tooOld) {
         failSession(session, tooOld.message);
         session.lastErrorDetail = tooOld.detail;
         return false;
       }
     }
+    if (shuttingDown || session.removed || (session.stopGeneration || 0) !== startGeneration) return false;
     const env = {
       ...childEnv(),
       ...(spec.sidecarHandoff === false ? {} : sidecarHandoffEnv()),
@@ -4488,9 +4494,12 @@ async function startProcess(session) {
     if (session.file) {
       await daemonCommand(session, "switch_session", { sessionPath: session.file });
     }
-    if (!(await ensurePiLaunchChoice(session))) return false;
-    if ((session.stopGeneration || 0) !== startGeneration) {
-      // Stop pressed anywhere in startup owns the outcome: no file discovery, no
+    if (shuttingDown || !(await ensurePiLaunchChoice(session))) {
+      if (shuttingDown && session.proc && !session.proc.killed) killProcess(session, { force: true });
+      return false;
+    }
+    if (shuttingDown || (session.stopGeneration || 0) !== startGeneration) {
+      // Stop or daemon shutdown anywhere in startup owns the outcome: no file discovery, no
       // queued delivery flush, and no later flip back to working.
       killProcess(session, { force: true });
       return false;
@@ -4509,11 +4518,13 @@ async function startProcess(session) {
     if (session.starting === p) {
       session.starting = undefined;
       pushSession(session);
-      // Messages accepted while the reopen handshake was in flight must drain
-      // only after `starting` is cleared; otherwise they would bypass the queue
-      // (or sit in it forever when this start was not itself a revive).
-      flushDeliveries(session);
-      checkWindowlessExit();
+      if (!shuttingDown) {
+        // Messages accepted while the reopen handshake was in flight must drain
+        // only after `starting` is cleared; otherwise they would bypass the queue
+        // (or sit in it forever when this start was not itself a revive).
+        flushDeliveries(session);
+        checkWindowlessExit();
+      }
     }
   }
 }
@@ -4815,7 +4826,7 @@ async function prewarmStandby(session) {
 
 /** Spawns and deeply warms a standby process for `spec` — the boot the next fresh session would otherwise wait on. */
 function warmPool(spec) {
-  if (process.env.PIPI_DAEMON_POOL === "0") return;
+  if (shuttingDown || process.env.PIPI_DAEMON_POOL === "0") return;
   if (!spec.cwd || spec.parentId || spec.worktree) return;
   const key = poolKeyOf(spec);
   if (pool.has(key)) return;
@@ -4858,7 +4869,7 @@ let poolWarmTimer;
 let pendingPoolSpec;
 
 function warmPoolSoon(spec) {
-  if (process.env.PIPI_DAEMON_POOL === "0") return;
+  if (shuttingDown || process.env.PIPI_DAEMON_POOL === "0") return;
   if (!spec) return;
   pendingPoolSpec = spec;
   clearTimeout(poolWarmTimer);
@@ -7265,9 +7276,10 @@ function deliverMessage(target, text, initiator, attachments, imageSupport, extr
 }
 
 async function revive(session) {
+  if (shuttingDown) return;
   const generationAtStart = session.stopGeneration || 0;
   const ok = await startProcess(session);
-  if (!ok || (session.stopGeneration || 0) !== generationAtStart) {
+  if (shuttingDown || !ok || (session.stopGeneration || 0) !== generationAtStart) {
     // Keep the queue — the next delivery or a restart hands it over. A stop that
     // landed during startup is never a reason to flush it into the new process.
     resolveWaiters(session);
@@ -7603,14 +7615,17 @@ function startPersonaForEvent(trigger, personaId) {
 }
 
 async function spawnForEvent(trigger, event, text, causes) {
+  if (shuttingDown) throw new Error("daemon shutting down");
   const target = trigger.target;
   const agent = agentForEvent(target.agent);
   const mode = eventMode(trigger, target.runtimeMode, agent);
   const stat = await fsp.stat(target.cwd).catch(() => undefined);
+  if (shuttingDown) throw new Error("daemon shutting down");
   if (!stat?.isDirectory()) throw new Error(`the folder ${target.cwd} does not exist`);
   const running = [...sessions.values()].filter((s) => s.triggerId === trigger.id && (s.status === "working" || s.status === "blocked")).length;
   if (running >= config.maxRunning) throw new Error(`${running} sessions this trigger started are still running (limit ${config.maxRunning})`);
   const attachments = await eventAttachments(event, target.cwd);
+  if (shuttingDown) throw new Error("daemon shutting down");
   if (!validatePromptPayload({ text, attachments }).ok) throw new Error("message is empty");
   const session = createSession({
     title: target.title || trigger.name,
@@ -9230,6 +9245,9 @@ async function callSessionTool(caller, name, args = {}, options = {}) {
   if (automationAlias) {
     name = "automations";
     args = { ...(args && typeof args === "object" ? args : {}), action: automationAlias };
+  }
+  if (shuttingDown && (name === "session_start" || name === "session_send" || name === "event_emit" || name === "automations")) {
+    throw new Error("daemon shutting down");
   }
   const deviceRef = typeof args.device === "string" ? args.device.trim() : "";
   if (!config.mobileBeta) {
@@ -11442,8 +11460,27 @@ async function openTranscript(file) {
   };
 }
 
+const SHUTDOWN_REJECTED_OPS = new Set([
+  "attach",
+  "in",
+  "send",
+  "prewarm",
+  "group_send",
+  "ensure_persona",
+  "create_persona",
+  "adopt_persona_presets",
+  "import_discovered_bots",
+  "create_trigger",
+  "fire_trigger",
+  "test_trigger",
+]);
+
 async function controlOp(conn, msg) {
   const id = msg.id;
+  if (shuttingDown && SHUTDOWN_REJECTED_OPS.has(msg.type)) {
+    if (id) respondError(conn, id, "daemon shutting down");
+    return;
+  }
   if (conn.kind === "device") {
     // A device drives the sessions it joined, as a UI does — but the computer's own
     // authority (its token endpoint, its CLI, the daemon's config, ending everything) is not its to hold.
@@ -11655,10 +11692,24 @@ async function controlOp(conn, msg) {
           conn.attaching.delete(session.id);
           conn.viewingSessions.delete(session.id);
           conn.viewingPrefs?.delete(session.id);
-          respondError(conn, id, session.lastError || `${session.agentName} could not start`, session.lastErrorDetail);
+          respondError(conn, id, shuttingDown ? "daemon shutting down" : session.lastError || `${session.agentName} could not start`, session.lastErrorDetail);
+          return;
+        }
+        if (shuttingDown) {
+          conn.attaching.delete(session.id);
+          conn.viewingSessions.delete(session.id);
+          conn.viewingPrefs?.delete(session.id);
+          respondError(conn, id, "daemon shutting down");
           return;
         }
         flushDeliveries(session);
+      }
+      if (shuttingDown) {
+        conn.attaching.delete(session.id);
+        conn.viewingSessions.delete(session.id);
+        conn.viewingPrefs?.delete(session.id);
+        respondError(conn, id, "daemon shutting down");
+        return;
       }
       // A detach or drop that landed while the process started must not be undone:
       // the conn is gone and only says it is attached if it still is.
@@ -12821,6 +12872,9 @@ async function controlOp(conn, msg) {
       // An app restart boundary (update or user-chosen quit) is the one place a
       // run may be cut short: the shutdown snapshot marks it `interrupted` and
       // its initiator hears about it once the replacement daemon is up.
+      // Enter shutdown drain immediately so no late attach/prewarm/spawn can slip
+      // through the 25ms TCP reply flush window.
+      beginShutdownDrain();
       respond(conn, id, "ok", { shuttingDown: true });
       setTimeout(() => shutdownDaemon(), 25).unref?.();
       return;
@@ -12976,11 +13030,21 @@ async function controlOp(conn, msg) {
 }
 
 let pendingUpgrade = false;
+let shuttingDown = false;
+let shutdownStarted = false;
 let windowlessTimer;
 let homeWatchdogTimer;
 let activeMcpRequests = 0;
 let instanceWritten = false;
 let shutdownDaemon = () => process.exit(0);
+
+function beginShutdownDrain() {
+  shuttingDown = true;
+  clearTimeout(poolWarmTimer);
+  poolWarmTimer = undefined;
+  pendingPoolSpec = undefined;
+  clearWindowlessTimer();
+}
 
 function hasActiveRuns() {
   for (const s of sessions.values()) {
@@ -14081,10 +14145,10 @@ async function main() {
   instanceWritten = true;
   fs.writeSync(2, `pipi-daemon[${process.pid}] listening control=${controlPort} mcp=${mcpPort}\n`);
 
-  let shuttingDown = false;
   const shutdown = () => {
-    if (shuttingDown) return;
-    shuttingDown = true;
+    beginShutdownDrain();
+    if (shutdownStarted) return;
+    shutdownStarted = true;
     // Close the append queue before process-exit hooks can add more records;
     // then compact only after every already queued or in-flight write has landed.
     persistClosed = true;

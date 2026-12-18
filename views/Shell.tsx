@@ -18,6 +18,7 @@ import {
   currentView,
   exportHtml,
   focusComposer,
+  hasLiveDaemonForQuit,
   isCurrentSessionArchived,
   isCompareOpen,
   isPaletteOpen,
@@ -40,6 +41,7 @@ import {
   showChat,
   showSettings,
   shutdownDaemonIfIdleOnQuit,
+  shutdownDaemonNowOnQuit,
   stop,
   stopAllDaemonSessions,
   toggleArchiveCurrentSession,
@@ -50,7 +52,6 @@ import { pipLongPressTarget, pipMessageMenu, pipReplyTarget } from "../store/pip
 import {
   cycleSidebar,
   runInBackground,
-  setRunInBackground,
   flushPrefsNow,
   sidebarOpen,
   sidebarRail,
@@ -300,12 +301,28 @@ async function flushDocsSafely() {
 async function handleWindowClose() {
   flushBufferedPersonaSends();
   if (platform.os === "macos") {
+    if (exitPrompting) return;
     await flushDocsSafely();
+    if (exitPrompting) return;
     activeMainWindow()?.hide();
     return;
   }
   await confirmExit("close");
 }
+
+function runningSessionCount(): number {
+  const daemonCount = activeDaemonSessionCount();
+  return daemonCount > 0 ? daemonCount : isRunning() || isBashRunning() ? 1 : 0;
+}
+
+async function stopAllDaemonSessionsBounded() {
+  await Promise.race([
+    stopAllDaemonSessions(),
+    new Promise<void>((resolve) => setTimeout(resolve, 3_000)),
+  ]);
+}
+
+const completeQuitShortcut = () => (platform.os === "macos" ? "mod+alt+q" : "mod+shift+q");
 
 async function confirmExit(how: "quit" | "close") {
   flushBufferedPersonaSends();
@@ -313,13 +330,17 @@ async function confirmExit(how: "quit" | "close") {
     showMainWindow();
     return;
   }
-  const daemonCount = activeDaemonSessionCount();
-  const count = daemonCount > 0 ? daemonCount : isRunning() || isBashRunning() ? 1 : 0;
+  const count = runningSessionCount();
   if (runInBackground() || count === 0) {
-    await flushDocsSafely();
-    if (!runInBackground()) await shutdownDaemonIfIdleOnQuit();
-    if (how === "quit") Application.quit();
-    else activeMainWindow()?.close();
+    exitPrompting = true;
+    try {
+      await flushDocsSafely();
+      if (!runInBackground()) await shutdownDaemonIfIdleOnQuit();
+      if (how === "quit") Application.quit();
+      else activeMainWindow()?.close();
+    } finally {
+      exitPrompting = false;
+    }
     return;
   }
   exitPrompting = true;
@@ -334,33 +355,108 @@ async function confirmExit(how: "quit" | "close") {
           ? tr("1 session is still running.", "仍有 1 个会话正在运行。")
           : tf("{count} sessions are still running.", "仍有 {count} 个会话正在运行。", {"count": count}),
       description: tr(
-        "Keep them running in the background so you can come back later, or stop them now.",
-        "让它们在后台继续运行以便稍后回来查看，或立即全部停止。",
+        "Keep them running in the background this time so you can come back later, or stop them now.",
+        "本次让它们在后台继续运行以便稍后回来查看，或立即全部停止。",
       ),
       actions: [
         { label: tr("Cancel", "取消"), role: "cancel", id: "cancel" },
         { label: tr("Stop All & Quit", "停止并退出"), role: "destructive", id: "stop" },
-        { label: tr("Keep Running in Background", "保留后台运行"), id: "background" },
+        { label: tr("Keep Running This Time", "本次保留后台"), id: "background" },
       ],
     });
-    if (action === "background") {
-      setRunInBackground(true);
-    } else if (action === "stop") {
-      await Promise.race([
-        stopAllDaemonSessions(),
-        new Promise<void>((resolve) => setTimeout(resolve, 3_000)),
-      ]);
-    } else {
+    if (action === "stop") {
+      await stopAllDaemonSessionsBounded();
+    } else if (action !== "background") {
       return;
     }
     approved = true;
     await flushDocsSafely();
-    if (!runInBackground()) await shutdownDaemonIfIdleOnQuit();
+    if (action === "stop" && !runInBackground()) await shutdownDaemonIfIdleOnQuit();
     if (how === "quit") Application.quit();
     else activeMainWindow()?.close();
   } finally {
     exitPrompting = false;
     if (how === "quit" && !approved) Application.cancelQuitRequest();
+  }
+}
+
+async function confirmCompleteQuit() {
+  flushBufferedPersonaSends();
+  if (exitPrompting) {
+    showMainWindow();
+    return;
+  }
+  exitPrompting = true;
+  try {
+    const promptCompleteQuit = async (count: number): Promise<boolean> => {
+      ensureMainWindowVisible();
+      const { action } = await AlertDialog.show({
+        title:
+          count > 0
+            ? count === 1
+              ? tr("Stop 1 running session and quit pipi completely?", "停止正在运行的 1 个会话并完全退出 pipi？")
+              : tf("Stop {count} running sessions and quit pipi completely?", "停止正在运行的 {count} 个会话并完全退出 pipi？", {"count": count})
+            : tr("Quit pipi completely?", "完全退出 pipi？"),
+        description:
+          count > 0
+            ? tr(
+                "The background service, running sessions, and active automations will all stop.",
+                "后台服务、运行中的会话及自动化监控将一并关闭。",
+              )
+            : tr(
+                "This stops the background service along with any background tasks and automations.",
+                "将关闭后台服务，并停止所有后台任务与自动化监控。",
+              ),
+        actions: [
+          { label: tr("Cancel", "取消"), role: "cancel", id: "cancel" },
+          { label: tr("Quit Completely", "完全退出"), role: "destructive", id: "quit" },
+        ],
+      });
+      if (action !== "quit") return false;
+      if (count > 0) await stopAllDaemonSessionsBounded();
+      return true;
+    };
+
+    const initialCount = runningSessionCount();
+    let confirmed = false;
+    if (initialCount > 0 || hasLiveDaemonForQuit()) {
+      if (!(await promptCompleteQuit(initialCount))) return;
+      confirmed = true;
+    }
+    await flushDocsSafely();
+    if (!confirmed) {
+      const afterFlushCount = runningSessionCount();
+      if (afterFlushCount === 0 && !hasLiveDaemonForQuit()) {
+        Application.quit();
+        return;
+      }
+      if (!(await promptCompleteQuit(afterFlushCount))) return;
+    }
+    for (;;) {
+      const outcome = await shutdownDaemonNowOnQuit();
+      if (outcome === "stopped" || outcome === "no_daemon") {
+        Application.quit();
+        return;
+      }
+      ensureMainWindowVisible();
+      const { action } = await AlertDialog.show({
+        title: tr("The background service did not stop in time.", "后台服务未能及时关闭。"),
+        description: tr(
+          "Retry stopping the background service, or quit only the window while leaving it running.",
+          "可以重试关闭后台服务，或仅退出当前界面并让后台服务继续运行。",
+        ),
+        actions: [
+          { label: tr("Cancel", "取消"), role: "cancel", id: "cancel" },
+          { label: tr("Quit Window Only", "仅退出界面"), role: "destructive", id: "window-only" },
+          { label: tr("Retry", "重试"), id: "retry" },
+        ],
+      });
+      if (action === "retry") continue;
+      if (action === "window-only") Application.quit();
+      return;
+    }
+  } finally {
+    exitPrompting = false;
   }
 }
 
@@ -427,6 +523,11 @@ function applicationMenu() {
         { role: "showAll" },
         { type: "separator" },
         { role: "quit" },
+        {
+          label: tr("Quit pipi Completely", "完全退出 pipi"),
+          shortcut: completeQuitShortcut(),
+          onSelect: () => void confirmCompleteQuit(),
+        },
       ],
     },
     {

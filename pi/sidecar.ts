@@ -277,6 +277,22 @@ export function appDir(): string | undefined {
   }
 }
 
+const APP_TRANSLOCATION_SEGMENT_RE =
+  /^\/(?:private\/)?var\/folders\/[^/]+\/[^/]+\/[^/]+\/AppTranslocation\/[^/]+\/d\/[^/]+\.app(?:\/|$)/;
+
+/**
+ * True when macOS launched the app from a read-only Gatekeeper App Translocation
+ * path (e.g. `/private/var/folders/.../T/AppTranslocation/<uuid>/d/pipi.app/...`),
+ * where in-place bundle replacement cannot proceed until the user moves the app
+ * into Applications. Always `false` off macOS.
+ */
+export function isAppTranslocated(dir?: string, platformOs = process.platform): boolean {
+  if (platformOs !== "macos" && platformOs !== "darwin") return false;
+  const resolved = dir === undefined ? appDir() : dir;
+  if (!resolved) return false;
+  return APP_TRANSLOCATION_SEGMENT_RE.test(resolved);
+}
+
 const SIDECAR_DIR_KEY = "__pipiSidecarDir";
 const SIDECAR_DIR_PROMISE_KEY = "__pipiSidecarDirPromise";
 const NODE_LAUNCHER_KEY = "__pipiNodeLauncher";
@@ -1477,6 +1493,38 @@ function childToTransport(child: ChildProcess): Transport {
       } catch {}
     },
   };
+}
+
+/** nsh caps writeFile at 8 MiB. Let Node copy larger files, or receive the original bytes over its bounded stdin. */
+export async function saveLargeImage(target: string, source: string | Uint8Array) {
+  if (typeof source === "string") {
+    const result = await runNode(["-e", "require('node:fs').copyFileSync(process.argv[1], process.argv[2])", "--", source, target], {});
+    if (result.code !== 0) throw new Error(result.stderr);
+    return;
+  }
+  const script = `
+    const fs = require("node:fs");
+    const bytes = Buffer.from(fs.readFileSync(0, "utf8"), "base64");
+    if (bytes.length !== Number(process.argv[2])) process.exit(1);
+    fs.writeFileSync(process.argv[1], bytes);
+  `;
+  const child = childToTransport(await spawnNode(["-e", script, "--", target, String(source.length)], { stdin: "pipe" }));
+  const done = new Promise<Exit>((resolve) => child.onExit(resolve));
+  let stderr = "";
+  child.onStderr((text) => { stderr += text; });
+  try {
+    // Multiples of three keep intermediate chunks free of base64 padding.
+    const chunk = 3 * 1024 * 1024;
+    for (let i = 0; i < source.length; i += chunk) {
+      await child.write(Buffer.from(source.subarray(i, i + chunk)).toString("base64"));
+    }
+    child.end();
+    const exit = await done;
+    if (exit.code !== 0) throw new Error(exit.error || stderr.trim() || String(exit.signal ?? exit.code));
+  } catch (error) {
+    child.kill();
+    throw error;
+  }
 }
 
 /** Starts Pi or an external coding agent harness in RPC mode in `options.cwd`. */

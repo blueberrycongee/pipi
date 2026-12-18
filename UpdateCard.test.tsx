@@ -103,13 +103,21 @@ test("bold language labels bound complete Markdown sections at any heading depth
   expect(formatUpdateNotes("   \n  ", "en")).toBe("");
 });
 
-function openUpdate(locale: string, notes: string, options: { settings?: boolean; update?: Record<string, unknown> } = {}) {
+function openUpdate(
+  locale: string,
+  notes: string,
+  options: { settings?: boolean; update?: Record<string, unknown>; autoDownload?: boolean; installOnQuit?: boolean } = {},
+) {
   return open("./Harness.tsx", {
     width: 1180,
     height: 780,
     platform: "macos",
     locale,
     storage: {
+      "pipi.prefs.v1": JSON.stringify({
+        autoDownloadUpdates: options.autoDownload ?? false,
+        installUpdatesOnQuit: options.installOnQuit ?? false,
+      }),
       ...(options.settings ? { "harness.settings": "about" } : {}),
       "harness.update": JSON.stringify({
         version: "0.2.90",
@@ -235,4 +243,44 @@ test("a hidden download reaches ready with a toast, and ready/installing keep ev
 
   await exerciseUpdateEscapeHatches(app, () => reopenInFlightUpdate(app));
   expect(app.texts()).toContain("Restarting pipi 0.2.90");
+});
+
+test("silent auto-download + install-on-quit keeps UpdateCard closed until opened manually, then shows staged-on-quit copy", async () => {
+  const app = await openUpdate("en-US", boldNotes, {
+    settings: true,
+    autoDownload: true,
+    installOnQuit: true,
+    update: { package: false, bytes: 12_000, rate: 400 },
+  });
+  await app.waitFor("text:Version 0.2.90 will install when pipi quits", { timeout: 8000 });
+  expect(app.count("id:update-card-layer")).toBe(0);
+
+  await app.press("id:about-update-view");
+  await app.waitFor("id:update-card");
+  expect(app.texts()).toContain("pipi 0.2.90 is ready");
+  expect(app.texts()).toContain("Installs when pipi quits, or restart now");
+});
+
+test("UpdateCard guides macOS App Translocation users to Applications and keeps default copy otherwise", async () => {
+  const enTranslocated = await openUpdate("en-US", boldNotes, {
+    update: { package: false, canInstall: false, appTranslocated: true },
+  });
+  await enTranslocated.waitFor("text:pipi 0.2.90 is available", { timeout: 8000 });
+  expect(enTranslocated.texts()).toContain("Move pipi.app to Applications and reopen for in-app updates.");
+  expect(enTranslocated.shows("id:update-card-action >> text:Download")).toBe(true);
+
+  const zhTranslocated = await openUpdate("zh-CN", boldNotes, {
+    update: { package: false, canInstall: false, appTranslocated: true },
+  });
+  await zhTranslocated.waitFor("text:pipi 0.2.90 已发布", { timeout: 8000 });
+  expect(zhTranslocated.texts()).toContain("将 pipi.app 移入「应用程序」文件夹并重新打开，即可恢复应用内自动更新。");
+  expect(zhTranslocated.shows("id:update-card-action >> text:下载")).toBe(true);
+
+  const nonTranslocated = await openUpdate("en-US", boldNotes, {
+    update: { package: false, canInstall: false, appTranslocated: false },
+  });
+  await nonTranslocated.waitFor("text:pipi 0.2.90 is available", { timeout: 8000 });
+  expect(nonTranslocated.texts().some((text) => text.startsWith("A new version is out"))).toBe(true);
+  expect(nonTranslocated.texts()).not.toContain("Move pipi.app to Applications and reopen for in-app updates.");
+  expect(nonTranslocated.shows("id:update-card-action >> text:Download")).toBe(true);
 });

@@ -1,7 +1,8 @@
-import { signal } from "nsh";
-import { tr, tf } from "../lib/i18n";
+import { batch, effect, signal, untracked } from "nsh";
+import { activeLanguage, tr, tf } from "../lib/i18n";
 import { backend, type Backend } from "./backend";
 import { toast } from "./app";
+import { autoDownloadUpdates, installUpdatesOnQuit } from "./prefs";
 
 /**
  * The app's own auto-update, on nsh's updater (`nsh.json` → `updater.github`
@@ -12,10 +13,14 @@ import { toast } from "./app";
  * runs from its next start, and the full app archives for when the runtime
  * itself must change — including a packaged install whose embedded Node
  * runtime never made it onto disk. The check asks for the package first; a shell too old
- * for it (or a release without one) falls back to the archive. Everything
- * surfaces through `views/UpdateCard.tsx` — a found update shows the card, a
- * failure goes to a toast, like every app error. In development and headless
- * runs the backend reports no update, so this all stays quiet.
+ * for it (or a release without one) falls back to the archive.
+ *
+ * When both `autoDownloadUpdates` and `installUpdatesOnQuit` are enabled,
+ * background checks quietly download and stage the update for the next quit
+ * without popping up `views/UpdateCard.tsx`. Manual checks, viewing release
+ * notes, or opting out of background auto-download/install-on-quit surface the
+ * card as before. In development and headless runs without an updater feed,
+ * the backend reports no update so everything stays quiet.
  */
 
 /** What a check found, whichever channel offered it. */
@@ -29,8 +34,10 @@ export interface FoundUpdate {
   size?: number | null;
   /** Full-app updates: where the user gets it by hand when it cannot install here. */
   url?: string;
-  /** Full-app updates: whether `downloadUpdate`/`installAndRestart` work here. */
+  /** Full-app updates: whether `downloadUpdate`/`installAndRestart`/`installOnQuit` work here. */
   canInstall?: boolean;
+  /** Full-app updates: true on macOS when running from a read-only Gatekeeper App Translocation path. */
+  appTranslocated?: boolean;
 }
 
 export type AppUpdateState =
@@ -38,14 +45,29 @@ export type AppUpdateState =
   | { phase: "checking" }
   | { phase: "available"; update: FoundUpdate }
   | { phase: "downloading"; update: FoundUpdate; received: number; total?: number | null }
-  | { phase: "ready"; update: FoundUpdate }
+  | { phase: "ready"; update: FoundUpdate; stagedOnQuit?: boolean; stagingOnQuit?: boolean }
   | { phase: "installing"; update: FoundUpdate };
 
 const state = signal<AppUpdateState>({ phase: "idle" });
-/** The card the user closed for this run; a different version found later shows again. */
+/** The card the user closed (or a silent auto-update kept closed) for this run; a different version found later shows again. */
 const dismissedVersion = signal<string | undefined>(undefined);
 
 export const appUpdate = () => state();
+
+/** Read-only probe: true on macOS when running from a read-only App Translocation path (always `false` off macOS). */
+export function appTranslocated(): boolean {
+  try {
+    return Boolean(backend().isAppTranslocated?.());
+  } catch {
+    return false;
+  }
+}
+
+/** True when an available full-app update cannot auto-install specifically because macOS App Translocation mounted the app read-only. */
+export function isAppUpdateTranslocated(s: AppUpdateState = state()): boolean {
+  if (s.phase !== "available" || s.update.kind !== "app" || s.update.canInstall !== false) return false;
+  return Boolean(s.update.appTranslocated ?? appTranslocated());
+}
 
 /** Whether the update card is on screen: a found update, in flight or ready, not dismissed. */
 export const appUpdateVisible = () => {
@@ -62,6 +84,19 @@ const inFlight = () => {
 };
 
 const errorMessage = (error: unknown) => (error instanceof Error ? error.message : String(error));
+const isAbortError = (error: unknown) => {
+  if (!error || typeof error !== "object") return false;
+  const e = error as { name?: unknown; code?: unknown };
+  return e.name === "AbortError" || e.code === "ABORT_ERR";
+};
+
+const canAutoDownload = (b: Backend, update: FoundUpdate): boolean =>
+  update.kind === "package"
+    ? Boolean(b.downloadAppPackage)
+    : update.canInstall !== false && Boolean(b.downloadAppUpdate);
+
+const isSilentAutoFlow = (b: Backend, update: FoundUpdate): boolean =>
+  autoDownloadUpdates() && installUpdatesOnQuit() && canAutoDownload(b, update);
 
 /**
  * What the update source offers this run, best first: the code package when
@@ -76,10 +111,11 @@ const errorMessage = (error: unknown) => (error instanceof Error ? error.message
  */
 async function findUpdate(b: Backend): Promise<FoundUpdate | null> {
   const runtimeMissing = b.hasBundledNodeRuntime ? !(await b.hasBundledNodeRuntime()) : false;
+  const checkOptions = { locale: activeLanguage() };
   let packageError: unknown;
   if (!runtimeMissing && b.checkAppPackage) {
     try {
-      const pkg = await b.checkAppPackage();
+      const pkg = await b.checkAppPackage(checkOptions);
       if (pkg) {
         return { version: pkg.version, notes: pkg.notes, kind: "package", build: pkg.build, size: pkg.size };
       }
@@ -87,9 +123,20 @@ async function findUpdate(b: Backend): Promise<FoundUpdate | null> {
       packageError = error;
     }
   }
-  const app = b.checkAppUpdate ? await b.checkAppUpdate() : null;
+  const app = b.checkAppUpdate ? await b.checkAppUpdate(checkOptions) : null;
   if (app && (!app.shell || runtimeMissing)) {
-    return { version: app.version, notes: app.notes, kind: "app", url: app.url, canInstall: app.canInstall };
+    let translocated = false;
+    try {
+      translocated = Boolean(b.isAppTranslocated?.());
+    } catch {}
+    return {
+      version: app.version,
+      notes: app.notes,
+      kind: "app",
+      url: app.url,
+      canInstall: app.canInstall,
+      ...(translocated ? { appTranslocated: true } : {}),
+    };
   }
   if (packageError) throw packageError;
   return null;
@@ -98,8 +145,162 @@ async function findUpdate(b: Backend): Promise<FoundUpdate | null> {
 const sameOffer = (a: FoundUpdate, b: FoundUpdate) => a.version === b.version && a.kind === b.kind && a.build === b.build;
 
 let activeCheck: Promise<void> | undefined;
+let activeDownload: Promise<void> | undefined;
+let activeDownloadAbort: AbortController | undefined;
+let activeStage: Promise<"staged" | "skipped" | "failed"> | undefined;
+let activeStageOffer: FoundUpdate | undefined;
+let activeInstall: Promise<void> | undefined;
+/** Avoids retrying a failing auto-download offer on every background check until a newer offer appears. */
+let failedAutoDownloadOffer: FoundUpdate | undefined;
 
-async function performCheck(b: Backend, manual: boolean, quietFailure = false) {
+async function stageAppUpdateOnQuit(update: FoundUpdate): Promise<"staged" | "skipped" | "failed"> {
+  const now = state();
+  if (now.phase !== "ready" || !sameOffer(now.update, update)) return "skipped";
+  if (now.stagedOnQuit) return "staged";
+  if (activeStage && activeStageOffer && sameOffer(activeStageOffer, update)) {
+    return activeStage;
+  }
+
+  // Signed code packages verified by `downloadPackage()` already run from the
+  // next launch automatically; no extra native `installOnQuit` call is needed.
+  if (update.kind === "package") {
+    state.set({ phase: "ready", update: now.update, stagedOnQuit: true, stagingOnQuit: false });
+    return "staged";
+  }
+
+  if (update.canInstall === false) return "skipped";
+  const stageFn = backend().installAppUpdateOnQuit;
+  if (!stageFn) return "skipped";
+
+  state.set({ phase: "ready", update: now.update, stagedOnQuit: false, stagingOnQuit: true });
+  const run: Promise<"staged" | "skipped" | "failed"> = (async () => {
+    try {
+      await stageFn();
+      const cur = state();
+      if (cur.phase === "ready" && sameOffer(cur.update, update)) {
+        state.set({ phase: "ready", update: cur.update, stagedOnQuit: true, stagingOnQuit: false });
+        return "staged";
+      }
+      return "skipped";
+    } catch (error) {
+      const cur = state();
+      if (cur.phase === "ready" && sameOffer(cur.update, update)) {
+        state.set({ phase: "ready", update: cur.update, stagedOnQuit: false, stagingOnQuit: false });
+      }
+      toast("warning", `${tr("Could not schedule install on quit", "无法设为退出时自动安装")}: ${errorMessage(error)}`);
+      return "failed";
+    }
+  })();
+
+  activeStage = run;
+  activeStageOffer = update;
+  try {
+    return await run;
+  } finally {
+    if (activeStage === run) {
+      activeStage = undefined;
+      activeStageOffer = undefined;
+    }
+  }
+}
+
+function runDownload(original: FoundUpdate, options: { revalidate: boolean; auto: boolean; silent: boolean }): Promise<void> {
+  if (activeDownload) return activeDownload;
+  const b = backend();
+  if (!canAutoDownload(b, original)) return Promise.resolve();
+
+  state.set({ phase: "downloading", update: original, received: 0, total: original.size });
+  const controller = typeof AbortController === "function" ? new AbortController() : undefined;
+  activeDownloadAbort = controller;
+
+  const run = (async () => {
+    let update = original;
+    if (options.revalidate) {
+      try {
+        const fresh = await findUpdate(backend());
+        if (controller?.signal.aborted) return;
+        if (!fresh) {
+          failedAutoDownloadOffer = undefined;
+          state.set({ phase: "idle" });
+          dismissedVersion.set(undefined);
+          toast("info", tr("pipi is up to date", "pipi 已是最新版本"));
+          return;
+        }
+        update = fresh;
+        const hiddenInFlight = dismissedVersion() === original.version;
+        batch(() => {
+          if (hiddenInFlight) dismissedVersion.set(update.version);
+          state.set({ phase: "downloading", update, received: 0, total: update.size });
+        });
+      } catch (error) {
+        if (controller?.signal.aborted) return;
+        state.set({ phase: "available", update: original });
+        toast("error", `${tr("Could not check for updates", "无法检查更新")}: ${errorMessage(error)}`);
+        return;
+      }
+    }
+
+    const currentBackend = backend();
+    const onProgress = (progress: { received: number; total?: number | null }) => {
+      const now = state();
+      if (now.phase === "downloading" && sameOffer(now.update, update)) {
+        state.set({ ...now, received: progress.received, total: progress.total ?? now.total });
+      }
+    };
+
+    if (!canAutoDownload(currentBackend, update)) {
+      state.set({ phase: "available", update });
+      return;
+    }
+
+    try {
+      if (update.kind === "package") {
+        await currentBackend.downloadAppPackage!(onProgress);
+      } else {
+        await currentBackend.downloadAppUpdate!(onProgress, controller ? { signal: controller.signal } : undefined);
+      }
+      if (controller?.signal.aborted) return;
+      failedAutoDownloadOffer = undefined;
+      const now = state();
+      if (now.phase === "downloading" && sameOffer(now.update, update)) {
+        const hidden = dismissedVersion() === update.version;
+        state.set({ phase: "ready", update });
+        const stageResult = installUpdatesOnQuit() ? await stageAppUpdateOnQuit(update) : "skipped";
+        const settled = state();
+        if (
+          settled.phase === "ready" &&
+          sameOffer(settled.update, update) &&
+          hidden &&
+          !(options.silent && stageResult === "staged") &&
+          stageResult !== "failed"
+        ) {
+          toast("success", tf("pipi {v} is ready", "pipi {v} 已就绪", { v: update.version }), {
+            action: { label: tr("View", "查看"), onPress: () => openAppUpdateCard() },
+          });
+        }
+      }
+    } catch (error) {
+      if (controller?.signal.aborted || isAbortError(error)) return;
+      if (state().phase === "downloading") state.set({ phase: "available", update });
+      if (options.auto) failedAutoDownloadOffer = update;
+      toast(
+        options.silent ? "warning" : "error",
+        `${tr("Could not download the update", "无法下载更新")}: ${errorMessage(error)}`,
+      );
+      if (activeCheck) await activeCheck;
+      await requestCheck(backend(), false, true, false);
+    }
+  })();
+
+  activeDownload = run;
+  void run.finally(() => {
+    if (activeDownload === run) activeDownload = undefined;
+    if (activeDownloadAbort === controller) activeDownloadAbort = undefined;
+  });
+  return run;
+}
+
+async function performCheck(b: Backend, manual: boolean, quietFailure = false, allowAutoDownload = true) {
   const before = state();
   if (inFlight()) {
     if (manual) dismissedVersion.set(undefined);
@@ -111,9 +312,24 @@ async function performCheck(b: Backend, manual: boolean, quietFailure = false) {
     const update = await findUpdate(b);
     if (update) {
       const changed = !previous || !sameOffer(previous, update);
-      state.set({ phase: "available", update });
-      if (changed || manual) dismissedVersion.set(undefined);
+      if (changed || manual) failedAutoDownloadOffer = undefined;
+      const silent = !manual && isSilentAutoFlow(b, update);
+      batch(() => {
+        if (manual) {
+          dismissedVersion.set(undefined);
+        } else if (silent) {
+          if (changed) dismissedVersion.set(update.version);
+        } else if (changed) {
+          dismissedVersion.set(undefined);
+        }
+        state.set({ phase: "available", update });
+      });
+      const blockedByPriorFailure = !manual && failedAutoDownloadOffer !== undefined && sameOffer(failedAutoDownloadOffer, update);
+      if (allowAutoDownload && autoDownloadUpdates() && canAutoDownload(b, update) && !blockedByPriorFailure) {
+        void runDownload(update, { revalidate: false, auto: !manual, silent });
+      }
     } else {
+      failedAutoDownloadOffer = undefined;
       state.set({ phase: "idle" });
       dismissedVersion.set(undefined);
       if (manual) toast("success", tr("pipi is up to date", "pipi 已是最新版本"));
@@ -126,9 +342,9 @@ async function performCheck(b: Backend, manual: boolean, quietFailure = false) {
   }
 }
 
-function requestCheck(b: Backend, manual: boolean, quietFailure = false): Promise<void> {
+function requestCheck(b: Backend, manual: boolean, quietFailure = false, allowAutoDownload = true): Promise<void> {
   if (activeCheck) return activeCheck;
-  const tracked = performCheck(b, manual, quietFailure);
+  const tracked = performCheck(b, manual, quietFailure, allowAutoDownload);
   activeCheck = tracked;
   void tracked.then(
     () => {
@@ -143,9 +359,9 @@ function requestCheck(b: Backend, manual: boolean, quietFailure = false): Promis
 
 /**
  * Asks the update source for a newer version. `manual` is the user's own ask
- * (About → Check for Updates): its failure is an error toast and a quiet
- * "up to date" is said; a background check's failure is a warning and its
- * quiet result says nothing.
+ * (Settings → Check): its failure is an error toast and a quiet "up to date"
+ * is said; a background check's failure is a warning and its quiet result says
+ * nothing.
  */
 export function checkForAppUpdate(manual = false): Promise<void> {
   const b = backend();
@@ -160,87 +376,92 @@ export function checkForAppUpdate(manual = false): Promise<void> {
   return requestCheck(b, manual);
 }
 
-/** Starts the download of a found update; progress lands on the card. */
+/** Opens the update card for the current update without making a network request. */
+export function openAppUpdateCard() {
+  const s = state();
+  if ("update" in s) dismissedVersion.set(undefined);
+}
+
+/** Starts the download of a found update; progress lands on the card and Settings. */
 export async function beginAppUpdate() {
+  if (activeDownload) return activeDownload;
   if (state().phase !== "available") return;
   if (activeCheck) await activeCheck;
+  if (activeDownload) return activeDownload;
   const s = state();
   if (s.phase !== "available") return;
-  const original = s.update;
-  state.set({ phase: "downloading", update: original, received: 0, total: original.size });
-
-  let update: FoundUpdate;
-  try {
-    const fresh = await findUpdate(backend());
-    if (!fresh) {
-      state.set({ phase: "idle" });
-      dismissedVersion.set(undefined);
-      toast("info", tr("pipi is up to date", "pipi 已是最新版本"));
-      return;
-    }
-    update = fresh;
-    const hiddenInFlight = dismissedVersion() === original.version;
-    state.set({ phase: "downloading", update, received: 0, total: update.size });
-    if (hiddenInFlight) dismissedVersion.set(update.version);
-  } catch (error) {
-    state.set({ phase: "available", update: original });
-    toast("error", `${tr("Could not check for updates", "无法检查更新")}: ${errorMessage(error)}`);
-    return;
-  }
-
-  const download = update.kind === "package" ? backend().downloadAppPackage : backend().downloadAppUpdate;
-  if (!download) {
-    state.set({ phase: "available", update });
-    return;
-  }
-  try {
-    await download((progress) => {
-      const now = state();
-      if (now.phase === "downloading" && sameOffer(now.update, update)) {
-        state.set({ ...now, received: progress.received, total: progress.total ?? now.total });
-      }
-    });
-    const now = state();
-    if (now.phase === "downloading" && sameOffer(now.update, update)) {
-      const hidden = dismissedVersion() === update.version;
-      state.set({ phase: "ready", update });
-      if (hidden) {
-        toast("success", tf("pipi {v} is ready", "pipi {v} 已就绪", { v: update.version }), {
-          action: { label: tr("View", "查看"), onPress: () => void checkForAppUpdate(true) },
-        });
-      }
-    }
-  } catch (error) {
-    if (state().phase === "downloading") state.set({ phase: "available", update });
-    toast("error", `${tr("Could not download the update", "无法下载更新")}: ${errorMessage(error)}`);
-    await requestCheck(backend(), false, true);
-  }
+  failedAutoDownloadOffer = undefined;
+  return runDownload(s.update, { revalidate: true, auto: false, silent: false });
 }
 
 /** Swaps the downloaded build in and relaunches; only a failure returns here. */
 export async function installAppUpdate() {
-  const s = state();
-  if (s.phase !== "ready") return;
-  const install = s.update.kind === "package" ? backend().restartToPackage : backend().installAppUpdate;
-  if (!install) return;
-  state.set({ phase: "installing", update: s.update });
+  if (activeInstall) return activeInstall;
+  if (state().phase !== "ready") return;
+  const run = (async () => {
+    if (activeStage) await activeStage;
+    const s = state();
+    if (s.phase !== "ready") return;
+    const install = s.update.kind === "package" ? backend().restartToPackage : backend().installAppUpdate;
+    if (!install) return;
+    const wasStaged = s.stagedOnQuit;
+    state.set({ phase: "installing", update: s.update });
+    try {
+      await install();
+    } catch (error) {
+      state.set({ phase: "ready", update: s.update, ...(wasStaged ? { stagedOnQuit: true } : {}) });
+      toast("error", `${tr("Could not install the update", "无法安装更新")}: ${errorMessage(error)}`);
+    }
+  })();
+  activeInstall = run;
   try {
-    await install();
-  } catch (error) {
-    state.set({ phase: "ready", update: s.update });
-    toast("error", `${tr("Could not install the update", "无法安装更新")}: ${errorMessage(error)}`);
+    await run;
+  } finally {
+    if (activeInstall === run) activeInstall = undefined;
   }
 }
 
-/** Hides the card without touching the update itself; a manual check brings the same one back. */
+/** Hides the card without touching the update itself; a manual check or `openAppUpdateCard` brings it back. */
 export function dismissAppUpdate() {
   const s = state();
   if ("update" in s) dismissedVersion.set(s.update.version);
 }
 
+// React immediately when the user turns on either automatic update preference.
+effect(() => {
+  const enabled = autoDownloadUpdates();
+  if (!enabled) return;
+  untracked(() => {
+    const s = state();
+    if (s.phase === "available" && canAutoDownload(backend(), s.update)) {
+      failedAutoDownloadOffer = undefined;
+      const silent = dismissedVersion() === s.update.version && installUpdatesOnQuit();
+      void runDownload(s.update, { revalidate: false, auto: false, silent });
+    }
+  });
+});
+
+effect(() => {
+  const enabled = installUpdatesOnQuit();
+  if (!enabled) return;
+  untracked(() => {
+    const s = state();
+    if (s.phase === "ready" && !s.stagedOnQuit && !s.stagingOnQuit) {
+      void stageAppUpdateOnQuit(s.update);
+    }
+  });
+});
+
 export function _resetAppUpdateForTests() {
   stopAppUpdateChecks();
+  activeDownloadAbort?.abort();
+  activeDownloadAbort = undefined;
   activeCheck = undefined;
+  activeDownload = undefined;
+  activeStage = undefined;
+  activeStageOffer = undefined;
+  activeInstall = undefined;
+  failedAutoDownloadOffer = undefined;
   state.set({ phase: "idle" });
   dismissedVersion.set(undefined);
 }
@@ -278,8 +499,8 @@ export function stopAppUpdateChecks() {
 
 /**
  * Checks for an update shortly after the app is up, then every few hours while
- * it stays open — quietly: only a found update says anything, and that on the
- * card.
+ * it stays open — quietly: with automatic download and install-on-quit on, it
+ * downloads and stages in the background without popping up a modal.
  */
 export function startAppUpdateChecks() {
   stopAppUpdateChecks();

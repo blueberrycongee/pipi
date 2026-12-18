@@ -977,6 +977,17 @@ export class DaemonClient {
     }
   }
 
+  async shutdownNow(options?: { timeoutMs?: number }): Promise<boolean> {
+    try {
+      const res = await this.call<{ shuttingDown?: boolean }>("shutdown_now", {}, false, options?.timeoutMs ?? 800);
+      if (res.shuttingDown !== true) return false;
+      this.restartExpected = true;
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   /** Fills the compact hello behind first paint: full registry plus catalog cache. */
   async hydrateCompactHello(): Promise<void> {
     if (!this.compactHello || this.hydratingCompactHello) return;

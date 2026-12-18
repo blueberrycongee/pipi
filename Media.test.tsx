@@ -297,7 +297,7 @@ test("inline media renders Markdown galleries, audio/PDF cards, remote link safe
   }
 }, 120000);
 
-test("inline video reserves the unified widescreen frame in a main pane", async () => {
+test("inline video reserves its widescreen frame and the preview menu controls playback", async () => {
   const tmpDir = tempDir("pipi-media-video");
   await fs.mkdir(tmpDir, { recursive: true });
   const videoPath = `${tmpDir}/wide-cut.mp4`;
@@ -327,6 +327,27 @@ test("inline video reserves the unified widescreen frame in a main pane", async 
     expect(frame.height).toBe(293);
     expect(frame.height / frame.width).toBeGreaterThan(0.54);
     expect(frame.height / frame.width).toBeLessThan(0.59);
+
+    await app.rightClick("id:media-video-card");
+    await app.chooseMenuItem("Preview");
+    await app.waitFor("id:zoom-video");
+    const labels = () => app.menu()?.map((entry) => entry.label);
+    await app.rightClick("id:zoom-video");
+    expect(labels()).toEqual(["Pause", "Mute", "Open", "Show in Finder", "Copy Path"]);
+    await app.chooseMenuItem("Pause");
+    await app.rightClick("id:zoom-video");
+    expect(labels()).toContain("Play");
+    await app.chooseMenuItem("Mute");
+    await app.rightClick("id:zoom-video");
+    expect(labels()).toContain("Unmute");
+    await app.chooseMenuItem("Play");
+    await app.rightClick("id:zoom-video");
+    expect(labels()).toContain("Pause");
+    await app.chooseMenuItem("Unmute");
+    await app.rightClick("id:zoom-video");
+    expect(labels()).toContain("Mute");
+    await app.chooseMenuItem("Copy Path");
+    await app.waitUntil(() => app.clipboard() === videoPath);
   } finally {
     await fs.unlink(videoPath).catch(() => undefined);
     await removeTree(tmpDir);
@@ -687,3 +708,55 @@ test("a file card opens in the person's editor: the left half opens, the menu pi
     await removeTree(tmpDir);
   }
 }, 120000);
+
+test("inline menus, gallery context actions and mod+c use the displayed image", async () => {
+  const dir = tempDir("pipi-gallery-menu");
+  await fs.mkdir(dir);
+  const first = `${dir}/first.png`;
+  const second = `${dir}/second.png`;
+  await fs.writeFile(first, makeSolidPng(48, 48, 10, 40, 90));
+  await fs.writeFile(second, makeSolidPng(80, 48, 10, 90, 40));
+  const remote = "https://example.com/photo.png";
+  const app = await open("./Harness.tsx", {
+    width: 1120, height: 820, platform: "macos", locale: "en-US",
+    storage: { "harness.scenario": "welcome", "harness.reply": `![First](${first}) ![Second](${second})\n\n![Remote](${remote})` },
+  });
+  await app.waitFor("text:What are we building?");
+  await app.type("label:Message", "Show pictures");
+  await app.submit("label:Message");
+  await app.waitUntil(() => app.count("id:media-image-card") === 2);
+  await app.rightClick("id:media-file-card");
+  expect(app.menu()?.map((entry) => entry.label)).toEqual(["Preview", "Copy Image", "Save Image As…", "Open Link", "Copy Link"]);
+  await app.chooseMenuItem("Copy Link");
+  await app.waitUntil(() => app.clipboard() === remote);
+  expect(app.requests().some((request) => request.url === remote)).toBe(false);
+  await app.rightClick("id:media-image-card >> nth=0");
+  expect(app.menu()?.map((entry) => entry.label)).toEqual(["Preview", "Copy Image", "Save Image As…", "Open", "Show in Finder", "Copy Path"]);
+  await app.chooseMenuItem("Preview");
+  await app.waitFor("text:1 / 2");
+  await app.press("label:Next image");
+  await app.waitFor("text:2 / 2");
+  await app.rightClick("id:zoom-image-frame");
+  await app.chooseMenuItem("Copy Path");
+  await app.waitUntil(() => app.clipboard() === second);
+  await fs.unlink(first);
+  await app.keyboard.press("mod+c");
+  await app.waitFor("text:Copied image");
+  await app.rightClick("id:zoom-image-viewport");
+  await app.chooseMenuItem("Copy Path");
+  await app.waitUntil(() => app.clipboard() === second);
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => app.count("label:Close preview") === 0);
+  await app.keyboard.press("mod+c");
+  await app.wait(120);
+  expect(app.clipboard()).toBe(second);
+  await app.rightClick("id:media-file-card");
+  await app.chooseMenuItem("Preview");
+  await app.waitFor("id:zoom-image-viewport");
+  await app.rightClick("id:zoom-image-viewport");
+  expect(app.menu()?.map((entry) => entry.label)).toEqual([
+    "Copy Image", "Save Image As…", "Copy Link", "Open", "Zoom In", "Zoom Out", "Actual Size", "Fit to Window",
+  ]);
+  await app.chooseMenuItem("Copy Link");
+  await app.waitUntil(() => app.clipboard() === remote);
+}, 30000);

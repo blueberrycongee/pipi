@@ -417,3 +417,36 @@ test("the stage lightbox centers single and gallery photos strictly at window ce
   await gallery.keyboard.press("escape");
   await gallery.waitUntil(() => gallery.count("id:zoom-image-frame") === 0);
 }, 60000);
+
+test("the native image menu follows fit, actual size and maximum zoom", async () => {
+  await writePattern();
+  const app = await open("./dev/ZoomStage.tsx", { width: 800, height: 600, platform: "macos", locale: "en-US" });
+  const viewport = "id:zoom-image-viewport";
+  const disabled = (label: string) => app.menu()?.find((entry) => entry.label === label)?.disabled;
+  await app.waitFor("text:50%");
+  await app.rightClick(viewport);
+  expect(app.menu()?.map((entry) => entry.label)).toEqual([
+    "Copy Image", "Save Image As…", "Copy Path", "Open", "Show in Finder", "Zoom In", "Zoom Out", "Actual Size", "Fit to Window",
+  ]);
+  expect(disabled("Zoom In")).toBe(false);
+  expect(disabled("Zoom Out")).toBe(true);
+  expect(disabled("Fit to Window")).toBe(true);
+  expect(disabled("Actual Size")).toBe(false);
+  await app.chooseMenuItem("Actual Size");
+  await app.waitFor("text:100%");
+  await app.rightClick(viewport);
+  expect(disabled("Actual Size")).toBe(true);
+  expect(disabled("Zoom Out")).toBe(false);
+  expect(disabled("Fit to Window")).toBe(false);
+  for (const percent of [140, 196, 200]) {
+    await app.chooseMenuItem("Zoom In");
+    await app.waitFor(`text:${percent}%`);
+    await app.rightClick(viewport);
+  }
+  expect(disabled("Zoom In")).toBe(true);
+  await app.chooseMenuItem("Zoom Out");
+  await app.waitFor("text:143%");
+  await app.rightClick(viewport);
+  await app.chooseMenuItem("Fit to Window");
+  await app.waitFor("text:50%");
+}, 15000);

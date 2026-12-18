@@ -13,6 +13,22 @@ Format guidelines for contributors and agents are defined in `AGENTS.md` (`## Re
 
 ### Fixed
 
+## v0.3.24 (2026-12-19)
+
+### New
+
+- **Automatic background updates**: Download new pipi releases silently in the background and install them automatically when you quit, with an inline status and progress card in Settings → General.
+- **Selectable app icons**: Choose from 10 pipi app icon colorways in Settings → General, syncing immediately across the Dock or taskbar and in-app surfaces.
+
+### Improved
+
+- **Clearer quit & background service controls**: Added a first-class **Quit pipi Completely** (`⌥⌘Q` on macOS, `Ctrl+Shift+Q` on Windows/Linux) menu command to stop the app, sessions, automations, and background service together, scoped the running-session quit dialog's **Keep Running This Time** option to that single exit instead of changing Settings, and clarified background-mode behavior in Settings → Sessions.
+- **Media previews**: Right-click images in chat or in the viewer to copy or save them, use ⌘C or Ctrl+C to copy the current photo, and right-click previews for zoom or video playback controls.
+
+### Fixed
+
+- **Reliable incremental in-app updates & macOS Applications guidance**: Restored incremental in-app updates on nsh 0.10 and added clear guidance to move `pipi.app` into Applications when macOS App Translocation blocks in-place installs.
+
 ## v0.3.23 (2026-12-18)
 
 ### Changed

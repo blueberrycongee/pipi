@@ -18,3 +18,6 @@ ios/build/
 
 # Compiled native helpers (local dev build artifacts)
 native/bin/
+
+# Generated Cargo lockfiles for local nshm library crates
+ext/*/Cargo.lock

@@ -1,5 +1,5 @@
 import * as fs from "fs/promises";
-import { Storage } from "nsh";
+import { platform, Storage } from "nsh";
 import { acpDefaultModel, builtinAgentSpec, defaultAgentStatuses } from "../agents/catalog";
 import type { AcpRegistryResult, AgentCliUpdateInfo, AgentHarnessStatus, CustomAgentConfig, RuntimeMode, WorktreeInfo } from "../agents/types";
 import { splitDocMessage, titleWords } from "../lib/doc-wire";
@@ -38,11 +38,35 @@ import type { Backend } from "../store/backend";
  * prompted, in the record shapes Pi's event docs define. No process, no disk.
  */
 /** Test-only handle into the scripted daemon registry, so harness steps can imitate an outside daemon push. */
-export const fakeDaemonHarness: { updateSession?: (id: string, patch: Partial<DaemonSession>) => boolean } = {};
+export const fakeDaemonHarness: {
+  updateSession?: (id: string, patch: Partial<DaemonSession>) => boolean;
+  lifecycle: {
+    stopAllCalls: number;
+    shutdownIfIdleCalls: number;
+    shutdownNowCalls: number;
+  };
+} = {
+  lifecycle: {
+    stopAllCalls: 0,
+    shutdownIfIdleCalls: 0,
+    shutdownNowCalls: 0,
+  },
+};
 /** The scripted Mac's music (`FakeOptions.musicPlaying`): turn it on or off, and count the probes that read it. */
 export const fakeAudioHarness: { setPlaying?: (playing: boolean) => void; probes: number } = { probes: 0 };
 /** How many times the scripted ACP registry was read: Settings must stay lazy until its panel opens. */
 export const fakeAcpRegistryHarness: { calls: number } = { calls: 0 };
+export const fakeAppUpdateHarness: {
+  checkCalls: number;
+  downloadCalls: number;
+  installCalls: number;
+  installOnQuitCalls: number;
+} = {
+  checkCalls: 0,
+  downloadCalls: 0,
+  installCalls: 0,
+  installOnQuitCalls: 0,
+};
 export const fakeAgentCliUpdatesHarness: {
   checkCalls: number;
   upgradeCalls: number;
@@ -76,6 +100,12 @@ export interface FakeOptions {
   /** What the daemon's read-only `workspace_health` probe reports for the sidebar's folder list. */
   workspaceHealth?: { missingWorkspaces?: string[]; ephemeralWorkspaces?: string[]; staleSessionIds?: string[] };
   legacyPersonaDaemon?: boolean;
+  /** Number of `shutdownNow` calls that should fail (return false) before succeeding. */
+  shutdownNowFailCount?: number;
+  /** Delay in ms before `shutdownNow` settles (to exercise bounded timeout and `exitPrompting` races). */
+  shutdownNowDelay?: number;
+  /** Skip exposing `connectDaemon` on the fake backend (simulates a session with no live daemon). */
+  noDaemon?: boolean;
   /** The automations the daemon already runs, and the events its ledger holds (`pausedAll`, `webhookPort` too). */
   triggers?: Partial<TriggersSnapshot>;
   /** Durable Super Agent memory rows seeded before connect; missing row fields take the daemon's defaults. */
@@ -163,7 +193,20 @@ export interface FakeOptions {
    * a signed code package too — the check should pick the package's small
    * `bytes`, not the archive's.
    */
-  update?: { version?: string; notes?: string; canInstall?: boolean; bytes?: number; rate?: number; unknownSize?: boolean; shell?: boolean; package?: boolean; build?: number };
+  update?: {
+    version?: string;
+    notes?: string;
+    canInstall?: boolean;
+    appTranslocated?: boolean;
+    bytes?: number;
+    rate?: number;
+    unknownSize?: boolean;
+    shell?: boolean;
+    package?: boolean;
+    build?: number;
+    failInstallOnQuit?: boolean;
+    installOnQuitDelay?: number;
+  };
   /** The machine can tell whether music plays (macOS's probe), and does: Pip's listening companion. Unset, there is no probe at all. */
   musicPlaying?: boolean | (() => boolean);
   /** Simulate an older daemon UsageStats payload without `rhythm`, `hourly`, or `daily[].sessions`. */
@@ -2635,6 +2678,7 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
         mirrorIMessageProbe();
         callbacks.onChannelStatus?.("imessage", { channelType: "imessage", ...fakeIMessage, meta: { ...fakeIMessage.meta } });
       };
+      let remainingShutdownNowFails = options.shutdownNowFailCount ?? 0;
       const client = {
         session(id?: string) {
           const s = id ? daemonSessions.get(id) : undefined;
@@ -2647,9 +2691,23 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
           return legacy;
         },
         async restartIfIdle() {
+          fakeDaemonHarness.lifecycle.shutdownIfIdleCalls++;
+          void Storage.setItem("harness.daemonLifecycle", JSON.stringify(fakeDaemonHarness.lifecycle));
           if (!legacy) return false;
           if ([...daemonSessions.values()].some((s) => s.status === "working" || s.status === "blocked")) return false;
           legacyPersonaDaemon = false;
+          return true;
+        },
+        async shutdownNow() {
+          fakeDaemonHarness.lifecycle.shutdownNowCalls++;
+          void Storage.setItem("harness.daemonLifecycle", JSON.stringify(fakeDaemonHarness.lifecycle));
+          if (options.shutdownNowDelay && options.shutdownNowDelay > 0) {
+            await new Promise<void>((resolve) => setTimeout(resolve, options.shutdownNowDelay));
+          }
+          if (remainingShutdownNowFails > 0) {
+            remainingShutdownNowFails--;
+            return false;
+          }
           return true;
         },
         attachStart(tag?: string) {
@@ -2883,6 +2941,8 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
           }
         },
         async stopAll() {
+          fakeDaemonHarness.lifecycle.stopAllCalls++;
+          void Storage.setItem("harness.daemonLifecycle", JSON.stringify(fakeDaemonHarness.lifecycle));
           for (const s of daemonSessions.values()) {
             s.pendingQueue = { steering: [], followUp: [] };
             daemonWrite(s, { type: "clear_queue" });
@@ -3849,6 +3909,7 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
     async checkAppUpdate() {
       const u = options.update;
       if (!u) return null;
+      fakeAppUpdateHarness.checkCalls++;
       return {
         version: u.version ?? "9.9.9",
         notes: u.notes ?? "A shinier coat, a steadier step, and everything a little quicker.",
@@ -3857,25 +3918,47 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
         shell: u.shell ?? false,
       };
     },
-    async downloadAppUpdate(onProgress) {
+    async downloadAppUpdate(onProgress, downloadOptions) {
       const u = options.update;
       if (!u) throw new Error("no update found");
+      fakeAppUpdateHarness.downloadCalls++;
       const total = u.bytes ?? 24_000_000;
       const rate = u.rate ?? 60_000;
       const totalArg = u.unknownSize ? undefined : total;
       let received = 0;
       while (received < total) {
+        if (downloadOptions?.signal?.aborted) {
+          const err = new Error("Aborted");
+          err.name = "AbortError";
+          throw err;
+        }
         await new Promise<void>((resolve) => setTimeout(resolve, 30));
+        if (downloadOptions?.signal?.aborted) {
+          const err = new Error("Aborted");
+          err.name = "AbortError";
+          throw err;
+        }
         received = Math.min(total, received + rate * 30);
         onProgress?.({ received, total: totalArg });
       }
     },
     // The real install never resolves: the app restarts first. So does the
     // fake — the "installing" card is what it leaves on screen.
-    installAppUpdate: () => new Promise<void>(() => {}),
+    installAppUpdate: () => {
+      fakeAppUpdateHarness.installCalls++;
+      return new Promise<void>(() => {});
+    },
+    async installAppUpdateOnQuit() {
+      const u = options.update;
+      if (!u) throw new Error("no update downloaded");
+      if (u.installOnQuitDelay) await new Promise<void>((resolve) => setTimeout(resolve, u.installOnQuitDelay));
+      if (u.failInstallOnQuit) throw new Error("could not stage update on quit");
+      fakeAppUpdateHarness.installOnQuitCalls++;
+    },
     async checkAppPackage() {
       const u = options.update;
       if (!u?.package) return null;
+      fakeAppUpdateHarness.checkCalls++;
       return {
         version: u.version ?? "9.9.9",
         build: u.build ?? 2,
@@ -3886,8 +3969,21 @@ export function fakeBackend(options: FakeOptions = {}): Backend & { sent: Record
     downloadAppPackage(onProgress) {
       return api.downloadAppUpdate!(onProgress);
     },
-    restartToPackage: () => new Promise<void>(() => {}),
+    restartToPackage: () => {
+      fakeAppUpdateHarness.installCalls++;
+      return new Promise<void>(() => {});
+    },
+    isAppTranslocated: () => platform.os === "macos" && Boolean(options.update?.appTranslocated),
   };
+  fakeAppUpdateHarness.checkCalls = 0;
+  fakeAppUpdateHarness.downloadCalls = 0;
+  fakeAppUpdateHarness.installCalls = 0;
+  fakeAppUpdateHarness.installOnQuitCalls = 0;
+  fakeDaemonHarness.lifecycle = { stopAllCalls: 0, shutdownIfIdleCalls: 0, shutdownNowCalls: 0 };
+  void Storage.setItem("harness.daemonLifecycle", JSON.stringify(fakeDaemonHarness.lifecycle));
+  if (options.noDaemon) {
+    delete api.connectDaemon;
+  }
   return api;
 }
 

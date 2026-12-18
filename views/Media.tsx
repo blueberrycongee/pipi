@@ -4,7 +4,6 @@ import { Button as BaseButton } from "nsh/base";
 import { Menu } from "nsh/desktop";
 import { createFileProbeCache, type FileProbe } from "../lib/file-probe-cache";
 import { compactPath, tildePath } from "../lib/format";
-import { isEditorFile } from "../lib/editors";
 import { tr } from "../lib/i18n";
 import { fitImageBox, imageSizeFromBase64, type ImageDimensions } from "../lib/image-size";
 import { hapticLight } from "../lib/layout";
@@ -23,7 +22,7 @@ import {
 } from "../lib/media";
 import { readVideoDimensions } from "../lib/video-size";
 import { remoteMediaEntry, type RemoteMediaEntry } from "../remote/media-cache";
-import { copyText, openLocalFile, revealLocalFile, transcriptRows, workspacePath } from "../store/app";
+import { openLocalFile, revealLocalFile, transcriptRows, workspacePath } from "../store/app";
 import { backend } from "../store/backend";
 import { revealLabel } from "../store/editors";
 import { IconButton } from "../ui/Button";
@@ -33,7 +32,8 @@ import { FOCUS_RING, GLASS_CLEAR, GLASS_CONTROL_SURFACE, GLASS_PILL_SURFACE, GLA
 import { tip } from "../ui/Tip";
 import { uiScale, uiType } from "../ui/typography";
 import { closeZoom, isZoomOpen, LIGHTBOX_HUD_INTERACTIVE, LIGHTBOX_HUD_SURFACE, openZoom, zoomStageSafeY } from "../ui/Zoom";
-import { EditorSplitButton, editorMenuItems } from "./EditorOpen";
+import { EditorSplitButton } from "./EditorOpen";
+import { copyLocationItems, imageMenuItems, openMediaItems } from "./MediaMenu";
 import { ZoomImage, type ZoomGalleryEntry } from "./ZoomImage";
 
 /**
@@ -179,14 +179,14 @@ function openMediaItem(item: MediaItem) {
 }
 
 function showMediaPopup(item: MediaItem, pos: { x: number; y: number }, canZoom = false, zoomOptions?: MediaZoomOptions) {
+  if (!platform.desktop) return;
+  const remotePreview = (item.kind === "image" || item.kind === "video") && /^https:\/\//i.test(item.remoteUrl ?? "");
+  const preview = canZoom || remotePreview;
   const entries = [
-    ...(canZoom ? [{ label: tr("Preview", "预览"), onSelect: () => openMediaZoom(item, zoomOptions) }] : []),
-    ...(item.path ? [{ label: tr("Open", "打开"), onSelect: () => void openLocalFile(item.path!) }] : []),
-    ...(item.path && isEditorFile(item.path) ? [{ label: tr("Open With", "打开方式"), submenu: editorMenuItems(item.path) }] : []),
-    ...(item.path ? [{ label: revealLabel(), onSelect: () => void revealLocalFile(item.path!) }] : []),
-    ...(item.remoteUrl ? [{ label: tr("Open Link", "打开链接"), onSelect: () => void openUrl(item.remoteUrl!) }] : []),
-    ...(item.path ? [{ label: tr("Copy Path", "复制路径"), onSelect: () => void copyText(item.path!) }] : []),
-    ...(item.remoteUrl ? [{ label: tr("Copy Link", "复制链接"), onSelect: () => void copyText(item.remoteUrl!) }] : []),
+    ...(preview ? [{ label: tr("Preview", "预览"), onSelect: () => openMediaZoom(item, zoomOptions) }] : []),
+    ...(preview && item.kind === "image" ? imageMenuItems(item) : []),
+    ...openMediaItems(item, true),
+    ...copyLocationItems(item),
   ];
   if (entries.length) Menu.popup(entries, pos);
 }
@@ -242,8 +242,9 @@ function ZoomActions(props: { item: MediaItem }) {
   );
 }
 
-function ZoomVideoPlayer(props: { src: string; title: string; startAt?: number; natural?: ImageDimensions; onMeasureNatural?: (dims: ImageDimensions) => void }) {
+function ZoomVideoPlayer(props: { src: string; item: MediaItem; startAt?: number; natural?: ImageDimensions; onMeasureNatural?: (dims: ImageDimensions) => void }) {
   const paused = signal(false);
+  const muted = signal(false);
   const dims = signal<ImageDimensions | undefined>(props.natural);
   const win = untracked(windowSize);
   const stage = signal<ImageDimensions>({
@@ -270,6 +271,16 @@ function ZoomVideoPlayer(props: { src: string; title: string; startAt?: number; 
   return (
     <View
       class="size-full items-center justify-center"
+      onContextMenu={platform.desktop ? (e) => {
+        const item = props.item;
+        void Menu.popup([
+          { label: paused() ? tr("Play", "播放") : tr("Pause", "暂停"), onSelect: () => paused.update((v) => !v) },
+          { label: muted() ? tr("Unmute", "取消静音") : tr("Mute", "静音"), onSelect: () => muted.update((v) => !v) },
+          Boolean(item.path || item.remoteUrl) && { type: "separator" },
+          ...openMediaItems(item),
+          ...copyLocationItems(item),
+        ], e.pagePosition);
+      } : undefined}
       onPress={(e) => {
         const s = untracked(stage);
         const b = untracked(box);
@@ -291,7 +302,9 @@ function ZoomVideoPlayer(props: { src: string; title: string; startAt?: number; 
             videoRef = r;
           }}
           src={props.src}
+          testID="zoom-video"
           controls
+          muted={muted()}
           paused={paused() || !isZoomOpen()}
           audioSession="playback"
           class="size-full"
@@ -366,6 +379,7 @@ function ZoomImageStage(props: {
 
   return (
     <ZoomImage
+      item={current()}
       src={displayMediaImageSrc(current()) ?? ""}
       title={current().title}
       natural={props.natural()}
@@ -388,7 +402,9 @@ export function openMediaZoom(item: MediaItem, startOrOptions?: number | MediaZo
   const options: MediaZoomOptions | undefined =
     typeof startOrOptions === "number" ? { startAtSeconds: startOrOptions } : startOrOptions;
   activePlaybackId.set(undefined);
-  const videoSrc = item.kind === "video" && !item.remoteUrl ? mediaSource(item) : undefined;
+  // Link cards only load remote media after an explicit Preview.
+  if (item.remoteUrl && /^https:\/\//i.test(item.remoteUrl) && !mediaSource(item)) item = { ...item, src: item.remoteUrl };
+  const videoSrc = item.kind === "video" ? mediaSource(item) : undefined;
   if (item.kind === "video" && videoSrc) {
     const measuredVideoDims = signal<ImageDimensions | undefined>(untracked(() => inlineVideoNaturalDims(item)));
     const currentVideoNatural = (): ImageDimensions | undefined => inlineVideoNaturalDims(item) ?? measuredVideoDims();
@@ -405,7 +421,7 @@ export function openMediaZoom(item: MediaItem, startOrOptions?: number | MediaZo
       render: () => (
         <ZoomVideoPlayer
           src={videoSrc}
-          title={item.title}
+          item={item}
           startAt={options?.startAtSeconds}
           natural={currentVideoNatural()}
           onMeasureNatural={(dims) => {

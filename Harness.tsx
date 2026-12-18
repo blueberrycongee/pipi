@@ -57,9 +57,10 @@
 import * as fs from "fs/promises";
 import { lifecycle, mount, Storage } from "nsh";
 import wallpaperPicture from "./assets/brand/dmg-background@2x.png";
-import { fakeAcpRegistryHarness, fakeAgentCliUpdatesHarness, fakeAudioHarness, fakeBackend, fakeDaemonHarness, sampleHistory } from "./dev/fake-pi";
+import { fakeAcpRegistryHarness, fakeAgentCliUpdatesHarness, fakeAppUpdateHarness, fakeAudioHarness, fakeBackend, fakeDaemonHarness, sampleHistory } from "./dev/fake-pi";
 import { _resetAgentCliUpdatesForTests, setAgentCliUpdateTimingForTest } from "./store/agent-updates";
 import { setListeningTimingForTest } from "./store/music";
+import { activeAppIconAsset, configureAppIconForTest } from "./store/app-icon";
 import { setPrefsPersistDebounceForTest } from "./store/prefs";
 import { configureNotificationsForTest, type DesktopNotificationPermission } from "./store/notifications";
 import { bootEvents, boot, newSession, openDaemonSession, openSession, send, setBootProbeEnabled, setDraft, showSettings, wallpaperPaused, type SettingsSection } from "./store/app";
@@ -235,6 +236,14 @@ Storage.getItem("harness.scenario").then(async (scenario) => {
       20,
     );
   }
+  const harnessUpdateRaw = await Storage.getItem("harness.update");
+  const harnessUpdate = harnessUpdateRaw ? JSON.parse(harnessUpdateRaw) : undefined;
+  if (harnessUpdate !== undefined) {
+    setInterval(
+      () => void Storage.setItem("harness.updateStats", JSON.stringify(fakeAppUpdateHarness)),
+      20,
+    );
+  }
   const presetAdoptions: unknown[] = [];
   resetMemoryStoreForTest();
   const scriptedBackend = fakeBackend({
@@ -248,6 +257,9 @@ Storage.getItem("harness.scenario").then(async (scenario) => {
       workspaceHealth: JSON.parse((await Storage.getItem("harness.workspaceHealth")) ?? "null") ?? undefined,
       unannouncedDaemonSessions: JSON.parse((await Storage.getItem("harness.unannouncedDaemonSessions")) ?? "null") ?? undefined,
       legacyPersonaDaemon: Boolean(await Storage.getItem("harness.legacyPersonaDaemon")),
+      shutdownNowFailCount: Number((await Storage.getItem("harness.shutdownNowFailCount")) ?? 0) || undefined,
+      shutdownNowDelay: Number((await Storage.getItem("harness.shutdownNowDelay")) ?? 0) || undefined,
+      noDaemon: Boolean(await Storage.getItem("harness.noDaemon")),
       triggers: JSON.parse((await Storage.getItem("harness.triggers")) ?? "null") ?? undefined,
       memories: JSON.parse((await Storage.getItem("harness.memories")) ?? "null") ?? undefined,
       pickedFolder: (await Storage.getItem("harness.pickedFolder")) ?? "/Users/pip/code/new-app",
@@ -289,7 +301,7 @@ Storage.getItem("harness.scenario").then(async (scenario) => {
       catalogs: JSON.parse((await Storage.getItem("harness.catalogs")) ?? "null") ?? undefined,
       groups: JSON.parse((await Storage.getItem("harness.groups")) ?? "null") ?? undefined,
       prewarmCatalogs: JSON.parse((await Storage.getItem("harness.prewarmCatalogs")) ?? "null") ?? undefined,
-      update: JSON.parse((await Storage.getItem("harness.update")) ?? "null") ?? undefined,
+      update: harnessUpdate,
       musicPlaying: music === null ? undefined : music === "1",
       usageLegacy: (await Storage.getItem("harness.usageLegacy")) === "1",
   });
@@ -419,6 +431,43 @@ Storage.getItem("harness.scenario").then(async (scenario) => {
       },
     });
     record();
+  }
+  if ((await Storage.getItem("harness.appIconMock")) === "1") {
+    const iconState = {
+      setCalls: 0,
+      resetCalls: 0,
+      lastByteLength: 0,
+      lastPngHeader: false,
+      activeAssetUrl: activeAppIconAsset().url,
+    };
+    const recordIcon = () => {
+      iconState.activeAssetUrl = activeAppIconAsset().url;
+      void Storage.setItem("harness.appIconState", JSON.stringify(iconState));
+    };
+    configureAppIconForTest({
+      adapter: {
+        isAppIconSupported: () => true,
+        setAppIcon(pngBytes) {
+          iconState.setCalls++;
+          iconState.lastByteLength = pngBytes.byteLength;
+          iconState.lastPngHeader =
+            pngBytes.byteLength >= 8 &&
+            pngBytes[0] === 0x89 &&
+            pngBytes[1] === 0x50 &&
+            pngBytes[2] === 0x4e &&
+            pngBytes[3] === 0x47;
+          recordIcon();
+          return true;
+        },
+        resetAppIcon() {
+          iconState.resetCalls++;
+          recordIcon();
+          return true;
+        },
+      },
+    });
+    setInterval(recordIcon, 25);
+    recordIcon();
   }
   markHarness("beforeBoot");
   void boot().then(loadRemoteAccess);

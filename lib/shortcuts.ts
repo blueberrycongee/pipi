@@ -235,6 +235,19 @@ export const SHORTCUT_CATALOG: readonly ShortcutEntry[] = [
     keywords: "quit exit close app 退出 应用 关闭",
     desktopOnly: true,
   },
+  {
+    id: "quit-pipi-completely",
+    group: "navigation",
+    title: () => tr("Quit pipi completely", "完全退出 pipi"),
+    description: () =>
+      tr(
+        "Exits pipi and stops the background service, sessions, and automations.",
+        "退出界面并一并关闭后台服务、运行中的会话与自动化监控。",
+      ),
+    binding: (ctx) => ({ kind: "chord", keys: ctx.os === "macos" ? "mod+alt+q" : "mod+shift+q" }),
+    keywords: "quit completely exit daemon background stop all 退出 完全退出 彻底退出 后台 守护进程 关闭",
+    desktopOnly: true,
+  },
 
   // ── Sessions & Tasks ────────────────────────────────────────────────────
   {

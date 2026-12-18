@@ -23,7 +23,7 @@ test("film the update card", async () => {
     height: 780,
     platform: "macos",
     locale: "en-US",
-    storage: { "harness.update": JSON.stringify(UPDATE) },
+    storage: { "pipi.prefs.v1": JSON.stringify({ autoDownloadUpdates: false }), "harness.update": JSON.stringify(UPDATE) },
   });
   await app.waitFor("text:What are we building?");
   await app.waitFor("text:pipi 0.3.0 is available", { timeout: 8000 });

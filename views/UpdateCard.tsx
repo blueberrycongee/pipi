@@ -2,7 +2,7 @@ import { cleanup, computed, createAnimatedValue, createMotion, effect, lifecycle
 import { TextView } from "nsh/base";
 import { activeLanguage, tr, tf } from "../lib/i18n";
 import { Pip } from "../mascot/Pip";
-import { appUpdate, appUpdateVisible, beginAppUpdate, dismissAppUpdate, installAppUpdate } from "../store/update";
+import { appUpdate, appUpdateVisible, beginAppUpdate, dismissAppUpdate, installAppUpdate, isAppUpdateTranslocated } from "../store/update";
 import { Button, IconButton } from "../ui/Button";
 import { Icon, type IconName } from "../ui/Icon";
 import { BREATH_MS, EASING, FloatingLayer, SPRING } from "../ui/motion";
@@ -414,8 +414,17 @@ export function UpdateCard() {
       }
       return `${fmtBytes(s.received)} · ${tr("downloading…", "下载中…")}`;
     }
-    if (s.phase === "ready") return tr("Restart to finish updating", "重启即可完成更新");
+    if (s.phase === "ready") {
+      if (s.stagedOnQuit) return tr("Installs when pipi quits, or restart now", "将在退出 pipi 时自动安装，也可立即重启");
+      return tr("Restart to finish updating", "重启即可完成更新");
+    }
     if (s.phase === "installing") return tr("See you in a moment", "稍后见");
+    if (isAppUpdateTranslocated(s)) {
+      return tr(
+        "Move pipi.app to Applications and reopen for in-app updates.",
+        "将 pipi.app 移入「应用程序」文件夹并重新打开，即可恢复应用内自动更新。",
+      );
+    }
     const size = s.phase === "available" ? s.update.size : undefined;
     return size ? `${tr("A new version is out", "新版本可用")} · ${fmtBytes(size)}` : tr("A new version is out", "新版本可用");
   };

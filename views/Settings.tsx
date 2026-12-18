@@ -4,7 +4,8 @@ import { AlertDialog, Button as BaseButton, Input, Popover, Tab, Tabs } from "ns
 import { BUILTIN_AGENTS } from "../agents/catalog";
 import type { AcpDistribution, AcpRegistryEntry, AcpRegistryResult, AgentHarnessStatus, RuntimeMode } from "../agents/types";
 import manifest from "../nsh.json";
-import appIcon from "../icon.png";
+import { APP_ICONS, appIconLabel } from "../lib/app-icons";
+import { activeAppIconAsset, activeAppIconId, selectAppIcon } from "../store/app-icon";
 import { editorPreferenceChoices, openLabel, type EditorChoice } from "../lib/editors";
 import { basename, compactNumber, compactPath, formatInteger, money, relativeTime, tildePath } from "../lib/format";
 import { undoableAction } from "../lib/undoable";
@@ -135,7 +136,7 @@ import { focusedPane, focusPaneSurface, isSplitOpen } from "../store/split";
 import { createSheetOpen } from "./create-sheet";
 import { installedEditors, refreshEditors } from "../store/editors";
 import { notificationPermission, toggleDesktopNotifications } from "../store/notifications";
-import { appUpdate, checkForAppUpdate, installAppUpdate } from "../store/update";
+import { appUpdate, beginAppUpdate, checkForAppUpdate, installAppUpdate, isAppUpdateTranslocated, openAppUpdateCard } from "../store/update";
 import {
   allPendingCliUpdates,
   anyCliUpgrading,
@@ -163,12 +164,14 @@ import {
   AUTO_ARCHIVE_DAYS,
   type AutoArchiveDays,
   autoArchiveDays,
+  autoDownloadUpdates,
   autoRetryChoice,
   desktopNotifications,
   docsFolder,
   externalEditor,
   FONT_SIZES,
   type FontRole,
+  installUpdatesOnQuit,
   uiSize,
   readingSize,
   codeSize,
@@ -183,6 +186,8 @@ import {
   setAgentAutoUpdateCheck,
   setAgentSendScope,
   setAgentSessionTools,
+  setAutoDownloadUpdates,
+  setInstallUpdatesOnQuit,
   setPipListeningCompanion,
   setPreferredRuntimeMode,
   setRunInBackground,
@@ -1621,17 +1626,32 @@ function SessionsPage() {
           }
           description={
             platform.os === "macos"
-              ? tr(
-                  "Sessions stay alive under the pipi daemon even after you quit; reopen pipi to find them where they were.",
-                  "退出后会话仍由 pipi 守护进程保持运行；重新打开 pipi 即可回到原处。",
-                )
-              : tr(
-                  "Sessions stay alive under the pipi daemon; reopen pipi to find them where they were.",
-                  "会话由 pipi 守护进程保持运行；重新打开 pipi 即可回到原处。",
-                )
+              ? runInBackground()
+                ? tr(
+                    "⌘Q closes the app window while the background service keeps sessions and automations running. Use Quit pipi Completely (⌥⌘Q) to stop everything.",
+                    "⌘Q 仅退出界面，后台服务继续运行会话与自动化；如需彻底关闭，请使用「完全退出 pipi」（⌥⌘Q）。",
+                  )
+                : tr(
+                    "⌘Q quits the app and shuts down the idle background service. Turn on to keep sessions and automations running after quitting.",
+                    "⌘Q 退出界面并同步关闭空闲的后台服务。开启后，退出界面时仍会保持会话与自动化在后台运行。",
+                  )
+              : runInBackground()
+                ? tr(
+                    "Closing pipi leaves the background service running for sessions and automations. Use Quit pipi Completely (Ctrl+Shift+Q) to stop everything.",
+                    "关闭窗口后后台服务会继续运行会话与自动化；如需彻底关闭，请使用「完全退出 pipi」（Ctrl+Shift+Q）。",
+                  )
+                : tr(
+                    "Closing pipi also shuts down the idle background service. Turn on to keep sessions and automations running in the background.",
+                    "关闭窗口时同步关闭空闲的后台服务。开启后，关闭窗口时仍会保持会话与自动化在后台运行。",
+                  )
           }
         >
-          <Switch label={tr("Keep running in the background", "后台继续运行")} checked={runInBackground()} onChange={setRunInBackground} />
+          <Switch
+            testID="settings-run-in-background"
+            label={tr("Keep running in the background", "后台继续运行")}
+            checked={runInBackground()}
+            onChange={setRunInBackground}
+          />
         </SettingRow>
         <If when={missingWorkspaces().size > 0 || staleSessionCount() > 0}>
           <Rule />
@@ -1874,6 +1894,286 @@ function FontSizeRow(props: { role: FontRole; title: string; description: string
   );
 }
 
+const fmtUpdateBytes = (n: number) =>
+  n >= 1e9 ? `${(n / 1e9).toFixed(2)} GB` : n >= 1e6 ? `${(n / 1e6).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1e3))} KB`;
+
+/**
+ * Inline app update status banner for Settings → General: shows the app icon
+ * with a lightweight spinning corner badge while checking/downloading, a thin
+ * determinate or indeterminate progress bar, and contextual primary actions.
+ */
+function AppUpdateStatusBanner() {
+  const layerActive = LayerActive();
+  const spinPhase = createAnimatedValue(0);
+  const spinDeg = spinPhase.interpolate({ inputRange: [0, 1], outputRange: ["0deg", "360deg"] });
+  const blobPhase = createAnimatedValue(0);
+  const trackWidth = signal(260);
+  const blobWidth = () => Math.max(44, Math.round(trackWidth() * 0.32));
+  const blobX = computed(() => blobPhase.mul(Math.max(0, trackWidth() - blobWidth())));
+
+  const busy = () => {
+    const s = appUpdate();
+    return s.phase === "checking" || s.phase === "downloading" || s.phase === "installing" || (s.phase === "ready" && Boolean(s.stagingOnQuit));
+  };
+  const indeterminate = () => {
+    const s = appUpdate();
+    return s.phase === "downloading" && !(s.total && s.total > 0);
+  };
+  const downloadPercent = () => {
+    const s = appUpdate();
+    if (s.phase !== "downloading" || !s.total || s.total <= 0) return undefined;
+    return Math.min(100, Math.round((s.received / s.total) * 100));
+  };
+
+  const motionLive = () => !reduceMotion() && appForeground() && layerActive();
+
+  effect(() => {
+    if (!busy() || !motionLive()) {
+      void spinPhase.stop();
+      spinPhase.set(0);
+      return;
+    }
+    spinPhase.set(0);
+    const anim = Animated.keyframes(spinPhase, {
+      keyframes: [0, 1],
+      duration: 1100,
+      easing: "linear",
+      iterations: "infinite",
+      frameRate: 24,
+    });
+    void anim.start();
+    cleanup(() => anim.stop());
+  });
+  cleanup(() => void spinPhase.stop());
+
+  effect(() => {
+    if (!indeterminate()) {
+      void blobPhase.stop();
+      blobPhase.set(0);
+      return;
+    }
+    if (!motionLive()) {
+      void blobPhase.stop();
+      blobPhase.set(0.5);
+      return;
+    }
+    blobPhase.set(0);
+    const anim = Animated.keyframes(blobPhase, {
+      keyframes: [0, 1, 0],
+      duration: 1800,
+      easing: "easeInOut",
+      iterations: "infinite",
+      frameRate: 24,
+    });
+    void anim.start();
+    cleanup(() => anim.stop());
+  });
+  cleanup(() => void blobPhase.stop());
+
+  const title = () => {
+    const s = appUpdate();
+    switch (s.phase) {
+      case "checking":
+        return tr("Checking for updates…", "正在检查更新…");
+      case "available":
+        return tf("pipi {v} is available", "pipi {v} 已发布", { v: s.update.version });
+      case "downloading":
+        return tf("Downloading pipi {v}…", "正在下载 pipi {v}…", { v: s.update.version });
+      case "ready":
+        return tf("pipi {v} is ready", "pipi {v} 已就绪", { v: s.update.version });
+      case "installing":
+        return tf("Restarting pipi {v}…", "正在重启 pipi {v}…", { v: s.update.version });
+      default:
+        return tf("pipi {version}", "pipi {version}", { version: manifest.version });
+    }
+  };
+
+  const subtitle = () => {
+    const s = appUpdate();
+    switch (s.phase) {
+      case "checking":
+        return tf("Current version {version}", "当前版本 {version}", { version: manifest.version });
+      case "available":
+        if (s.update.kind === "app" && s.update.canInstall === false) {
+          if (isAppUpdateTranslocated(s)) {
+            return tr(
+              "Move pipi.app to Applications and reopen for in-app updates.",
+              "将 pipi.app 移入「应用程序」文件夹并重新打开，即可恢复应用内自动更新。",
+            );
+          }
+          return tr("Download the new version from the release page.", "请前往发布页手动下载新版本。");
+        }
+        return s.update.size
+          ? tf("Ready to download · {size}", "可立即下载 · {size}", { size: fmtUpdateBytes(s.update.size) })
+          : tr("A new version is ready to download.", "新版本已准备好下载。");
+      case "downloading": {
+        const pct = downloadPercent();
+        if (pct !== undefined) return `${pct}%`;
+        return s.received > 0 ? fmtUpdateBytes(s.received) : tr("Downloading…", "下载中…");
+      }
+      case "ready":
+        if (s.stagingOnQuit) return tr("Preparing to install when pipi quits…", "正在准备退出时自动安装…");
+        if (s.stagedOnQuit) return tr("Will install automatically when pipi quits.", "将在退出 pipi 时自动安装。");
+        return tr("Restart pipi to finish updating.", "重启 pipi 即可完成更新。");
+      case "installing":
+        return tr("See you in a moment", "稍后见");
+      default:
+        return tr("Checked automatically while pipi runs", "pipi 运行时会自动检查");
+    }
+  };
+
+  const phase = () => appUpdate().phase;
+  const currentUpdate = () => {
+    const s = appUpdate();
+    return "update" in s ? s.update : undefined;
+  };
+  const canInstallAvailable = () => {
+    const u = currentUpdate();
+    return Boolean(u && (u.kind === "package" || u.canInstall !== false));
+  };
+
+  return (
+    <View testID="settings-update-banner" class="flex-row items-center gap-3 py-3">
+      <View class="relative size-9 shrink-0">
+        <Image src={activeAppIconAsset()} class="size-9 rounded-[9px] corner-squircle" fadeDuration={0} accessibilityElementsHidden />
+        <If when={busy()}>
+          <View
+            testID="settings-update-icon-badge"
+            accessibilityElementsHidden
+            class="absolute -bottom-1 -right-1 size-4 items-center justify-center rounded-full border-[0.5px] border-hairline bg-card shadow-sm dark:shadow-none"
+          >
+            <View style={motionLive() ? { transform: [{ rotate: spinDeg }] } : undefined}>
+              <Icon name="refresh" size={10} tone="brand-text" />
+            </View>
+          </View>
+        </If>
+      </View>
+      <View class="min-w-0 flex-1 gap-0.5">
+        <Text testID="settings-update-title" class={`truncate ${uiType("base")} font-medium text-foreground`}>
+          {title()}
+        </Text>
+        <Text
+          testID="settings-update-subtitle"
+          class={`${isAppUpdateTranslocated() ? "leading-relaxed" : "truncate"} ${uiType("xs")} ${phase() === "downloading" ? "tabular-nums text-muted-foreground" : "text-muted-foreground"}`}
+        >
+          {subtitle()}
+        </Text>
+        <If when={phase() === "downloading"}>
+          <View
+            testID="settings-update-progress"
+            class="mt-1 h-1 w-full overflow-hidden rounded-full bg-input"
+            onLayout={({ bounds }) => {
+              if (bounds.size.width > 0) trackWidth.set(bounds.size.width);
+            }}
+          >
+            <If
+              when={indeterminate()}
+              else={
+                <View
+                  testID="settings-update-progress-fill"
+                  class="h-1 rounded-full bg-primary"
+                  style={{ width: `${downloadPercent() ?? 0}%` }}
+                />
+              }
+            >
+              <View
+                testID="settings-update-progress-indeterminate"
+                class="h-1 rounded-full bg-primary"
+                style={{ width: blobWidth(), transform: [{ translateX: blobX() }] }}
+              />
+            </If>
+          </View>
+        </If>
+      </View>
+      <View class="shrink-0 flex-row items-center gap-1.5">
+        <If when={phase() === "idle" || phase() === "checking"}>
+          <Button
+            testID="settings-update-check"
+            label={phase() === "checking" ? tr("Checking…", "检查中…") : tr("Check", "检查")}
+            stableLabels={[tr("Check", "检查"), tr("Checking…", "检查中…")]}
+            size="sm"
+            variant="secondary"
+            disabled={phase() === "checking"}
+            onPress={() => void checkForAppUpdate(true)}
+          />
+        </If>
+        <If when={phase() !== "idle" && phase() !== "checking"}>
+          <Button
+            testID="settings-update-notes"
+            label={tr("Notes", "更新说明")}
+            size="sm"
+            variant="ghost"
+            onPress={openAppUpdateCard}
+          />
+        </If>
+        <If when={phase() === "available" && canInstallAvailable()}>
+          <Button
+            testID="settings-update-action"
+            label={tr("Update", "更新")}
+            size="sm"
+            variant="primary"
+            icon="download"
+            onPress={() => void beginAppUpdate()}
+          />
+        </If>
+        <If when={phase() === "available" && !canInstallAvailable()}>
+          <Button
+            testID="settings-update-action"
+            label={tr("Download", "下载")}
+            size="sm"
+            variant="primary"
+            icon="external"
+            onPress={() => void openUrl(currentUpdate()?.url ?? "")}
+          />
+        </If>
+        <If when={phase() === "ready"}>
+          <Button
+            testID="settings-update-restart"
+            label={tr("Restart now", "立即重启")}
+            size="sm"
+            variant="primary"
+            icon="refresh"
+            onPress={() => void installAppUpdate()}
+          />
+        </If>
+      </View>
+    </View>
+  );
+}
+
+/** Inline update status and automatic-update preferences at the top of Settings → General. */
+function AppUpdatesSection() {
+  return (
+    <SettingGroup testID="settings-app-updates">
+      <AppUpdateStatusBanner />
+      <Rule />
+      <SettingRow
+        title={tr("Download updates automatically", "自动下载更新")}
+        description={tr("Downloads new versions in the background.", "在后台自动下载新版本。")}
+      >
+        <Switch
+          testID="settings-auto-download-updates"
+          label={tr("Download updates automatically", "自动下载更新")}
+          checked={autoDownloadUpdates()}
+          onChange={setAutoDownloadUpdates}
+        />
+      </SettingRow>
+      <Rule />
+      <SettingRow
+        title={tr("Install updates when pipi quits", "退出 pipi 时自动安装更新")}
+        description={tr("Your sessions keep running in the background.", "退出应用时自动完成安装，后台会话不受影响。")}
+      >
+        <Switch
+          testID="settings-install-updates-on-quit"
+          label={tr("Install updates when pipi quits", "退出 pipi 时自动安装更新")}
+          checked={installUpdatesOnQuit()}
+          onChange={setInstallUpdatesOnQuit}
+        />
+      </SettingRow>
+    </SettingGroup>
+  );
+}
+
 /** App-wide preferences only: the model, thinking and run knobs belong to a session and its harness. */
 function General() {
   const coatsOpen = signal(false);
@@ -1903,6 +2203,56 @@ function General() {
   };
   return (
     <Page title={tr("General", "常规")} lead={generalLead()}>
+      <If when={platform.desktop}>
+        <AppUpdatesSection />
+      </If>
+      <View class="gap-1.5">
+        <SettingGroup
+          testID="settings-app-icon-group"
+          title={tr("App Icon", "应用图标")}
+          headerAccessory={
+            <Text testID="settings-app-icon-active-label" class={`${uiType("xs")} text-subtle`}>
+              {appIconLabel(activeAppIconId())}
+            </Text>
+          }
+        >
+          <View testID="settings-app-icon-grid" class="items-center gap-3 py-4">
+            {[APP_ICONS.slice(0, 5), APP_ICONS.slice(5, 10)].map((row) => (
+              <View class={`flex-row items-center justify-center ${compactLayout() ? "flex-wrap gap-2" : "gap-3.5"}`}>
+                {row.map((option) => {
+                  const selected = () => activeAppIconId() === option.id;
+                  return (
+                    <BaseButton
+                      testID={`settings-app-icon-${option.id}`}
+                      role="radio"
+                      selected={selected()}
+                      accessibilityLabel={option.label()}
+                      tooltip={tip(option.label())}
+                      onPress={() => {
+                        hapticLight();
+                        void selectAppIcon(option.id);
+                      }}
+                      class={`items-center justify-center rounded-[18px] corner-squircle border-2 p-1.5 transition-colors duration-150 ${PRESS} ${FOCUS_RING} ${
+                        selected() ? "border-primary bg-primary/10" : "border-transparent hover:bg-accent/70"
+                      }`}
+                    >
+                      <Image
+                        src={option.uiSrc}
+                        class="size-[52px] rounded-[13px] corner-squircle"
+                        fadeDuration={0}
+                        accessibilityElementsHidden
+                      />
+                    </BaseButton>
+                  );
+                })}
+              </View>
+            ))}
+          </View>
+        </SettingGroup>
+        <Text testID="settings-app-icon-caption" class={`${uiType("xs")} px-1.5 text-subtle`}>
+          {tr("The icon in the taskbar, the Dock and here.", "将同步应用于程序坞、任务栏与此处。")}
+        </Text>
+      </View>
       <SettingGroup title={tr("Appearance", "外观")}>
         <ThemePicker />
         <Rule />
@@ -3649,6 +3999,12 @@ function updateStatus() {
       return tf("Downloading {version}…", "正在下载 {version}…", {"version": s.update.version});
     }
     case "ready":
+      if (s.stagingOnQuit) {
+        return tf("Preparing {version} to install when pipi quits…", "正在准备退出时安装 {version}…", { version: s.update.version });
+      }
+      if (s.stagedOnQuit) {
+        return tf("Version {version} will install when pipi quits", "版本 {version} 将在退出 pipi 时安装", { version: s.update.version });
+      }
       return tf("Version {version} is ready to install", "版本 {version} 已就绪", {"version": s.update.version});
     case "installing":
       return tf("Restarting pipi {v}", "正在重启 pipi {v}", {"v": s.update.version});
@@ -3809,7 +4165,7 @@ function About() {
     >
       <View class={`relative items-center overflow-hidden ${cardSurface()} px-8 pb-8 pt-9`}>
         <StudioMat testID="about-studio-mat" pattern="dots" />
-        <Image testID="about-app-icon" src={appIcon} class="size-[88px] rounded-[22px] corner-squircle" fadeDuration={0} accessibilityElementsHidden />
+        <Image testID="about-app-icon" src={activeAppIconAsset()} class="size-[88px] rounded-[22px] corner-squircle" fadeDuration={0} accessibilityElementsHidden />
         <View class="mt-4 flex-row items-center gap-2">
           <Text class={`${uiType("2xl")} font-semibold tracking-tight text-foreground`}>pipi</Text>
           <View class="items-center justify-center">
@@ -3824,7 +4180,7 @@ function About() {
         <SettingRow title={tr("Updates", "更新")} description={updateStatus()}>
           <View class="shrink-0 flex-row items-center gap-2">
             <If when={updateInFlight()}>
-              <Button testID="about-update-view" label={tr("View", "查看")} size="sm" variant="ghost" onPress={() => void checkForAppUpdate(true)} />
+              <Button testID="about-update-view" label={tr("View", "查看")} size="sm" variant="ghost" onPress={openAppUpdateCard} />
             </If>
             <If when={updatePhase() === "ready"}>
               <Button testID="about-update-restart" label={tr("Restart", "重启")} size="sm" variant="primary" icon="refresh" onPress={() => void installAppUpdate()} />
@@ -3894,6 +4250,14 @@ interface SettingsSearchEntry {
 }
 
 const SETTINGS_SEARCH_INDEX: readonly SettingsSearchEntry[] = [
+  {
+    id: "app-updates",
+    section: "general",
+    label: () => tr("Automatic updates", "自动更新"),
+    keywords: "update updates automatic download install quit version release 更新 自动更新 后台下载 退出安装 版本",
+    visible: () => platform.desktop,
+  },
+  { id: "app-icon", section: "general", label: () => tr("App Icon", "应用图标"), keywords: "app icon dock taskbar logo classic obsidian cobalt emerald violet terracotta crimson amber matcha silver 应用图标 图标 程序坞 任务栏" },
   { id: "theme", section: "general", label: () => tr("Theme & appearance", "主题与外观"), keywords: "theme appearance light dark system 主题 外观 浅色 深色 跟随系统" },
   { id: "palette", section: "general", label: () => tr("Palette", "配色"), keywords: "palette color warm paper graphite nord tokyo night catppuccin 配色 暖纸 石墨 北欧 夜靛 柔雾" },
   { id: "accent", section: "general", label: () => tr("Accent color", "主题色"), keywords: "accent color cobalt frost violet rose terracotta emerald ink 强调色 主题色" },
@@ -3912,7 +4276,7 @@ const SETTINGS_SEARCH_INDEX: readonly SettingsSearchEntry[] = [
   { id: "permission-mode", section: "sessions", label: () => tr("Permission mode", "运行权限"), keywords: "permission approval auto full access runtime mode 权限 审批" },
   { id: "worktree", section: "sessions", label: () => tr("Git worktree isolation", "Git 工作树隔离"), keywords: "git worktree branch isolation 工作树 分支 隔离" },
   { id: "agent-collab", section: "sessions", label: () => tr("Let agents drive sessions", "允许智能体操作会话"), keywords: "agent session tools collaboration message scope 智能体协作 操作会话 发消息" },
-  { id: "background", section: "sessions", label: () => tr("Keep running in the background", "后台继续运行"), keywords: "background daemon quit keep running 后台 守护进程 退出" },
+  { id: "background", section: "sessions", label: () => tr("Keep running in the background", "后台继续运行"), keywords: "background daemon quit completely keep running 后台 守护进程 退出 完全退出" },
   { id: "developer-cli-mcp", section: "sessions", label: () => tr("CLI & MCP integration", "命令行与 MCP 集成"), keywords: "developer cli mcp command line install 开发者 命令行" },
   { id: "memory", section: "memory", label: () => tr("Memory", "记忆"), keywords: "memory super agent remember preference 记忆 偏好 跨对话" },
   { id: "devices", section: "devices", label: () => tr("Devices", "设备"), keywords: "devices phone mobile beta pair mesh remote 设备 手机 配对 远程", visible: () => mobileBetaEnabled() },

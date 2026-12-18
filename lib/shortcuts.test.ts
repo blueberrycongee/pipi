@@ -10,6 +10,7 @@ import {
 
 test("splitKeystrokeTokens enforces Apple HIG modifier order and native Return glyph on macOS", () => {
   expect(splitKeystrokeTokens("mod+shift+]", "macos")).toEqual(["⇧", "⌘", "]"]);
+  expect(splitKeystrokeTokens("mod+alt+q", "macos")).toEqual(["⌥", "⌘", "Q"]);
   expect(splitKeystrokeTokens("shift+mod+o", "macos")).toEqual(["⇧", "⌘", "O"]);
   expect(splitKeystrokeTokens("ctrl+alt+shift+mod+k", "macos")).toEqual(["⌃", "⌥", "⇧", "⌘", "K"]);
   expect(splitKeystrokeTokens("mod+enter", "macos")).toEqual(["⌘", "↩"]);
@@ -43,6 +44,11 @@ test("catalog resolves platform Quit binding and hides desktop-only entries on m
   expect(win.find((e) => e.id === "quit-pipi")?.binding).toEqual({ kind: "chord", keys: "alt+f4" });
   expect(linux.find((e) => e.id === "quit-pipi")?.binding).toEqual({ kind: "chord", keys: "mod+q" });
   expect(mobile.find((e) => e.id === "quit-pipi")).toBeUndefined();
+
+  expect(mac.find((e) => e.id === "quit-pipi-completely")?.binding).toEqual({ kind: "chord", keys: "mod+alt+q" });
+  expect(win.find((e) => e.id === "quit-pipi-completely")?.binding).toEqual({ kind: "chord", keys: "mod+shift+q" });
+  expect(linux.find((e) => e.id === "quit-pipi-completely")?.binding).toEqual({ kind: "chord", keys: "mod+shift+q" });
+  expect(mobile.find((e) => e.id === "quit-pipi-completely")).toBeUndefined();
 });
 
 test("catalog has zero zombie shortcuts, splits tab navigation, and preserves literal '+'", () => {
@@ -103,6 +109,9 @@ test("filterShortcutSections filters by group, Chinese/English keywords, and pla
   const plusSearch = bindingSearchText({ kind: "literal", text: "+" }, "macos");
   expect(plusSearch).toContain("+");
   expect(plusSearch).toContain("plus");
+
+  const completeQuitHits = filterShortcutSections({ query: "完全退出", ctx: { os: "macos", desktop: true } });
+  expect(completeQuitHits.flatMap((s) => s.items.map((i) => i.id))).toEqual(["quit-pipi-completely"]);
 
   const emptyHits = filterShortcutSections({ query: "no-such-shortcut-xyz", ctx: { os: "macos", desktop: true } });
   expect(emptyHits).toEqual([]);

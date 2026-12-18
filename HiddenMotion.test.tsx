@@ -72,6 +72,7 @@ test("the update card's indeterminate loop stops while its window is hidden", as
     locale: "en-US",
     clock: {},
     storage: {
+      "pipi.prefs.v1": JSON.stringify({ autoDownloadUpdates: false }),
       "harness.update": JSON.stringify(update),
       "harness.trace": "300:15000",
       "harness.traceFilter": "updatecard",

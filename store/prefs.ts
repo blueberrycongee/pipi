@@ -29,6 +29,11 @@ import { isPipiWorktreePath, projectListPath } from "../lib/worktree-path";
 import { isEphemeralWorkspacePath } from "../lib/workspace-path";
 import { isLanguage, type Language } from "../lib/language";
 import {
+  DEFAULT_APP_ICON,
+  isAppIconId,
+  type AppIconId,
+} from "../lib/app-icon-id";
+import {
   isAccentChoice,
   isThemePreset,
   resolveActiveTheme,
@@ -135,6 +140,8 @@ interface Prefs {
   themePreset: ThemePreset;
   /** Accent color choice; `"auto"` follows the active surface palette. */
   accentColor: AccentChoice;
+  /** Selected app icon colorway applied to the Dock / taskbar and in-app surfaces. */
+  appIcon: AppIconId;
   /** Column width for conversations (`"narrow"` | `"medium"` | `"wide"` | `"full"`). */
   transcriptWidth: TranscriptWidth;
   fontSizes: Record<FontRole, number>;
@@ -177,6 +184,10 @@ interface Prefs {
   agentOverrides: Record<string, AgentOverride>;
   /** Whether pipi automatically checks installed & enabled external agent CLIs for updates. */
   agentAutoUpdateCheck: boolean;
+  /** Whether pipi automatically downloads new app versions in the background. */
+  autoDownloadUpdates: boolean;
+  /** Whether downloaded app updates are staged to install automatically when pipi quits. */
+  installUpdatesOnQuit: boolean;
   /** Per-agent skipped target CLI versions (persisted until a newer version is released). */
   skippedAgentVersions: Record<string, string>;
   /** Built-in agent ids whose CLI update checks are persistently skipped. */
@@ -240,6 +251,7 @@ const DEFAULTS: Prefs = {
   appearance: "system",
   themePreset: "default",
   accentColor: "auto",
+  appIcon: DEFAULT_APP_ICON,
   transcriptWidth: "medium",
   fontSizes: { ui: FONT_SIZES.ui.default, reading: FONT_SIZES.reading.default, code: FONT_SIZES.code.default },
   pipCoat: "ghost",
@@ -261,6 +273,8 @@ const DEFAULTS: Prefs = {
   sendMode: "steer",
   agentOverrides: {},
   agentAutoUpdateCheck: true,
+  autoDownloadUpdates: true,
+  installUpdatesOnQuit: true,
   skippedAgentVersions: {},
   ignoredAgentUpdates: [],
   customAgents: [],
@@ -637,6 +651,8 @@ export async function loadPrefs() {
         },
         agentOverrides: parsed.agentOverrides ?? {},
         agentAutoUpdateCheck: typeof parsed.agentAutoUpdateCheck === "boolean" ? parsed.agentAutoUpdateCheck : true,
+        autoDownloadUpdates: typeof parsed.autoDownloadUpdates === "boolean" ? parsed.autoDownloadUpdates : true,
+        installUpdatesOnQuit: typeof parsed.installUpdatesOnQuit === "boolean" ? parsed.installUpdatesOnQuit : true,
         skippedAgentVersions: normalizeSkippedAgentVersions(parsed.skippedAgentVersions),
         ignoredAgentUpdates: normalizeIgnoredAgentUpdates(parsed.ignoredAgentUpdates),
         customAgents: Array.isArray(parsed.customAgents) ? parsed.customAgents : [],
@@ -659,6 +675,7 @@ export async function loadPrefs() {
         language: isLanguage(parsed.language) ? parsed.language : "system",
         themePreset: isThemePreset(parsed.themePreset) ? parsed.themePreset : "default",
         accentColor: isAccentChoice(parsed.accentColor) ? parsed.accentColor : "auto",
+        appIcon: isAppIconId(parsed.appIcon) ? parsed.appIcon : DEFAULT_APP_ICON,
         transcriptWidth: isTranscriptWidth(parsed.transcriptWidth) ? parsed.transcriptWidth : "medium",
         pipListeningCompanion: typeof parsed.pipListeningCompanion === "boolean" ? parsed.pipListeningCompanion : true,
         desktopNotifications: typeof parsed.desktopNotifications === "boolean" ? parsed.desktopNotifications : false,
@@ -863,6 +880,8 @@ export const runInBackground = computed(() => prefs().runInBackground);
 export const sendMode = computed(() => prefs().sendMode);
 export const storedAgentOverrides = computed(() => prefs().agentOverrides);
 export const agentAutoUpdateCheck = computed(() => prefs().agentAutoUpdateCheck);
+export const autoDownloadUpdates = computed(() => prefs().autoDownloadUpdates);
+export const installUpdatesOnQuit = computed(() => prefs().installUpdatesOnQuit);
 export const skippedAgentVersions = computed(() => prefs().skippedAgentVersions);
 export const ignoredAgentUpdates = computed(() => prefs().ignoredAgentUpdates);
 export const storedCustomAgents = computed(() => prefs().customAgents);
@@ -972,6 +991,13 @@ export function setAccentColor(next: AccentChoice) {
     ...(disableWallpaperColors ? { wallpaperThemeColors: false } : {}),
   });
   applyActiveTheme();
+}
+
+export const appIcon = computed<AppIconId>(() => prefs().appIcon);
+
+export function setAppIconChoice(next: AppIconId) {
+  if (!isAppIconId(next) || prefs().appIcon === next) return;
+  change({ appIcon: next });
 }
 
 export function setTranscriptWidth(next: TranscriptWidth) {
@@ -1139,6 +1165,18 @@ export function setAgentAutoUpdateCheck(enabled: boolean) {
   const next = Boolean(enabled);
   if (prefs().agentAutoUpdateCheck === next) return;
   change({ agentAutoUpdateCheck: next });
+}
+
+export function setAutoDownloadUpdates(enabled: boolean) {
+  const next = Boolean(enabled);
+  if (prefs().autoDownloadUpdates === next) return;
+  change({ autoDownloadUpdates: next });
+}
+
+export function setInstallUpdatesOnQuit(enabled: boolean) {
+  const next = Boolean(enabled);
+  if (prefs().installUpdatesOnQuit === next) return;
+  change({ installUpdatesOnQuit: next });
 }
 
 export function skipAgentVersionPref(agentId: string, version: string) {
@@ -1569,4 +1607,14 @@ export function setWallpaperMutedPref(muted: boolean) {
   const next = Boolean(muted);
   if (prefs().wallpaperMuted === next) return;
   change({ wallpaperMuted: next });
+}
+
+/** Tests: resets in-memory preferences to `DEFAULTS` and cancels any pending persist timer. */
+export function _resetPrefsForTests() {
+  if (persistTimer !== undefined) {
+    clearTimeout(persistTimer);
+    persistTimer = undefined;
+  }
+  persistDirty = false;
+  prefs.set(DEFAULTS);
 }
