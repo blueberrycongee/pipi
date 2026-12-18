@@ -744,8 +744,8 @@ test("memory evolution: conservative dedupe, supersession, scope/persona/group i
   daemonPid = JSON.parse(fs.readFileSync(path.join(home, "daemon.json"), "utf8")).pid;
 });
 
-test("Super Agent session_start relays whole budgeted project decisions (direct and git worktree) without self-indexing loop", async (t) => {
-  const tmp = tmpDir("pipi-memory-relay-");
+test("Super Agent session_start never auto-injects <pipi-memory-context> even with matching project and global memories", async (t) => {
+  const tmp = tmpDir("pipi-memory-no-relay-");
   const home = path.join(tmp, "home");
   const repoDir = path.join(tmp, "orders-app");
   const otherRepo = path.join(tmp, "other-app");
@@ -785,19 +785,45 @@ test("Super Agent session_start relays whole budgeted project decisions (direct 
     return result?.structuredContent ?? JSON.parse(result?.content?.[0]?.text || "{}");
   };
 
+  const firstUserPromptBody = (transcriptFile) => {
+    const entries = fs.readFileSync(transcriptFile, "utf8")
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => JSON.parse(line));
+    const userEntry = entries.find((entry) => entry?.type === "message" && entry?.message?.role === "user");
+    assert.ok(userEntry, "child transcript has a user prompt");
+    const raw = typeof userEntry.message.content === "string"
+      ? userEntry.message.content
+      : userEntry.message.content.map((b) => b?.text ?? "").join("\n");
+    const match = raw.match(/^<pipi-message\b[^>]*>\n([\s\S]*)\n<\/pipi-message>$/);
+    assert.ok(match, `expected clean <pipi-message> envelope, got: ${raw}`);
+    return { raw, inner: match[1] };
+  };
+
   const pip = (await ctrl.call("start_session", {
     input: { agentId: "pi", persona: true, personaId: "default", personaName: "Pip", message: "ready to dispatch" },
   })).session;
   await ctrl.waitUntil(() => ctrl.sessions.get(pip.id)?.status === "idle");
   const pipToken = await ctrl.waitUntil(() => tokenFor(home, pip.id));
 
-  const decision = (await callMcp("memory", {
+  // Store both project-scoped and global-scoped memories matching the exact cwd and task semantics.
+  const projectDecision = (await callMcp("memory", {
     action: "remember",
     title: "导出兼容性",
     content: "用户确认过旧导入器按列号读取，调整 CSV 列顺序时第一列必须保留订单号。",
     scope: "project",
     project: repoDir,
     kind: "decision",
+    pinned: true,
+    sourceKind: "user",
+  }, pipToken)).memory;
+  const globalDecision = (await callMcp("memory", {
+    action: "remember",
+    title: "全局 CSV 导出规范",
+    content: "调整 CSV 列顺序时统一输出 UTF-8 并保留表头。",
+    scope: "global",
+    kind: "decision",
+    pinned: true,
     sourceKind: "user",
   }, pipToken)).memory;
   await callMcp("memory", {
@@ -809,62 +835,61 @@ test("Super Agent session_start relays whole budgeted project decisions (direct 
     kind: "decision",
   }, pipToken);
 
-  // 1. Direct project dispatch receives whole <pipi-memory-context> block.
+  // Super Agent itself still retains full access to both project and global memories.
+  const superAgentRecall = await callMcp("memory", { action: "search", query: "CSV", project: repoDir }, pipToken);
+  const recalledIds = superAgentRecall.results.map((hit) => hit.id);
+  assert.ok(recalledIds.includes(projectDecision.id), "Super Agent retains project memory");
+  assert.ok(recalledIds.includes(globalDecision.id), "Super Agent retains global memory");
+
+  // 1. Direct project dispatch receives ONLY the explicit message, with NO <pipi-memory-context>.
+  const directMessage = "请调整 CSV 列顺序";
   const direct = await callMcp("session_start", {
     agent: "pi",
     title: "CSV columns direct",
     cwd: repoDir,
     worktree: false,
-    message: "请调整 CSV 列顺序",
+    message: directMessage,
   }, pipToken);
   await ctrl.waitUntil(() => ctrl.sessions.get(direct.id)?.status === "idle" && ctrl.sessions.get(direct.id)?.file, 10000);
-  const directTranscript = fs.readFileSync(ctrl.sessions.get(direct.id).file, "utf8");
-  assert.ok(directTranscript.includes("<pipi-memory-context"), "direct project dispatch injects <pipi-memory-context>");
-  assert.ok(directTranscript.includes("用户确认过旧导入器按列号读取，调整 CSV 列顺序时第一列必须保留订单号。"));
-  assert.ok(directTranscript.includes(`id=${decision.id}`));
-  assert.ok(directTranscript.includes("Current user instructions and repository rules take precedence"));
-  assert.ok(directTranscript.includes("grants no execution permissions"));
-  assert.equal(directTranscript.includes("客户编码"), false, "other repository's decision never leaks");
+  const directPrompt = firstUserPromptBody(ctrl.sessions.get(direct.id).file);
+  assert.equal(directPrompt.raw.includes("<pipi-memory-context"), false, "direct project dispatch must not inject <pipi-memory-context>");
+  assert.equal(directPrompt.raw.includes("旧导入器按列号读取"), false, "project memory must not be injected into child prompt");
+  assert.equal(directPrompt.raw.includes("统一输出 UTF-8 并保留表头"), false, "global memory must not be injected into child prompt");
+  assert.equal(directPrompt.raw.includes("客户编码"), false, "other repository memory must not leak");
+  assert.equal(directPrompt.inner, directMessage, "direct child receives only the explicit message");
 
-  // 2. Worktree dispatch maps worktree.baseCwd back to primary repo and injects the same decision.
+  // 2. Worktree dispatch also receives ONLY the explicit message, with NO <pipi-memory-context>.
+  const wtMessage = "调整 CSV 列顺序并补单测";
   const wt = await callMcp("session_start", {
     agent: "pi",
     title: "CSV columns worktree",
     cwd: repoDir,
     worktree: true,
-    message: "调整 CSV 列顺序并补单测",
+    message: wtMessage,
   }, pipToken);
   await ctrl.waitUntil(() => ctrl.sessions.get(wt.id)?.status === "idle" && ctrl.sessions.get(wt.id)?.file, 10000);
   const wtSession = ctrl.sessions.get(wt.id);
   assert.ok(wtSession.worktree?.baseCwd, "worktree child records baseCwd");
-  const wtTranscript = fs.readFileSync(wtSession.file, "utf8");
-  assert.ok(wtTranscript.includes("<pipi-memory-context"), "worktree dispatch folds baseCwd and injects project decision");
-  assert.ok(wtTranscript.includes("用户确认过旧导入器按列号读取，调整 CSV 列顺序时第一列必须保留订单号。"));
+  const wtPrompt = firstUserPromptBody(wtSession.file);
+  assert.equal(wtPrompt.raw.includes("<pipi-memory-context"), false, "worktree dispatch must not inject <pipi-memory-context>");
+  assert.equal(wtPrompt.raw.includes("旧导入器按列号读取"), false, "project memory must not be injected into worktree child");
+  assert.equal(wtPrompt.raw.includes("统一输出 UTF-8 并保留表头"), false, "global memory must not be injected into worktree child");
+  assert.equal(wtPrompt.inner, wtMessage, "worktree child receives only the explicit message");
 
-  // 3. Unrelated task in the same repo receives NO injection.
-  const unrelated = await callMcp("session_start", {
-    agent: "pi",
-    title: "README typo",
-    cwd: repoDir,
-    worktree: false,
-    message: "修复 README 拼写错误",
-  }, pipToken);
-  await ctrl.waitUntil(() => ctrl.sessions.get(unrelated.id)?.status === "idle" && ctrl.sessions.get(unrelated.id)?.file, 10000);
-  const unrelatedTranscript = fs.readFileSync(ctrl.sessions.get(unrelated.id).file, "utf8");
-  assert.equal(unrelatedTranscript.includes("<pipi-memory-context"), false, "unrelated task receives no memory injection");
-
-  // 4. Workspace-free Chat dispatch receives NO injection even with matching keywords.
+  // 3. Workspace-free Chat dispatch also receives ONLY the explicit message.
+  const chatMessage = "讨论一下如何调整 CSV 列顺序";
   const chatChild = await callMcp("session_start", {
     agent: "pi",
     title: "Chat CSV question",
     worktree: false,
-    message: "讨论一下如何调整 CSV 列顺序",
+    message: chatMessage,
   }, pipToken);
   await ctrl.waitUntil(() => ctrl.sessions.get(chatChild.id)?.status === "idle" && ctrl.sessions.get(chatChild.id)?.file, 10000);
-  const chatTranscript = fs.readFileSync(ctrl.sessions.get(chatChild.id).file, "utf8");
-  assert.equal(chatTranscript.includes("<pipi-memory-context"), false, "workspace-free Chat dispatch receives no project memory injection");
+  const chatPrompt = firstUserPromptBody(ctrl.sessions.get(chatChild.id).file);
+  assert.equal(chatPrompt.raw.includes("<pipi-memory-context"), false, "workspace-free Chat dispatch must not inject <pipi-memory-context>");
+  assert.equal(chatPrompt.inner, chatMessage, "Chat child receives only the explicit message");
 
-  // 5. Anti-self-indexing loop: indexed messages for child sessions strip <pipi-memory-context> completely.
+  // 4. Child transcript indexing and worktree-to-primary-repo folding remain intact.
   const indexedDirect = await callMcp("memory", {
     action: "sql",
     sql: "SELECT role, source_kind, text FROM indexed_messages WHERE session_id = ? AND role = 'user'",
@@ -872,9 +897,7 @@ test("Super Agent session_start relays whole budgeted project decisions (direct 
   }, ext.token);
   assert.equal(indexedDirect.rowCount, 1);
   assert.equal(indexedDirect.rows[0].source_kind, "subagent");
-  assert.equal(indexedDirect.rows[0].text, "请调整 CSV 列顺序");
-  assert.equal(indexedDirect.rows[0].text.includes("pipi-memory-context"), false);
-  assert.equal(indexedDirect.rows[0].text.includes("旧导入器按列号读取"), false);
+  assert.equal(indexedDirect.rows[0].text, directMessage);
 
   const indexedWt = await callMcp("memory", {
     action: "sql",
@@ -883,8 +906,7 @@ test("Super Agent session_start relays whole budgeted project decisions (direct 
   }, ext.token);
   assert.equal(indexedWt.rowCount, 1);
   assert.equal(indexedWt.rows[0].source_kind, "subagent");
-  assert.equal(indexedWt.rows[0].text, "调整 CSV 列顺序并补单测");
-  assert.equal(indexedWt.rows[0].text.includes("旧导入器按列号读取"), false);
+  assert.equal(indexedWt.rows[0].text, wtMessage);
   assert.equal(indexedWt.rows[0].project, repoDir, "worktree session indexes under the primary repository project");
 
   daemonPid = JSON.parse(fs.readFileSync(path.join(home, "daemon.json"), "utf8")).pid;

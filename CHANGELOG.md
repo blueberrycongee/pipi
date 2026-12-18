@@ -7,9 +7,17 @@ Format guidelines for contributors and agents are defined in `AGENTS.md` (`## Re
 
 ### New
 
+### Changed
+
 ### Improved
 
 ### Fixed
+
+## v0.3.23 (2026-12-18)
+
+### Changed
+
+- **Super Agent-only long-term memory**: Stopped automatically injecting `<pipi-memory-context>` blocks into delegated child sessions—long-term memory now stays inside Super Agents only, while existing historical transcripts continue rendering cleanly without raw tags.
 
 ## v0.3.22 (2026-12-17)
 

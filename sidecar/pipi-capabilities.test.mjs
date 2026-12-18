@@ -123,6 +123,7 @@ test("buildMcpInstructions returns compact role-scoped instructions, teaches pla
 
   assert.ok(persona.includes("persona_create") && persona.includes("persona_update") && persona.includes("message_edit") && persona.includes("automations"));
   assert.ok(persona.includes("SQL-first memory") && persona.includes("`list`") && persona.includes("remember") && persona.includes("forget"), "persona instructions teach SQL-first memory");
+  assert.ok(persona.includes("never auto-injected into child sessions"), "persona instructions clarify memory stays inside Super Agents");
   assert.ok(persona.includes("Sidebar → Automations") && persona.includes("Settings → Memory"), "persona instructions name real v0.3.0 UI entries");
   assert.ok(persona.includes('Answering "what can you do?"') && persona.includes("never expose internal tool names"), "persona instructions include Layer 3 self-description rule");
   assert.ok(personaMesh.includes("devices_list") && personaMesh.includes("Settings → Devices"));
@@ -208,6 +209,7 @@ test("single-source capability texts cover all native pipi media and document su
   assert.ok(PERSONA_MEDIA_GUIDANCE.includes("raw file path"), "persona media guidance discourages printing raw paths alone");
   assert.ok(CAPABILITIES_HELP.includes("persona_create") && CAPABILITIES_HELP.includes("automations") && CAPABILITIES_HELP.includes("attachments"));
   assert.ok(CAPABILITIES_HELP.includes("SQL-first long-term memory") && CAPABILITIES_HELP.includes("`list` pages structured memories") && CAPABILITIES_HELP.includes("`forget` archives"), "capabilities guide documents the memory tool");
+  assert.ok(CAPABILITIES_HELP.includes("never auto-injected into child sessions"), "capabilities guide clarifies memory stays inside Super Agents");
   assert.ok(buildExternalOrchestrationPrompt({ persona: true }).includes("Never expose internal tool names"));
   assert.ok(buildPiOrchestrationInstructions({ persona: true }).includes("Never expose internal tool names"));
 });

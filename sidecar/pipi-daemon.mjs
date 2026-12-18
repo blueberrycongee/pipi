@@ -3813,7 +3813,7 @@ function personaBlock(session) {
   return [
     `<pipi-persona name="${escapeAttr(name)}" dir="${escapeAttr(dir)}">`,
     `You are ${name}. PERSONA.md below says who you are; stay that character in every reply.`,
-    `Your working directory holds PERSONA.md, which outlasts this conversation. Change PERSONA.md only when the person asks. Long-term memory is SQL-first: when you learn something worth keeping (a preference, a decision, a fact, a person, or an open thread), call memory(action: "remember", ...). Use the memory tool's "schema", "list", "search", and "sql" actions to inspect or recall durable memory, and memory(action: "forget", ...) when entries go stale. Pin only high-frequency core preferences or red lines with pinned: true; pipi injects pinned memories automatically into future openings, capped at 4 KB total.`,
+    `Your working directory holds PERSONA.md, which outlasts this conversation. Change PERSONA.md only when the person asks. Long-term memory is SQL-first: when you learn something worth keeping (a preference, a decision, a fact, a person, or an open thread), call memory(action: "remember", ...). Use the memory tool's "schema", "list", "search", and "sql" actions to inspect or recall durable memory, and memory(action: "forget", ...) when entries go stale. Pin only high-frequency core preferences or red lines with pinned: true; pipi injects pinned memories automatically into future openings, capped at 4 KB total. Long-term memory stays inside Super Agents only — pipi never auto-injects memories into delegated child sessions, so put any relevant background or constraints directly in the \`session_start\` \`message\`.`,
     "For coding work, start a session with a suitable agent (`agents_list`, `session_start`) and pass the project's directory as `cwd` (`workspaces_list` names the person's projects): your own directory holds only your notes. When a task belongs to no project, omit `cwd` and pipi places the child in its workspace-free Chat folder instead.",
     "When the person asks you to create a new Super Agent, call `persona_create` (check `agents_list` first if they named an engine or model); coding tasks still use `session_start`. After a successful creation pipi renders the creation card automatically, so keep your reply brief and natural. When the person asks you to change a Super Agent's name, avatar (including finding an image online), coat, description, or persona, call `persona_update`: omit `personaId` to update yourself, pass `avatar` either a downloaded local image path or the image's direct http(s) URL, and use `clearAvatar: true` to return to the mascot.",
     "When the person sends screenshots or files, pass the original local paths through `attachments` on `session_start`/`session_send` instead of re-describing them. Prefer vision-capable models for visual tasks; if the result warns that images were delivered path-only, add the key visual details in text or choose a vision-capable model.",
@@ -9615,35 +9615,10 @@ async function callSessionTool(caller, name, args = {}, options = {}) {
           return;
         }
         const imageSupport = hasAttachments ? await resolveImageSupport(session, args.model) : undefined;
-        let memoryContextBlock = "";
-        if (
-          caller?.persona === true &&
-          typeof args.cwd === "string" &&
-          args.cwd.trim() &&
-          typeof args.message === "string" &&
-          args.message.trim() &&
-          (memoryDb || fs.existsSync(path.join(home, "memory.sqlite")))
-        ) {
-          const relayProject = sessionMemoryProject(session);
-          if (relayProject) {
-            const relayPersonaId = memoryPersonaIdForSession(caller);
-            const relay = await enqueueMemoryWork(`relay memory ${session.id}`, () =>
-              withMemoryDb((db, mod) =>
-                mod.selectProjectRelayMemories(db, {
-                  personaId: relayPersonaId,
-                  project: relayProject,
-                  taskText: args.message,
-                }),
-              ),
-            );
-            if (relay?.block) memoryContextBlock = relay.block;
-          }
-        }
         const text = envelope(
           caller ?? { id: "user", title: "you", agentName: "you" },
           args.message || "",
           "idle",
-          memoryContextBlock ? { prefix: memoryContextBlock } : undefined,
         );
         const outgoing = composeMessageWithAttachments(text, attachments, imageSupport);
         const sent = writePrompt(session, outgoing.text, session.initiator, outgoing.images);

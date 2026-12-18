@@ -357,7 +357,7 @@ export function renderCapabilitiesDoc({
       ...(persona
         ? [
             "- `message_edit` updates your previous chat summary in place between user messages when background reports arrive, rather than spamming repeated updates.",
-            "- `memory` is the SQL-first long-term memory tool (people inspect memories in Settings → Memory): `schema` describes the tables, `list` pages structured memories and aggregate stats, `search` recalls memories plus indexed session/group history, `sql` runs one bounded read-only query, `remember` saves durable preferences/decisions/facts/people/open threads (`pinned: true` only for core rules that should enter future openings, capped at 4 KB), and `forget` archives or hard-deletes stale rows.",
+            "- `memory` is the SQL-first long-term memory tool (people inspect memories in Settings → Memory): `schema` describes the tables, `list` pages structured memories and aggregate stats, `search` recalls memories plus indexed session/group history, `sql` runs one bounded read-only query, `remember` saves durable preferences/decisions/facts/people/open threads (`pinned: true` only for core rules that should enter future openings, capped at 4 KB), and `forget` archives or hard-deletes stale rows. Long-term memory stays inside Super Agents only and is never auto-injected into child sessions — write any needed background directly into the `session_start` `message`.",
           ]
         : []),
       "",
@@ -462,7 +462,7 @@ const SUPER_AGENT_EXTRA_BULLET =
   "- Super Agents: `persona_create` (creation card auto-renders), `persona_update` (UI: Super Agent page → Identity → Persona & Rules), and `message_edit` to update summaries in place between user messages.";
 
 const SUPER_AGENT_MEMORY_BULLET =
-  "- SQL-first memory (`memory`, UI: Settings → Memory): `schema`/`list`/`search`/`sql` inspect memory and history; `remember` saves durable facts (`pinned: true` for core rules, up to 4 KB), `forget` retires stale rows.";
+  "- SQL-first memory (`memory`, UI: Settings → Memory): `schema`/`list`/`search`/`sql` inspect memory and history; `remember` saves durable facts (`pinned: true` for core rules, up to 4 KB), `forget` retires stale rows. Memory stays in Super Agents only (never auto-injected into child sessions); include needed context in `session_start` `message`.";
 
 const EXTERNAL_EXTRA_BULLET =
   "- Super Agents & automations: `persona_create`/`persona_update` manage Super Agents (creation card auto-renders); `automations` manages token-free watches (`http`, `command`, `fs`, `webhook`, `session`, `schedule`, `topic`, UI: Sidebar → Automations) and `event_emit` publishes topic events.";

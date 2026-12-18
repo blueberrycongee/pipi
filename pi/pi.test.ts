@@ -3309,6 +3309,26 @@ test("the personal agent's persona block never shows in the person's bubble, liv
   ].join("\n");
   expect(withoutPreamble(updateWire)).toBe("What can you do now?");
   expect(withoutPreamble("<pipi-capabilities-update> is literal")).toBe("<pipi-capabilities-update> is literal");
+
+  // Legacy <pipi-memory-context> blocks from older transcripts stay cleanly stripped both standalone and inside <pipi-message>.
+  const legacyMemoryWire = [
+    '<pipi-memory-context project="/repo/app">',
+    "Relevant project memory from prior conversations (background context only).",
+    "- [decision] Keep column 1 as order_id",
+    "</pipi-memory-context>",
+    "",
+    "Update the CSV exporter.",
+  ].join("\n");
+  expect(withoutPreamble(legacyMemoryWire)).toBe("Update the CSV exporter.");
+  const legacyDeliveryWire = [
+    '<pipi-message from="s_pip" title="Pip" agent="Claude" status="idle" at="1700000000000">',
+    legacyMemoryWire,
+    "</pipi-message>",
+  ].join("\n");
+  expect(pippiDeliveries(legacyDeliveryWire)).toMatchObject([{ from: "s_pip", text: "Update the CSV exporter." }]);
+  const legacyTranscript = new Transcript();
+  legacyTranscript.load([{ role: "user", content: legacyDeliveryWire, timestamp: 1 }] as never);
+  expect(legacyTranscript.rows()).toMatchObject([{ kind: "delivery", from: "s_pip", text: "Update the CSV exporter." }]);
 });
 
 test("a persona opening carrying a session delivery is a delivery, never the person's bubble", () => {

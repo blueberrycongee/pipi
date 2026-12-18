@@ -801,13 +801,15 @@ export function pippiDeliveries(text: string): PippiDelivery[] | undefined {
     const event = text.indexOf("<pipi-event", end);
     const next = event >= 0 && event < following ? event : following;
     const attachments = deliveryTrailerAttachments(text.slice(end, next));
+    const rawBody = hit[2].replace(/^\n+|\n+$/g, "");
+    const body = rawBody.startsWith("<pipi-memory-context") ? rawBody.replace(MEMORY_CONTEXT_PREFIX, "") : rawBody;
     out.push({
       from: attrs.from ?? "",
       fromTitle: attrs.title ?? "",
       agent: attrs.agent ?? "",
       status: attrs.status ?? "",
       ...(attrs.at && /^\d+$/.test(attrs.at) ? { at: Number(attrs.at) } : {}),
-      text: hit[2].replace(/^\n+|\n+$/g, ""),
+      text: body,
       ...(attachments.length ? { attachments } : {}),
     });
   }
@@ -900,7 +902,7 @@ const HANDOFF_PREFIX = /^<conversation_handoff\b[^>]*>[\s\S]*?<\/conversation_ha
 const PERSONA_PREFIX = /^<pipi-persona\b[^>]*>[\s\S]*?<\/pipi-persona>\s*/;
 /** One-time cross-version capability refresh injected by `withPersona` when an existing Super Agent wakes after an upgrade. */
 const CAPABILITIES_UPDATE_PREFIX = /^<pipi-capabilities-update\b[^>]*>[\s\S]*?<\/pipi-capabilities-update>\s*/;
-/** Project decision block injected by the daemon when a Super Agent dispatches a project-scoped coding task. */
+/** Legacy project decision block once injected into delegated child sessions (kept for historical transcript compatibility). */
 const MEMORY_CONTEXT_PREFIX = /^<pipi-memory-context\b[^>]*>[\s\S]*?<\/pipi-memory-context>\s*/;
 
 interface StagedUserEntry {
