@@ -414,8 +414,8 @@ test("freshLoginShellPath reads off the event loop, answers from memory after, a
 test("the persisted login PATH cache expires and follows SHELL and ZDOTDIR", posixOnly, (t) => {
   const fake = fakeLoginShell(t);
   const agentDir = path.join(fake.root, "agent");
-  const env = { PI_CODING_AGENT_DIR: agentDir };
-  const cache = path.join(agentDir, "pipi-path-cache.json");
+  const env = { PIPI_HOME: path.join(fake.root, "pipi"), PI_CODING_AGENT_DIR: agentDir };
+  const cache = path.join(env.PIPI_HOME, "pipi-path-cache.json");
   const dir = fake.bin("one");
   fake.setPath(dir);
   const script = `console.log(JSON.stringify({ path: m.expandedPathEnv() }));`;
@@ -423,6 +423,7 @@ test("the persisted login PATH cache expires and follows SHELL and ZDOTDIR", pos
   fake.run(script, env);
   assert.equal(fake.runs(), 1, "the first read runs the login shell");
   assert.ok(fs.existsSync(cache), "the read is persisted for the next process");
+  assert.equal(fs.existsSync(agentDir), false);
   fake.run(script, env);
   assert.equal(fake.runs(), 1, "an unchanged rc file and a fresh cache answer without a shell");
 

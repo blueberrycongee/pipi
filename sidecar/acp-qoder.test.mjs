@@ -139,7 +139,7 @@ function startBridge(t, { mode = "auto-accept-edits", names = ["qodercli"] } = {
   const logFile = path.join(home, "fake.jsonl");
   fs.writeFileSync(logFile, "");
   const config = { cwd: home, agentId: "qoder", driver: "acp", runtimeMode: mode, orchestratorUrl: "http://127.0.0.1:9999/mcp", orchestratorToken: "secret" };
-  const env = { ...process.env, PATH: `${binDir}${path.delimiter}/usr/bin${path.delimiter}/bin`, PI_CODING_AGENT_DIR: path.join(home, "agent"), HOME: home, FAKE_QODER_LOG: logFile, PIPI_QODER_TRANSCRIPT_POLL_MS: "20", PIPI_QODER_RELEASE_GRACE_MS: "30", PIPI_ACP_SUBAGENT_POLL_MS: "40", PIPI_ACP_WAKE_QUIET_MS: "250" };
+  const env = { ...process.env, PATH: `${binDir}${path.delimiter}/usr/bin${path.delimiter}/bin`, PIPI_HOME: path.join(home, "pipi"), PI_CODING_AGENT_DIR: path.join(home, "agent"), HOME: home, FAKE_QODER_LOG: logFile, PIPI_QODER_TRANSCRIPT_POLL_MS: "20", PIPI_QODER_RELEASE_GRACE_MS: "30", PIPI_ACP_SUBAGENT_POLL_MS: "40", PIPI_ACP_WAKE_QUIET_MS: "250" };
   delete env.PI_CODING_AGENT_SESSION_DIR;
   const child = spawn(process.execPath, [BRIDGE, JSON.stringify(config)], { cwd: home, env, stdio: ["pipe", "pipe", "ignore"] });
   t.after(() => child.kill());

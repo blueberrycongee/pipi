@@ -965,7 +965,7 @@ test("wide-window group chat aligns transcript, composer, mention popup, and sen
 
     const pane = app.layout("id:group-transcript")!;
     expect(pane.width).toBeGreaterThan(1200);
-    const expectedWidth = widthMode === "medium" ? 960 : pane.width - 48;
+    const expectedWidth = widthMode === "medium" ? 864 : pane.width - 48;
     const expectedLeft = pane.x + (pane.width - expectedWidth) / 2;
     const expectedRight = expectedLeft + expectedWidth;
 

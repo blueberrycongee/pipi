@@ -476,6 +476,9 @@ function BlankAgentBody(props: {
   );
 }
 
+export let currentSetupPreset: (() => string | undefined) | undefined;
+export let importSelectionForReview: ((selection?: "all" | "none" | "default") => number | undefined) | undefined;
+
 /**
  * Centered FloatingLayer modal hosting the three clear creation flows:
  * - New Super Agent (`480px`): top 32px template strip (Blank + presets in place),
@@ -631,10 +634,9 @@ export function CreateSheet() {
       });
       if (id) {
         if (value.image) await setPersonalAgentAvatar(id, value.image);
-        const name = value.name.trim();
         close();
         openDaemonSessionTab(id);
-        toast("success", tf("Created {name}", "已创建「{name}」", { name }));
+        if (!platform.desktop) toast("success", tf("Created {name}", "已创建「{name}」", { name: value.name.trim() }));
       }
     } catch (e) {
       error.set(e instanceof Error ? e.message : String(e));
@@ -668,6 +670,18 @@ export function CreateSheet() {
     const chosen = new Set(importSelection());
     return unimportedBots().filter((bot) => chosen.has(bot.key));
   };
+
+  currentSetupPreset = () => createSheetOpen() && state() === "agent" && !busy() ? presetPlan()?.input.presetId : undefined;
+  importSelectionForReview = (selection) => {
+    if (!createSheetOpen() || state() !== "import" || busy() || importing() || botsScanning() || !botsScanned()) return;
+    const list = unimportedBots();
+    if (selection) importSelection.set(selection === "none" ? [] : selection === "all" ? list.map((bot) => bot.key) : defaultSelectionFor(list));
+    return selectedImportBots().length;
+  };
+  cleanup(() => {
+    currentSetupPreset = undefined;
+    importSelectionForReview = undefined;
+  });
 
   const runImport = async () => {
     if (importing() || busy()) return;

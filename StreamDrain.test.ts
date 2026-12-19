@@ -11,7 +11,8 @@
 import { computed } from "nsh";
 import { expect, test } from "nsh/test";
 import { clearPacers } from "./lib/stream-pacer";
-import type { Row } from "./pi/transcript";
+import type { AssistantMessage, ToolResultMessage } from "./pi/protocol";
+import { type Row, Transcript } from "./pi/transcript";
 import { DisplayProjector, displayRowsChangeIndex, stableDisplayRows, type DisplayRow } from "./pi/turns";
 import { chatRowsExpansion } from "./views/Chat";
 import { clearProseState } from "./views/Prose";
@@ -19,6 +20,43 @@ import { clearProseState } from "./views/Prose";
 const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 const textRow = (id: string, text: string, streaming: boolean) => ({ kind: "text", id, text, streaming }) as unknown as DisplayRow;
+
+test("paging older Codex calls into a running turn keeps every question and routes the live result", () => {
+  const tool = { toolCallId: "item_0", toolName: "read" };
+  const call = { type: "toolCall" as const, id: tool.toolCallId, name: tool.toolName, arguments: { path: "status.txt" } };
+  const usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
+  const assistant: AssistantMessage = { role: "assistant", provider: "openai", model: "codex", usage, content: [call], stopReason: "toolUse", timestamp: 2 };
+  const user = (content: string) => ({ role: "user" as const, content, timestamp: 1 });
+  const result = (text: string): ToolResultMessage => ({ role: "toolResult", ...tool, content: [{ type: "text", text }], isError: false, timestamp: 3 });
+  const page = (text: string) => [user(text), assistant, result(text)];
+  const t = new Transcript();
+  const projector = new DisplayProjector();
+  const stable = stableDisplayRows();
+  const expand = chatRowsExpansion();
+  const questions = () => {
+    const rows = stable(projector.project(t.snapshotRows(), true, {}, undefined, undefined, { reuseArrays: true }));
+    return expand(rows, rows.at(-1)?.id, false).flatMap((row) => row.kind === "user" ? [row.text] : []);
+  };
+  t.load([user("current"), { ...assistant, content: [{ ...call, background: true }], stopReason: "pending" }]);
+  expect(questions()).toEqual(["current"]);
+  const live = t.rows().at(-1);
+  t.prependHistory(page("older"), true);
+  expect(questions()).toEqual(["older", "current"]);
+  const first = new Transcript();
+  first.load(page("first"));
+  t.prependRows(first.rows());
+  expect(t.rows().at(-1)).toBe(live);
+  const all = ["first", "older", "current"];
+  expect(questions()).toEqual(all);
+  t.apply({ type: "tool_execution_end", ...tool, result: result("fresh"), isError: false });
+  expect(questions()).toEqual(all);
+  t.apply({ type: "message_end", message: result("fresh") });
+  expect(questions()).toEqual(all);
+  const tools = t.rows().filter((row) => row.kind === "tool");
+  expect(new Set(tools.map((row) => row.id)).size).toBe(3);
+  expect(tools.at(-1)?.id).toBe(tool.toolCallId);
+  expect(tools.map((row) => [row.callId, row.output])).toEqual([["item_0", "first"], ["item_0", "older"], ["item_0", "fresh"]]);
+});
 
 test("a working projector's tail hint cannot borrow another surface's materialized prefix", () => {
   const wallpaper = new DisplayProjector();

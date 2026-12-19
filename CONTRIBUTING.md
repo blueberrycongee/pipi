@@ -10,6 +10,8 @@ Bug reports, feature requests, and focused, high-signal pull requests are welcom
 
 ## Required Checks Before Opening a PR
 
+Use [nsh v0.10.1](https://github.com/longbridge/nsh/releases/tag/v0.10.1) to match CI. Leave `minRuntime` unset so `nsh publish` records the CLI version in signed packages. Older desktop shells need the full app update first.
+
 Run these commands locally on your final commit and paste the real output into the PR template:
 
 ```bash

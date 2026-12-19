@@ -208,10 +208,6 @@ export const topVeilHeight = (persona: boolean) =>
  */
 export const bottomInset = () => Math.max(safeArea().bottom, keyboardFrame().height);
 
-/**
- * A document's column: a 720pt measure, a step
- * narrower than a reply's 760pt prose, on the conversation's 24pt margin.
- */
 export const DOC_COLUMN = "mx-auto w-full max-w-192 px-6";
 
 /** Selectable column width presets for conversations (never affects Docs). */
@@ -226,17 +222,13 @@ export const TRANSCRIPT_WIDTH_SPECS: Record<
   { stageMaxWidth: number | undefined; stageClass: string; proseMeasure: string }
 > = {
   narrow: { stageMaxWidth: 720, stageClass: "w-full max-w-[720px] self-center", proseMeasure: "max-w-[720px]" },
-  medium: { stageMaxWidth: 960, stageClass: "w-full max-w-240 self-center", proseMeasure: "max-w-190" },
+  medium: platform.desktop
+    ? { stageMaxWidth: 864, stageClass: "w-full max-w-216 self-center", proseMeasure: "max-w-180" }
+    : { stageMaxWidth: 960, stageClass: "w-full max-w-240 self-center", proseMeasure: "max-w-190" },
   wide: { stageMaxWidth: 1160, stageClass: "w-full max-w-[1160px] self-center", proseMeasure: "max-w-[920px]" },
   full: { stageMaxWidth: undefined, stageClass: "w-full", proseMeasure: "max-w-[1040px]" },
 };
 
-/**
- * The conversation's stage: one rail every row, the
- * working footer and the composer share — 24pt off the pane's edges (20 in a split)
- * and capped by the chosen transcript width (default 960pt, or full pane width) —
- * so a session change never moves the composer's edges.
- */
 export const CHAT_STAGE_MAX_WIDTH = TRANSCRIPT_WIDTH_SPECS.medium.stageMaxWidth as number;
 export const CHAT_STAGE = TRANSCRIPT_WIDTH_SPECS.medium.stageClass;
 export const chatStageMaxWidth = (width: TranscriptWidth = transcriptWidth()) =>
@@ -258,20 +250,34 @@ export const chatProseMeasure = (width: TranscriptWidth = transcriptWidth()) =>
  * it is offered (a code block, an image) still keeps to the share.
  */
 const caps = (share: string, measure: string) => [`flex-row ${share}`, `shrink ${measure}`] as const;
-export const SMS_USER_BUBBLE_CAPS = caps("max-w-[62.5%]", "max-w-[720px]");
+const SMS_TEXT_SHARE = 84;
+const textCaps = (width: number) => caps(`max-w-[${SMS_TEXT_SHARE}%]`, `max-w-[${width}px]`);
+const desktopBubbles = (userWidth: number, replyWidth: number) => ({
+  userWidth,
+  user: textCaps(userWidth),
+  reply: textCaps(replyWidth),
+});
+const wideBubbles = desktopBubbles(720, 720);
+const SMS_BUBBLES = {
+  narrow: desktopBubbles(450, 480),
+  medium: desktopBubbles(540, 576),
+  wide: wideBubbles,
+  full: wideBubbles,
+};
+const MOBILE_GROUP_USER_CAPS = caps("max-w-[62.5%]", "max-w-[720px]");
+export const smsUserBubbleCaps = (desktop = platform.desktop) =>
+  desktop ? SMS_BUBBLES[transcriptWidth()].user : MOBILE_GROUP_USER_CAPS;
 export const CODING_USER_BUBBLE_CAPS = caps("max-w-[70%]", "max-w-[580px]");
 export const SPLIT_USER_BUBBLE_CAPS = caps("max-w-[82%]", "max-w-[580px]");
-const PIP_TEXT_CAPS = caps("max-w-[62.5%]", "max-w-[720px]");
-const PIP_WIDE_CAPS = caps("max-w-[80%]", "max-w-[960px]");
+const PIP_WIDE_CAPS = caps("max-w-[90%] pr-3", "max-w-[960px]");
 const MOBILE_USER_TEXT_CAPS = caps("max-w-[82%]", "max-w-[720px]");
 const MOBILE_USER_WIDE_CAPS = caps("max-w-[90%]", "max-w-[720px]");
 const PIP_MOBILE_TEXT_CAPS = caps("max-w-[82%]", "max-w-[720px]");
 const PIP_MOBILE_WIDE_CAPS = caps("max-w-[90%]", "max-w-[960px]");
 export const mobileUserBubbleCaps = (wide: boolean) => (wide ? MOBILE_USER_WIDE_CAPS : MOBILE_USER_TEXT_CAPS);
-/** Pip's bubble, past its 40pt avatar slot: text to 62.5%/720pt, code, tables and media to 80%/960pt. */
 export const pipBubbleCaps = (wide: boolean, desktop = platform.desktop) => {
   if (!desktop) return wide ? PIP_MOBILE_WIDE_CAPS : PIP_MOBILE_TEXT_CAPS;
-  return wide ? PIP_WIDE_CAPS : PIP_TEXT_CAPS;
+  return wide ? PIP_WIDE_CAPS : SMS_BUBBLES[transcriptWidth()].reply;
 };
 
 /** The stage's width on a pane `paneWidth` wide with `horizontalPadding` each side. */
@@ -286,8 +292,8 @@ export const chatStageWidth = (
   return cap === undefined ? inner : Math.min(inner, cap);
 };
 
-/** The widest a sent SMS bubble stands on a stage `stageWidth` wide: `SMS_USER_BUBBLE_CAPS`, as a number. */
-export const smsUserBubbleMaxWidth = (stageWidth: number, desktop = platform.desktop) => Math.min(stageWidth * (desktop ? 0.625 : 0.82), 720);
+export const smsUserBubbleMaxWidth = (stageWidth: number, desktop = platform.desktop) =>
+  desktop ? Math.min((stageWidth * SMS_TEXT_SHARE) / 100, SMS_BUBBLES[transcriptWidth()].userWidth) : Math.min(stageWidth * 0.82, 720);
 
 /**
  * Gesture coordination between horizontal scroll views (code blocks, tables,

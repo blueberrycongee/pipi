@@ -1,12 +1,15 @@
 // Builds the user-facing `pipi` CLI shim for the daemon's home. Kept apart
 // from the daemon so the platform-specific quoting and PATH placement are
 // testable without booting a daemon.
+import { randomUUID } from "node:crypto";
+import fs from "node:fs";
 import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { defaultPipiAppDataDir } from "./env-paths.mjs";
 
 const pathApi = (platform) => (platform === "win32" ? path.win32 : path.posix);
+const statAt = (file) => fs.lstatSync(file, { throwIfNoEntry: false });
 
 /** Single-quote a POSIX shell word, including embedded single quotes. */
 export function posixShellQuote(value) {
@@ -77,11 +80,28 @@ export async function installPipiCli({
 
   const target = api.join(binDir, platform === "win32" ? "pipi.cmd" : "pipi");
   const script = cliShimScript({ nodePath, cliPath, home, platform });
-  if (platform === "win32") {
-    await fsp.writeFile(target, script);
-  } else {
-    await fsp.writeFile(target, script, { mode: 0o755 });
-    await fsp.chmod(target, 0o755).catch(() => {});
+  const existing = statAt(target);
+  const issue = existing && cliShimIssue(target, existing);
+  if (issue) throw new Error(`Cannot install pipi at ${target}: ${issue}`);
+  const file = existing ? `${target}.${randomUUID()}.tmp` : target;
+  const fd = fs.openSync(file, "wx", 0o755);
+  try {
+    try {
+      fs.writeFileSync(fd, script);
+      if (platform !== "win32") fs.fchmodSync(fd, 0o755);
+    } finally {
+      fs.closeSync(fd);
+    }
+    if (existing) {
+      const current = statAt(target);
+      if (current?.ino !== existing.ino || current.dev !== existing.dev || current.ctimeMs !== existing.ctimeMs) {
+        throw new Error(`File changed during pipi installation: ${target}`);
+      }
+      fs.renameSync(file, target);
+    }
+  } catch (error) {
+    fs.unlinkSync(file);
+    throw error;
   }
 
   const onPath = pathListIncludes(envPathValue(env, platform), binDir, platform);
@@ -109,20 +129,10 @@ export const LEGACY_PIPI_AGENT_CACHE_FILES = [
   "pipi-session-index.delta.jsonl",
 ];
 
-const PIPI_DAEMON_HOME_MARKERS = [
-  "daemon.json",
-  "sessions.jsonl",
-  "sessions.jsonl.bak",
-  "external.json",
-  "triggers.json",
-  "persona",
-  "personas",
-  "external-sessions",
-  "media-cache",
-  "pipi-path-cache.json",
-  "pipi-probe-cache.json",
-  "pipi-session-index.json",
-  "pipi-session-index.delta.jsonl",
+const PIPI_DAEMON_FILES = [
+  "sessions.jsonl.bak", "external.json", "triggers.json", "events.jsonl",
+  "catalog-cache.json", "acp-registry-cache.json", "agent-updates.json", "groups.json",
+  "memory.sqlite", "memory.sqlite-wal", "memory.sqlite-shm", "memory.sqlite-journal",
 ];
 
 const SHIM_MAX_BYTES = 16 * 1024;
@@ -135,11 +145,32 @@ const SHIM_MAX_BYTES = 16 * 1024;
 export function isPipiCliShim(content) {
   if (typeof content !== "string" || !content || content.length > SHIM_MAX_BYTES) return false;
   if (!content.includes("pipi-cli.mjs")) return false;
-  const hasHomeRef = content.includes("PIPI_HOME") || content.includes("--home");
-  if (!hasHomeRef) return false;
-  const isPosix = content.startsWith("#!/bin/sh") && content.includes("exec ");
-  const isWindows = /^@echo off\r?\n/i.test(content);
-  return isPosix || isWindows;
+  if (/^#!\/bin\/sh\nexec node "(?:[^"\\\n]|\\.)*\/pipi-cli\.mjs" --home "(?:[^"\\\n]|\\.)*" "\$@"\n$/.test(content)) return true;
+  const windows = content.startsWith("@echo off");
+  const args = content.match(windows ? /"[^"\r\n]*"/g : /'(?:[^']|'\\'')*'/g);
+  if (args?.length !== 3) return false;
+  const platform = windows ? "win32" : "linux";
+  const [first, second, third] = args.map((arg) => {
+    const value = arg.slice(1, -1);
+    return windows ? value.replaceAll("%%", "%") : value.replaceAll("'\\''", "'");
+  });
+  if (pathApi(platform).basename(third) === "pipi-cli.mjs") {
+    const home = windows ? first.slice("PIPI_HOME=".length) : first;
+    return content === cliShimScript({ home, nodePath: second, cliPath: third, platform });
+  }
+  if (pathApi(platform).basename(second) !== "pipi-cli.mjs") return false;
+  return content === (windows
+    ? `@echo off\r\n${args[0]} ${args[1]} --home ${args[2]} %*\r\nexit /b %ERRORLEVEL%\r\n`
+    : `#!/bin/sh\nexec ${args[0]} ${args[1]} --home ${args[2]} "$@"\n`);
+}
+
+function cliShimIssue(file, stat) {
+  if (!stat.isFile() || stat.nlink !== 1) return "not a standalone regular file";
+  try {
+    if (stat.size > SHIM_MAX_BYTES || !isPipiCliShim(fs.readFileSync(file, "utf8"))) return "not a pipi CLI shim";
+  } catch {
+    return "unreadable file";
+  }
 }
 
 function cliShimCandidates(homeDir, platform, env) {
@@ -175,35 +206,17 @@ export async function uninstallPipiCli({
   const skipped = [];
 
   for (const candidate of candidates) {
-    let stat;
-    try {
-      stat = await fsp.lstat(candidate);
-    } catch {
-      continue;
-    }
-    if (!stat.isFile()) {
-      skipped.push({ path: candidate, reason: "not a regular file" });
-      continue;
-    }
-    if (stat.size > SHIM_MAX_BYTES) {
-      skipped.push({ path: candidate, reason: "not a pipi CLI shim" });
-      continue;
-    }
-    let content = "";
-    try {
-      content = await fsp.readFile(candidate, "utf8");
-    } catch {
-      skipped.push({ path: candidate, reason: "unreadable file" });
-      continue;
-    }
-    if (!isPipiCliShim(content)) {
-      skipped.push({ path: candidate, reason: "not a pipi CLI shim" });
+    const stat = statAt(candidate);
+    if (!stat) continue;
+    const reason = cliShimIssue(candidate, stat);
+    if (reason) {
+      skipped.push({ path: candidate, reason });
       continue;
     }
     if (dryRun) {
       wouldRemove.push(candidate);
     } else {
-      await fsp.unlink(candidate);
+      fs.unlinkSync(candidate);
       removed.push(candidate);
       if (platform === "win32") {
         const parent = api.dirname(candidate);
@@ -226,22 +239,39 @@ function isPathInsideOrSame(parent, child, platform) {
   return b.startsWith(a.endsWith(sep) ? a : `${a}${sep}`);
 }
 
-async function looksLikePipiDaemonHome(dir) {
-  let entries;
+function readState(file, firstLine = false) {
+  const stat = statAt(file);
+  if (!stat?.isFile() || stat.nlink !== 1) return;
+  let fd;
   try {
-    entries = await fsp.readdir(dir);
+    fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+    const bytes = Buffer.alloc(Math.min(stat.size, 256 * 1024));
+    const text = bytes.toString("utf8", 0, fs.readSync(fd, bytes));
+    if (stat.size > bytes.length && (!firstLine || !text.includes("\n"))) return;
+    return JSON.parse(firstLine ? text.split("\n", 1)[0] : text);
   } catch {
-    return false;
+    return undefined;
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
   }
-  return entries.some((name) => PIPI_DAEMON_HOME_MARKERS.includes(name));
 }
 
-async function pathExists(target) {
+function daemonStateFiles(dir, api) {
+  const files = [];
+  const instance = readState(api.join(dir, "daemon.json"));
+  if (instance?.controlPort && instance.mcpPort && instance.token && instance.pid) files.push("daemon.json");
+  const record = readState(api.join(dir, "sessions.jsonl"), true);
+  if ((record?.type === "registry_meta" && record.version === 1 && record.empty === true) ||
+      (record?.type === "session" && record.info?.id && record.info.token)) files.push("sessions.jsonl");
+  return files;
+}
+
+function realLocation(dir, api) {
   try {
-    await fsp.lstat(target);
-    return true;
-  } catch {
-    return false;
+    return fs.realpathSync.native(dir);
+  } catch (error) {
+    if (error.code !== "ENOENT" || dir === api.dirname(dir)) throw error;
+    return api.join(realLocation(api.dirname(dir), api), api.basename(dir));
   }
 }
 
@@ -264,69 +294,119 @@ export async function planPipiDataPurge({
     agentDir || (env.PI_CODING_AGENT_DIR?.trim() ? env.PI_CODING_AGENT_DIR.trim() : api.join(homeDir, ".pi", "agent")),
   );
 
+  const key = (dir) => normalizeForPathCompare(api.resolve(dir), platform);
+  const inside = (parent, child) => isPathInsideOrSame(parent, child, platform);
+  const userHome = realLocation(api.resolve(homeDir), api);
+  const defaultAgent = api.resolve(homeDir, ".pi", "agent");
+  const agents = [...new Set([defaultAgent, resolvedAgentDir])];
+  const personal = agents.flatMap((dir) => ["sessions", "auth.json", "settings.json"].map((name) => api.join(dir, name)));
+  personal.push(...cliShimCandidates(homeDir, platform, env));
+  if (env.PI_CODING_AGENT_SESSION_DIR?.trim()) personal.push(api.resolve(env.PI_CODING_AGENT_SESSION_DIR.trim()));
+  const locations = (dir) => [dir, realLocation(dir, api)];
+  const protectedFiles = personal.flatMap(locations);
+  const protectedPaths = [...agents.flatMap(locations), ...protectedFiles];
+  const overlaps = (dir, paths) => locations(dir).some((p) => paths.some((other) => inside(p, other) || inside(other, p)));
+  const direct = (dir) => {
+    const actual = key(realLocation(dir, api));
+    return actual === key(dir) || actual === key(api.resolve(userHome, api.relative(homeDir, dir)));
+  };
+  const safeRoot = (dir) => api.dirname(dir) !== dir && direct(dir) && !inside(dir, homeDir) &&
+    !inside(realLocation(dir, api), userHome) && !overlaps(dir, protectedPaths);
+
   const items = [];
+  const pruneIfEmpty = [];
   const seen = new Set();
   const push = (target, kind) => {
-    const key = normalizeForPathCompare(target, platform);
-    if (seen.has(key)) return;
-    seen.add(key);
-    items.push({ path: target, kind });
+    if (seen.has(key(target))) return;
+    seen.add(key(target));
+    if (kind) items.push({ path: target, kind });
+    else pruneIfEmpty.push(target);
+  };
+  const entries = (dir) => statAt(dir)?.isDirectory() ? fs.readdirSync(dir, { withFileTypes: true }) : [];
+  const collect = (dir, kind, accept, prune = true) => {
+    const names = entries(dir);
+    for (const entry of names) {
+      const file = api.join(dir, entry.name);
+      if (entry.isFile() && accept(entry.name, file) && statAt(file)?.nlink === 1) push(file, kind);
+    }
+    if (prune && names.length && names.every((entry) => seen.has(key(api.join(dir, entry.name))))) push(dir);
+  };
+  const collectSessions = (dir, kind) => {
+    for (const entry of entries(dir)) {
+      if (!entry.isDirectory()) continue;
+      collect(api.join(dir, entry.name), kind, (name, file) => {
+        if (/^.+\.pipi-agent\.jsonl\.(?:state\.json|pipi-edits\.jsonl)$/.test(name)) return true;
+        if (!name.endsWith(".pipi-agent.jsonl")) return false;
+        const header = readState(file, true);
+        if (header?.type) return header.type === "pipi_external_session";
+        return JSON.stringify(readState(file)) === "{}";
+      });
+    }
+    collect(dir, kind, (name) => /^[a-f0-9]{64}\.state\.json$/.test(name));
+  };
+  const collectPersona = (dir, id) => {
+    if (!statAt(dir)?.isDirectory()) return;
+    const manifest = readState(api.join(dir, "persona.json"));
+    if (manifest?.version !== 1 || manifest.personaId !== id || !manifest.sessionId) return;
+    collect(dir, "daemon-home", (name) => /^(?:persona\.json|PERSONA\.md|MEMORY\.md|avatar(?:-\d+)?\.(?:png|jpe?g|webp|gif))$/.test(name));
   };
 
-  if (await pathExists(resolvedAppDataDir)) {
-    push(resolvedAppDataDir, "app-data");
-  }
+  const standardApp = key(resolvedAppDataDir) === key(defaultPipiAppDataDir(platform, env)) && safeRoot(resolvedAppDataDir) &&
+    (platform !== "darwin" || safeRoot(resolvedAppDataDir + ".storage"));
+  if (standardApp && statAt(resolvedAppDataDir)?.isDirectory()) push(resolvedAppDataDir, "app-data");
 
-  if (home) {
-    const resolvedHome = api.resolve(home);
-    const isUserHome = normalizeForPathCompare(resolvedHome, platform) === normalizeForPathCompare(homeDir, platform);
-    const isRootDir = api.dirname(resolvedHome) === resolvedHome;
-    if (
-      !isUserHome &&
-      !isRootDir &&
-      !isPathInsideOrSame(resolvedAppDataDir, resolvedHome, platform) &&
-      (await pathExists(resolvedHome)) &&
-      (await looksLikePipiDaemonHome(resolvedHome))
-    ) {
-      push(resolvedHome, "daemon-home");
-    }
-  }
-
-  // Legacy pipi-only cache files and external sessions in `~/.pi/agent/` (never touching Pi's own files).
-  const legacyNames = [...LEGACY_PIPI_AGENT_CACHE_FILES, "pipi-external-sessions"];
-  const legacyRemovedNames = new Set();
-  for (const name of legacyNames) {
-    const candidate = api.join(resolvedAgentDir, name);
-    if (await pathExists(candidate)) {
-      push(candidate, name === "pipi-external-sessions" ? "legacy-external-sessions" : "legacy-cache");
-      legacyRemovedNames.add(name);
-    }
-  }
-
-  // Only prune `~/.pi/agent` (and `~/.pi`) if nothing non-pipi remains inside.
-  const pruneIfEmpty = [];
-  if (await pathExists(resolvedAgentDir)) {
-    let entries = [];
-    try {
-      entries = await fsp.readdir(resolvedAgentDir);
-    } catch {}
-    const remaining = entries.filter((name) => !legacyRemovedNames.has(name));
-    if (remaining.length === 0) {
-      pruneIfEmpty.push(resolvedAgentDir);
-      const piRoot = api.dirname(resolvedAgentDir);
-      if (api.basename(piRoot) === ".pi") {
-        let rootEntries = [];
-        try {
-          rootEntries = await fsp.readdir(piRoot);
-        } catch {}
-        const rootRemaining = rootEntries.filter((name) => name !== api.basename(resolvedAgentDir));
-        if (rootRemaining.length === 0) {
-          pruneIfEmpty.push(piRoot);
+  const standalone = api.resolve(homeDir, ".pipi");
+  const homes = new Set([api.join(standalone, "daemon"), standalone]);
+  if (home) homes.add(api.resolve(home));
+  for (const dir of homes) {
+    if (inside(resolvedAppDataDir, dir) || !statAt(dir)?.isDirectory() || !safeRoot(dir)) continue;
+    if (dir === standalone) {
+      const remote = api.join(dir, "remote");
+      if (statAt(remote)?.isDirectory()) {
+        const state = readState(api.join(remote, "host.json"));
+        if (state?.hostId && state.hostKey && Array.isArray(state.devices)) {
+          collect(remote, "remote", (name) => ["host.json", "host-control.json", "host-config.json", "peers.json", "mesh-cloud.json"].includes(name));
         }
       }
     }
+    const state = daemonStateFiles(dir, api);
+    if (state.length) {
+      collectSessions(api.join(dir, "external-sessions"), "daemon-home");
+      collect(api.join(dir, "credentials"), "daemon-home", (name, file) => {
+        const auth = name === "auth.json" && readState(file);
+        return auth && typeof auth === "object" && !Array.isArray(auth) && Object.keys(auth).every((k) => k.startsWith("agent:"));
+      });
+      collect(api.join(dir, "message-edits"), "daemon-home", (name) => /^[a-f0-9]{64}\.pipi-edits\.jsonl$/.test(name));
+      collect(api.join(dir, "media-cache"), "daemon-home", (name) => /^[a-f0-9]{64}\.\w+$/.test(name));
+      collect(api.join(dir, "channels"), "daemon-home", (name) => ["imessage.json", "slack.json", "weixin.json"].includes(name));
+      collectPersona(api.join(dir, "persona"), "default");
+      const personas = api.join(dir, "personas");
+      for (const entry of entries(personas)) {
+        if (entry.isDirectory()) collectPersona(api.join(personas, entry.name), entry.name);
+      }
+      collect(personas, "daemon-home", () => false);
+    }
+    const owned = (name) => LEGACY_PIPI_AGENT_CACHE_FILES.includes(name) || state.includes(name);
+    const dedicated = state.length && entries(dir).every((entry) => seen.has(key(api.join(dir, entry.name))) ||
+      (entry.isFile() && (owned(entry.name) || PIPI_DAEMON_FILES.includes(entry.name))));
+    collect(dir, "daemon-home", (name) => owned(name) || (dedicated && PIPI_DAEMON_FILES.includes(name)), state.length || dir === standalone);
   }
 
+  if (direct(resolvedAgentDir) && statAt(resolvedAgentDir)?.isDirectory()) {
+    const legacy = api.join(resolvedAgentDir, "pipi-external-sessions");
+    if (!overlaps(legacy, protectedFiles)) collectSessions(legacy, "legacy-external-sessions");
+    const pruneDefault = key(resolvedAgentDir) === key(defaultAgent);
+    collect(resolvedAgentDir, "legacy-cache", (name, file) =>
+      LEGACY_PIPI_AGENT_CACHE_FILES.includes(name) && !overlaps(file, protectedFiles), pruneDefault);
+    if (pruneDefault && seen.has(key(defaultAgent))) collect(api.dirname(defaultAgent), "legacy-cache", () => false);
+  }
+
+  if (platform === "darwin" && standardApp) {
+    const { memoryStoragePurgePlan } = await import("./memory-db.mjs");
+    const memory = memoryStoragePurgePlan(resolvedAppDataDir);
+    items.unshift(...memory.files.map((path) => ({ path, kind: "memory-db" })));
+    if (memory.dir) pruneIfEmpty.push(memory.dir);
+  }
   return { items, pruneIfEmpty, appDataDir: resolvedAppDataDir, agentDir: resolvedAgentDir };
 }
 
@@ -354,7 +434,8 @@ export async function purgePipiData({
   }
   const removed = [];
   for (const item of plan.items) {
-    await fsp.rm(item.path, { recursive: true, force: true });
+    if (item.kind === "app-data") await fsp.rm(item.path, { recursive: true, force: true });
+    else fs.unlinkSync(item.path);
     removed.push(item.path);
   }
   for (const dir of plan.pruneIfEmpty) {

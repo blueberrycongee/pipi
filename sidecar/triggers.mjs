@@ -2709,6 +2709,26 @@ export function createTriggerEngine(options) {
     return next;
   }
 
+  function rebindSession(from, to, oldFile) {
+    const refs = [];
+    for (const trigger of state.triggers) {
+      for (const [object, key] of [[trigger, "createdBy"], [trigger.target, "sessionId"], [trigger.source, "parentId"]]) {
+        const value = object[key];
+        if (value !== from && !(key === "sessionId" && oldFile && value === oldFile)) continue;
+        refs.push([object, key, value]);
+        object[key] = to;
+      }
+    }
+    if (!refs.length) return;
+    try {
+      writeOwnerOnly(stateFile, `${JSON.stringify(state, null, 2)}\n`);
+    } catch (error) {
+      for (const [object, key, value] of refs) object[key] = value;
+      throw error;
+    }
+    onChange();
+  }
+
   function remove(ref) {
     const trigger = find(ref);
     if (!trigger) throw new Error("no such trigger");
@@ -2824,6 +2844,7 @@ export function createTriggerEngine(options) {
     recentEvents,
     create,
     update,
+    rebindSession,
     remove,
     setPaused,
     setWebhookPort,

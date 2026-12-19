@@ -3,13 +3,14 @@ import { tempDir } from "../tests/node-temp.mjs";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
-import { appendEdit, editableMessage, editedMessage, editSnapshot, messageKey, readEdits, silentEditReply, stripRunawayProtocolShell, stripSilentProtocol, visibleEditVersions } from "./message-edits.mjs";
+import { appendEdit, editableMessage, editedMessage, editsPath, editSnapshot, messageKey, readEdits, silentEditReply, stripRunawayProtocolShell, stripSilentProtocol, visibleEditVersions } from "./message-edits.mjs";
 
 const answer = (text, timestamp = 2) => ({ role: "assistant", content: [{ type: "text", text }], timestamp, stopReason: "stop" });
 const user = (content, timestamp = 1) => ({ role: "user", content, timestamp });
 
-test("edits replay append-only with original and every timestamp, without touching engine history", () => {
+test("edits replay append-only with original and every timestamp, without touching engine history", (t) => {
   const dir = tempDir("pipi-edits-");
+  t.mock.property(process, "env", { ...process.env, PIPI_HOME: path.join(dir, "pipi") });
   const file = path.join(dir, "session.jsonl");
   const original = answer("original\u2028text");
   fs.writeFileSync(file, JSON.stringify(original));
@@ -21,6 +22,7 @@ test("edits replay append-only with original and every timestamp, without touchi
   assert.deepEqual(updated.versions[0], { content: "original\u2028text", at: 2 });
   assert.equal(updated.content[0].text, "version 7");
   assert.equal(fs.readFileSync(file, "utf8"), JSON.stringify(original));
+  assert.equal(fs.existsSync(`${file}.pipi-edits.jsonl`), false);
   assert.deepEqual(editedMessage(original, readEdits(file)), updated);
   assert.deepEqual(editedMessage(answer("different", 2), edits).versions, undefined);
 });
@@ -58,12 +60,13 @@ test("merged engine messages retain process text, and a silent tool turn is neve
   assert.equal(editableMessage([user("hi"), original, silent]), original);
 });
 
-test("a torn journal tail does not consume the next acknowledged edit", () => {
+test("a torn journal tail does not consume the next acknowledged edit", (t) => {
   const dir = tempDir("pipi-edits-torn-");
+  t.mock.property(process, "env", { ...process.env, PIPI_HOME: path.join(dir, "pipi") });
   const file = path.join(dir, "session.jsonl");
   const original = answer("original");
   appendEdit(file, original, "first", 3);
-  fs.appendFileSync(`${file}.pipi-edits.jsonl`, '{"type":"message_');
+  fs.appendFileSync(editsPath(file), '{"type":"message_');
   appendEdit(file, original, "second", 4);
   assert.equal(readEdits(file).length, 2);
   assert.equal(editedMessage(original, readEdits(file)).versions.length, 3);

@@ -173,6 +173,8 @@ function AgentUpdateChip(props: { item: AgentCliUpdateInfo }) {
   );
 }
 
+export let cliReminderOpen: (() => boolean) | undefined;
+
 export function AgentUpdateCard() {
   const suppressed = computed(() =>
     Boolean(
@@ -191,9 +193,10 @@ export function AgentUpdateCard() {
   const updates = availableCliUpdates;
   const displayedUpdates = keepLast(() => (updates().length > 0 ? updates() : undefined), updates());
   const items = () => displayedUpdates() ?? [];
-
   const initiallyOpen = untracked(open);
   const mounted = signal(initiallyOpen);
+  cliReminderOpen = () => mounted() && open() && items().length > 0;
+  cleanup(() => { cliReminderOpen = undefined; });
   const opacity = createAnimatedValue(initiallyOpen ? 1 : 0);
   const translateY = createAnimatedValue(initiallyOpen ? 0 : -6);
   const scale = createAnimatedValue(initiallyOpen ? 1 : 0.96);

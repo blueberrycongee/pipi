@@ -40,7 +40,9 @@ pipi descubre los agentes que ya están en tu equipo. Hay **20 motores de agente
 
 ## Pip y más Super Agents
 
-Pip es el Super Agent predeterminado, fijado en la parte superior de la barra lateral. No es un asistente que empieza de cero en cada tarea, sino un compañero constante: `PERSONA.md` define quién es (y puedes editarlo), mientras que `MEMORY.md` es la libreta que mantiene entre conversaciones.
+Pip es el Super Agent predeterminado. Edita `PERSONA.md` para definir cómo trabaja. pipi guarda los recuerdos a largo plazo en tu equipo.
+
+En la barra lateral estrecha, los asistentes nuevos aparecen arriba. Arrastra los avatares para ordenarlos sin cambiar los elementos fijados en la barra ancha. Puedes pedirle a Pip que cambie el modelo de otro asistente inactivo o que elimine uno que hayas creado. La aplicación de escritorio te pedirá que confirmes la eliminación.
 
 Puedes crear más Super Agents. Cada uno tiene su propia carpeta, nombre, avatar y pelaje, además de motor, modelo, nivel de razonamiento y configuración de modelo independientes. Pip, el pequeño fantasma, tiene **14 pelajes de gato y perro** en total: siete gatos y siete perros.
 

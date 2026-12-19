@@ -1,3 +1,4 @@
+import crypto from "crypto";
 import os from "os";
 import process from "process";
 import {
@@ -52,6 +53,7 @@ import {
   type SessionSnapshotOptions,
   type SessionSummary,
 } from "../pi/sessions";
+import { setSessionEditsPathProvider } from "../pi/session-file";
 import { usageStats, type UsageStats } from "../pi/usage";
 import { daemonHome, daemonNeedsSessionEnsure, ensureDaemonOnce, hasBundledNodeRuntime, isAppTranslocated, readDaemonInstance, runHelper, spawnHelperTransport, startAgent, startPi, uiMacosLoginSessionId, uiSidecarFingerprint } from "../pi/sidecar";
 import type { GitDiffOptions, GitDiffResult } from "../sidecar/git-diff.mjs";
@@ -773,6 +775,7 @@ let current = system;
 /** The backend in use. */
 export const backend = () => current;
 setWorkspaceHomeProvider(() => current.home());
+setSessionEditsPathProvider(async (path) => `${await daemonHome()}/message-edits/${crypto.createHash("sha256").update(path).digest("hex")}.pipi-edits.jsonl`);
 
 /** Replaces the backend: call before `boot()`. */
 export function useBackend(next: Backend) {

@@ -1426,8 +1426,10 @@ test("daemon forwards bound companion async and reminder replies to WeChat only"
   await new Promise((resolve) => ilink.listen(0, "127.0.0.1", resolve));
   const ilinkUrl = `http://127.0.0.1:${ilink.address().port}`;
 
+  const releaseFile = path.join(tmp, "release");
   const mock = path.join(tmp, "mock-pi.mjs");
   fs.writeFileSync(mock, `#!/usr/bin/env node
+import fs from "node:fs";
 let messages=[];let streaming=false;let seq=0;
 function emit(x){process.stdout.write(JSON.stringify(x)+"\\n")}
 async function callMcp(name,args){
@@ -1457,7 +1459,12 @@ async function answerFor(text){
  if(clean==="async-callback-visible")return "async-callback-visible";
  if(clean==="async-callback-noop")return "<pipi-noop/>";
  if(clean==="desktop-direct")return "desktop-direct";
- if(clean==="hold-open"){await new Promise((resolve)=>setTimeout(resolve,500));return "echo:hold-open";}
+ if(clean==="hold-open"){
+  const file=${JSON.stringify(releaseFile)};
+  while(!fs.existsSync(file))await new Promise(resolve=>setTimeout(resolve,15));
+  fs.unlinkSync(file);
+  return "echo:hold-open";
+ }
  if(clean==="block-me"){emit({type:"extension_ui_request",id:"wechat-block",method:"confirm",title:"Approve tool",message:"approve?"});await new Promise(()=>{})}
  if(clean==="die-now"){setTimeout(()=>process.exit(1),30);await new Promise(()=>{})}
  if(clean.startsWith("send-visible:")||clean.startsWith("send-noop:")){
@@ -1569,23 +1576,37 @@ let buf="";process.stdin.setEncoding("utf8");process.stdin.on("data",chunk=>{buf
     inboundQueue.push({ message_id: "in-async", from_user_id: "peer-async", message_type: 1, context_token: "ctx-async", item_list: [{ type: 1, text_item: { text: "hello-from-wechat" } }] });
     const direct = await waitForOutbound("echo:hello-from-wechat", "direct inbound WeChat reply");
     assert.equal(direct.msg.context_token, "ctx-async");
-    await waitForRead(companion.id, (session) => session.status === "idle" && session.lastAnswer?.includes("hello-from-wechat"), "companion direct settle");
-    await until(() => {
-      try {
-        return JSON.parse(fs.readFileSync(path.join(home, "channels", "weixin.json"), "utf8")).lastPeerId === "peer-async";
-      } catch {
-        return false;
-      }
-    }, "persisted latest WeChat peer");
+    const first = await waitForRead(companion.id, (session) => session.status === "idle" && session.lastAnswer === "echo:hello-from-wechat", "companion direct settle");
+    assert.equal(first.visibleReplySeq, 0);
+    assert.equal(first.unreadCount, 0);
+    const waitForPeer = (peer) => until(() => JSON.parse(fs.readFileSync(path.join(home, "channels", "weixin.json"), "utf8")).lastPeerId === peer, "persisted latest WeChat peer");
+    await waitForPeer("peer-async");
 
     // Two WeChat peers are hard routing boundaries even when both are queued behind
     // one busy turn: peer A's follow-up must never merge into, or leak through, peer B's.
+    await call("attach", { session: { id: companion.id, viewing: false } });
+    let desktopAck;
+    client.onLine((msg) => {
+      if (msg.type !== "out" || msg.sessionId !== companion.id) return;
+      const record = JSON.parse(msg.line);
+      if (record.id === "desktop") desktopAck = record;
+    });
+    const queueDesktop = async (initiator) => {
+      await waitForRead(companion.id, (s) => s.status === "working" && s.initiator === initiator, "routing probe turn starts");
+      desktopAck = undefined;
+      client.send({ type: "in", sessionId: companion.id, line: JSON.stringify({ id: "desktop", type: "prompt", message: "desktop-direct", streamingBehavior: "followUp" }) });
+      assert.equal((await until(() => desktopAck, "desktop follow-up receipt")).data.disposition, "queued");
+    };
     inboundQueue.push({ message_id: "route-start", from_user_id: "peer-async", message_type: 1, context_token: "ctx-async", item_list: [{ type: 1, text_item: { text: "hold-open" } }] });
-    await waitForRead(companion.id, (session) => session.status === "working", "routing probe turn starts");
+    await queueDesktop("wechat:peer-async");
     inboundQueue.push(
       { message_id: "route-a", from_user_id: "peer-async", message_type: 1, context_token: "ctx-async", item_list: [{ type: 1, text_item: { text: "follow-a" } }] },
       { message_id: "route-b", from_user_id: "peer-b", message_type: 1, context_token: "ctx-b", item_list: [{ type: 1, text_item: { text: "follow-b" } }] },
     );
+    await waitForPeer("peer-b");
+    fs.writeFileSync(releaseFile, "");
+    const original = await waitForOutbound("echo:hold-open", "original WeChat reply despite concurrent desktop input");
+    assert.equal(original.msg.context_token, "ctx-async");
     const routedA = await waitForOutbound("echo:follow-a", "same-peer follow-up reply");
     const routedB = await waitForOutboundFor("peer-b", "echo:follow-b", "other-peer follow-up reply");
     assert.equal(routedA.msg.context_token, "ctx-async");
@@ -1594,7 +1615,11 @@ let buf="";process.stdin.setEncoding("utf8");process.stdin.on("data",chunk=>{buf
     assert.equal(outboundText(routedB).includes("follow-a"), false);
     assert.equal(sendBodiesFor("peer-async").some((body) => outboundText(body).includes("follow-b")), false, "peer B's prompt never routes to peer A");
     assert.equal(sendBodiesFor("peer-b").some((body) => outboundText(body).includes("follow-a")), false, "peer A's prompt never routes to peer B");
-    await waitForRead(companion.id, (session) => session.status === "idle" && session.lastAnswer === "echo:follow-b", "both routed follow-ups settle");
+    const settled = await waitForRead(companion.id, (session) => session.status === "idle" && session.lastAnswer === "echo:follow-b", "both routed follow-ups settle");
+    assert.equal(settled.visibleReplySeq, 1);
+    assert.equal(settled.unreadCount, 1);
+    assert.equal(settled.lastVisibleReplyPreview, "desktop-direct");
+    assert.equal(outbound.length, 4);
     inboundQueue.push({ message_id: "route-refresh", from_user_id: "peer-async", message_type: 1, context_token: "ctx-async", item_list: [{ type: 1, text_item: { text: "refresh-a" } }] });
     await waitForOutbound("echo:refresh-a", "latest-peer refresh reply");
     await waitForRead(companion.id, (session) => session.status === "idle" && session.lastAnswer === "echo:refresh-a", "latest-peer refresh settles");
@@ -1607,10 +1632,24 @@ let buf="";process.stdin.setEncoding("utf8");process.stdin.on("data",chunk=>{buf
     await wait(150);
     assert.equal(sendBodies().filter((body) => outboundText(body) === "async-callback-visible").length, 1, "the async callback must be forwarded exactly once");
 
+    const beforeOverlap = outbound.length;
+    await call("send", { sessionId: companion.id, message: "hold-open", fromSessionId: colleague.id });
+    await queueDesktop(colleague.id);
+    fs.writeFileSync(releaseFile, "");
+    await waitForRead(colleague.id, (s) => s.status === "idle" && s.lastAnswer === "echo:echo:hold-open", "colleague receives its own reply");
+    const desktop = await waitForRead(companion.id, (s) => s.status === "idle" && s.lastAnswer === "desktop-direct", "desktop follow-up settles");
+    assert.equal(desktop.visibleReplySeq, settled.visibleReplySeq + 1);
+    assert.equal(desktop.unreadCount, settled.unreadCount + 1);
+    await until(() => outbound.length > beforeOverlap, "concurrent callback reaches WeChat");
+    assert.deepEqual(outbound.slice(beforeOverlap).map((body) => [body.msg.to_user_id, outboundText(body)]), [["peer-async", "echo:hold-open"]]);
+    await call("detach", { sessionId: companion.id });
+
     const beforeNoop = sendBodies().length;
-    const beforeNoopActive = (await readSession(companion.id)).lastActive || 0;
+    const beforeNoopSession = await readSession(companion.id);
     await call("send", { sessionId: colleague.id, message: `send-noop:${companion.id}` });
-    await waitForRead(companion.id, (session) => session.status === "idle" && (session.lastActive || 0) > beforeNoopActive, "noop callback settle");
+    const quiet = await waitForRead(companion.id, (session) => session.status === "idle" && session.lastAnswer === "" && session.lastActive > beforeNoopSession.lastActive, "noop callback settle");
+    assert.equal(quiet.visibleReplySeq, beforeNoopSession.visibleReplySeq);
+    assert.equal(quiet.unreadCount, beforeNoopSession.unreadCount);
     await wait(200);
     assert.equal(sendBodies().length, beforeNoop, "a colleague callback answered with <pipi-noop/> must not reach WeChat");
 

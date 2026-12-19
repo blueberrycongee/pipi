@@ -16,18 +16,24 @@ const launch = (storage: Record<string, string> = {}) =>
 const prompts = (app: Awaited<ReturnType<typeof launch>>): string[] => JSON.parse(app.storage()["harness.prompts"] ?? "[]");
 const count = (app: Awaited<ReturnType<typeof launch>>, text: string) => app.count(`label:Conversation >> text:${text}`);
 
-test("a rapid Pip burst stages every bubble at once but dispatches one coalesced prompt", async () => {
+async function startBurst(text: string) {
   const app = await launch();
   await app.waitFor("text:What are we building?");
   await app.press("id:sidebar-pip");
   await app.waitFor("text:Hey, I'm Pip.");
-
-  await app.type("label:Message", "第一句");
+  const clock = app.clock!;
+  clock.pause();
+  await app.type("label:Message", text);
   await app.submit("label:Message");
-  await app.wait(120);
+  return { app, clock };
+}
+
+test("a rapid Pip burst stages every bubble at once but dispatches one coalesced prompt", async () => {
+  const { app, clock } = await startBurst("第一句");
+  await clock.runFor(120);
   await app.type("label:Message", "第二句");
   await app.submit("label:Message");
-  await app.wait(120);
+  await clock.runFor(120);
   await app.type("label:Message", "第三句");
   await app.submit("label:Message");
 
@@ -37,6 +43,7 @@ test("a rapid Pip burst stages every bubble at once but dispatches one coalesced
   expect(app.count("id:pip-working-row")).toBe(0);
   expect(prompts(app).length).toBe(0);
 
+  clock.resume();
   await app.waitUntil(() => prompts(app).length === 1, { timeout: 5000 });
   expect(prompts(app)[0]).toBe("第一句\n\n第二句\n\n第三句");
   await app.waitUntil(() => count(app, "Here is the plan.") > 0, { timeout: 10_000 });
@@ -57,45 +64,33 @@ test("a rapid Pip burst stages every bubble at once but dispatches one coalesced
 });
 
 test("composer typing holds a buffered Pip batch past the base window", async () => {
-  const app = await launch();
-  await app.waitFor("text:What are we building?");
-  await app.press("id:sidebar-pip");
-  await app.waitFor("text:Hey, I'm Pip.");
-
-  await app.type("label:Message", "先发出的一句");
-  await app.submit("label:Message");
-  await app.wait(500);
+  const { app, clock } = await startBurst("先发出的一句");
+  await clock.runFor(500);
   await app.type("label:Message", "还没写完");
-  await app.wait(900);
+  await clock.runFor(900);
   expect(prompts(app).length).toBe(0);
+  clock.resume();
   await app.waitUntil(() => prompts(app).length === 1, { timeout: 4000 });
   expect(prompts(app)[0]).toBe("先发出的一句");
 });
 
 test("leaving Pip flushes a buffered burst before the switch", async () => {
-  const app = await launch();
-  await app.waitFor("text:What are we building?");
-  await app.press("id:sidebar-pip");
-  await app.waitFor("text:Hey, I'm Pip.");
-  await app.type("label:Message", "离开前的一句");
-  await app.submit("label:Message");
-  await app.wait(150);
+  const { app, clock } = await startBurst("离开前的一句");
+  await clock.runFor(150);
   expect(prompts(app).length).toBe(0);
   await app.press("id:sidebar-recents >> text:Look around and tell me what this project is");
+  clock.resume();
   await app.waitUntil(() => prompts(app).length === 1, { timeout: 1000 });
   expect(prompts(app)[0]).toBe("离开前的一句");
 });
 
 test("a slash command bypasses the buffer without overtaking buffered prose", async () => {
-  const app = await launch();
-  await app.waitFor("text:What are we building?");
-  await app.press("id:sidebar-pip");
-  await app.waitFor("text:Hey, I'm Pip.");
-  await app.type("label:Message", "先说这个");
-  await app.submit("label:Message");
-  await app.wait(150);
+  const { app, clock } = await startBurst("先说这个");
+  await clock.runFor(150);
+  expect(prompts(app).length).toBe(0);
   await app.type("label:Message", "/security-review src");
   await app.submit("label:Message");
+  clock.resume();
   await app.waitUntil(() => prompts(app).length >= 2, { timeout: 1000 });
   expect(prompts(app).slice(0, 2)).toEqual(["先说这个", "/security-review src"]);
 });
@@ -103,8 +98,10 @@ test("a slash command bypasses the buffer without overtaking buffered prose", as
 test("ordinary coding sessions still dispatch immediately", async () => {
   const app = await launch();
   await app.waitFor("text:What are we building?");
+  app.clock!.pause();
   await app.type("label:Message", "coding prompt");
   await app.submit("label:Message");
+  app.clock!.resume();
   await app.waitUntil(() => prompts(app).length === 1, { timeout: 500 });
   expect(prompts(app)[0]).toBe("coding prompt");
 });

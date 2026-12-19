@@ -7,7 +7,7 @@ import type { AutomationReceipt } from "../lib/automation-receipt";
 import { automationOf, automationsReady, openAutomationDetail, openAutomationLink } from "../store/triggers";
 import type { FindMatchState } from "../lib/find-in-chat";
 import { clip, clockTime, conversationTime, validTimestamp } from "../lib/format";
-import { chatProseMeasure, chatStage, CODING_USER_BUBBLE_CAPS, mobileUserBubbleCaps, SMS_USER_BUBBLE_CAPS } from "../lib/layout";
+import { chatProseMeasure, chatStage, CODING_USER_BUBBLE_CAPS, mobileUserBubbleCaps, smsUserBubbleCaps } from "../lib/layout";
 import { activeLanguage, tr, tf, tp } from "../lib/i18n";
 import { lruGet, lruSet } from "../lib/lru-map";
 import { type DocPart, replyExcerpt, splitDocMessage } from "../lib/doc-wire";
@@ -1125,7 +1125,7 @@ function UserRow(props: { row: DisplayUserRow; presence?: PipPresenceScope }) {
 
   const caps = () => {
     if (!platform.desktop) return mobileUserBubbleCaps(hasImages() || fileMedia().length > 0);
-    return isSms() ? SMS_USER_BUBBLE_CAPS : (scope.codingUserBubbleCaps ?? CODING_USER_BUBBLE_CAPS);
+    return isSms() ? smsUserBubbleCaps() : (scope.codingUserBubbleCaps ?? CODING_USER_BUBBLE_CAPS);
   };
   const textType = () => (isSms() ? bubbleType() : `${readingType()} ${bubbleLeading()}`);
 
@@ -2804,7 +2804,7 @@ const SPACING: Record<ChatRow["kind"], string> = {
   // Selection drops target line boxes only, so room between a reply's blocks is
   // where a drag dead-ends back to the block before; keep it thin.
   prose: "py-0.5",
-  "pip-bubble": "py-[1.5px]",
+  "pip-bubble": platform.desktop ? "py-0.5" : "py-[1.5px]",
   actions: "pb-1",
   media: "py-2",
   "persona-card": "py-2",
@@ -2876,24 +2876,17 @@ function TranscriptRowInner(props: { row: ChatRow; activityMaxHeight: number; pr
     if (props.row.kind === "time") {
       return isSmsStage() ? "pt-4 pb-1" : "pt-5 pb-0.5";
     }
-    if (props.row.kind === "user" && props.row.sms) {
-      if (props.row.sms.first) return afterTime() ? "pt-1.5 pb-[1.5px]" : "pt-3.5 pb-[1.5px]";
-      return "py-[1.5px]";
+    const bubble = props.row.kind === "pip-bubble" || (props.row.kind === "user" && props.row.sms);
+    if (bubble) {
+      const first = props.row.kind === "user" ? props.row.sms?.first : pipSlot()?.lead;
+      if (!first) return SPACING["pip-bubble"];
+      if (!platform.desktop) return afterTime() ? "pt-1.5 pb-[1.5px]" : "pt-3.5 pb-[1.5px]";
     }
-    if (props.row.kind === "pip-bubble") {
-      if (props.row.pip.lead) return afterTime() ? "pt-1.5 pb-[1.5px]" : "pt-3.5 pb-[1.5px]";
-      return "py-[1.5px]";
-    }
-    if (pipSlot()?.lead) return afterTime() ? "pt-1.5 pb-0.5" : "pt-3.5 pb-0.5";
+    const delivery = props.row.kind === "delivery" || props.row.kind === "delivery-group";
+    if (bubble || pipSlot()?.lead || (platform.desktop && delivery && isSmsStage())) return afterTime() ? "pt-1.5 pb-0.5" : "pt-3.5 pb-0.5";
     if (props.row.kind === "user" && afterTime()) return "pt-2";
     if (props.row.kind === "turn" && afterTime()) return "pt-1 pb-1";
-    if (
-      (props.row.kind === "delivery" ||
-        props.row.kind === "delivery-group" ||
-        props.row.kind === "event" ||
-        props.row.kind === "event-group") &&
-      afterTime()
-    ) {
+    if ((delivery || props.row.kind === "event" || props.row.kind === "event-group") && afterTime()) {
       return "pt-1.5 pb-2.5";
     }
     return SPACING[props.row.kind];

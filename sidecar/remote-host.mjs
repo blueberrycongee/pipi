@@ -37,6 +37,7 @@ import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { fileURLToPath } from "node:url";
 import { agentDirPath, externalSessionsBase, legacyExternalSessionsBase } from "./env-paths.mjs";
+import { credentials } from "./credentials.mjs";
 import { connectDaemon } from "./daemon-client.mjs";
 import { sealPushPayload } from "./push-crypto.mjs";
 import { collectGitDiff } from "./git-diff.mjs";
@@ -162,9 +163,11 @@ const RELAY_INVITE_RE = /^[A-Za-z0-9_-]{1,128}$/;
 const IGNORED_LAN_IFACE = /^(docker|veth|br-|vmnet|vboxnet|awdl|llw|anpi|bridge)/i;
 
 const dataDir = config.dataDir || path.join(os.homedir(), ".pipi");
+const daemonDir = path.join(dataDir, "daemon");
+process.env.PIPI_HOME = daemonDir;
 const processStartedAt = Date.now();
 const stateFile = path.join(dataDir, "remote", "host.json");
-const hostControlFile = path.join(dataDir, "remote", "host-control.json");
+const hostControlFile = path.resolve(dataDir, "remote", "host-control.json");
 const hostConfigFile = path.join(dataDir, "remote", "host-config.json");
 
 /** Attached local control clients (standalone mode only): desktop bridges and the CLI. */
@@ -1792,25 +1795,6 @@ function runHelper(script, args) {
   });
 }
 
-const authFile = () => path.join(agentDirPath(), "auth.json");
-
-/** `auth.json` as Pi documents it (`pi/credentials.ts` is the desktop's reader of the same file). */
-async function readAuth() {
-  try {
-    const parsed = JSON.parse(await fsp.readFile(authFile(), "utf8"));
-    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
-  } catch (error) {
-    if (error?.code === "ENOENT") return {};
-    throw error;
-  }
-}
-
-async function writeAuth(auth) {
-  await fsp.mkdir(agentDirPath(), { recursive: true });
-  await fsp.writeFile(authFile(), `${JSON.stringify(auth, null, 2)}\n`, { mode: 0o600 });
-  if (process.platform !== "win32") await fsp.chmod(authFile(), 0o600).catch(() => undefined);
-}
-
 const CASE_FOLDED_FILESYSTEM = process.platform === "darwin" || process.platform === "win32";
 const comparePath = (value) => (CASE_FOLDED_FILESYSTEM ? value.toLowerCase() : value);
 
@@ -1842,7 +1826,6 @@ function sessionFileTarget(file) {
   if (!target || !target.endsWith(".jsonl")) return undefined;
   // Pi keeps `<agent-dir>/sessions/<cwd-slug>/*.jsonl`; the bridge keeps
   // `<pipi-home>/external-sessions/…` (and legacy `<agent-dir>/pipi-external-sessions/…`).
-  // All move to PI_CODING_AGENT_SESSION_DIR when it is set. Nothing else is the device's.
   const roots = [
     ...new Set([
       process.env.PI_CODING_AGENT_SESSION_DIR || path.join(agentDirPath(), "sessions"),
@@ -2325,25 +2308,16 @@ const CALLS = {
     if (!stat?.isDirectory()) throw new RemoteError("no_folder", `The folder no longer exists: ${resolved}`);
     emit({ type: "device_workspace", path: resolved, listed: Boolean(listed) });
   },
-  "credentials.list": async () => {
-    const kinds = {};
-    for (const [provider, entry] of Object.entries(await readAuth())) kinds[provider] = entry?.type === "api_key" ? "api_key" : "oauth";
-    return kinds;
-  },
+  "credentials.list": () => credentials(agentDirPath(), daemonDir, "list"),
   "credentials.save": async ({ provider, key }, session) => {
     requireFullControl(session);
     if (typeof provider !== "string" || !provider || typeof key !== "string") throw new RemoteError("invalid", "A provider and a key are needed");
-    const auth = await readAuth();
-    const previous = auth[provider]?.type === "api_key" ? auth[provider] : {};
-    auth[provider] = { ...previous, type: "api_key", key: key.trim() };
-    await writeAuth(auth);
+    await credentials(agentDirPath(), daemonDir, "save", provider, key);
   },
   "credentials.remove": async ({ provider }, session) => {
     requireFullControl(session);
-    const auth = await readAuth();
-    if (!(provider in auth)) return;
-    delete auth[provider];
-    await writeAuth(auth);
+    if (typeof provider !== "string" || !provider) throw new RemoteError("invalid", "A provider is needed");
+    await credentials(agentDirPath(), daemonDir, "remove", provider);
   },
   "session.delete": async ({ path: file }, session) => {
     requireFullControl(session);
@@ -3370,9 +3344,10 @@ function writeControl(conn, record) {
   } catch {}
 }
 
-function controlSnapshot(conn) {
+function controlSnapshot(conn, controlOnly) {
   writeControl(conn, {
     type: "hello",
+    ...(controlOnly ? { controlFile: hostControlFile } : {}),
     hostId: state.hostId,
     name: app.name,
     port,
@@ -3381,6 +3356,7 @@ function controlSnapshot(conn) {
     capabilities: hostCapabilities(),
     ...runtimeInfo(),
   });
+  if (controlOnly) return;
   writeControl(conn, { type: "ready", hostId: state.hostId, name: app.name, port, addresses: addresses(), endpoints: endpointsInfo(), role: hostRole(), capabilities: hostCapabilities(), ...runtimeInfo() });
   writeControl(conn, hostStatusPayload());
   void refreshMeshDevices();
@@ -3427,7 +3403,7 @@ function handleControlConnection(conn) {
         authenticated = true;
         clearTimeout(expire);
         controlClients.add(conn);
-        controlSnapshot(conn);
+        controlSnapshot(conn, command.controlOnly === true);
         continue;
       }
       try {
@@ -3458,7 +3434,7 @@ function startControlChannel() {
 function writeHostControlFile() {
   if (!standalone || !controlPort) return;
   fs.mkdirSync(path.dirname(hostControlFile), { recursive: true });
-  const record = { pid: process.pid, port: controlPort, token: controlToken, hostId: state.hostId, listenPort: port, started: Date.now() };
+  const record = { pid: process.pid, controlFile: hostControlFile, port: controlPort, token: controlToken, hostId: state.hostId, listenPort: port, started: Date.now() };
   const temp = `${hostControlFile}.${process.pid}.tmp`;
   fs.writeFileSync(temp, `${JSON.stringify(record, null, 2)}\n`, { mode: 0o600 });
   fs.renameSync(temp, hostControlFile);

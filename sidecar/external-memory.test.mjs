@@ -510,7 +510,7 @@ session.close();
   async function measure(mode) {
     const copy = path.join(home, `${mode}.pipi-agent.jsonl`);
     fs.copyFileSync(source, copy);
-    const { stdout } = await execFileAsync(process.execPath, ["--expose-gc", runner, copy, mode], { timeout: 20_000, maxBuffer: 1024 * 1024 });
+    const { stdout } = await execFileAsync(process.execPath, ["--expose-gc", runner, copy, mode], { env: { ...process.env, PIPI_HOME: path.join(home, ".pipi") }, timeout: 20_000, maxBuffer: 1024 * 1024 });
     return JSON.parse(stdout.trim().split("\n").at(-1));
   }
   const unbounded = await measure("unbounded");

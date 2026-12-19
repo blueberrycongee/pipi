@@ -29,7 +29,7 @@ import os from "node:os";
 import path from "node:path";
 import { Worker, isMainThread, parentPort, workerData } from "node:worker_threads";
 import { agentDirPath, detachSlice, detachString, pipiStateDir } from "./env-paths.mjs";
-import { editSnapshot, readEdits } from "./message-edits.mjs";
+import { editSnapshot, readEdits, stripPersonaContext } from "./message-edits.mjs";
 
 const INDEX_VERSION = 5;
 const SCAN_FORMAT = 2;
@@ -477,11 +477,13 @@ function unpackStamp(value) {
 }
 
 /** The prompt text the way `session_read` reads it: every text block, LF-joined. */
-function userTextOf(content) {
-  if (typeof content === "string") return content;
+function userTextOf(content, persona = false) {
+  if (typeof content === "string") return persona ? stripPersonaContext(content) : content;
   if (!Array.isArray(content)) return undefined;
   const parts = content.filter((block) => block?.type === "text" && typeof block.text === "string").map((block) => block.text);
-  return parts.length ? parts.join("\n") : undefined;
+  if (!parts.length) return undefined;
+  const text = parts.join("\n");
+  return persona ? stripPersonaContext(text) : text;
 }
 
 /** The assistant text `session_read` displays: every text block, LF-joined. */
@@ -724,6 +726,33 @@ async function streamJsonlLinesReverse(handle, { start = 0, end = 0, onLine } = 
   const buf = partsLength ? takeParts() : Buffer.alloc(0);
   if ((await onLine({ buf, offset: first })) === true) return { bytes: limit - first, stopped: true };
   return { bytes: limit - first, stopped: false };
+}
+
+export async function piRecordedChoices(file, needModel) {
+  const handle = await openForRead(file);
+  if (!handle) throw new Error("Cannot read Pi session choices");
+  try {
+    const recorded = {};
+    let parentId;
+    const scan = await streamJsonlLinesReverse(handle, {
+      end: (await handle.stat()).size,
+      onLine({ buf }) {
+        if (parentId && !buf.includes(parentId)) return;
+        if (!buf.includes('"parentId"') && !buf.includes('"model_change"') && !buf.includes('"thinking_level_change"')) return;
+        let entry;
+        try { entry = JSON.parse(buf.toString("utf8")); } catch { return; }
+        if (parentId && entry?.id !== parentId) return;
+        if (entry?.id && entry.type !== "session") parentId = entry.parentId;
+        if (entry?.type === "model_change") recorded.model ??= { provider: entry.provider, id: entry.modelId };
+        if (entry?.type === "thinking_level_change") recorded.thinking ??= entry.thinkingLevel;
+        return parentId === null || Boolean(recorded.thinking && (!needModel || recorded.model));
+      },
+    });
+    if (!scan) throw new Error("Cannot verify Pi session choices");
+    return recorded;
+  } finally {
+    await handle.close();
+  }
 }
 
 function newScanFacts() {
@@ -1705,7 +1734,7 @@ async function readRecordLine(handle, record) {
   }
 }
 
-async function displayedRecord(message, record, edits, persona, attachments) {
+async function displayedRecord(message, record, edits, persona, { attachments, handoff }) {
   // `readSessionFile` always frames an assistant with its nearest user so
   // `editSnapshot` can key the silent-edit decision; the fake user only carries
   // the timestamp and is never returned.
@@ -1719,10 +1748,10 @@ async function displayedRecord(message, record, edits, persona, attachments) {
     return undefined;
   }
   if (edited?.role === "user") {
-    const text = userTextOf(edited.content);
+    const text = userTextOf(edited.content, persona);
     const found = attachments ? await attachments(edited) : [];
     if ((typeof text === "string" && text.trim() && !text.startsWith("<pipi-message")) || found.length) {
-      return { role: "user", text: clipDetached(typeof text === "string" ? text : "", 1000), ...(found.length ? { attachments: found } : {}) };
+      return { role: "user", text: clipDetached((handoff ? titleWords(text) : text) ?? "", 1000), ...(found.length ? { attachments: found } : {}) };
     }
   }
   return undefined;
@@ -1779,7 +1808,7 @@ export async function readSessionFromIndex(file, entry, options = {}) {
       if (record.o >= cutoff) continue;
       const line = await readRecordLine(handle, record);
       if (line.failed) return undefined;
-      const shown = await displayedRecord(line.message, record, edits, persona, options.attachments);
+      const shown = await displayedRecord(line.message, record, edits, persona, options);
       if (shown) {
         collected.push({ entry: shown, o: record.o });
         oldestRingIndex = index;
@@ -1845,11 +1874,11 @@ export async function readSessionFileFull(file, options = {}) {
             }
           }
         } else if (page && message?.role === "user") {
-          const text = userTextOf(message.content);
+          const text = userTextOf(message.content, persona);
           const found = attachments ? await attachments(message) : [];
           if ((typeof text === "string" && text.trim() && !text.startsWith("<pipi-message")) || found.length) {
             collected.push({
-              entry: { role: "user", text: clipDetached(typeof text === "string" ? text : "", 1000), ...(found.length ? { attachments: found } : {}) },
+              entry: { role: "user", text: clipDetached((options.handoff ? titleWords(text) : text) ?? "", 1000), ...(found.length ? { attachments: found } : {}) },
               o: offset,
             });
           }

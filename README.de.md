@@ -40,7 +40,9 @@ pipi erkennt die Agenten, die bereits auf deinem Rechner sind. **20 Coding-Agent
 
 ## Pip und weitere Super Agents
 
-Pip ist der Standard-Super Agent und oben in der Seitenleiste angeheftet. Pip ist kein Assistent, der bei jeder Aufgabe wieder bei null anfängt, sondern ein verlässlicher Kollege: `PERSONA.md` beschreibt, wer Pip ist (und du darfst sie ändern), während `MEMORY.md` das Notizbuch ist, das Pip über Gespräche hinweg führt.
+Pip ist der Standard-Super Agent. In `PERSONA.md` legst du fest, wie Pip arbeitet. pipi speichert langfristige Erinnerungen lokal auf deinem Computer.
+
+In der schmalen Seitenleiste stehen neue Assistenten ganz oben. Ziehe die Avatare in die gewünschte Reihenfolge. Die angehefteten Einträge in der breiten Seitenleiste bleiben davon unberührt. Du kannst Pip bitten, das Modell eines anderen, gerade inaktiven Assistenten zu wechseln oder einen selbst erstellten Assistenten zu löschen. Das Löschen bestätigst du am Desktop.
 
 Du kannst weitere Super Agents erstellen. Jeder bekommt einen eigenen Ordner, einen eigenen Namen, einen eigenen Avatar und einen eigenen Look — dazu Engine, Modell, Denkstufe und Modellkonfiguration nach Wahl. Pip, der kleine Geist, hat insgesamt **14 Gestalten als Katze oder Hund**: sieben Katzen und sieben Hunde.
 

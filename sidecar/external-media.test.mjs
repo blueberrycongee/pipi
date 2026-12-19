@@ -20,7 +20,7 @@ function startBridge(t, driver, agentId, binaryPath, extraConfig = {}, extraEnv 
     binaryPath,
     ...extraConfig,
   };
-  const env = { ...process.env, PI_CODING_AGENT_DIR: path.join(home, "agent"), ...extraEnv };
+  const env = { ...process.env, PIPI_HOME: path.join(home, "pipi"), PI_CODING_AGENT_DIR: path.join(home, "agent"), ...extraEnv };
   delete env.PI_CODING_AGENT_SESSION_DIR;
   const child = spawn(process.execPath, [BRIDGE, JSON.stringify(config)], { cwd: home, env, stdio: ["pipe", "pipe", "ignore"] });
   t.after(() => child.kill());

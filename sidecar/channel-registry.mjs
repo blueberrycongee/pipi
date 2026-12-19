@@ -4,6 +4,7 @@
 // persona binding/self-healing, read-only status redaction, and outbound
 // settled/async/blocked dispatch from any specific channel implementation.
 import fs from "node:fs";
+import { stripPersonaContext } from "./message-edits.mjs";
 
 const CHANNEL_TYPE_RE = /^[a-z][a-z0-9-]{0,31}$/;
 const RESERVED_CHANNEL_TYPES = new Set(["group", "user", "external"]);
@@ -47,7 +48,7 @@ export function sanitizeChannelReply(
     isSilentEditReply,
   } = {},
 ) {
-  const text = String(answer ?? "").trim();
+  const text = stripPersonaContext(String(answer ?? "")).trim();
   if (!text) return "";
   if (isNoopReply?.(text) || isSilentEditReply?.(text)) return "";
   if (text.startsWith("<pipi-message") || text.startsWith("<USER_REQUEST>") || text.startsWith("<pipi-event")) return "";
@@ -337,6 +338,18 @@ export function createChannelRegistry(options = {}) {
     return true;
   }
 
+  function boundAsyncTargets(session) {
+    const targetPersonaId = session.personaId || defaultPersonaId;
+    const targets = [];
+    for (const adapter of adapters.values()) {
+      const hook = adapter.getOutboundHook?.();
+      if (!hook || hook.personaId !== targetPersonaId) continue;
+      const peerId = typeof hook.defaultPeerId === "function" ? hook.defaultPeerId() : null;
+      if (peerId) targets.push({ channelType: adapter.type, hook, peerId });
+    }
+    return targets;
+  }
+
   function forwardBoundAsyncReply(
     session,
     answer,
@@ -346,17 +359,9 @@ export function createChannelRegistry(options = {}) {
     if (noop || protocolSilentReply || silentAck || isSilentEditReply(answer)) return false;
     const text = sanitizeChannelReply(answer, { isNoopReply, isSilentEditReply });
     if (!text && !files.length) return false;
-    const targetPersonaId = session.personaId || defaultPersonaId;
-    let forwarded = false;
-    for (const adapter of adapters.values()) {
-      const hook = adapter.getOutboundHook?.();
-      if (!hook || hook.personaId !== targetPersonaId) continue;
-      const peerId = typeof hook.defaultPeerId === "function" ? hook.defaultPeerId() : null;
-      if (!peerId) continue;
-      queueTurnDelivery(adapter.type, hook, peerId, { text, failed, files });
-      forwarded = true;
-    }
-    return forwarded;
+    const targets = boundAsyncTargets(session);
+    for (const { channelType, hook, peerId } of targets) queueTurnDelivery(channelType, hook, peerId, { text, failed, files });
+    return targets.length > 0;
   }
 
   function notifyBlocked(session, method) {
@@ -411,6 +416,7 @@ export function createChannelRegistry(options = {}) {
     invokeAction,
     handleInbound,
     forwardSettledReply,
+    boundAsyncTargets,
     forwardBoundAsyncReply,
     notifyBlocked,
     shutdownAll,

@@ -20,6 +20,7 @@ import channelRegistryAsset from "../sidecar/channel-registry.mjs?url";
 import cliInstallAsset from "../sidecar/cli-install.mjs?url";
 import cloudRaceAsset from "../sidecar/cloud-race.mjs?url";
 import codexAppServerAsset from "../sidecar/codex-app-server.mjs?url";
+import credentialsAsset from "../sidecar/credentials.mjs?url";
 import daemonClientAsset from "../sidecar/daemon-client.mjs?url";
 import daemonLinkAsset from "../sidecar/daemon-link.mjs?url";
 import discoverBotsAsset from "../sidecar/discover-bots.mjs?url";
@@ -37,6 +38,10 @@ import listSessionsAsset from "../sidecar/list-sessions.mjs?url";
 import listSessionsCoreAsset from "../sidecar/list-sessions-core.mjs?url";
 import localPathAsset from "../sidecar/local-path.mjs?url";
 import macosSessionAsset from "../sidecar/macos-session.mjs?url";
+import manageAppAsset from "../sidecar/manage-app.mjs?url";
+import manageDocAsset from "../sidecar/manage-doc.mjs?url";
+import manageRuntimeAsset from "../sidecar/manage-runtime.mjs?url";
+import manageTeamAsset from "../sidecar/manage-team.mjs?url";
 import mediaCacheAsset from "../sidecar/media-cache.mjs?url";
 import memoryDbAsset from "../sidecar/memory-db.mjs?url";
 import messageEditsAsset from "../sidecar/message-edits.mjs?url";
@@ -47,6 +52,7 @@ import piSessionRepairAsset from "../sidecar/pi-session-repair.mjs?url";
 import pipiCapabilitiesAsset from "../sidecar/pipi-capabilities.mjs?url";
 import pipiCliAsset from "../sidecar/pipi-cli.mjs?url";
 import pipiDaemonAsset from "../sidecar/pipi-daemon.mjs?url";
+import pipiManageAsset from "../sidecar/pipi-manage.mjs?url";
 import pipiMcpStdioAsset from "../sidecar/pipi-mcp-stdio.mjs?url";
 import pipiOrchestratorExtensionAsset from "../sidecar/pipi-orchestrator-extension.mjs?url";
 import personaPresetsAsset from "../sidecar/persona-presets.mjs?url";
@@ -87,6 +93,7 @@ export const SIDECAR_ASSETS: Record<string, string> = {
   "cli-install.mjs": cliInstallAsset,
   "cloud-race.mjs": cloudRaceAsset,
   "codex-app-server.mjs": codexAppServerAsset,
+  "credentials.mjs": credentialsAsset,
   "daemon-client.mjs": daemonClientAsset,
   "daemon-link.mjs": daemonLinkAsset,
   "discover-bots.mjs": discoverBotsAsset,
@@ -104,6 +111,10 @@ export const SIDECAR_ASSETS: Record<string, string> = {
   "list-sessions-core.mjs": listSessionsCoreAsset,
   "local-path.mjs": localPathAsset,
   "macos-session.mjs": macosSessionAsset,
+  "manage-app.mjs": manageAppAsset,
+  "manage-doc.mjs": manageDocAsset,
+  "manage-runtime.mjs": manageRuntimeAsset,
+  "manage-team.mjs": manageTeamAsset,
   "media-cache.mjs": mediaCacheAsset,
   "memory-db.mjs": memoryDbAsset,
   "message-edits.mjs": messageEditsAsset,
@@ -114,6 +125,7 @@ export const SIDECAR_ASSETS: Record<string, string> = {
   "pipi-capabilities.mjs": pipiCapabilitiesAsset,
   "pipi-cli.mjs": pipiCliAsset,
   "pipi-daemon.mjs": pipiDaemonAsset,
+  "pipi-manage.mjs": pipiManageAsset,
   "pipi-mcp-stdio.mjs": pipiMcpStdioAsset,
   "pipi-orchestrator-extension.mjs": pipiOrchestratorExtensionAsset,
   "persona-presets.mjs": personaPresetsAsset,
@@ -548,7 +560,7 @@ async function sidecarDir(): Promise<string | undefined> {
  * probe-and-replace it, interrupting sessions that were never the checkout's
  * to interrupt.
  */
-export async function daemonHome(dataDir: string): Promise<string> {
+export async function daemonHome(dataDir = appDataDir() ?? os.homedir()): Promise<string> {
   const dir = await sidecarDir();
   const mine = appDir();
   const dev = Boolean(dir && mine && samePath(dir, joinPath(mine, "sidecar")));
@@ -561,6 +573,11 @@ export const SIDECAR_FINGERPRINT_FILES = [
   "pipi-daemon.mjs",
   "pi-session-repair.mjs",
   "pipi-capabilities.mjs",
+  "pipi-manage.mjs",
+  "manage-app.mjs",
+  "manage-doc.mjs",
+  "manage-runtime.mjs",
+  "manage-team.mjs",
   "preview-text.mjs",
   "memory-db.mjs",
   "mobile-beta.mjs",
@@ -592,6 +609,7 @@ export const SIDECAR_FINGERPRINT_FILES = [
   "agent-usage.mjs",
   "pricing.mjs",
   "env-paths.mjs",
+  "credentials.mjs",
   "discover-bots.mjs",
   "editors.mjs",
   "probe-agents-core.mjs",

@@ -12,6 +12,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import { createRequire } from "node:module";
+import os from "node:os";
 import path from "node:path";
 
 const MESSAGE_TEXT_BYTES = 8 * 1024;
@@ -159,9 +160,184 @@ CREATE INDEX IF NOT EXISTS indexed_messages_at_idx
   ON indexed_messages(at);
 `;
 
-/** The memory database path for one daemon home. */
+function macMemoryStorage(home) {
+  if (process.platform !== "darwin") return;
+  const daemon = path.resolve(home);
+  const root = path.resolve(daemon, "../../../..");
+  if (daemon !== path.join(root, "Library", "Application Support", "dev.pipi.app", "daemon")) return;
+  if (root !== os.homedir() && !sameFile(lstat(root), lstat(os.homedir()))) return;
+  return path.dirname(daemon) + ".storage";
+}
+
 export function memoryDbPath(daemonHome) {
-  return path.join(String(daemonHome || ""), "memory.sqlite");
+  const home = String(daemonHome || "");
+  return path.join(macMemoryStorage(home) || home, "memory.sqlite");
+}
+
+const lstat = (file) => fs.lstatSync(file, { throwIfNoEntry: false });
+const sameFile = (a, b) => a && b && a.dev === b.dev && a.ino === b.ino;
+const ownedFile = (stat, links = 1) => stat?.isFile() && stat.uid === process.getuid() && stat.nlink === links;
+const MEMORY_SIDECARS = ["-wal", "-shm", "-journal"];
+const SQLITE_IOERR = 10;
+const SQLITE_CORRUPT = 11;
+
+function requireMemoryPath(ok, file) {
+  if (!ok) throw new Error(`Unsafe or conflicting memory database path: ${file}`);
+}
+
+function checkMemoryDirectories(home, storage, parentsOnly = false) {
+  const support = path.dirname(storage);
+  for (const dir of [os.homedir(), path.dirname(support), support, path.dirname(home), home, storage]) {
+    if (parentsOnly && dir === storage) return;
+    const stat = lstat(dir);
+    if (!stat) continue;
+    requireMemoryPath(stat.isDirectory() && stat.uid === process.getuid(), dir);
+    if (dir === storage) requireMemoryPath(!(stat.mode & 0o077), dir);
+  }
+}
+
+export function memoryDbExists(home) {
+  const storage = macMemoryStorage(home);
+  if (!storage) return fs.existsSync(memoryDbPath(home));
+  checkMemoryDirectories(home, storage);
+  return [home, storage].some((dir) => ["", ...MEMORY_SIDECARS].some((suffix) => lstat(path.join(dir, "memory.sqlite" + suffix))));
+}
+
+function syncDirectory(dir) {
+  const fd = fs.openSync(dir, fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
+  try {
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function memoryFileHeader(file) {
+  const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+  try {
+    const bytes = Buffer.alloc(16);
+    const length = fs.readSync(fd, bytes, 0, bytes.length, 0);
+    return bytes.subarray(0, length);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function checkMemorySidecar(base, suffix, stat, offline = false) {
+  const file = base + suffix;
+  requireMemoryPath(ownedFile(stat), file);
+  if (!stat.size) return;
+  if (suffix === "-shm") {
+    requireMemoryPath(stat.size % 32768 === 0, file);
+    if (offline || !lstat(base + "-wal")) requireMemoryPath(memoryFileHeader(file).readUInt32LE() === 3007000, file);
+    return;
+  }
+  const header = memoryFileHeader(file).toString("hex");
+  if (suffix === "-wal") requireMemoryPath(stat.size >= 32 && /^377f068[23]002de218/.test(header), file);
+  else requireMemoryPath(stat.size >= 28 && /^(d9d505f920a163d7|0000000000000000)/.test(header), file);
+}
+
+function inspectMacMemory(home, storage, purging = false) {
+  checkMemoryDirectories(home, storage);
+  const source = path.join(home, "memory.sqlite");
+  const file = path.join(storage, "memory.sqlite");
+  const alias = path.relative(home, file);
+  const marker = path.join(storage, ".pipi-memory-v1");
+  const pending = source + ".pipi-link";
+  const old = lstat(source);
+  const target = lstat(file);
+  const marked = lstat(marker);
+  const linked = old?.isSymbolicLink();
+  const pair = sameFile(old, target);
+  const staged = lstat(pending);
+  if (staged) requireMemoryPath(old?.isFile() && staged.isSymbolicLink() && fs.readlinkSync(pending) === alias, pending);
+  if (marked) requireMemoryPath(ownedFile(marked) && !marked.size && (staged || target || (purging && linked)), marker);
+  else if (lstat(storage)) requireMemoryPath(staged && !fs.readdirSync(storage).length, storage);
+  if (target) requireMemoryPath(marked && ownedFile(target, pair ? 2 : 1) && ((target.size && linked) || (pair && staged)), file);
+  if (linked) requireMemoryPath((target || (purging && marked)) && fs.readlinkSync(source) === alias, source);
+  else if (old) requireMemoryPath(ownedFile(old, pair ? 2 : 1), source);
+  for (const suffix of MEMORY_SIDECARS) {
+    const dest = lstat(file + suffix);
+    if (dest) {
+      requireMemoryPath(linked && target, file + suffix);
+      checkMemorySidecar(file, suffix, dest, purging);
+    }
+    const prior = lstat(source + suffix);
+    if (!prior) continue;
+    if (linked && suffix === "-shm") {
+      requireMemoryPath(prior.isSymbolicLink() && fs.readlinkSync(source + suffix) === alias + suffix, source + suffix);
+    } else {
+      requireMemoryPath(old?.size && (!linked || (suffix === "-wal" && !prior.size)), source + suffix);
+      checkMemorySidecar(source, suffix, prior);
+    }
+  }
+  return { source, file, marker, alias, pending, old, target, linked, pair, marked, staged };
+}
+
+export function memoryStoragePurgePlan(appDataDir) {
+  const home = path.join(appDataDir, "daemon");
+  const storage = macMemoryStorage(home);
+  if (!storage) return { files: [] };
+  checkMemoryDirectories(home, storage, true);
+  if (!lstat(storage)?.isDirectory()) return { files: [] };
+  if (!lstat(path.join(storage, ".pipi-memory-v1")) && !lstat(path.join(home, "memory.sqlite.pipi-link"))) return { files: [] };
+  const { file, marker } = inspectMacMemory(home, storage, true);
+  if (lstat(file)?.size) requireMemoryPath(memoryFileHeader(file).toString() === "SQLite format 3\0", file);
+  const files = [...MEMORY_SIDECARS.map((suffix) => file + suffix), file, marker].filter(lstat);
+  return { files, dir: fs.readdirSync(storage).length === files.length ? storage : undefined };
+}
+
+function checkMemorySchema(db, file) {
+  const row = db.prepare("SELECT count(*) AS n FROM pragma_table_info('memories') WHERE name IN ('id','persona_id','scope','content')").get();
+  requireMemoryPath(row.n === 4 || !db.prepare("SELECT 1 FROM sqlite_schema LIMIT 1").get(), file);
+}
+
+function prepareMacMemory(home, storage, retry = true) {
+  const { source, file, marker, alias, pending, old, target, linked, pair, marked, staged } = inspectMacMemory(home, storage);
+  if (linked) {
+    if (!lstat(source + "-shm")) fs.symlinkSync(alias + "-shm", source + "-shm");
+    return target;
+  }
+  fs.mkdirSync(home, { recursive: true, mode: 0o700 });
+  if (!old) fs.closeSync(fs.openSync(source, "wx", 0o600));
+  const original = old || lstat(source);
+  if (!staged) fs.symlinkSync(alias, pending);
+  syncDirectory(home);
+  if (!lstat(storage)) fs.mkdirSync(storage, { mode: 0o700 });
+  checkMemoryDirectories(home, storage);
+  if (!marked) fs.closeSync(fs.openSync(marker, "wx", 0o600));
+  if (!pair) fs.linkSync(source, file);
+  syncDirectory(storage);
+  syncDirectory(path.dirname(storage));
+  requireMemoryPath(sameFile(original, lstat(source)) && sameFile(original, lstat(file)), source);
+
+  const DatabaseSync = loadDatabaseSync();
+  const db = new DatabaseSync(source);
+  try {
+    db.exec("PRAGMA locking_mode=EXCLUSIVE; PRAGMA synchronous=FULL; PRAGMA fullfsync=ON");
+    checkMemorySchema(db, source);
+    db.exec("PRAGMA journal_mode=WAL; BEGIN EXCLUSIVE; COMMIT");
+    const wal = db.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get();
+    if (wal.busy || wal.log !== 0 || wal.checkpointed !== 0 || lstat(source + "-wal")?.size) {
+      throw new Error("Memory database checkpoint incomplete");
+    }
+    const ready = inspectMacMemory(home, storage);
+    requireMemoryPath(ready.pair && ready.staged && sameFile(original, ready.old), source);
+    const shm = lstat(source + "-shm");
+    if (shm) {
+      checkMemorySidecar(source, "-shm", shm, true);
+      fs.unlinkSync(source + "-shm");
+    }
+    fs.renameSync(pending, source);
+    fs.symlinkSync(alias + "-shm", source + "-shm");
+    syncDirectory(home);
+    return original;
+  } catch (error) {
+    if (!retry || ![SQLITE_IOERR, SQLITE_CORRUPT].includes(error.errcode & 0xff)) throw error;
+  } finally {
+    db.close();
+  }
+  return prepareMacMemory(home, storage, false);
 }
 
 const hasOwn = (object, key) => Object.prototype.hasOwnProperty.call(object ?? {}, key);
@@ -397,23 +573,23 @@ function initializeMemoryDb(db) {
   db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
 }
 
-/**
- * Opens (creating when needed) `<daemonHome>/memory.sqlite` as an owner-only
- * WAL database. A corrupt file is quarantined beside the database as
- * `memory.sqlite.corrupt-<timestamp>` and rebuilt cleanly once, so memory can
- * degrade to an empty index but never prevent the daemon from starting.
- */
 export function openMemoryDb(daemonHome) {
   const home = String(daemonHome || "").trim();
   if (!home) throw new Error("openMemoryDb needs a daemon home directory");
-  fs.mkdirSync(home, { recursive: true, mode: 0o700 });
+  const storage = macMemoryStorage(home);
+  const expected = storage && prepareMacMemory(path.resolve(home), storage);
+  if (!storage) fs.mkdirSync(home, { recursive: true, mode: 0o700 });
   const file = memoryDbPath(home);
   for (let attempt = 0; attempt < 2; attempt++) {
-    ensureDbFile(file);
+    if (!storage) ensureDbFile(file);
     let db;
     try {
       const DatabaseSync = loadDatabaseSync();
       db = new DatabaseSync(file);
+      if (storage) {
+        requireMemoryPath(sameFile(expected, lstat(file)), file);
+        checkMemorySchema(db, file);
+      }
       initializeMemoryDb(db);
       secureMemoryFiles(file);
       return db;
@@ -421,7 +597,7 @@ export function openMemoryDb(daemonHome) {
       try {
         db?.close();
       } catch {}
-      if (!corruptionish(error) || attempt === 1) throw error;
+      if (storage || !corruptionish(error) || attempt === 1) throw error;
       quarantineCorruptDb(file);
     }
   }

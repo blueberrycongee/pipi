@@ -3,7 +3,9 @@ import { Scrollbar } from "nsh/base";
 import { MobileApp } from "./mobile/App";
 import { loadRemote } from "./remote/store";
 import { boot } from "./store/app";
+import { runAppAction } from "./store/app-actions";
 import { loadRemoteAccess } from "./store/remote-access";
+import { confirmAppAction } from "./views/PersonaDelete";
 import { Shell } from "./views/Shell";
 
 // One scroll bar for every scroll view and list: none. The app's bar draws
@@ -15,7 +17,7 @@ Scrollbar.setTheme({
 
 if (platform.desktop) {
   // A computer runs the agents itself, and may let the user's phone drive them (Settings → Devices).
-  void boot().then(loadRemoteAccess);
+  void boot({ run: runAppAction, confirm: confirmAppAction }).then(loadRemoteAccess);
   mount(Shell);
 } else {
   // A phone drives the agents of a computer it is paired with (`remote/`, `mobile/`).

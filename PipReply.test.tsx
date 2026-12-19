@@ -391,6 +391,7 @@ test("tapbacks toggle locally and Pip, emoji, and custom image stickers attach a
   await waitForPipMenu(app);
   await app.press("id:pip-tapback-❤️");
   await app.waitUntil(() => !app.shows("id:pip-message-tapback"));
+  await app.waitUntil(() => !app.shows("id:pip-message-menu"));
 
   await app.rightClick("id:pip-sms-bubble");
   await waitForPipMenu(app);
@@ -701,8 +702,8 @@ test("focus keeps rich markdown and wrap-boundary incoming bubbles on the same b
     const before = app.layout(selector)!;
     expect(before).toBeTruthy();
     if (boundaryCanary) {
-      expect(Math.abs(before.width - 543)).toBeLessThanOrEqual(0.51);
-      if (!(await realPlatform(app))) expect(before.height).toBe(154);
+      expect(Math.abs(before.width - 576)).toBeLessThanOrEqual(0.51);
+      if (!(await realPlatform(app))) expect(before.height).toBe(161);
     }
 
     await app.rightClick(selector);

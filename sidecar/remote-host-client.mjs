@@ -93,12 +93,16 @@ export class RemoteHostControl {
   static async connect(dataDir, timeoutMs = 3_000) {
     const record = readHostControl(dataDir);
     if (!record) throw new Error("no standalone remote host is running");
+    return RemoteHostControl.connectRecord(record, timeoutMs);
+  }
+
+  static async connectRecord(record, timeoutMs, hello = {}) {
     const socket = net.createConnection({ host: "127.0.0.1", port: record.port });
     socket.on("error", () => {});
     const control = new RemoteHostControl(socket, record);
     await new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
-        control.close();
+        socket.destroy();
         reject(new Error("standalone remote host did not answer"));
       }, timeoutMs);
       timer.unref?.();
@@ -112,16 +116,17 @@ export class RemoteHostControl {
         if (msg.type === "hello") {
           clearTimeout(timer);
           control.removeLineHandler(onLine);
+          control.hello = msg;
           resolve();
         }
       };
       control.onLine(onLine);
-      socket.once("error", () => {
+      socket.once("close", () => {
         clearTimeout(timer);
         reject(new Error("standalone remote host could not be reached"));
       });
       socket.on("connect", () => {
-        socket.write(`${JSON.stringify({ type: "hello", token: record.token })}\n`);
+        control.send({ type: "hello", token: record.token, ...hello });
       });
     });
     return control;

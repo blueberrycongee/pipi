@@ -70,24 +70,34 @@ test("end-to-end performance benchmark: 120-session sidebar open and switching",
   // disabled there and becomes enabled once the first saved session is active.
   // That one semantic menu change is not session-switch churn. Cross it once,
   // let the debounce settle, then measure the ten like-for-like switches.
-  await app.press("id:sidebar-recents >> text:Perf task 0");
-  await app.waitUntil(() => app.texts().includes("Here is the plan."));
+  const prompt = (index: number) => `label:Conversation >> text:Perf task ${index}`;
+  const switchTo = async (index: number) => {
+    await app.press(`id:sidebar-recents >> text:Perf task ${index}`);
+    await app.waitUntil(() => app.shows(prompt(index)) && app.shows("label:Conversation >> text:Here is the plan."));
+  };
+  await switchTo(0);
   await app.wait(180);
   const menuInstallsBeforeSwitches = Number(app.storage()["harness.menuInstalls"] ?? 0);
   const switchTimes: number[] = [];
+  let previous = 0;
   // Only rows inside the virtual viewport are pressable now — by design. Ten
   // real switches across those visible sessions exercise the same shell/menu
   // invalidation path without scrolling the benchmark into a different test.
   for (let i = 0; i < 10; i++) {
     const index = (i % 3) + 1;
     const at = now();
-    await app.press(`id:sidebar-recents >> text:Perf task ${index}`);
-    await app.waitUntil(() => app.texts().includes("Here is the plan."));
+    await switchTo(index);
     switchTimes.push(now() - at);
+    expect(app.count(prompt(previous))).toBe(0);
+    previous = index;
   }
+  await app.wait(180);
   const menuInstallsAfterSwitches = Number(app.storage()["harness.menuInstalls"] ?? 0);
   const bootEvents = JSON.parse(app.storage()["harness.bootEvents"] ?? "[]") as { name: string; at: number }[];
   const initialBootEnd = bootEvents.findIndex((event) => event.name === "launch:afterFinishFresh");
+  const start = bootEvents.find((event) => event.name === "boot:start");
+  const appBootMs = start && initialBootEnd >= 0 ? fmt(bootEvents[initialBootEnd].at - start.at) : undefined;
+  expect(appBootMs).toBeDefined();
   console.log(`PERF_PROBE ${JSON.stringify({ bootMs: fmt(bootMs), openResolveMs: fmt(openResolveMs), mountedRows, menuInstallsAtBoot, menuInstallsBeforeSwitches, menuInstallsAfterSwitches, sidebar: JSON.parse(app.storage()["harness.sidebarMetrics"] ?? "{}"), timeline: JSON.parse(app.storage()["harness.timeline"] ?? "{}"), bootEvents: initialBootEnd >= 0 ? bootEvents.slice(0, initialBootEnd + 1) : bootEvents, menuLog: JSON.parse(app.storage()["harness.menuInstallLog"] ?? "[]") })}`);
   // v0.2.75's measured same-harness baseline was 2241ms (blueprint). Require
   // the structural -40% boot improvement rather than a noisy absolute target.
@@ -95,5 +105,5 @@ test("end-to-end performance benchmark: 120-session sidebar open and switching",
   expect(mountedRows).toBeLessThanOrEqual(40);
   expect(menuInstallsAtBoot).toBeLessThanOrEqual(2);
   expect(menuInstallsAfterSwitches).toBe(menuInstallsBeforeSwitches);
-  console.log(`PERF_UI ${JSON.stringify({ sessions: sessions.length, bootMs: fmt(bootMs), openResolveMs: fmt(openResolveMs), mountedRows, menuInstallsAtBoot, menuInstallsBeforeSwitches, menuInstallsAfterSwitches, sessionSwitchMs: { median: fmt(median(switchTimes)), max: fmt(Math.max(...switchTimes)) }, samples: switchTimes.map(fmt) })}`);
+  console.log(`PERF_UI ${JSON.stringify({ sessions: sessions.length, bootMs: fmt(bootMs), appBootMs, openResolveMs: fmt(openResolveMs), mountedRows, menuInstallsAtBoot, menuInstallsBeforeSwitches, menuInstallsAfterSwitches, sessionSwitchMs: { median: fmt(median(switchTimes)), max: fmt(Math.max(...switchTimes)) }, samples: switchTimes.map(fmt) })}`);
 });

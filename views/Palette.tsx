@@ -82,7 +82,7 @@ import {
 import { backend } from "../store/backend";
 import { openOnboarding } from "../store/onboarding";
 import { docAt, docTabTitle, flushDoc, notes, revealDoc, revealDocsFolder } from "../store/docs";
-import { appearance, codeSize, readingSize, recentWorkspaces, resetFontSizes, setAppearance, setFontSize, uiSize } from "../store/prefs";
+import { appearance, codeSize, PALETTE_VISIT_LIMIT, readingSize, recentWorkspaces, resetFontSizes, setAppearance, setFontSize, uiSize } from "../store/prefs";
 import { openAutomations } from "../store/triggers";
 import {
   addDocToTab,
@@ -100,7 +100,7 @@ import { focusPane, focusPaneSurface, isSplitOpen, openSplit, revealGroupChat, s
 import { groups } from "../store/groups";
 import { AGENT_LOGO_IDS, AgentLogo } from "../ui/AgentLogo";
 import { Icon, type IconName } from "../ui/Icon";
-import { FloatingLayer } from "../ui/motion";
+import { FLOATING_LAYER_TIMING, FloatingLayer } from "../ui/Reveal";
 import { runtimeModeIcon, runtimeModeText, thinkingText, tr, tf } from "../lib/i18n";
 import { GLASS_SURFACE_WASH, PRESS, surfaceForOs } from "../ui/styles";
 import { uiHeight, uiIconSize, uiType } from "../ui/typography";
@@ -247,9 +247,20 @@ function askPip(text: string) {
   });
 }
 
+const query = signal("");
+
+export function searchPalette(text: string) {
+  query.set(text);
+  setPaletteOpen(true);
+}
+
 /** The command palette: every action, session, model and thinking level, one search away. */
-export function Palette() {
-  const query = signal("");
+export function Palette(props: { visit: () => number }) {
+  const stepMs = FLOATING_LAYER_TIMING.openMs / (PALETTE_VISIT_LIMIT - 1);
+  const openMs = () => {
+    const visit = props.visit();
+    return visit ? Math.round((PALETTE_VISIT_LIMIT - visit) * stepMs) : 0;
+  };
   const highlighted = signal<string | null>(null);
   const actions = computed<Action[]>((): Action[] => {
     const model = sessionState()?.model;
@@ -912,6 +923,7 @@ export function Palette() {
   return (
     <FloatingLayer
       open={isPaletteOpen()}
+      openMs={openMs()}
       onClose={close}
       closeLabel={tr("Close command palette", "关闭命令面板")}
       frameClass="items-center px-4 pb-6 pt-28"

@@ -16,14 +16,18 @@ const LIST_FIELDS = ["kind", "id", "agent", "name", "firstMessage", "titleFirstM
 const withHome = async (fn) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-list-light-"));
   const before = process.env.PI_CODING_AGENT_DIR;
+  const home = process.env.PIPI_HOME;
   const beforeSessions = process.env.PI_CODING_AGENT_SESSION_DIR;
   process.env.PI_CODING_AGENT_DIR = dir;
+  process.env.PIPI_HOME = path.join(dir, "pipi");
   delete process.env.PI_CODING_AGENT_SESSION_DIR;
   try {
     return await fn(dir);
   } finally {
     if (before === undefined) delete process.env.PI_CODING_AGENT_DIR;
     else process.env.PI_CODING_AGENT_DIR = before;
+    if (home === undefined) delete process.env.PIPI_HOME;
+    else process.env.PIPI_HOME = home;
     if (beforeSessions === undefined) delete process.env.PI_CODING_AGENT_SESSION_DIR;
     else process.env.PI_CODING_AGENT_SESSION_DIR = beforeSessions;
     fs.rmSync(dir, { recursive: true, force: true });

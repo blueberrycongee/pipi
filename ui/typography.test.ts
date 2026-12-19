@@ -79,21 +79,21 @@ test("reading body line height is explicit integer points and follows the readin
 test("bubble typography uses the platform's compact integer chat grid across the reading scale", () => {
   resetFontSizes();
   const desktop = platform.desktop;
-  expect(bubbleLineHeight()).toBe(desktop ? 20 : 22);
-  expect(bubbleLeading()).toBe(desktop ? "leading-[20px]" : "leading-[22px]");
-  expect(bubbleType()).toBe(desktop ? "text-md leading-[20px]" : "text-[16px]/[22px]");
+  expect(bubbleLineHeight()).toBe(desktop ? 21 : 22);
+  expect(bubbleLeading()).toBe(desktop ? "leading-[21px]" : "leading-[22px]");
+  expect(bubbleType()).toBe(desktop ? "text-md leading-[21px]" : "text-[16px]/[22px]");
   expect(inlineCodeSize()).toBe(12);
 
   const expected: Record<number, { bubble: number; reading: number; code: number }> = desktop
     ? {
-        12: { bubble: 17, reading: 20, code: 10 },
+        12: { bubble: 18, reading: 20, code: 10 },
         13: { bubble: 19, reading: 21, code: 11 },
-        14: { bubble: 20, reading: 23, code: 12 },
-        15: { bubble: 21, reading: 24, code: 13 },
-        16: { bubble: 23, reading: 26, code: 14 },
-        18: { bubble: 26, reading: 29, code: 15 },
-        20: { bubble: 29, reading: 33, code: 17 },
-        22: { bubble: 31, reading: 36, code: 19 },
+        14: { bubble: 21, reading: 23, code: 12 },
+        15: { bubble: 22, reading: 24, code: 13 },
+        16: { bubble: 24, reading: 26, code: 14 },
+        18: { bubble: 27, reading: 29, code: 15 },
+        20: { bubble: 30, reading: 33, code: 17 },
+        22: { bubble: 33, reading: 36, code: 19 },
       }
     : {
         12: { bubble: 19, reading: 20, code: 10 },
@@ -114,7 +114,7 @@ test("bubble typography uses the platform's compact integer chat grid across the
       expect(Number.isInteger(bubbleLineHeight())).toBe(true);
       expect(Number.isInteger(readingLineHeight())).toBe(true);
     }
-    expect(bubbleType()).toBe(desktop ? "text-[22px]/[1.57] leading-[31px]" : "text-[25px]/[34px]");
+    expect(bubbleType()).toBe(desktop ? "text-[22px]/[1.57] leading-[33px]" : "text-[25px]/[34px]");
   } finally {
     resetFontSizes();
   }

@@ -40,7 +40,9 @@ pipi discovers the agents already on your machine. **Twenty harnesses** are buil
 
 ## Pip, and more Super Agents
 
-Pip is the default Super Agent, listed first in the sidebar. It is not a new assistant every time you start a task, but a steady colleague: `PERSONA.md` says who it is (and is yours to edit), while `MEMORY.md` is the notebook it keeps across conversations.
+Pip is your default Super Agent. Edit `PERSONA.md` to set how it works. pipi keeps long-term memories on your computer.
+
+In the narrow sidebar, new assistants appear at the top. Drag avatars to reorder them independently of pins in the wide sidebar. Ask Pip to change an idle colleague’s model or delete a custom assistant. Deletion requires confirmation on your desktop.
 
 You can create more Super Agents. Each one gets its own folder, name, avatar, and coat, plus its own engine, model, thinking level, and model configuration. Pip the little ghost has **14 cat and dog coats** in all: seven cats and seven dogs.
 

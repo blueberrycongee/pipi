@@ -114,7 +114,7 @@ test("a Pip wake reply inserted above a flying user send keeps tail-follow and t
 }, 120000);
 
 test("Pip growth never pulls a reader out of history, and their own send glides back into tail-follow", async () => {
-  const app = await openPip();
+  const app = await openPip({ "harness.pace": "40" });
 
   await app.type("label:Message", "steps free-reading guard");
   await app.submit("label:Message");

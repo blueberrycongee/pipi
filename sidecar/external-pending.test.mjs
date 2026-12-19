@@ -25,7 +25,7 @@ function startBridge(t, runtimeMode, fakeEnv = {}) {
     runtimeMode,
     customAgent: { id: "fake-acp", name: "Fake ACP", command: process.execPath, args: [FAKE_ACP] },
   };
-  const env = { ...process.env, PI_CODING_AGENT_DIR: path.join(home, "agent"), FAKE_ACP_TICK_MS: "40", ...fakeEnv };
+  const env = { ...process.env, PIPI_HOME: path.join(home, "pipi"), PI_CODING_AGENT_DIR: path.join(home, "agent"), FAKE_ACP_TICK_MS: "40", ...fakeEnv };
   delete env.PI_CODING_AGENT_SESSION_DIR;
   const child = spawn(process.execPath, [BRIDGE, JSON.stringify(config)], { cwd: home, env, stdio: ["pipe", "pipe", "ignore"] });
   t.after(() => child.kill());

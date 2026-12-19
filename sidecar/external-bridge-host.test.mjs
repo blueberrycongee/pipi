@@ -363,7 +363,7 @@ test("one malformed session is isolated inside the host, siblings continue, and 
   const cwd = path.join(tmp, "work");
   fs.mkdirSync(cwd, { recursive: true });
   const host = spawn(process.execPath, [path.join(__dirname, "external-bridge-host.mjs")], {
-    env: { ...process.env, PIPI_EXTERNAL_HOST_IDLE_MS: "250", PI_CODING_AGENT_DIR: path.join(tmp, "agent"), HOME: tmp },
+    env: { ...process.env, PIPI_EXTERNAL_HOST_IDLE_MS: "250", PIPI_HOME: path.join(tmp, "pipi"), PI_CODING_AGENT_DIR: path.join(tmp, "agent"), HOME: tmp },
     stdio: ["pipe", "pipe", "ignore"],
   });
   t.after(() => {
@@ -426,7 +426,7 @@ test("an open during the idle countdown cancels host exit and carries an opened 
   const cwd = path.join(tmp, "work");
   fs.mkdirSync(cwd, { recursive: true });
   const host = spawn(process.execPath, [path.join(__dirname, "external-bridge-host.mjs")], {
-    env: { ...process.env, PIPI_BRIDGE_IDLE_EXIT_MS: "220", PIPI_EXTERNAL_HOST_IDLE_MS: "", PI_CODING_AGENT_DIR: path.join(tmp, "agent"), HOME: tmp },
+    env: { ...process.env, PIPI_BRIDGE_IDLE_EXIT_MS: "220", PIPI_EXTERNAL_HOST_IDLE_MS: "", PIPI_HOME: path.join(tmp, "pipi"), PI_CODING_AGENT_DIR: path.join(tmp, "agent"), HOME: tmp },
     stdio: ["pipe", "pipe", "ignore"],
   });
   t.after(() => {
@@ -516,7 +516,7 @@ test("stale bridge generations cannot close or write into a replacement session"
   const cwd = path.join(tmp, "work");
   fs.mkdirSync(cwd, { recursive: true });
   const host = spawn(process.execPath, [path.join(__dirname, "external-bridge-host.mjs")], {
-    env: { ...process.env, PIPI_BRIDGE_IDLE_EXIT_MS: "0", PIPI_EXTERNAL_HOST_IDLE_MS: "", PI_CODING_AGENT_DIR: path.join(tmp, "agent"), HOME: tmp },
+    env: { ...process.env, PIPI_BRIDGE_IDLE_EXIT_MS: "0", PIPI_EXTERNAL_HOST_IDLE_MS: "", PIPI_HOME: path.join(tmp, "pipi"), PI_CODING_AGENT_DIR: path.join(tmp, "agent"), HOME: tmp },
     stdio: ["pipe", "pipe", "ignore"],
   });
   t.after(() => {

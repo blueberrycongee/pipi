@@ -1331,6 +1331,7 @@ export function chatRowsExpansion(): (rows: readonly DisplayRow[], lastRowId: st
   let lastOutput: ChatRow[] = [];
   let cumulative: number[] = [];
   let lastKey = "";
+  let streamingAt = -1;
   /** Where the previous frame's `lastRowId` sat: a new tail row moves the held-actions seat. */
   let prevLastIdx = -1;
   /** The previous frame's `lastRowId` itself: `reuseArrays` rewrites `lastInput` in place, so its slots no longer say what last frame held. */
@@ -1343,27 +1344,19 @@ export function chatRowsExpansion(): (rows: readonly DisplayRow[], lastRowId: st
     // A streaming text row's pacer reveals more of it on drain ticks without
     // the transcript publishing a new array: the same rows then carry no change
     // hint at all, and only re-entering `proseRows` reads the newly shown text.
-    let streamingAt = -1;
-    for (let at = 0; at < rows.length; at++) {
-      const row = rows[at];
-      if (row.kind === "text" && row.streaming) {
-        streamingAt = at;
-        break;
-      }
-    }
+    const hinted = displayRowsChangeIndex(rows);
     // Same array is not the same frame: a zero-copy producer rewrites its
     // published array in place, so only a cleared change hint proves the rows
     // still read as they did. Without it a streamed reply's growth stayed out
     // of the list until the run settled and the array was finally handed back
     // as a new one (a reply frozen mid-word, its follow-up turn starting early).
-    if (rows === lastInput && key === lastKey && streamingAt < 0 && displayRowsChangeIndex(rows) === undefined && rows.at(-1)?.id === prevLastId) return lastOutput;
+    if (rows === lastInput && key === lastKey && streamingAt < 0 && hinted === undefined && rows.at(-1)?.id === prevLastId) return lastOutput;
     let prefix = 0;
     const shared = Math.min(rows.length, lastInput?.length ?? 0);
     if (key !== lastKey) {
       prefix = 0;
     } else {
-      const hinted = displayRowsChangeIndex(rows);
-      if (rows === lastInput && hinted !== undefined && hinted <= shared) prefix = hinted;
+      if (rows === lastInput) prefix = Math.min(hinted ?? shared, shared);
       else while (prefix < shared && rows[prefix] === lastInput![prefix]) prefix++;
       // The seat moved to a new tail row: the row it left loses its held
       // actions, so re-expand from where it sat (never before the hint). The
@@ -1384,6 +1377,7 @@ export function chatRowsExpansion(): (rows: readonly DisplayRow[], lastRowId: st
     // An actively streaming row must re-enter `proseRows` on every pacer drain
     // tick even when nothing else about the frame moved.
     if (streamingAt >= 0) prefix = Math.min(prefix, streamingAt);
+    streamingAt = -1;
     const storedPrefixOut = prefix > 0 && cumulative.length >= prefix ? cumulative[prefix - 1] : 0;
     const prefixOut = storedPrefixOut + shift;
     const parts: (readonly ChatRow[])[] = [];
@@ -1394,6 +1388,7 @@ export function chatRowsExpansion(): (rows: readonly DisplayRow[], lastRowId: st
     let seatIdx = -1;
     for (let idx = prefix; idx < rows.length; idx++) {
       const row = rows[idx];
+      if (streamingAt < 0 && row.kind === "text" && row.streaming) streamingAt = idx;
       if (row.id === lastRowId) seatIdx = idx;
       const toProse = (textRow: Extract<DisplayRow, { kind: "text" }>) => (proseBucket !== undefined ? proseRows(textRow, proseBucket) : cachedProseRows(textRow));
       let part: readonly ChatRow[];
@@ -2023,6 +2018,7 @@ export function Chat(props?: { onAttachImage?: () => void; onAttachFile?: () => 
   const stage = signal<Screen | undefined>(untracked(hero) ? untracked(screen) : undefined);
   /** Suppresses `Stage` enter-stagger when switching directly into an empty session or persona. */
   const heroInstant = signal(false);
+  const stageInset = () => platform.desktop && isSplitOpen() ? 20 : 24;
   let paneWidth = 0;
   let paneHeight = 0;
   const viewHeight = signal(0);
@@ -3703,8 +3699,8 @@ export function Chat(props?: { onAttachImage?: () => void; onAttachFile?: () => 
                           }
                           class="flex-1"
                           contentStyle={{
-                            paddingLeft: platform.desktop ? 24 : Math.max(24, safeArea().left),
-                            paddingRight: platform.desktop ? 24 : Math.max(24, safeArea().right),
+                            paddingLeft: platform.desktop ? stageInset() : Math.max(24, safeArea().left),
+                            paddingRight: platform.desktop ? stageInset() : Math.max(24, safeArea().right),
                             paddingTop: platform.desktop
                               ? topVeilHeight(surface.persona) + (props?.topInset ?? 0)
                               : topBarHeight() + (props?.topInset ?? 0) + (surface.persona ? personaHeaderClearance() : wallpaper() && !HEADER_BAND ? TRANSCRIPT_HEAD_FADE : 12),
@@ -3868,7 +3864,7 @@ export function Chat(props?: { onAttachImage?: () => void; onAttachFile?: () => 
           paneWidth = e.bounds.size.width;
           paneHeight = e.bounds.size.height;
           viewHeight.set(Math.round(e.bounds.size.height));
-          setThrowPaneSize(e.bounds.size.width, e.bounds.size.height);
+          setThrowPaneSize(e.bounds.size.width, e.bounds.size.height, undefined, stageInset());
           if (!resizeBurstActive() || pipReplyTarget() || pipLongPressTarget() || pipMessageMenu()) bumpReplyFocusTrack();
         }}
       >
@@ -3911,6 +3907,7 @@ export function Chat(props?: { onAttachImage?: () => void; onAttachFile?: () => 
           </View>
           {platform.desktop ? (
             <Composer
+              edgePadding={isSplitOpen() ? "px-5" : undefined}
               personaName={() => (visualPersona() ? visualPersonaName() : undefined)}
               working={visualWorking}
               holdPresentation={() => presentation().holdingOutgoing}

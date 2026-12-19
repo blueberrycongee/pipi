@@ -115,11 +115,6 @@ export function readingLeading(token: FontToken = "md"): string {
   return `leading-[${readingLineHeight(token)}px]`;
 }
 
-/**
- * Chat-bubble reading typography on phones: starts at a comfortable 16pt/22px
- * instead of the desktop's denser 14pt/20px bubble size, while user type
- * settings keep scaling the whole ladder.
- */
 function mobileBubbleMetrics(token: FontToken = "md"): { size: number; leading: number } {
   const mobileBodyBoost = 16 / scale.md[0];
   const ratio = (readingSize() / FONT_SIZES.reading.default) * mobileBodyBoost;
@@ -129,10 +124,11 @@ function mobileBubbleMetrics(token: FontToken = "md"): { size: number; leading: 
   return { size, leading };
 }
 
-/** Chat bubble line height in integer points (`20px` at 14pt desktop default; `22px` at 16pt mobile default). */
+export const desktopBubbleLineHeight = (size: number) => Math.floor(size * 1.5);
+
 export function bubbleLineHeight(token: FontToken = "md"): number {
   if (!platform.desktop) return mobileBubbleMetrics(token).leading;
-  return Math.round(readingFontSize(token) * 1.43);
+  return desktopBubbleLineHeight(readingFontSize(token));
 }
 
 /** `bubbleLineHeight` as a Tailwind class. */
@@ -140,7 +136,6 @@ export function bubbleLeading(token: FontToken = "md"): string {
   return `leading-[${bubbleLineHeight(token)}px]`;
 }
 
-/** Reading type locked to the compact integer chat-bubble line grid (`14/20` desktop, `16/22` mobile). */
 export function bubbleType(token: FontToken = "md"): string {
   if (!platform.desktop) {
     const { size, leading } = mobileBubbleMetrics(token);

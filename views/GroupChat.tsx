@@ -4,7 +4,7 @@ import * as fs from "fs/promises";
 import { Button as BaseButton, Input } from "nsh/base";
 import { Menu, type MenuItem } from "nsh/desktop";
 import { activeLanguage, tf, tr } from "../lib/i18n";
-import { centeredBoxLeftInSafeSpan, chatStage, compactLayout, paneTopInset, pipBubbleCaps, SMS_USER_BUBBLE_CAPS, TITLE_BAR_HEIGHT, titleBarArea, titleBarRightPadding, topVeilHeight, type TopChromeSafeSpan } from "../lib/layout";
+import { centeredBoxLeftInSafeSpan, chatStage, compactLayout, paneTopInset, smsUserBubbleCaps, TITLE_BAR_HEIGHT, titleBarArea, titleBarRightPadding, topVeilHeight, type TopChromeSafeSpan } from "../lib/layout";
 import { effectiveTitleBarBottom } from "../lib/platform-chrome";
 import { findInGroupMessages, type FindMatchState, type GroupFindMatch } from "../lib/find-in-chat";
 import {
@@ -432,13 +432,12 @@ function GroupUserBubble(props: {
   last: () => boolean;
   throwSurface: ReturnType<typeof createSmsThrowSurface>;
 }) {
-  const [outer, inner] = SMS_USER_BUBBLE_CAPS;
   const rich = computed(() => hasUserMarkdown(props.message.text));
   const splitMentions = (text: string) => splitMentionSegments(text, props.members(), props.message.mentions);
   const segments = computed(() => (rich() ? [] : splitMentionSegments(props.message.text, props.members(), props.message.mentions)));
   return (
-    <View class={`${outer} justify-end`}>
-      <View class={`${inner} items-end`}>
+    <View class={`${smsUserBubbleCaps()[0]} justify-end`}>
+      <View class={`${smsUserBubbleCaps()[1]} items-end`}>
         <SmsOutgoingBubble
           testID="group-user-bubble"
           rowId={() => props.message.id}
@@ -951,6 +950,8 @@ export function GroupChat(props: { groupId: string; pane?: "primary" | "split"; 
 
 function GroupChatInner(props: { groupId: string; pane?: "primary" | "split"; isSplit?: boolean }) {
   const splitPane = props.isSplit ?? props.pane === "split";
+  const inSplit = () => splitPane || (platform.desktop && isSplitOpen());
+  const edgePadding = () => inSplit() ? "px-5" : !platform.desktop && compactLayout() ? "px-3" : "px-6";
   const group = () => groupById(props.groupId);
   const visibleMessages = computed(() => (group()?.messages ?? []).filter((message) => message.role === "user" || message.role === "assistant"));
   const surfaceVisible = () =>
@@ -1110,7 +1111,7 @@ function GroupChatInner(props: { groupId: string; pane?: "primary" | "split"; is
   const transcriptMaskImage = computed(() => transcriptMask(settledPaneHeight(), topVeilHeight(true), foot().edge, !HEADER_BAND));
 
   effect(() => {
-    setThrowPaneSize(innerPaneWidth(), innerPaneHeight(), throwSurface, splitPane ? 20 : 24);
+    setThrowPaneSize(innerPaneWidth(), innerPaneHeight(), throwSurface, inSplit() ? 20 : 24);
   });
   effect(() => {
     noteThrowFootEnd(composerHeight() + 12, throwSurface);
@@ -1585,7 +1586,7 @@ function GroupChatInner(props: { groupId: string; pane?: "primary" | "split"; is
         contentStyle={{
           paddingTop: topVeilHeight(true),
           paddingBottom: bottomClearance(),
-          paddingHorizontal: splitPane ? 20 : 24,
+          paddingHorizontal: inSplit() ? 20 : 24,
         }}
       >
         <View class={chatStage(true)}>
@@ -1643,7 +1644,7 @@ function GroupChatInner(props: { groupId: string; pane?: "primary" | "split"; is
   const mentionPopup = (
     <If when={mentionOpen()}>
       <Overlay onCancel={dismissMention} class="pointer-events-none" />
-      <View class={`pointer-events-none absolute inset-x-0 bottom-full z-30 mb-2 ${splitPane ? "px-5" : compactLayout() ? "px-3" : "px-6"}`}>
+      <View class={`pointer-events-none absolute inset-x-0 bottom-full z-30 mb-2 ${edgePadding()}`}>
         <View
           testID="group-mention-popup"
           role="listbox"
@@ -1691,9 +1692,9 @@ function GroupChatInner(props: { groupId: string; pane?: "primary" | "split"; is
             composerHeight.set(next);
           }}
         >
-          <Composer store={composerStore} edgePadding={splitPane ? "px-5" : undefined} />
+          <Composer store={composerStore} edgePadding={inSplit() ? "px-5" : undefined} />
           <If when={sendError()}>
-            <View class={`${splitPane ? "px-5" : compactLayout() ? "px-3" : "px-6"} pt-1.5`}>
+            <View class={`${edgePadding()} pt-1.5`}>
               <View class={chatStage(true)}>
                 <Text testID="group-send-error" class={`${uiType("xs")} text-destructive`}>{sendError()}</Text>
               </View>

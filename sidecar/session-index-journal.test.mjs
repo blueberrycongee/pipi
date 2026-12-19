@@ -12,12 +12,16 @@ import { indexDeltaPath, indexEntry, indexPath, loadIndex, saveIndex } from "./s
 const withAgentDir = async (fn) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-index-journal-"));
   const before = process.env.PI_CODING_AGENT_DIR;
-  process.env.PI_CODING_AGENT_DIR = dir;
+  const home = process.env.PIPI_HOME;
+  process.env.PI_CODING_AGENT_DIR = path.join(dir, "agent");
+  process.env.PIPI_HOME = dir;
   try {
     return await fn(dir);
   } finally {
     if (before === undefined) delete process.env.PI_CODING_AGENT_DIR;
     else process.env.PI_CODING_AGENT_DIR = before;
+    if (home === undefined) delete process.env.PIPI_HOME;
+    else process.env.PIPI_HOME = home;
     fs.rmSync(dir, { recursive: true, force: true });
   }
 };

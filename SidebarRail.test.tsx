@@ -2,8 +2,7 @@ import { expect, open, test } from "nsh/test";
 import type { App } from "nsh/test";
 import { SIDEBAR_RAIL_WIDTH } from "./lib/layout";
 import { countOpacityValleys, SWITCH_PATIENCE_MS } from "./lib/session-switch";
-import { placePersona } from "./lib/persona-grid";
-import { railSlotLayout, railTargetIndex, reorderRailPersonas } from "./views/rail-drag";
+import { railSlotLayout, railTargetIndex } from "./views/rail-drag";
 import {
   NSH_TITLEBAR_LEFT_GAP,
   SIDEBAR_COLLAPSE_PULL,
@@ -429,9 +428,8 @@ test("dragging the sash snaps full <-> 92pt rail <-> hidden, and double-clicking
   await app.waitUntil(() => storedPrefs(app).sidebarOpen === false);
 });
 
-// ── Narrow rail vertical drag-to-reorder & bidirectional sync ───────────────
-
-const railSelectorOf = (id: string) => (id === "default" ? "id:sidebar-rail-pip" : `id:sidebar-rail-persona-${id}`);
+const railSelectorOf = (id: string) =>
+  id.startsWith("group:") ? `id:rail-group-${id.slice(6)}` : id === "default" ? "id:sidebar-rail-pip" : `id:sidebar-rail-persona-${id}`;
 const fullSelectorOf = (id: string) => (id === "default" ? "id:sidebar-pip" : `id:sidebar-persona-${id}`);
 
 const railIdsByY = (app: App, ids: string[]) =>
@@ -464,151 +462,95 @@ async function holdOrDrag(app: App, selector: string, by: { x: number; y: number
   }
 }
 
-test("reorderRailPersonas handles all pinned/listed boundary transitions with zero snap-back", () => {
-  // 1. Reorder within pinned region (k = 3).
-  const pinDown = reorderRailPersonas(["a", "b", "c"], ["d", "e"], "a", 2);
-  expect(pinDown).toEqual({
-    changed: true,
-    pinned: ["b", "c", "a"],
-    listed: ["d", "e"],
-    order: ["b", "c", "a", "d", "e"],
-    target: { zone: "grid", index: 2 },
-  });
-  expect(placePersona(["a", "b", "c"], ["d", "e"], "a", pinDown.target!)).toEqual({
-    pinned: pinDown.pinned,
-    listed: pinDown.listed,
-  });
+const railOrderKey = "pipi.rail-order.v1";
+const storedRailOrder = (app: App) => JSON.parse(app.storage()[railOrderKey] ?? "null")?.ids as string[] | undefined;
 
-  const pinUp = reorderRailPersonas(["a", "b", "c"], ["d", "e"], "c", 0);
-  expect(pinUp).toEqual({
-    changed: true,
-    pinned: ["c", "a", "b"],
-    listed: ["d", "e"],
-    order: ["c", "a", "b", "d", "e"],
-    target: { zone: "grid", index: 0 },
-  });
+test("new Super Agents lead the whole scrolled rail and retain their order on reopen without changing the grid", async () => {
+  const now = Date.now();
+  const ids = ["default", ...Array.from({ length: 10 }, (_, i) => `agent-${i}`)];
+  const sessions = ids.map((id, i) => personaSeed(id, id, now - 60_000 + i));
+  const group = { id: "crew", name: "Crew", memberPersonaIds: ["default", "agent-1"], defaultPersonaId: "default", messages: [], createdAt: now, updatedAt: now, unreadCount: 0 };
+  const pins = ["agent-1", "group:crew"];
+  const prefs = { pinnedPersonalAgentIds: pins, personaOrder: [...ids].reverse() };
+  const data = () => ({ "harness.daemonSessions": JSON.stringify(sessions), "harness.groups": JSON.stringify([group]) });
+  const app = await launchRail("welcome", prefs, data());
+  await app.waitFor("id:rail-group-crew");
+  const expected = [...pins, ...prefs.personaOrder.filter((id) => !pins.includes(id))];
+  expect(railIdsByY(app, expected)).toEqual(expected);
+  expect(storedRailOrder(app)).toEqual(expected);
+  await app.rightClick("id:rail-group-crew");
+  const labels = app.menu()!.map((item) => item.label);
+  expect(labels).not.toContain("Remove from Grid");
+  expect(labels).not.toContain("Pin to Grid");
+  expect(labels).toContain("Split Left");
+  expect(labels).toContain("Rename…");
+  expect(labels).toContain("Disband Group…");
+  await app.closeMenu();
 
-  // 2. Reorder within listed region (both k = 0 and k > 0).
-  const listOnly = reorderRailPersonas([], ["a", "b", "c"], "c", 0);
-  expect(listOnly).toEqual({
-    changed: true,
-    pinned: [],
-    listed: ["c", "a", "b"],
-    order: ["c", "a", "b"],
-    target: { zone: "list", index: 0 },
-  });
+  const firstY = app.layout(railSelectorOf(expected[0]))!.y;
+  for (const name of ["Nova", "Luna"]) {
+    await app.scroll("id:sidebar-rail-scroll", 5000);
+    await app.wait(400);
+    expect(app.layout(railSelectorOf(expected[0]))!.y).toBeLessThan(0);
+    await app.press("id:sidebar-rail-add");
+    await app.press("id:create-menu-agent");
+    await app.waitFor("id:persona-create-form");
+    await app.type("id:persona-name-input", name);
+    await app.press("id:create-submit");
+    const id = name.toLowerCase();
+    expected.unshift(id);
+    await app.waitUntil(() => same(storedRailOrder(app), expected));
+    await app.wait(400);
+    expect(railIdsByY(app, expected)).toEqual(expected);
+    expect(app.layout(railSelectorOf(id))!.y).toBe(firstY);
+    expect(app.layout(railSelectorOf(id))!.clipped).toBe(false);
+    expect(storedPrefs(app).pinnedPersonalAgentIds).toEqual(pins);
+    expect(storedPrefs(app).personaOrder).toEqual(prefs.personaOrder);
+    sessions.push(personaSeed(id, name, Date.now()));
+  }
+  const reopened = await launchRail("welcome", prefs, { ...data(), [railOrderKey]: app.storage()[railOrderKey]! });
+  await reopened.waitFor("id:rail-group-crew");
+  expect(railIdsByY(reopened, expected)).toEqual(expected);
+  expect(reopened.layout("id:sidebar-rail-persona-luna")!.y).toBe(firstY);
+});
 
-  const listAfterPins = reorderRailPersonas(["a", "b"], ["c", "d", "e"], "e", 2);
-  expect(listAfterPins).toEqual({
-    changed: true,
-    pinned: ["a", "b"],
-    listed: ["e", "c", "d"],
-    order: ["a", "b", "e", "c", "d"],
-    target: { zone: "list", index: 0 },
+test("offline Super Agents precede existing rail tiles without promoting renamed or restored history", async () => {
+  const pins = ["pinned"];
+  const prefs = { pinnedPersonalAgentIds: pins, personaOrder: ["default", "known"] };
+  const sessions = [personaSeed("pinned", "Pinned", 10), personaSeed("known", "Known", 20, { createdBy: "s_default" })];
+  const launch = (previous?: App) => launchRail("welcome", previous ? storedPrefs(previous) : prefs, {
+    "harness.daemonSessions": JSON.stringify(sessions),
+    ...(previous ? { [railOrderKey]: previous.storage()[railOrderKey]! } : {}),
   });
-  expect(placePersona(["a", "b"], ["c", "d", "e"], "e", listAfterPins.target!)).toEqual({
-    pinned: listAfterPins.pinned,
-    listed: listAfterPins.listed,
-  });
+  const before = await launch();
+  await before.waitFor("id:sidebar-rail-persona-known");
+  const initial = ["pinned", "default", "known"];
+  expect(railIdsByY(before, initial)).toEqual(initial);
+  expect(storedRailOrder(before)).toEqual(initial);
+  await before.keyboard.press("cmd+b");
+  await before.waitFor("id:sidebar-persona-grid");
+  await before.rightClick("id:sidebar-persona-known");
+  await before.chooseMenuItem("Pin to Grid");
+  const updatedPins = [...pins, "known"];
+  await before.waitUntil(() => same(storedPrefs(before).pinnedPersonalAgentIds, updatedPins));
+  expect(fullGridIds(before, initial)).toEqual(updatedPins);
+  await before.keyboard.press("cmd+b");
+  await before.waitFor("id:sidebar-rail-persona-known");
+  expect(railIdsByY(before, initial)).toEqual(initial);
+  expect(storedRailOrder(before)).toEqual(initial);
 
-  // 3. Drag listed item into pinned region.
-  const listToPinTop = reorderRailPersonas(["a", "b"], ["c", "d"], "d", 0);
-  expect(listToPinTop).toEqual({
-    changed: true,
-    pinned: ["d", "a", "b"],
-    listed: ["c"],
-    order: ["d", "a", "b", "c"],
-    target: { zone: "grid", index: 0 },
-  });
-  expect(placePersona(["a", "b"], ["c", "d"], "d", listToPinTop.target!)).toEqual({
-    pinned: listToPinTop.pinned,
-    listed: listToPinTop.listed,
-  });
-
-  const listToPinMid = reorderRailPersonas(["a", "b"], ["c", "d"], "d", 1);
-  expect(listToPinMid).toEqual({
-    changed: true,
-    pinned: ["a", "d", "b"],
-    listed: ["c"],
-    order: ["a", "d", "b", "c"],
-    target: { zone: "grid", index: 1 },
-  });
-
-  // 4. Drag pinned item into listed region (must offset by k - 1 so final flat order matches).
-  const pinToListMid = reorderRailPersonas(["a", "b", "c"], ["d", "e"], "a", 3);
-  expect(pinToListMid).toEqual({
-    changed: true,
-    pinned: ["b", "c"],
-    listed: ["d", "a", "e"],
-    order: ["b", "c", "d", "a", "e"],
-    target: { zone: "list", index: 1 },
-  });
-  expect(placePersona(["a", "b", "c"], ["d", "e"], "a", pinToListMid.target!)).toEqual({
-    pinned: pinToListMid.pinned,
-    listed: pinToListMid.listed,
-  });
-
-  const pinToListEnd = reorderRailPersonas(["a", "b", "c"], ["d", "e"], "a", 4);
-  expect(pinToListEnd).toEqual({
-    changed: true,
-    pinned: ["b", "c"],
-    listed: ["d", "e", "a"],
-    order: ["b", "c", "d", "e", "a"],
-    target: { zone: "list", index: 2 },
-  });
-  expect(placePersona(["a", "b", "c"], ["d", "e"], "a", pinToListEnd.target!)).toEqual({
-    pinned: pinToListEnd.pinned,
-    listed: pinToListEnd.listed,
-  });
-
-  // Single pinned item dragged down empties the pinned grid cleanly.
-  const lastPinOut = reorderRailPersonas(["a"], ["b", "c"], "a", 1);
-  expect(lastPinOut).toEqual({
-    changed: true,
-    pinned: [],
-    listed: ["b", "a", "c"],
-    order: ["b", "a", "c"],
-    target: { zone: "list", index: 1 },
-  });
-
-  // 5. With 9+ items already pinned: dragging a listed item into the pinned section pins it as a 10th tile without overflow.
-  const ninePins = Array.from({ length: 9 }, (_, i) => `p${i}`);
-  const fullList = ["l0", "l1"];
-  const tenthToTop = reorderRailPersonas(ninePins, fullList, "l0", 0);
-  expect(tenthToTop.changed).toBe(true);
-  expect(tenthToTop.target).toEqual({ zone: "grid", index: 0 });
-  expect(tenthToTop.pinned).toEqual(["l0", ...ninePins]);
-  expect(tenthToTop.pinned.length).toBe(10);
-  expect(tenthToTop.listed).toEqual(["l1"]);
-  expect(tenthToTop.order).toEqual([...tenthToTop.pinned, ...tenthToTop.listed]);
-
-  // Dragging a listed item to the 9th pinned slot (index 8) also pins it as the 10th tile.
-  const tenthToLastPin = reorderRailPersonas(ninePins, fullList, "l1", 8);
-  expect(tenthToLastPin.changed).toBe(true);
-  expect(tenthToLastPin.target).toEqual({ zone: "grid", index: 8 });
-  expect(tenthToLastPin.pinned).toEqual([...ninePins.slice(0, 8), "l1", ninePins[8]]);
-  expect(tenthToLastPin.listed).toEqual(["l0"]);
-  expect(tenthToLastPin.order).toEqual([...tenthToLastPin.pinned, ...tenthToLastPin.listed]);
-
-  // Dragging a listed item within the listed section stays a normal list move.
-  const fullListOnly = reorderRailPersonas(ninePins, fullList, "l1", 9);
-  expect(fullListOnly.target).toEqual({ zone: "list", index: 0 });
-  expect(fullListOnly.pinned).toEqual(ninePins);
-  expect(fullListOnly.listed).toEqual(["l1", "l0"]);
-
-  // Dragging a pinned item out to the end unpins it cleanly.
-  const fullPinOut = reorderRailPersonas(ninePins, fullList, "p0", 10);
-  expect(fullPinOut.target).toEqual({ zone: "list", index: 2 });
-  expect(fullPinOut.pinned).toEqual(ninePins.slice(1));
-  expect(fullPinOut.listed).toEqual(["l0", "l1", "p0"]);
-
-  // 6. Single Super Agent, same-slot no-op, unknown id, and index clamping.
-  expect(reorderRailPersonas([], ["default"], "default", 0).changed).toBe(false);
-  expect(reorderRailPersonas(["default"], [], "default", 0).changed).toBe(false);
-  expect(reorderRailPersonas(["a", "b"], ["c"], "b", 1).changed).toBe(false);
-  expect(reorderRailPersonas(["a", "b"], ["c"], "missing", 0).changed).toBe(false);
-  expect(reorderRailPersonas(["a", "b"], ["c"], "c", -10).order).toEqual(["c", "a", "b"]);
-  expect(reorderRailPersonas(["a", "b"], ["c"], "a", 99).order).toEqual(["b", "c", "a"]);
+  sessions[1] = personaSeed("known", "Renamed", 50, { id: "replacement", agentId: "codex", driver: "codex", createdBy: "s_default" });
+  sessions.push(personaSeed("wechat", "WeChat", 40, { createdBy: "s_default" }), personaSeed("older", "Older", 5), personaSeed("remote", "Remote", 30));
+  const after = await launch(before);
+  await after.waitFor("id:sidebar-rail-persona-wechat");
+  const expected = ["wechat", "remote", ...initial, "older"];
+  expect(railIdsByY(after, expected)).toEqual(expected);
+  expect(storedPrefs(after).pinnedPersonalAgentIds).toEqual(updatedPins);
+  await after.drag("id:sidebar-rail-persona-wechat", { x: 0, y: 90 });
+  await after.wait(400);
+  const reopened = await launch(after);
+  await reopened.waitFor("id:sidebar-rail-persona-remote");
+  expect(railIdsByY(reopened, expected)).toEqual(["remote", "wechat", ...initial, "older"]);
 });
 
 test("railTargetIndex and railSlotLayout compute symmetric slot midpoints and sibling shifts", () => {
@@ -685,13 +627,13 @@ test("vertical drag in SidebarRail reorders Super Agents smoothly, persists, and
   expect(railIdsByY(app, ids)).toEqual(["researcher", "writer", "default"]);
   expect(Math.round(app.layout("id:sidebar-rail-persona-researcher")!.y)).toBe(Math.round(pipStartY));
   expect(app.count("id:sidebar-drag-lift")).toBe(0);
-  await app.waitUntil(() => same(storedPrefs(app).personaOrder, ["researcher", "writer", "default"]));
+  await app.waitUntil(() => same(storedRailOrder(app), ["researcher", "writer", "default"]));
 
   // Drag Writer up to index 0 (-84pt = 1 tile pitch).
   await app.drag("id:sidebar-rail-persona-writer", { x: 0, y: -90 });
   await app.wait(450);
   expect(railIdsByY(app, ids)).toEqual(["writer", "researcher", "default"]);
-  await app.waitUntil(() => same(storedPrefs(app).personaOrder, ["writer", "researcher", "default"]));
+  await app.waitUntil(() => same(storedRailOrder(app), ["writer", "researcher", "default"]));
 
   // Plain click after drag opens the conversation without lingering drag suppression.
   await app.press("id:sidebar-rail-persona-researcher");
@@ -703,10 +645,13 @@ test("vertical drag in SidebarRail reorders Super Agents smoothly, persists, and
   const labels = (app.menu() ?? []).map((entry) => entry.label);
   expect(labels).toContain("Open");
   expect(labels).toContain("Split Right");
-  expect(labels).toContain("Pin to Grid");
+  expect(labels).not.toContain("Pin to Grid");
+  expect(labels).not.toContain("Remove from Grid");
+  expect(labels).toContain("Rename…");
+  expect(labels).toContain("Delete Super Agent…");
 });
 
-test("reordering across pinned and listed in SidebarRail syncs bidirectionally with expanded sidebar without snap-back", async () => {
+test("rail drags survive width changes and never move expanded grid or list entries", async () => {
   const now = Date.now();
   const ids = ["default", "researcher", "writer", "coder"];
   const app = await launchRail(
@@ -724,20 +669,21 @@ test("reordering across pinned and listed in SidebarRail syncs bidirectionally w
   await app.waitFor("id:sidebar-rail-persona-coder");
   expect(railIdsByY(app, ids)).toEqual(["default", "researcher", "writer", "coder"]);
 
-  // Drag unpinned `coder` (index 3) to index 0 (pinned region): ~252pt up.
   await app.drag("id:sidebar-rail-persona-coder", { x: 0, y: -255 });
   await app.wait(450);
   expect(railIdsByY(app, ids)).toEqual(["coder", "default", "researcher", "writer"]);
-  await app.waitUntil(() => same(storedPrefs(app).pinnedPersonalAgentIds, ["coder", "default", "researcher"]));
-  await app.waitUntil(() => same(storedPrefs(app).personaOrder, ["coder", "default", "researcher", "writer"]));
+  expect(storedPrefs(app).pinnedPersonalAgentIds).toEqual(["default", "researcher"]);
+  expect(storedPrefs(app).personaOrder ?? []).toEqual([]);
+  await app.waitUntil(() => same(storedRailOrder(app), ["coder", "default", "researcher", "writer"]));
 
-  // Expand to full sidebar: pinned grid & list match the rail order identically.
   await app.drag("label:Sidebar width", { x: 140 });
   await app.waitFor("id:sidebar-persona-grid");
-  expect(fullGridIds(app, ids)).toEqual(["coder", "default", "researcher"]);
-  expect(fullListIds(app, ids)).toEqual(["writer"]);
+  expect(fullGridIds(app, ids)).toEqual(["default", "researcher"]);
+  expect(fullListIds(app, ids)).toEqual(["writer", "coder"]);
+  await app.rightClick("id:sidebar-pip");
+  expect(app.menu()!.map((item) => item.label)).toContain("Remove from Grid");
+  await app.closeMenu();
 
-  // Collapse back to rail and drag pinned `coder` (index 0) to the very bottom (index 3, listed region).
   await app.wait(400);
   await app.drag("label:Sidebar width", { x: -120 });
   await app.waitFor("id:sidebar-rail");
@@ -746,17 +692,17 @@ test("reordering across pinned and listed in SidebarRail syncs bidirectionally w
   await app.drag("id:sidebar-rail-persona-coder", { x: 0, y: 260 });
   await app.wait(450);
   expect(railIdsByY(app, ids)).toEqual(["default", "researcher", "writer", "coder"]);
-  await app.waitUntil(() => same(storedPrefs(app).pinnedPersonalAgentIds, ["default", "researcher"]));
-  await app.waitUntil(() => same(storedPrefs(app).personaOrder, ["default", "researcher", "writer", "coder"]));
+  expect(storedPrefs(app).pinnedPersonalAgentIds).toEqual(["default", "researcher"]);
+  expect(storedPrefs(app).personaOrder ?? []).toEqual([]);
+  await app.waitUntil(() => same(storedRailOrder(app), ["default", "researcher", "writer", "coder"]));
 
-  // Expand to full sidebar again: `coder` is now at the end of the listed section, zero snap-back.
   await app.drag("label:Sidebar width", { x: 140 });
   await app.waitFor("id:sidebar-persona-grid");
   expect(fullGridIds(app, ids)).toEqual(["default", "researcher"]);
   expect(fullListIds(app, ids)).toEqual(["writer", "coder"]);
 });
 
-test("dragging a listed item to index 0 when 9 items are already pinned pins a 10th tile without overflow", async () => {
+test("dragging a listed item to index 0 leaves all nine expanded pins and both listed items intact", async () => {
   const now = Date.now();
   const pinnedIds = ["default", "p1", "p2", "p3", "p4", "p5", "p6", "p7", "p8"];
   const listedIds = ["perf", "extra"];
@@ -791,17 +737,16 @@ test("dragging a listed item to index 0 when 9 items are already pinned pins a 1
   await app.drag("id:sidebar-rail-persona-perf", { x: 0, y: pipBox.y - perfBox.y });
   await app.wait(100);
 
-  const expectedPinned = ["perf", ...pinnedIds];
-  const expectedOrder = [...expectedPinned, "extra"];
+  const expectedOrder = ["perf", ...pinnedIds, "extra"];
   expect(railIdsByY(app, allIds)).toEqual(expectedOrder);
-  await app.waitUntil(() => same(storedPrefs(app).pinnedPersonalAgentIds, expectedPinned));
-  await app.waitUntil(() => same(storedPrefs(app).personaOrder, expectedOrder));
+  await app.waitUntil(() => same(storedRailOrder(app), expectedOrder));
+  expect(storedPrefs(app).pinnedPersonalAgentIds).toEqual(pinnedIds);
+  expect(storedPrefs(app).personaOrder ?? []).toEqual([]);
 
-  // Expanding to full sidebar keeps all 10 pinned tiles + `extra` in list.
   await app.drag("label:Sidebar width", { x: 140 });
   await app.waitFor("id:sidebar-persona-grid");
-  expect(fullGridIds(app, allIds)).toEqual(expectedPinned);
-  expect(fullListIds(app, allIds)).toEqual(["extra"]);
+  expect(fullGridIds(app, allIds)).toEqual(pinnedIds);
+  expect(fullListIds(app, allIds)).toEqual(listedIds);
 });
 
 test("Escape cancels an in-flight rail drag, single Super Agent does not lift, and dragging right hands off to split", async () => {
@@ -831,6 +776,7 @@ test("Escape cancels an in-flight rail drag, single Super Agent does not lift, a
     await app.wait(300);
     expect(railIdsByY(app, ids)).toEqual(["default", "researcher", "writer"]);
     expect(JSON.stringify(storedPrefs(app))).toBe(before);
+    expect(storedRailOrder(app)).toEqual(ids);
   }
 
   // 2. Horizontal drag right out of the rail hands off seamlessly to workspace split preview.
@@ -853,6 +799,7 @@ test("Escape cancels an in-flight rail drag, single Super Agent does not lift, a
   await single.drag("id:sidebar-rail-pip", { x: 0, y: 100 });
   expect(single.count("id:sidebar-drag-lift")).toBe(0);
   expect(storedPrefs(single).personaOrder ?? []).toEqual([]);
+  expect(storedRailOrder(single)).toEqual(["default"]);
   await single.press("id:sidebar-rail-pip");
   await single.waitFor("text:Hey, I'm Pip.");
   await single.dragAndHold("id:sidebar-rail-pip", { x: 800, y: 120 });

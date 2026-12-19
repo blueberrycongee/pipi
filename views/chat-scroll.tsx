@@ -9,7 +9,7 @@ import { GlassPill } from "../ui/Glass";
 import { Icon } from "../ui/Icon";
 import { EASING, SPRING } from "../ui/motion";
 import { FOCUS_RING, GLASS_REGULAR, PRESS, PRESS_SCALE } from "../ui/styles";
-import { uiHeight, uiType } from "../ui/typography";
+import { desktopBubbleLineHeight, uiHeight, uiType } from "../ui/typography";
 
 /** How near the end of the conversation (pt) counts as at it: the list follows from within it, and a released
  * reader who scrolls back down re-attaches from within it too — a moving end can never be landed on exactly,
@@ -47,7 +47,7 @@ export const FIGURE_REST_PERSONA = restFigureOf(true, FONT_SIZES.reading.default
 
 /** Exact one-line desktop composer figure at the current reading size, unified across coding and personal-agent sessions. */
 export function restFigureOf(_persona: boolean, readingPoints: number) {
-  const inputRest = Math.max(36, Math.round(readingPoints * 1.43) + 14);
+  const inputRest = Math.max(36, desktopBubbleLineHeight(readingPoints) + 14);
   return inputRest + 21;
 }
 

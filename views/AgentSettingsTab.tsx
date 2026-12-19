@@ -1,5 +1,5 @@
 import { batch, cleanup, computed, effect, Overlay, platform, Scroll, signal, Text, untracked, View, windowSize } from "nsh";
-import type { MouseEvent, PressEvent } from "nsh";
+import type { MouseEvent, PressEvent, ViewRef } from "nsh";
 import { Button as BaseButton, Popover } from "nsh/base";
 import { runsSummary, standing, triggersForPersona } from "../lib/automation";
 import { basename } from "../lib/format";
@@ -49,7 +49,7 @@ import { Icon } from "../ui/Icon";
 import { tip } from "../ui/Tip";
 import { popupHiddenStyle, popupLeavingStyle, popupStyle } from "../ui/motion";
 import { FOCUS_RING, POPUP, PRESS, PRESS_SCALE, SETTING_CARD_SURFACE } from "../ui/styles";
-import { ChannelSettingsCard } from "./ChannelRegistry";
+import { ChannelSettingsCard, channelUiForPreset } from "./ChannelRegistry";
 import { uiHeight, uiMinHeight, uiType } from "../ui/typography";
 import { dedupeModelLabel } from "./ModelPicker";
 import { personaOf } from "./persona-meta";
@@ -91,6 +91,7 @@ export function sortPersonaSubSessions(sessions: readonly DaemonSession[]): Daem
 
 /** True while any active Super Agent right inspector is inline-renaming its name. */
 export const isAgentInspectorEditing = () => editingInspectorCount() > 0;
+export let channelCard: ((id: string, channel: string) => ViewRef | undefined) | undefined;
 
 function sameConfigOptions(
   a: readonly { value: string; label: string }[],
@@ -192,6 +193,14 @@ export function AgentSettingsTab(props: {
 
   const isActive = () => props.active?.() ?? true;
   const info = () => personaOf(props.personaId());
+  let card: ViewRef | undefined;
+  effect(() => {
+    if (!isActive()) return;
+    const target = (id: string, channel: string) =>
+      isActive() && props.personaId() === id && channelUiForPreset(info().presetId)?.type === channel ? card : undefined;
+    channelCard = target;
+    cleanup(() => { if (channelCard === target) channelCard = undefined; });
+  });
   const personaTriggers = () => triggersForPersona(automations(), props.personaId());
 
   effect(() => {
@@ -923,7 +932,11 @@ export function AgentSettingsTab(props: {
           </If>
 
           {/* Card 4 · External Channel (driven by preset channelType via ChannelRegistry) */}
-          <ChannelSettingsCard presetId={() => info().presetId} personaId={props.personaId} active={isActive} />
+          <If when={channelUiForPreset(info().presetId)}>
+            <View ref={(node) => { card = node; }}>
+              <ChannelSettingsCard presetId={() => info().presetId} personaId={props.personaId} active={isActive} />
+            </View>
+          </If>
 
           {/* Card 5 · Quiet Destructive Action (only for deletable personas) */}
           <If when={deletable()}>

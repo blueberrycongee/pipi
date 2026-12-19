@@ -8,8 +8,8 @@ import {
   groupIdFromBoardId,
   leaveSettings,
   leaveStage,
-  listedPersonalAgentIds,
-  pinnedPersonalAgentIds,
+  railBirths,
+  railPersonaIds,
   showSettings,
 } from "../store/app";
 import { sidebarOpen } from "../store/prefs";
@@ -19,12 +19,13 @@ import { activeAutomationCount, openAutomations } from "../store/triggers";
 import { IconButton } from "../ui/Button";
 import { WALLPAPER_FROST } from "../ui/styles";
 import { CreateMenuPopover } from "./CreateMenuPopover";
-import { personaEntries, PersonaRailTile, type PersonaListEntry } from "./PipRow";
+import { personaEntries, PersonaRailTile } from "./PipRow";
 import {
   railScrollChanged,
   registerRailContainer,
   registerRailScroll,
   resetRailDrag,
+  scrollRailToTop,
   setRailWidth,
 } from "./rail-drag";
 import { cancelSidebarDrag, endMouseDrag, finishDrag, pointerResting, rowDrag, sidebarDragMove } from "./sidebar-drag";
@@ -32,26 +33,10 @@ import { cancelSidebarDrag, endMouseDrag, finishDrag, pointerResting, rowDrag, s
 /**
  * 92pt iMessage-style vertical Super Agent rail:
  * - Top 51pt pure window-drag strip for centered macOS traffic lights (no buttons).
- * - Scrollable middle rail showing ONLY Super Agent tiles (76×78pt squircle cards
- *   with 44pt circular avatars and 1-line truncated names), ordered identically to
- *   the expanded sidebar (`pinned` first, then `listed`) with smooth vertical
- *   drag-to-reorder and horizontal drag-to-split.
  * - Quiet centered `+` (New Super Agent) and `gear` (Settings) footer.
  */
 export function SidebarRail() {
-  const personas = computed<PersonaListEntry[]>(() => {
-    const byId = new Map(personaEntries().map((entry) => [entry.personaId, entry]));
-    const ordered: PersonaListEntry[] = [];
-    for (const id of pinnedPersonalAgentIds()) {
-      const entry = byId.get(id);
-      if (entry) ordered.push(entry);
-    }
-    for (const id of listedPersonalAgentIds()) {
-      const entry = byId.get(id);
-      if (entry) ordered.push(entry);
-    }
-    return ordered;
-  });
+  const personas = computed(() => personaEntries(railPersonaIds()));
   const settingsOpen = computed(() => currentView().name === "settings");
   const automationsOpen = computed(() => currentView().name === "automations");
   const tileRefs = new Map<string, ViewRef>();
@@ -66,6 +51,11 @@ export function SidebarRail() {
 
   effect(() => {
     if (!sidebarOpen()) cancelSidebarDrag();
+  });
+
+  const birthsAtMount = untracked(railBirths);
+  effect(() => {
+    if (railBirths() !== birthsAtMount) scrollRailToTop();
   });
 
   let lastIdSet = untracked(personaIdSet);

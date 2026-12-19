@@ -2,7 +2,7 @@ import { cleanup, colorScheme, createAnimatedValue, effect, Image, keymap, Overl
 import type { JSX, ScrollEvent, ScrollRef, ViewRef } from "nsh";
 import { conversationTime, validTimestamp } from "../lib/format";
 import { activeLanguage, tr, tf } from "../lib/i18n";
-import { chatStage, chatStagePadding, mobileUserBubbleCaps, pipBubbleCaps, SMS_USER_BUBBLE_CAPS, topBarHeight } from "../lib/layout";
+import { chatStage, chatStagePadding, mobileUserBubbleCaps, pipBubbleCaps, smsUserBubbleCaps, topBarHeight } from "../lib/layout";
 import { computePipFocusCorridor, PIP_FOCUS_TAPBACK_WIDTH, type PipFocusCorridorGeometry } from "../lib/pip-focus-corridor";
 import { edgeFadeMask } from "../lib/scroll-mask";
 import { choosePipMenuPlacement, PIP_MENU_GAP, PIP_MENU_MARGIN } from "../lib/pip-menu-position";
@@ -590,7 +590,7 @@ function FocusReplyLayout(props: { target: PipFocusTarget; lift: ReturnType<type
     );
   }
   const userCaps = () =>
-    platform.desktop ? SMS_USER_BUBBLE_CAPS : mobileUserBubbleCaps(Boolean(props.target.images || props.target.imageBlocks?.length));
+    platform.desktop ? smsUserBubbleCaps() : mobileUserBubbleCaps(Boolean(props.target.images || props.target.imageBlocks?.length));
   return (
     <View class={outerClass()} style={outerStyle()}>
       <View class={`pointer-events-none ${chatStage(true)}`}>

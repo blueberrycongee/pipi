@@ -119,6 +119,7 @@ test("buildMcpInstructions returns compact role-scoped instructions, teaches pla
     assert.ok(text.includes("pipi://docs/capabilities"), `${label} references pipi://docs/capabilities`);
     assert.ok(text.includes("pipi://docs/orchestration"), `${label} references pipi://docs/orchestration`);
     assert.ok(text.includes("pipi://docs/automations"), `${label} references pipi://docs/automations`);
+    assert.equal(text.includes("pipi_manage"), label === "persona" || label === "personaMesh");
   }
 
   assert.ok(persona.includes("persona_create") && persona.includes("persona_update") && persona.includes("message_edit") && persona.includes("automations"));
@@ -186,6 +187,7 @@ test("buildCapabilitiesUpdateBlock produces a compact, current upgrade refresh w
   assert.ok(block.includes("Sidebar → Automations") && block.includes("Settings → Memory"));
   assert.ok(block.includes("Super Agent page → Identity → Persona & Rules"));
   assert.ok(block.includes("Ready coding engines right now: Pi."));
+  assert.ok(block.includes("pipi_manage") && block.includes("args.action"));
   assert.match(block, /never expose internal tool names/i);
   assertNoObsoleteCopy(block, "buildCapabilitiesUpdateBlock");
   assert.ok(Buffer.byteLength(block, "utf8") < 2500, `incremental update block stays lightweight, got ${Buffer.byteLength(block, "utf8")}`);
@@ -212,6 +214,10 @@ test("single-source capability texts cover all native pipi media and document su
   assert.ok(CAPABILITIES_HELP.includes("never auto-injected into child sessions"), "capabilities guide clarifies memory stays inside Super Agents");
   assert.ok(buildExternalOrchestrationPrompt({ persona: true }).includes("Never expose internal tool names"));
   assert.ok(buildPiOrchestrationInstructions({ persona: true }).includes("Never expose internal tool names"));
+  for (const build of [buildExternalOrchestrationPrompt, buildPiOrchestrationInstructions]) {
+    assert.ok(build({ persona: true }).includes("pipi_manage"));
+    assert.ok(!build({ persona: false }).includes("pipi_manage"));
+  }
 });
 
 test("codexExecArgs injects developer_instructions before resume and stdin marker only when set", () => {

@@ -41,6 +41,7 @@ function startBridge(t, binaryPath, extraConfig = {}, extraEnv = {}) {
   const env = {
     ...process.env,
     HOME: home,
+    PIPI_HOME: path.join(home, "pipi"),
     PI_CODING_AGENT_DIR: path.join(home, "agent"),
     ...extraEnv,
   };

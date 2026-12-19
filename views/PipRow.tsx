@@ -204,17 +204,7 @@ const personaEntryMap = computed<Map<string, PersonaListEntry>>(() => {
 });
 
 /** The phone home surface consumes the same entries in sidebar order. */
-export function personaEntries(): PersonaListEntry[] {
-  const byId = personaEntryMap();
-  const list: PersonaListEntry[] = [];
-  for (const personaId of personalAgentIds()) {
-    const existing = byId.get(personaId);
-    if (existing) list.push(existing);
-  }
-  return list;
-}
-
-const entriesOf = (ids: readonly string[]) => {
+export function personaEntries(ids: readonly string[] = personalAgentIds()): PersonaListEntry[] {
   const byId = personaEntryMap();
   const out: PersonaListEntry[] = [];
   for (const id of ids) {
@@ -222,7 +212,7 @@ const entriesOf = (ids: readonly string[]) => {
     if (entry !== undefined) out.push(entry);
   }
   return out;
-};
+}
 
 async function openPersonalAgent(personaId: string, newTab: boolean) {
   const id = await ensurePersonalAgent(personaId);
@@ -262,7 +252,7 @@ function personaEntryWorking(entry: PersonaListEntry) {
  * the press that opens it or lifts it into a drag. `<Each>` keeps one by persona
  * id, so everything that changes stays an accessor.
  */
-function usePersona(persona: () => PersonaListEntry) {
+function usePersona(persona: () => PersonaListEntry, surface: "board" | "rail" = "board") {
   const id = untracked(() => persona().personaId);
   const editing = signal(false);
   const name = signal("");
@@ -363,6 +353,11 @@ function usePersona(persona: () => PersonaListEntry) {
   const menuItems = (): MenuItem[] => {
     const current = persona();
     const target = splitInfo().target;
+    const gridItems: MenuItem[] = surface === "rail" ? [] : [
+      pinned()
+        ? { label: tr("Remove from Grid", "移出置顶宫格"), onSelect: () => boardAct(id, () => unpinPersonalAgent(id)) }
+        : { label: tr("Pin to Grid", "置顶到宫格"), onSelect: () => boardAct(id, () => pinPersonalAgent(id)) },
+    ];
     if (current.groupId) {
       const gid = current.groupId;
       return [
@@ -370,9 +365,7 @@ function usePersona(persona: () => PersonaListEntry) {
         { label: tr("Split Right", "向右分屏"), onSelect: () => openSplit(target, "right") },
         { label: tr("Split Left", "向左分屏"), onSelect: () => openSplit(target, "left") },
         { type: "separator" },
-        pinned()
-          ? { label: tr("Remove from Grid", "移出置顶宫格"), onSelect: () => boardAct(id, () => unpinPersonalAgent(id)) }
-          : { label: tr("Pin to Grid", "置顶到宫格"), onSelect: () => boardAct(id, () => pinPersonalAgent(id)) },
+        ...gridItems,
         { label: tr("Rename…", "重命名…"), onSelect: beginEdit },
         { type: "separator" },
         {
@@ -396,9 +389,7 @@ function usePersona(persona: () => PersonaListEntry) {
             } as MenuItem,
           ]
         : []),
-      pinned()
-        ? { label: tr("Remove from Grid", "移出置顶宫格"), onSelect: () => boardAct(id, () => unpinPersonalAgent(id)) }
-        : { label: tr("Pin to Grid", "置顶到宫格"), onSelect: () => boardAct(id, () => pinPersonalAgent(id)) },
+      ...gridItems,
       { label: tr("New Group With…", "拉入新群聊…"), onSelect: () => openCreate({ view: "group", chips: [current.personaId] }) },
       { label: tr("Rename…", "重命名…"), onSelect: beginEdit },
       ...(deletable
@@ -949,7 +940,7 @@ export function PersonaRailTile(props: {
   onKeyDown?: (e: KeyEvent) => void;
   canReorder?: () => boolean;
 }) {
-  const persona = usePersona(props.persona);
+  const persona = usePersona(props.persona, "rail");
   const id = persona.id;
   const entry = () => props.persona();
   const anchor = signal<ViewRef | undefined>(undefined);
@@ -1176,8 +1167,8 @@ export function PersonaRailTile(props: {
  * the new persona opens straight into conversation.
  */
 export function PipRow() {
-  const pinned = computed(() => entriesOf(pinnedPersonalAgentIds()), { equals: samePersonaEntries });
-  const listed = computed(() => entriesOf(listedPersonalAgentIds()), { equals: samePersonaEntries });
+  const pinned = computed(() => personaEntries(pinnedPersonalAgentIds()), { equals: samePersonaEntries });
+  const listed = computed(() => personaEntries(listedPersonalAgentIds()), { equals: samePersonaEntries });
   const heldSlot = keepLast(() => receivingSlot() ?? undefined);
   const slot = () => heldSlot() ?? NO_RECT;
   const px = (value: number) => `${Math.round(value * 100) / 100}px`;

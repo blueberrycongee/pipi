@@ -21,7 +21,7 @@ import {
   pipBubbleCaps,
   SHEET_INSET,
   SIDEBAR_RAIL_WIDTH,
-  SMS_USER_BUBBLE_CAPS,
+  smsUserBubbleCaps,
   smsUserBubbleMaxWidth,
   SPLIT_USER_BUBBLE_CAPS,
   stripLine,
@@ -99,7 +99,7 @@ test("default strip line, traffic lights, and top bar height keep a constant 29p
   }
 });
 
-test("Super Agent (SMS) and Coding share the same centered 960pt stage and 24pt padding by default", () => {
+test("Super Agent (SMS) and Coding share the same centered stage and 24pt padding by default", () => {
   expect(chatStage()).toBe(CHAT_STAGE);
   expect(chatStage(false)).toBe(CHAT_STAGE);
   expect(chatStage(true)).toBe(CHAT_STAGE);
@@ -115,16 +115,17 @@ test("Super Agent (SMS) and Coding share the same centered 960pt stage and 24pt 
   expect(chatStageWidth(180, 16, true)).toBe(200);
 });
 
-test("Super Agent bubble caps scale to 62.5%/720pt (text) and 80%/960pt (wide) without changing coding or split caps", () => {
-  expect(SMS_USER_BUBBLE_CAPS).toEqual(["flex-row max-w-[62.5%]", "shrink max-w-[720px]"]);
-  expect(pipBubbleCaps(false, true)).toEqual(["flex-row max-w-[62.5%]", "shrink max-w-[720px]"]);
-  expect(pipBubbleCaps(true, true)).toEqual(["flex-row max-w-[80%]", "shrink max-w-[960px]"]);
+test("Super Agent bubbles fit the desktop column and leave room for actions without changing coding or split caps", () => {
+  expect(smsUserBubbleCaps(true)).toEqual(["flex-row max-w-[84%]", "shrink max-w-[540px]"]);
+  expect(pipBubbleCaps(false, true)).toEqual(["flex-row max-w-[84%]", "shrink max-w-[576px]"]);
+  expect(pipBubbleCaps(true, true)).toEqual(["flex-row max-w-[90%] pr-3", "shrink max-w-[960px]"]);
   expect(CODING_USER_BUBBLE_CAPS).toEqual(["flex-row max-w-[70%]", "shrink max-w-[580px]"]);
   expect(SPLIT_USER_BUBBLE_CAPS).toEqual(["flex-row max-w-[82%]", "shrink max-w-[580px]"]);
 
-  expect(smsUserBubbleMaxWidth(800, true)).toBe(500);
-  expect(smsUserBubbleMaxWidth(1152, true)).toBe(720);
-  expect(smsUserBubbleMaxWidth(1600, true)).toBe(720);
+  expect(smsUserBubbleMaxWidth(500, true)).toBe(420);
+  expect(smsUserBubbleMaxWidth(800, true)).toBe(540);
+  expect(smsUserBubbleMaxWidth(1152, true)).toBe(540);
+  expect(smsUserBubbleMaxWidth(1600, true)).toBe(540);
 
   expect(pipBubbleCaps(false, false)).toEqual(["flex-row max-w-[82%]", "shrink max-w-[720px]"]);
   expect(pipBubbleCaps(true, false)).toEqual(["flex-row max-w-[90%]", "shrink max-w-[960px]"]);

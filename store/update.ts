@@ -144,7 +144,7 @@ async function findUpdate(b: Backend): Promise<FoundUpdate | null> {
 
 const sameOffer = (a: FoundUpdate, b: FoundUpdate) => a.version === b.version && a.kind === b.kind && a.build === b.build;
 
-let activeCheck: Promise<void> | undefined;
+let activeCheck: Promise<boolean> | undefined;
 let activeDownload: Promise<void> | undefined;
 let activeDownloadAbort: AbortController | undefined;
 let activeStage: Promise<"staged" | "skipped" | "failed"> | undefined;
@@ -288,7 +288,7 @@ function runDownload(original: FoundUpdate, options: { revalidate: boolean; auto
         `${tr("Could not download the update", "无法下载更新")}: ${errorMessage(error)}`,
       );
       if (activeCheck) await activeCheck;
-      await requestCheck(backend(), false, true, false);
+      await requestCheck(backend(), { quietFailure: true, allowAutoDownload: false });
     }
   })();
 
@@ -300,19 +300,26 @@ function runDownload(original: FoundUpdate, options: { revalidate: boolean; auto
   return run;
 }
 
-async function performCheck(b: Backend, manual: boolean, quietFailure = false, allowAutoDownload = true) {
+type CheckOptions = { manual?: boolean; quietFailure?: boolean; allowAutoDownload?: boolean; current?: () => boolean };
+
+async function performCheck(b: Backend, { manual, quietFailure, allowAutoDownload = true, current }: CheckOptions) {
   const before = state();
   if (inFlight()) {
     if (manual) dismissedVersion.set(undefined);
-    return;
+    return false;
   }
   const previous = before.phase === "available" ? before.update : undefined;
   if (manual || !previous) state.set({ phase: "checking" });
+  const checking = state();
   try {
     const update = await findUpdate(b);
+    if (current && (b !== backend() || state() !== checking || !current())) {
+      if (state() === checking) state.set(before);
+      return false;
+    }
     if (update) {
       const changed = !previous || !sameOffer(previous, update);
-      if (changed || manual) failedAutoDownloadOffer = undefined;
+      if (changed || (manual && !current)) failedAutoDownloadOffer = undefined;
       const silent = !manual && isSilentAutoFlow(b, update);
       batch(() => {
         if (manual) {
@@ -334,17 +341,19 @@ async function performCheck(b: Backend, manual: boolean, quietFailure = false, a
       dismissedVersion.set(undefined);
       if (manual) toast("success", tr("pipi is up to date", "pipi 已是最新版本"));
     }
+    return true;
   } catch (error) {
-    state.set(previous ? { phase: "available", update: previous } : { phase: "idle" });
+    if (state() === checking) state.set(before);
     if (!quietFailure) {
       toast(manual ? "error" : "warning", `${tr("Could not check for updates", "无法检查更新")}: ${errorMessage(error)}`);
     }
+    return false;
   }
 }
 
-function requestCheck(b: Backend, manual: boolean, quietFailure = false, allowAutoDownload = true): Promise<void> {
+function requestCheck(b: Backend, options: CheckOptions) {
   if (activeCheck) return activeCheck;
-  const tracked = performCheck(b, manual, quietFailure, allowAutoDownload);
+  const tracked = performCheck(b, options);
   activeCheck = tracked;
   void tracked.then(
     () => {
@@ -355,6 +364,12 @@ function requestCheck(b: Backend, manual: boolean, quietFailure = false, allowAu
     },
   );
   return tracked;
+}
+
+export function checkAppUpdateForReview(current: () => boolean) {
+  const b = backend();
+  if (activeCheck || inFlight() || (!b.checkAppUpdate && !b.checkAppPackage)) return;
+  return requestCheck(b, { manual: true, quietFailure: true, allowAutoDownload: false, current });
 }
 
 /**
@@ -373,7 +388,7 @@ export function checkForAppUpdate(manual = false): Promise<void> {
     if (manual) dismissedVersion.set(undefined);
     return Promise.resolve();
   }
-  return requestCheck(b, manual);
+  return requestCheck(b, { manual }).then(() => undefined);
 }
 
 /** Opens the update card for the current update without making a network request. */

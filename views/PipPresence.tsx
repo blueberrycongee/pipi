@@ -4,7 +4,7 @@ import { Button as BaseButton, Popover, TextView } from "nsh/base";
 import { Menu } from "nsh/desktop";
 import { conversationTime, validTimestamp } from "../lib/format";
 import { activeLanguage, tr } from "../lib/i18n";
-import { chatStage, isTouchLayout, pipBubbleCaps } from "../lib/layout";
+import { chatStage, pipBubbleCaps } from "../lib/layout";
 import { glassDuringResize } from "../lib/resize";
 import { replyExcerpt } from "../lib/doc-wire";
 import { mendSettledStrongEmphasis, mendTableBlockBoundaries } from "../lib/mend";
@@ -1314,12 +1314,7 @@ export function PipBubbleView(props: {
   };
 
   const bubblePad = () => (props.row.blocks.length > 1 || props.row.wide ? "px-3.5 py-2.5" : "px-3.5 py-[7px]");
-  /** Text to 62.5%/720pt; code, tables and media to 80%/960pt on desktop — a wider share on touch. */
-  const caps = () => {
-    const wide = props.row.wide || Boolean(props.row.mediaOnly);
-    if (!isTouchLayout() || !platform.desktop) return pipBubbleCaps(wide);
-    return [`flex-row ${wide ? "max-w-[92%]" : "max-w-[86%]"}`, "shrink max-w-full"] as const;
-  };
+  const caps = () => pipBubbleCaps(props.row.wide || Boolean(props.row.mediaOnly));
   const tapbackHighlighted = () => pipMessageMenu()?.tapbackOnly === true && pipMessageMenu()?.displayId === props.row.id;
 
   // In-place edit transition: the words stay put while a soft sheen passes over

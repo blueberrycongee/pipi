@@ -36,8 +36,16 @@ const targetStates = signal<Record<FindTarget, FindTargetEntry>>({
   "split-group": CLOSED_ENTRY,
 });
 
-const closeRestoreCallbacks = new Map<FindTarget, () => void>();
+const findCallbacks = new Map<FindTarget, { restore: () => void; setQuery?: (query: string) => void }>();
 let escapeBlocked: () => boolean = () => false;
+
+export function searchConversation(target: FindTarget, query: string) {
+  const setQuery = findCallbacks.get(target)?.setQuery;
+  if (!setQuery || escapeBlocked()) return false;
+  openFind(target);
+  setQuery(query);
+  return true;
+}
 
 /** Registers a predicate that tells `FindBar` an upper modal/layer owns `Escape`. */
 export function setFindEscapeBlocked(blocked: () => boolean) {
@@ -77,18 +85,17 @@ export function closeFind(target: FindTarget, options?: { restoreFocus?: boolean
     },
   }));
   if (options?.restoreFocus !== false) {
-    closeRestoreCallbacks.get(target)?.();
+    findCallbacks.get(target)?.restore();
   }
   return true;
 }
 
 /** Registers the composer focus callback invoked when a pane's find bar closes. */
-export function registerFindCloseRestore(target: FindTarget, restore: () => void): () => void {
-  closeRestoreCallbacks.set(target, restore);
+export function registerFindCloseRestore(target: FindTarget, restore: () => void, setQuery?: (query: string) => void): () => void {
+  const callbacks = { restore, setQuery };
+  findCallbacks.set(target, callbacks);
   return () => {
-    if (closeRestoreCallbacks.get(target) === restore) {
-      closeRestoreCallbacks.delete(target);
-    }
+    if (findCallbacks.get(target) === callbacks) findCallbacks.delete(target);
   };
 }
 
@@ -156,7 +163,7 @@ export function createFindController<M extends { rowId: string }>(options: {
     }
   };
 
-  const unregisterRestore = registerFindCloseRestore(options.target, options.onRestoreFocus);
+  const unregisterRestore = registerFindCloseRestore(options.target, options.onRestoreFocus, setQuery);
   cleanup(() => {
     clearDebounce();
     unregisterRestore();
@@ -231,7 +238,7 @@ export function createFindController<M extends { rowId: string }>(options: {
     return true;
   };
 
-  const setQuery = (next: string) => {
+  function setQuery(next: string) {
     query.set(next);
     clearDebounce();
     if (!next.trim()) {
@@ -242,7 +249,7 @@ export function createFindController<M extends { rowId: string }>(options: {
       debounceTimer = undefined;
       if (untracked(open)) debouncedQuery.set(untracked(query));
     }, FIND_DEBOUNCE_MS);
-  };
+  }
 
   const stepBy = (delta: 1 | -1) => {
     const flushed = flushDebounce();

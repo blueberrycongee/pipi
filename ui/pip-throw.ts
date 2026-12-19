@@ -261,7 +261,7 @@ const LAUNCH_HIDE_MS = 120;
 /** The footer slot a send reserves (`36pt` while Throw hands off to the run), the receipt row under the latest SMS bubble, and the bottom padding inside an SMS row. */
 const PIP_THROW_RESERVED_FOOTER_HEIGHT = 36;
 const SMS_RECEIPT_HEIGHT = 24;
-const SMS_ROW_BOTTOM_PAD = 1.5;
+const SMS_ROW_BOTTOM_PAD = platform.desktop ? 2 : 1.5;
 /** A cluster-leading bubble's top padding; used only for the conservative short-content estimate. */
 const SMS_ROW_LEAD_PAD = 14;
 /**

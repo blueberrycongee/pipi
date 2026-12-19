@@ -364,29 +364,8 @@ export function parseSessionSnapshot(raw: string, options?: SessionSnapshotOptio
   return parseSessionLines(parsed, options);
 }
 
-/** Exact UTF-8 byte length with an allocation-free ASCII fast path. */
 function utf8Length(text: string): number {
-  const len = text.length;
-  let bytes = 0;
-  for (let i = 0; i < len; i++) {
-    const code = text.charCodeAt(i);
-    if (code < 0x80) {
-      bytes += 1;
-    } else if (code < 0x800) {
-      bytes += 2;
-    } else if (code >= 0xd800 && code <= 0xdbff && i + 1 < len) {
-      const next = text.charCodeAt(i + 1);
-      if (next >= 0xdc00 && next <= 0xdfff) {
-        bytes += 4;
-        i++;
-      } else {
-        bytes += 3;
-      }
-    } else {
-      bytes += 3;
-    }
-  }
-  return bytes;
+  return Buffer.byteLength(text, "utf8");
 }
 
 function parseJsonObject(line: string): Record<string, unknown> | undefined {
@@ -539,20 +518,27 @@ export function parseSessionSnapshotTailFirst(
   // The character-index window can overshoot slightly for non-ASCII content;
   // the daemon path is byte-exact, and this in-memory fallback is only a
   // correctness fallback. Never include the header line itself in the tail.
-  let charStart = Math.max(firstNl + 1, raw.length - maxTailBytes);
-  while (charStart > firstNl + 1 && raw[charStart - 1] !== "\n") charStart--;
-  const tailOffsetBytes = utf8Length(raw.slice(0, charStart));
+  const windowStart = Math.max(firstNl + 1, raw.length - maxTailBytes);
+  const charStart = raw.lastIndexOf("\n", windowStart - 1) + 1;
+  const tailText = raw.slice(charStart);
+  const tailOffsetBytes = totalBytes - utf8Length(tailText);
   // `charStart` is a line start by construction: the window's first line is whole.
   return parseSessionTailSnapshot(
-    { headLine, tailText: raw.slice(charStart), tailOffsetBytes, totalBytes, headEndBytes: utf8Length(`${headLine}\n`), lineStartBytes: tailOffsetBytes },
+    { headLine, tailText, tailOffsetBytes, totalBytes, headEndBytes: utf8Length(`${headLine}\n`), lineStartBytes: tailOffsetBytes },
     options,
   );
 }
 
-/** Reads companion `message_edit` entries from `${path}.pipi-edits.jsonl`, returning `[]` when absent. */
+let sessionEditsPath: ((path: string) => Promise<string>) | undefined;
+
+export function setSessionEditsPathProvider(provider: typeof sessionEditsPath) {
+  sessionEditsPath = provider;
+}
+
 export async function readSessionEdits(path: string): Promise<SessionMessageEdit[]> {
   if (!path || (!path.endsWith(".jsonl") && !path.endsWith(".pipi-agent.jsonl"))) return [];
-  const raw = await fs.readFile(`${path}.pipi-edits.jsonl`, "utf8").catch(() => "");
+  const current = await sessionEditsPath?.(path).then((file) => fs.readFile(file, "utf8")).catch(() => undefined);
+  const raw = current ?? await fs.readFile(`${path}.pipi-edits.jsonl`, "utf8").catch(() => "");
   return parseEdits(raw) as SessionMessageEdit[];
 }
 

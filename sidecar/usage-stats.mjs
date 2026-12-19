@@ -477,14 +477,18 @@ async function collectSessionFiles() {
   return files;
 }
 
+export async function scanUsage(index) {
+  const files = await collectSessionFiles();
+  const entries = await indexEntries(index, files);
+  await saveIndex(index);
+  return aggregateUsageEntries(entries);
+}
+
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain) {
   const index = await loadIndex();
   try {
-    const files = await collectSessionFiles();
-    const entries = await indexEntries(index, files);
-    await saveIndex(index);
-    process.stdout.write(JSON.stringify(aggregateUsageEntries(entries)));
+    process.stdout.write(JSON.stringify(await scanUsage(index)));
   } finally {
     await closeScanWorkerPool();
   }

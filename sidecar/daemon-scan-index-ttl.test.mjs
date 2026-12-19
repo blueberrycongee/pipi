@@ -148,9 +148,10 @@ test("daemonSessionScanIndex flushes dirty entries and releases after PIPI_DAEMO
   assert.ok(found1, "first scan should discover the session file");
   assert.equal(found1.firstMessage, "Original title from disk");
 
-  const deltaPath = path.join(agentDir, "pipi-session-index.delta.jsonl");
-  const snapPath = path.join(agentDir, "pipi-session-index.json");
+  const deltaPath = path.join(daemonHome, "pipi-session-index.delta.jsonl");
+  const snapPath = path.join(daemonHome, "pipi-session-index.json");
   assert.equal(fs.existsSync(deltaPath), true, "list_sessions persisted delta journal");
+  assert.deepEqual(fs.readdirSync(agentDir), ["sessions"]);
 
   // Wait past PIPI_DAEMON_SCAN_INDEX_TTL_MS (150ms) so daemonSessionScanIndex is released.
   await sleep(320);

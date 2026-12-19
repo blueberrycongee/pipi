@@ -1172,7 +1172,7 @@ test("General shows 3 Canvas appearance cards, de-trademarked palettes, dynamic 
   });
   await app.waitFor("text:Here is the plan.");
   const initialComposer = Math.round(app.layout("id:composer-column")!.width);
-  expect(initialComposer).toBe(960);
+  expect(initialComposer).toBe(864);
 
   await app.press("label:Settings");
   await app.waitFor("id:theme-appearance-light");

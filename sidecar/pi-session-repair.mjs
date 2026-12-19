@@ -991,7 +991,8 @@ function repairBackupPathFor(filePath, now) {
 }
 
 function isRepairBackupName(base, name) {
-  return (name.startsWith(`${base}.repair-`) && name.endsWith(".bak")) || name === `${base}.repair-bak`;
+  const prefix = `${base}.repair-`;
+  return name === prefix + "bak" || (name.startsWith(prefix) && /^\d{8}T\d{9}Z-\d{6}-[a-f0-9]{4}\.bak$/.test(name.slice(prefix.length)));
 }
 
 /**

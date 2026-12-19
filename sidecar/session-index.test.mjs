@@ -287,12 +287,16 @@ test("an old on-disk index version is rejected wholesale", async () => {
   fs.mkdirSync(agentDir, { recursive: true });
   fs.writeFileSync(path.join(agentDir, "pipi-session-index.json"), JSON.stringify({ version: 2, files: { stale: { size: 1 } } }));
   const before = process.env.PI_CODING_AGENT_DIR;
+  const home = process.env.PIPI_HOME;
   process.env.PI_CODING_AGENT_DIR = agentDir;
+  process.env.PIPI_HOME = path.join(dir, "pipi");
   try {
     assert.deepEqual((await loadIndex()).files, {});
   } finally {
     if (before === undefined) delete process.env.PI_CODING_AGENT_DIR;
     else process.env.PI_CODING_AGENT_DIR = before;
+    if (home === undefined) delete process.env.PIPI_HOME;
+    else process.env.PIPI_HOME = home;
   }
 });
 
@@ -449,12 +453,16 @@ test("large transcript scans use bounded reads and never the whole-file readFile
 
 async function withAgentDir(t, prefix) {
   const previous = process.env.PI_CODING_AGENT_DIR;
+  const home = process.env.PIPI_HOME;
   const dir = tempDir(prefix);
   process.env.PI_CODING_AGENT_DIR = path.join(dir, "agent");
+  process.env.PIPI_HOME = path.join(dir, "pipi");
   fs.mkdirSync(process.env.PI_CODING_AGENT_DIR, { recursive: true });
   t.after(() => {
     if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
     else process.env.PI_CODING_AGENT_DIR = previous;
+    if (home === undefined) delete process.env.PIPI_HOME;
+    else process.env.PIPI_HOME = home;
     fs.rmSync(dir, { recursive: true, force: true });
   });
   return dir;

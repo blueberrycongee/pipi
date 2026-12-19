@@ -37,7 +37,7 @@ async function probeAs(platform, { input = probeInput, env = {} } = {}) {
   const agentDir = tempDir("pipi-probe-test-");
   const { stdout } = await execFileAsync(process.execPath, ["-e", script], {
     maxBuffer: 8 * 1024 * 1024,
-    env: { ...process.env, PI_CODING_AGENT_DIR: agentDir, ...env },
+    env: { ...process.env, PIPI_HOME: path.join(agentDir, "pipi"), PI_CODING_AGENT_DIR: agentDir, ...env },
   });
   return JSON.parse(stdout);
 }
@@ -321,7 +321,7 @@ test("probe recognizes Codex CODEX_API_KEY, OPENAI_API_KEY, $CODEX_HOME/auth.jso
   const home = tempDir("pipi-codex-probe-");
   const binDir = path.join(home, "bin");
   fs.mkdirSync(binDir, { recursive: true });
-  fs.writeFileSync(path.join(binDir, "codex"), `#!/bin/sh\necho "codex-cli 0.171.0"\n`, { mode: 0o755 });
+  fs.writeFileSync(path.join(binDir, "codex"), '#!/bin/sh\nmkdir -p "${CODEX_HOME:-$HOME/.codex}/tmp"\necho "codex-cli 0.171.0"\n', { mode: 0o755 });
 
   const input = JSON.stringify({
     overrides: Object.fromEntries(builtinIds.filter((id) => id !== "codex").map((id) => [id, { binaryPath: "/pipi-probe-test/definitely-missing" }])),
@@ -338,6 +338,8 @@ test("probe recognizes Codex CODEX_API_KEY, OPENAI_API_KEY, $CODEX_HOME/auth.jso
 
   // 1. Fresh install without credentials or CODEX_HOME.
   let codex = await probeCodex();
+  assert.equal(fs.existsSync(codexHome), false);
+  assert.equal(fs.existsSync(path.join(home, ".codex")), false);
   assert.equal(codex?.available, true);
   assert.equal(codex?.supportsResume, true);
   assert.deepEqual(codex?.supportedRuntimeModes, ["approval-required", "auto-accept-edits", "full-access"]);

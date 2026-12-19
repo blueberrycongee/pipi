@@ -73,19 +73,23 @@ test("returning from an empty session docks the composer without a waking hero o
       "harness.scenario": "history",
       "harness.startDelay": String(DELAY),
       "harness.dies": "5000",
-      "harness.then": "4000:new;8000:/sessions/one.jsonl",
     },
   });
   await app.waitFor("text:Here is the plan.");
+  await app.press("id:sidebar-new-session");
   await app.wait(6000);
   await app.waitFor("text:What are we building?");
-  let returned = false;
-  const seen = await frames(app, () => {
-    if (!app.shows("label:Conversation")) return true;
-    returned = true;
-    return !app.texts().some((text) => text.includes("Waking Pi")) && app.shows("id:composer-docked") && !app.shows("id:composer-hero");
-  });
-  expect(returned).toBe(true);
+  expect(app.shows("id:composer-hero")).toBe(true);
+  app.clock!.pause();
+  await app.press(row("Look around and tell me what this project is"));
+  app.clock!.resume();
+  const seen = await frames(app, () =>
+    app.shows("label:Conversation") &&
+    app.shows("id:composer-docked") &&
+    !app.shows("id:composer-hero") &&
+    !app.texts().some((text) => text.includes("Waking Pi")),
+  );
+  expect(shows(app, "Here is the plan.")).toBe(true);
   expect(seen.every(Boolean)).toBe(true);
 }, 120000);
 
@@ -236,26 +240,54 @@ test("multiple messages submitted during a slow session change are delivered in 
   expect(texts.indexOf("first in flight")).toBeLessThan(texts.indexOf("second in flight"));
 });
 
+const engineLabel = (app: App) => app.accessibility("id:composer-engine")?.label;
+
+async function pickGpt(app: App) {
+  await app.press("id:composer-engine");
+  await app.waitFor("id:composer-run-engine-panel");
+  await app.press("id:composer-run-model-gpt-5.1");
+  expect(engineLabel(app)).toContain("Pi · GPT-5.1");
+  await app.keyboard.press("escape");
+}
+
+async function expectGptFrames(app: App) {
+  const seen = await frames(app, () => {
+    expect(engineLabel(app)).toContain("Pi · GPT-5.1");
+    expect(app.shows("id:composer-engine >> text:GPT-5.1")).toBe(true);
+    return app.texts();
+  });
+  expect(engineLabel(app)).toBe("Pi · GPT-5.1 · Medium");
+  return seen;
+}
+
+async function startPipiSessionFromNsh(app: App) {
+  await app.press(row("Fix QuickJS GC mark phase"));
+  await app.waitUntil(() => shows(app, "Here is the plan.") && engineLabel(app) === "Pi · Claude Sonnet 4.5 · Medium");
+  await app.hover("label:New session in pipi");
+  const clock = app.clock!;
+  clock.pause();
+  await app.press("label:New session in pipi");
+  expect(app.shows("id:composer-hero")).toBe(true);
+  return clock;
+}
+
 test("starting a new session in another project keeps the chosen model without flashing defaults or waking", async () => {
   const app = await launch("multi");
   await app.waitFor("text:What are we building?");
 
   // Pick a non-default model so the new CLI process boots on a different default first.
-  await app.press("text:Claude Sonnet 4.5");
-  await app.press("text:GPT-5.1");
-  await app.waitUntil(() => app.texts().includes("GPT-5.1") && !app.texts().includes("Claude Sonnet 4.5"));
+  await pickGpt(app);
+  await app.waitUntil(() => app.count("id:composer-run-engine-panel") === 0);
+  expect(app.texts()).toContain("GPT-5.1");
+  expect(app.texts().some((text) => text.includes("Sonnet 4.5"))).toBe(false);
 
-  await app.press("id:sidebar-recents >> text:Fix QuickJS GC mark phase");
-  await app.waitUntil(() => app.texts().includes("Here is the plan."));
-
-  await app.hover("label:New session in pipi");
-  await app.press("label:New session in pipi");
-  const seen = await frames(app, () => app.texts());
+  const clock = await startPipiSessionFromNsh(app);
+  clock.resume();
+  const seen = await expectGptFrames(app);
   expect(seen.every((frame) => frame.includes("What are we building?"))).toBe(true);
-  expect(seen.some((frame) => frame.includes("Waking Pi"))).toBe(false);
+  expect(seen.some((frame) => frame.some((text) => text.includes("Waking Pi")))).toBe(false);
   expect(seen.some((frame) => frame.includes("No model"))).toBe(false);
-  expect(seen.some((frame) => frame.includes("Claude Sonnet 4.5"))).toBe(false);
-  expect(seen[seen.length - 1]).toContain("GPT-5.1");
+  expect(seen.some((frame) => frame.some((text) => text.includes("Sonnet 4.5")))).toBe(false);
 });
 
 test("starting a new session again while a new-session switch is still in flight stays on welcome", async () => {
@@ -390,21 +422,18 @@ test("opening an uncached agent's empty task session flushes the outgoing conver
 test("picking a model during a slow new-session switch updates immediately and lands on the chosen model", async () => {
   const app = await launch("multi");
   await app.waitFor("text:What are we building?");
-  await app.press("id:sidebar-recents >> text:Fix QuickJS GC mark phase");
-  await app.waitUntil(() => app.texts().includes("Here is the plan."));
 
   // Start a slow new session in another project — while the agent process is still starting, pick GPT-5.1.
-  await app.hover("label:New session in pipi");
-  await app.press("label:New session in pipi");
-  await app.press("text:Claude Sonnet 4.5");
-  await app.press("text:GPT-5.1");
+  const clock = await startPipiSessionFromNsh(app);
+  await clock.runFor(DELAY / 2);
+  expect(engineLabel(app)).toContain("Pi · Claude Sonnet 4.5");
+  await pickGpt(app);
+  clock.resume();
 
   // Updates immediately on screen with no error toast, and holds once the new process finishes connecting.
-  expect(app.texts()).toContain("GPT-5.1");
-  expect(app.texts().some((t) => t.includes("Could not switch model"))).toBe(false);
-  await app.wait(DELAY * 2);
-  expect(app.texts()).toContain("GPT-5.1");
-  expect(app.texts().some((t) => t.includes("Could not switch model"))).toBe(false);
+  const seen = await expectGptFrames(app);
+  expect(seen.some((frame) => frame.some((t) => t.includes("Could not switch model")))).toBe(false);
+  expect(app.count("id:composer-run-engine-panel")).toBe(0);
 });
 
 test("cold switch with fast disk snapshot lands at steady opacity without leaving dip or Welcome Waking flash", async () => {

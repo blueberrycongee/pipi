@@ -6,6 +6,7 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { connectDaemon } from "./daemon-client.mjs";
+import { removeTempDir } from "../tests/node-temp.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const BRIDGE_SCRIPT = path.join(__dirname, "external-agent.mjs");
@@ -36,6 +37,7 @@ async function mcp(method, params) {
   return res.json();
 }
 async function probe(prompt) {
+  if (prompt.includes("hold-child")) await new Promise((resolve) => setTimeout(resolve, 400));
   const command = prompt.includes("\\ncreate:") ? prompt.slice(prompt.lastIndexOf("\\ncreate:") + 1) : prompt;
   const out = { prompt, command };
   out.tools = (await mcp("tools/list", {}))?.result?.tools?.map((tool) => tool.name) || [];
@@ -71,11 +73,16 @@ process.stdin.on("data", (chunk) => {
     if (!line.trim()) continue;
     let cmd; try { cmd = JSON.parse(line); } catch { continue; }
     recordCommand(cmd);
-    if (cmd.type === "set_model") {
+    if (cmd.type === "get_available_models") {
+      const models = ["mock-1", "mock-2"].map(id => ({ id, provider: "mock" }));
+      emit({ id: cmd.id, type: "response", command: cmd.type, success: true, data: { models } });
+    } else if (cmd.type === "get_available_thinking_levels") {
+      emit({ id: cmd.id, type: "response", command: cmd.type, success: true, data: { levels: ["low", "medium", "high", "xhigh"] } });
+    } else if (cmd.type === "set_model") {
       currentModel = { ...currentModel, provider: cmd.provider || currentModel.provider, id: cmd.modelId || currentModel.id, name: cmd.modelId || currentModel.name };
       emit({ id: cmd.id, type: "response", command: cmd.type, success: true, data: currentModel });
     } else if (cmd.type === "set_thinking_level") {
-      thinkingLevel = String(cmd.level || thinkingLevel);
+      if (cmd.level !== "xhigh" && !fs.existsSync(${JSON.stringify(path.join(dir, "ignore-thinking"))})) thinkingLevel = String(cmd.level || thinkingLevel);
       emit({ id: cmd.id, type: "response", command: cmd.type, success: true, data: {} });
     } else if (cmd.type === "get_state") {
       emit({ id: cmd.id, type: "response", command: cmd.type, success: true, data: { sessionId: path.basename(sessionFile, ".jsonl"), sessionFile, isStreaming: streaming, isCompacting: false, messageCount: messages.length, pendingMessageCount: 0, thinkingLevel, steeringMode: "one-at-a-time", followUpMode: "one-at-a-time", autoCompactionEnabled: true, model: currentModel } });
@@ -84,6 +91,13 @@ process.stdin.on("data", (chunk) => {
     } else if (cmd.type === "switch_session") {
       sessionFile = cmd.sessionPath;
       messages = fs.existsSync(sessionFile) ? fs.readFileSync(sessionFile, "utf8").split("\\n").filter(Boolean).map((line) => JSON.parse(line)?.message ?? JSON.parse(line)) : [];
+      const branch = messages.at(-1)?.id ? [] : messages;
+      for (let node = messages.at(-1); node?.id; node = messages.find(item => item.id === node.parentId)) branch.unshift(node);
+      for (const entry of branch) {
+        if (entry.type === "model_change") currentModel = { ...currentModel, provider: entry.provider, id: entry.modelId };
+        if (entry.type === "thinking_level_change") thinkingLevel = entry.thinkingLevel;
+      }
+      messages = messages.filter((entry) => entry.role);
       emit({ id: cmd.id, type: "response", command: cmd.type, success: true, data: { cancelled: false } });
     } else if (cmd.type === "prompt" || cmd.type === "steer" || cmd.type === "follow_up") {
       streaming = true;
@@ -155,16 +169,12 @@ function readLog(logFile) {
 
 test("persona_create is persona-only, validates inputs, dedupes disk+memory ids, persists choices, and lazy-starts top-level personas", async (t) => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-persona-create-"));
-  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
   const logFile = path.join(home, "probe-log.jsonl");
   const mockBin = writeProbeAgent(home, logFile);
   const ctrl = await openControl(home);
-  t.after(() => {
+  t.after(async () => {
     ctrl.client.close();
-    try {
-      const inst = JSON.parse(fs.readFileSync(path.join(home, "daemon.json"), "utf8"));
-      process.kill(inst.pid, "SIGTERM");
-    } catch {}
+    await removeTempDir(home);
   });
 
   await ctrl.call("config", {
@@ -302,7 +312,7 @@ rl.on("line", (line) => {
   const { spawn } = await import("node:child_process");
   const child = spawn(process.execPath, [BRIDGE_SCRIPT, JSON.stringify({ cwd: home, agentId: "antigravity", driver: "acp", runtimeMode: "full-access", binaryPath: bin })], {
     cwd: home,
-    env: { ...process.env, PI_CODING_AGENT_DIR: path.join(home, "agent") },
+    env: { ...process.env, PIPI_HOME: path.join(home, "pipi"), PI_CODING_AGENT_DIR: path.join(home, "agent") },
     stdio: ["pipe", "pipe", "ignore"],
   });
   t.after(() => child.kill());
@@ -365,9 +375,8 @@ rl.on("line", (line) => {
 });
 
 
-test("persona_update is persona-scoped, updates identity and avatars end to end, rejects bad images, and survives restart", async (t) => {
+async function personaUpdateFixture(t, extraAgents = () => []) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-persona-update-"));
-  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
   const logFile = path.join(home, "probe-log.jsonl");
   const mockBin = writeProbeAgent(home, logFile);
   let ctrl = await openControl(home);
@@ -386,13 +395,15 @@ test("persona_update is persona-scoped, updates identity and avatars end to end,
       }
     } catch {}
   };
-  t.after(() => {
+  t.after(async () => {
     ctrl.client.close();
-    void stopDaemon();
+    await stopDaemon();
+    fs.rmSync(home, { recursive: true, force: true });
   });
 
-  await ctrl.call("config", {
+  const config = {
     agents: [
+      ...extraAgents(home, logFile),
       {
         id: "pi",
         name: "Pi",
@@ -411,7 +422,8 @@ test("persona_update is persona-scoped, updates identity and avatars end to end,
     maxRunning: 8,
     worktreeDefault: false,
     linger: true,
-  });
+  };
+  await ctrl.call("config", config);
 
   const ordinary = (await ctrl.call("start_session", { input: { agentId: "pi", title: "Ordinary", cwd: home } })).session;
   const pip = (await ctrl.call("start_session", { input: { agentId: "pi", persona: true, personaId: "default", personaName: "Pip" } })).session;
@@ -440,7 +452,17 @@ test("persona_update is persona-scoped, updates identity and avatars end to end,
   const callTool = async (token, name, args) => (await mcp(token, "tools/call", { name, arguments: args }))?.result ?? {};
   const ordinaryToken = await ctrl.waitUntil(() => tokenFor(ordinary.id));
   const pipToken = await ctrl.waitUntil(() => tokenFor(pip.id));
+  const restart = async () => {
+    ctrl.client.close();
+    await stopDaemon();
+    ctrl = await openControl(home);
+    return ctrl;
+  };
+  return { home, logFile, ctrl, config, pip, ordinaryToken, pipToken, tokenFor, mcp, callTool, restart };
+}
 
+test("persona_update is persona-scoped, updates identity and avatars end to end, rejects bad images, and survives restart", async (t) => {
+  let { home, ctrl, pip, ordinaryToken, pipToken, mcp, callTool, restart } = await personaUpdateFixture(t);
   const ordinaryTools = (await mcp(ordinaryToken, "tools/list"))?.result?.tools ?? [];
   assert.equal(ordinaryTools.some((tool) => tool.name === "persona_update"), false);
   const denied = await callTool(ordinaryToken, "persona_update", { name: "Forbidden" });
@@ -595,9 +617,7 @@ test("persona_update is persona-scoped, updates identity and avatars end to end,
 
   const finalAvatarResult = await callTool(pipToken, "persona_update", { avatar: `${base}/image.png` });
   const finalAvatar = finalAvatarResult.structuredContent.avatar;
-  ctrl.client.close();
-  await stopDaemon();
-  ctrl = await openControl(home);
+  ctrl = await restart();
   const restored = ctrl.sessions.get(pip.id);
   assert.equal(restored?.title, "Solo");
   assert.equal(restored?.description, "A careful researcher.");
@@ -608,9 +628,206 @@ test("persona_update is persona-scoped, updates identity and avatars end to end,
   assert.ok(fs.existsSync(created.avatar));
 });
 
+function probeEngines(home, logFile) {
+  const binaryPath = path.join(home, "probe-codex.mjs");
+  fs.writeFileSync(binaryPath, `#!/usr/bin/env node
+import fs from "node:fs";
+import { createInterface } from "node:readline";
+const send = obj => console.log(JSON.stringify({ jsonrpc: "2.0", ...obj }));
+for await (const line of createInterface({ input: process.stdin })) {
+  const { id, method, params } = JSON.parse(line);
+  if (id == null) continue;
+  let result = {};
+  if (method === "initialize") result = { userAgent: "mock/1" };
+  if (method === "model/list") {
+    fs.appendFileSync(${JSON.stringify(logFile)}, JSON.stringify({ method }) + "\\n");
+    await new Promise(resolve => setTimeout(resolve, 150));
+    result = { data: [
+      { id: "small", model: "small", isDefault: true, defaultReasoningEffort: "low", supportedReasoningEfforts: ["low"] },
+      { id: "gpt-6.3-astra", model: "gpt-6.3-astra", defaultReasoningEffort: "high", supportedReasoningEfforts: ["high", "persistent"] },
+    ] };
+    if (fs.existsSync(${JSON.stringify(path.join(home, "offline"))})) result.data = [];
+  }
+  if (method === "thread/start" || method === "thread/resume") result = { thread: { id: "thread1" } };
+  if (method === "turn/start") {
+    fs.appendFileSync(${JSON.stringify(logFile)}, JSON.stringify({ method, params }) + "\\n");
+    result = { turn: { id: "turn1", status: "inProgress" } };
+  }
+  send({ id, result });
+  if (method === "turn/start") {
+    send({ method: "turn/started", params: { threadId: "thread1", turn: result.turn } });
+    send({ method: "item/agentMessage/delta", params: { threadId: "thread1", turnId: "turn1", itemId: "a", delta: "ok" } });
+    send({ method: "turn/completed", params: { threadId: "thread1", turn: { id: "turn1", status: "completed" } } });
+  }
+}
+`, { mode: 0o755 });
+  const devin = { id: "devin", name: "Devin", command: process.execPath, args: [path.join(__dirname, "..", "dev", "fake-devin-acp.mjs")] };
+  return [
+    { id: "codex", name: "Codex", driver: "codex", enabled: true, available: true, binaryPath, models: [{ provider: "codex", id: "default" }] },
+    { id: "devin", name: "Devin", driver: "acp", customAgent: devin },
+  ];
+}
+
+test("persona_update verifies another idle Super Agent's choices and preserves work across engine changes and restart", async (t) => {
+  let { home, logFile, ctrl, config, pip, ordinaryToken, pipToken, tokenFor, mcp, callTool, restart } = await personaUpdateFixture(t, probeEngines);
+  const orbit = (await ctrl.call("start_session", { input: { agentId: "pi", persona: true, personaId: "orbit", personaName: "Orbit" } })).session;
+  const idle = (id) => ctrl.waitUntil(() => {
+    const s = ctrl.sessions.get(id);
+    return s?.loaded && !s.starting && s.status === "idle" && s;
+  });
+  await idle(orbit.id);
+  const manifest = () => JSON.parse(fs.readFileSync(path.join(orbit.cwd, "persona.json"), "utf8"));
+  const schema = async (token) => (await mcp(token, "tools/list")).result.tools.find(t => t.name === "persona_update")?.inputSchema.properties;
+  const external = (await ctrl.call("external_token")).token;
+  const orbitToken = await ctrl.waitUntil(() => tokenFor(orbit.id));
+  const memory = (await callTool(orbitToken, "memory", { action: "remember", title: "Notebook", content: "orbitnote42", scope: "persona", pinned: true })).structuredContent.memory;
+  assert.ok((await schema(pipToken)).effort?.enum.includes("persistent"), "Super Agents can select persistent effort");
+  assert.equal((await schema(external))?.agent, undefined);
+  const update = async (args, expectedError, token = pipToken) => {
+    const response = await callTool(token, "persona_update", { personaId: "orbit", ...args });
+    if (expectedError) {
+      assert.equal(response.isError, true, JSON.stringify(args));
+      assert.match(response.content[0].text, expectedError);
+      return;
+    }
+    assert.equal(response.isError, undefined, response.content[0].text);
+    return response.structuredContent;
+  };
+  for (const token of [ordinaryToken, external]) await update({ model: "mock-2" }, /Super Agent/, token);
+  await assert.rejects(ctrl.call("persona_update", { sessionId: orbit.id, model: "mock-2" }), /set_session_choices/);
+  for (const personaId of [undefined, "default", "orbit!"]) await update({ personaId, effort: "high" }, /personaId/);
+  await update({ agent: "pi", runtimeMode: "full-access" }, /only agent/);
+  await update({ apiKey: "forbidden" }, /Unsupported persona_update field/);
+  await update({ model: "mock-1", name: "Renamed" }, /only agent/);
+  const limited = (await ctrl.call("start_session", { input: { agentId: "pi", persona: true, personaId: "limited", runtimeMode: "approval-required" } })).session;
+  await update({ model: "mock-2" }, /runtime permissions/, await ctrl.waitUntil(() => tokenFor(limited.id)));
+  await update({ thinking: "high", effort: "low" }, /conflicting/);
+  await ctrl.call("config", { sendScope: "children" });
+  assert.equal((await schema(pipToken)).effort, undefined);
+  await update({ effort: "high" }, /sendScope/);
+  await ctrl.call("config", { sendScope: "all" });
+  const first = await update({ model: "mock/mock-2" });
+  assert.equal(first.sessionId, orbit.id);
+  assert.equal(first.effort, "medium");
+  const second = await update({ effort: "high" });
+  assert.equal(second.model.id, "mock-2");
+  assert.notEqual(second.session.personaChoiceVersion, first.session.personaChoiceVersion);
+  await ctrl.waitUntil(() => ctrl.sessions.get(orbit.id)?.personaChoiceVersion === second.session.personaChoiceVersion);
+  await update({ model: "bogus/mock-1" }, /model/);
+  await update({ model: "mock-1", thinking: "xhigh" }, /did not confirm/);
+  await update({ effort: "persistent" }, /Unsupported effort/);
+  assert.deepEqual(manifest().choice, second.session.choice);
+  const send = (sessionId, message) => ctrl.call("send", { sessionId, message });
+  await send(orbit.id, "remember-orbit");
+  const prompt = await ctrl.waitUntil(() => readLog(logFile).find(r => r.promptCommand?.includes("remember-orbit")));
+  assert.equal(prompt.promptModel.id, "mock-2");
+  assert.equal(prompt.promptThinkingLevel, "high");
+  await idle(orbit.id);
+  const reopenPi = async (message, model, effort) => {
+    ctrl = await restart();
+    await ctrl.call("config", config);
+    await send(orbit.id, message);
+    const first = await ctrl.waitUntil(() => readLog(logFile).find(r => r.promptCommand?.includes(message)));
+    assert.deepEqual([first.promptModel.id, first.promptThinkingLevel], [model, effort]);
+    return idle(orbit.id);
+  };
+  ctrl = await restart();
+  await ctrl.call("config", config);
+  fs.writeFileSync(path.join(home, "ignore-thinking"), "");
+  await send(orbit.id, "preserve-on-restore-failure");
+  await ctrl.waitUntil(() => !ctrl.sessions.get(orbit.id)?.loaded && ctrl.sessions.get(orbit.id)?.status === "failed");
+  assert.match(ctrl.sessions.get(orbit.id).error, /Could not restore/);
+  assert.ok(!readLog(logFile).some(r => r.promptCommand?.includes("preserve-on-restore-failure")));
+  fs.unlinkSync(path.join(home, "ignore-thinking"));
+  await send(orbit.id, "retry-with-settings");
+  await ctrl.waitUntil(() => readLog(logFile).some(r => r.promptCommand?.includes("retry-with-settings")));
+  await idle(orbit.id);
+  const delivered = readLog(logFile).filter(r => r.promptCommand?.includes("preserve-on-restore-failure"));
+  assert.deepEqual(delivered.map(r => r.promptThinkingLevel), ["high"]);
+  const resumed = await reopenPi("restore-missing-settings", "mock-2", "high");
+  fs.appendFileSync(resumed.file, [
+    { id: "manual", parentId: null, type: "thinking_level_change", thinkingLevel: "low" },
+    { id: "other", parentId: "manual", type: "thinking_level_change", thinkingLevel: "high" },
+    { id: "leaf", parentId: "manual", type: "custom", data: "back on the original branch" },
+  ].map(row => JSON.stringify(row)).join("\n") + "\n");
+  await reopenPi("honor-manual-effort", "mock-2", "low");
+  fs.appendFileSync(resumed.file, JSON.stringify({ type: "model_change", provider: "mock", modelId: "mock-1" }) + "\n");
+  await reopenPi("honor-manual-model", "mock-1", "medium");
+  const child = (await ctrl.call("start_session", { input: { agentId: "pi", title: "child", parentId: orbit.id, cwd: home, message: "hold-child" } })).session;
+  const choices = { engine: "codex", model: "gpt-6.3-astra", effort: "persistent" };
+  await update(choices, /busy/);
+  await idle(child.id);
+  await idle(orbit.id);
+  const group = (await ctrl.call("group_create", { name: "Test", memberPersonaIds: ["default", "orbit"] })).group;
+  await ctrl.call("create_trigger", { trigger: { name: "Reminder", source: { type: "topic", topic: "test" }, target: { type: "session", sessionId: orbit.id }, prompt: "Remember" } });
+  const inFlight = update(choices, /busy/);
+  await ctrl.waitUntil(() => readLog(logFile).some(r => r.method === "model/list"));
+  await update({ model: "mock-1" }, /busy/);
+  assert.equal((await send(orbit.id, "arrived-during-switch")).delivery, "queued");
+  await inFlight;
+  await ctrl.waitUntil(() => readLog(logFile).some(r => r.promptCommand?.includes("arrived-during-switch")));
+  await idle(orbit.id);
+  fs.writeFileSync(path.join(home, "offline"), "");
+  await update(choices, /no verified models/);
+  fs.unlinkSync(path.join(home, "offline"));
+  await update({ ...choices, model: "small" }, /Unsupported effort/);
+  await update({ ...choices, model: "mock/mock-2" }, /model/);
+  assert.equal(manifest().sessionId, orbit.id);
+  const old = await idle(orbit.id);
+  assert.ok(old.unreadCount > 0);
+  const changed = await update(choices);
+  assert.equal(changed.engine, "codex");
+  assert.deepEqual(changed.model, { provider: "codex", id: choices.model });
+  assert.equal(changed.effort, "persistent");
+  assert.equal(changed.effectiveFrom, "next_prompt");
+  assert.notEqual(changed.sessionId, orbit.id);
+  await ctrl.waitUntil(() => !ctrl.sessions.has(orbit.id) && ctrl.sessions.has(changed.sessionId));
+  await assert.rejects(ctrl.call("start_session", { input: { agentId: "pi", parentId: orbit.id, cwd: home } }), /parent session/);
+  assert.equal(changed.session.lineage.at(-1).file, old.file);
+  assert.equal(changed.session.unreadCount, old.unreadCount);
+  assert.equal(manifest().personaChoiceVersion, changed.session.personaChoiceVersion);
+  assert.deepEqual(manifest().choice, changed.session.choice);
+  await update({ thinking: "low" }, /Unsupported effort/);
+  ctrl = await restart();
+  await ctrl.call("config", config);
+  const restored = ctrl.sessions.get(changed.sessionId);
+  assert.equal(restored.personaChoiceVersion, changed.session.personaChoiceVersion);
+  assert.deepEqual(restored.choice, changed.session.choice);
+  assert.equal(ctrl.sessions.get(pip.id).agentId, "pi");
+  assert.equal(ctrl.sessions.get(child.id).parentId, restored.id);
+  assert.equal(restored.unreadCount, old.unreadCount);
+  const memories = await callTool(tokenFor(restored.id), "memory", { action: "search", query: "orbitnote42", includeMessages: false });
+  assert.ok(memories.structuredContent.results.some(r => r.id === memory.id));
+  assert.equal((await ctrl.call("list_triggers")).triggers[0].target.sessionId, restored.id);
+  assert.ok((await ctrl.call("group_read", { groupId: group.id })).group.memberPersonaIds.includes("orbit"));
+  await ctrl.call("emit_event", { topic: "test", text: "first-after-restart" });
+  const turn = await ctrl.waitUntil(() => readLog(logFile).find(r => r.method === "turn/start"));
+  assert.equal(turn.params.model, choices.model);
+  assert.equal(turn.params.effort, choices.effort);
+  assert.match(JSON.stringify(turn.params.input), /first-after-restart/);
+  assert.match(JSON.stringify(turn.params.input), /remember-orbit/);
+  assert.match(JSON.stringify(turn.params.input), /orbitnote42/);
+  await idle(restored.id);
+  const detour = await update({ agent: "pi" });
+  assert.equal(detour.model.id, "mock-1");
+  const returned = await update({ agent: "codex" });
+  assert.equal(returned.session.file, detour.session.lineage.at(-1).file);
+  assert.equal(returned.session.lineage.at(-1).file, old.file);
+  assert.equal(returned.effort, "persistent");
+  const acp = await update({ agent: "devin", model: "claude-fable-5-2-medium" });
+  assert.equal(acp.effort, "medium");
+  await update({ effort: "high" });
+  await update({ effort: "persistent" }, /Unsupported effort/);
+  await send(acp.sessionId, '<conversation_handoff from="Codex" to="Devin">UI context</conversation_handoff>\n\nUser message:\nread-settings');
+  await idle(acp.sessionId);
+  const actual = JSON.parse((await ctrl.call("read", { sessionId: acp.sessionId })).session.lastAnswer);
+  assert.equal(actual.model, acp.model.id);
+  assert.equal(actual.effort, "high");
+  assert.equal(JSON.stringify(actual.prompt).match(/<conversation_handoff /g)?.length, 1);
+});
+
 test("persona avatar downloads use the daemon's inherited HTTP proxy", async (t) => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-persona-proxy-"));
-  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
   const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==", "base64");
   const proxySeen = [];
   const proxy = http.createServer((req, res) => {
@@ -640,15 +857,9 @@ test("persona avatar downloads use the daemon's inherited HTTP proxy", async (t)
       else process.env[key] = value;
     }
   }
-  const stopDaemon = async () => {
-    try {
-      const inst = JSON.parse(fs.readFileSync(path.join(home, "daemon.json"), "utf8"));
-      process.kill(inst.pid, "SIGTERM");
-    } catch {}
-  };
-  t.after(() => {
+  t.after(async () => {
     ctrl.client.close();
-    void stopDaemon();
+    await removeTempDir(home);
   });
 
   const mockBin = writeProbeAgent(home, path.join(home, "probe-log.jsonl"));

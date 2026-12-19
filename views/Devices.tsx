@@ -1,4 +1,4 @@
-import { cleanup, createMotion, effect, openUrl, signal, Text, View } from "nsh";
+import { cleanup, createMotion, effect, openUrl, signal, Text, View, type ViewRef } from "nsh";
 import { AlertDialog, Dialog } from "nsh/base";
 import { relativeTime } from "../lib/format";
 import { activeLanguage, tr } from "../lib/i18n";
@@ -53,6 +53,7 @@ import {
 import { Button } from "../ui/Button";
 import { Rule, SettingGroup, SettingRow, Switch, TextField } from "../ui/Controls";
 import { Icon } from "../ui/Icon";
+import { LayerActive } from "../ui/Reveal";
 import { QrCode } from "../ui/QrCode";
 import { GLASS_REGULAR, POPUP, SCRIM } from "../ui/styles";
 import { uiMinHeight, uiType } from "../ui/typography";
@@ -460,7 +461,7 @@ function ManualPairPanel() {
     }
   };
   return (
-    <View testID="manual-pair-panel" class="gap-2.5 py-3">
+    <View ref={(node) => { forms.computer = node; }} testID="manual-pair-panel" class="gap-2.5 py-3">
       <Text class={`${uiType("sm")} leading-relaxed text-muted-foreground`}>
         {tr("Paste the other computer's pairing link, or type its address and one-time pairing code.", "粘贴另一台电脑的配对链接，或输入其地址和一次性配对码。")}
       </Text>
@@ -512,7 +513,7 @@ function SshOnboardPanel() {
     }
   };
   return (
-    <View testID="ssh-onboard-panel" class="gap-2.5 py-3">
+    <View ref={(node) => { forms.ssh = node; }} testID="ssh-onboard-panel" class="gap-2.5 py-3">
       <Text class={`${uiType("sm")} leading-relaxed text-muted-foreground`}>
         {tr("Provision a Linux or macOS server over SSH: pipi probes it, starts pipi serve, and pairs it into this mesh.", "通过 SSH 纳管 Linux 或 macOS 服务器：pipi 会探测环境、启动 pipi serve，并将其配对加入 Mesh。")}
       </Text>
@@ -560,9 +561,20 @@ function SshOnboardPanel() {
   );
 }
 
+type PairTarget = "computer" | "ssh";
+const forms: Partial<Record<PairTarget, ViewRef>> = {};
+export let showPairing: ((target: PairTarget) => (() => ViewRef | undefined) | undefined) | undefined;
+
 function ComputersGroup() {
   const pairOpen = signal(false);
   const sshOpen = signal(false);
+  const active = LayerActive();
+  showPairing = (target) => {
+    if (!active() || remoteHostPhase().name !== "ready") return;
+    (target === "computer" ? pairOpen : sshOpen).set(true);
+    return () => active() && remoteHostPhase().name === "ready" ? forms[target] : undefined;
+  };
+  cleanup(() => { showPairing = undefined; });
   return (
     <SettingGroup title={tr("Computers", "电脑")}>
       <SettingRow

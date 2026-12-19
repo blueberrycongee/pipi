@@ -30,12 +30,12 @@ const stemOf = (path: string) =>
  */
 export function readDocMention(draft: string, caret = draft.length): DocMentionInput | undefined {
   const end = Math.max(0, Math.min(caret, draft.length));
-  const before = draft.slice(0, end);
-  const match = /(?:^|[\s(（[【])([@＠][^\s@＠]*)$/.exec(before);
-  if (!match) return undefined;
-  const token = match[1];
-  const start = end - token.length;
-  return { start, end, query: token.slice(1).toLowerCase() };
+  if (!end) return undefined;
+  const start = Math.max(draft.lastIndexOf("@", end - 1), draft.lastIndexOf("＠", end - 1));
+  if (start < 0 || (start > 0 && !/[\s(（[【]/.test(draft[start - 1]))) return undefined;
+  const query = draft.slice(start + 1, end);
+  if (/\s/.test(query)) return undefined;
+  return { start, end, query: query.toLowerCase() };
 }
 
 function rankCandidate(doc: DocMentionCandidate, query: string): number | undefined {

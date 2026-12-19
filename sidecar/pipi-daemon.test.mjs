@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import net from "node:net";
@@ -1636,9 +1637,19 @@ test("1, 2 & 9: daemon owns sessions across detach/reattach, replays blocked dia
   const personaToken = await ctrl1.waitUntil(() => tokenFor(personaStart.session.id));
   const personaTools = (await mcp("tools/list", {}, personaToken)).body.result.tools;
   const personaNames = personaTools.map((tool) => tool.name);
-  assert.deepEqual(personaNames, ["devices_list", "agents_list", "workspaces_list", "sessions_list", "session_read", "session_send", "session_start", "session_stop", "present_files", "memory", "message_edit", "persona_create", "persona_update", "automations", "event_emit"]);
+  assert.deepEqual(personaNames, ["devices_list", "agents_list", "workspaces_list", "sessions_list", "session_read", "session_send", "session_start", "session_stop", "present_files", "memory", "message_edit", "persona_create", "persona_update", "automations", "event_emit", "pipi_manage"]);
+  const manage = (action, args, token = personaToken) => mcpTool("pipi_manage", { action, args }, token);
+  const { domains } = (await manage("list")).structuredContent;
+  assert.match(domains.group, /^group\./);
+  const { actions } = (await manage("list", { domain: "group" })).structuredContent;
+  assert.ok(actions.includes(domains.group) && actions.every((action) => action.startsWith("group.")));
+  const detail = (await manage("help", { action: domains.group })).structuredContent;
+  assert.equal(detail.action, domains.group);
+  assert.ok(detail.help);
+  for (const token of [ordinaryToken, extMcp.token]) assert.equal((await manage("list", {}, token)).isError, true);
+  for (const action of ["constructor", "__proto__", "daemon.rpc"]) assert.equal((await manage(action)).isError, true);
   const editTool = personaTools.find((tool) => tool.name === "message_edit");
-  assert.ok(editTool.description.includes("short visible handoff when child-session work is relayed onward"), "message_edit teaches relay progress edits");
+  assert.ok(editTool.description.includes("Skip even a short visible handoff when child-session work is relayed onward"), "message_edit discourages routine relay updates");
   assert.ok(editTool.description.includes("protocol ending, never ordinary chat content"), "message_edit fences off <no-reply/> as protocol");
   assert.ok(editTool.description.includes("never emit it in response to a direct user message"), "message_edit forbids the marker after direct user messages");
   const presentTool = personaTools.find((tool) => tool.name === "present_files");
@@ -1659,6 +1670,10 @@ test("1, 2 & 9: daemon owns sessions across detach/reattach, replays blocked dia
   await ctrl1.call("config", { allowAgentTools: false });
   const disabledInit = await mcp("initialize", { protocolVersion: "2025-11-25" }, personaToken);
   assert.equal(disabledInit.body.result.instructions, undefined, "initialize omits instructions when allowAgentTools is false");
+  assert.deepEqual((await mcp("tools/list", {}, personaToken)).body.result.tools, []);
+  assert.equal((await manage("list")).isError, true);
+  const disabledDoc = (await mcp("resources/read", { uri: "pipi://docs/capabilities" }, personaToken)).body.result.contents[0].text;
+  assert.doesNotMatch(disabledDoc, /pipi_manage|session_start|message_edit/);
   await ctrl1.call("config", { allowAgentTools: true });
 
   const resources = (await mcp("resources/list")).body.result.resources;
@@ -1675,6 +1690,7 @@ test("1, 2 & 9: daemon owns sessions across detach/reattach, replays blocked dia
   assert.ok(automationDoc.text.includes("while sleep") && automationDoc.text.includes("launchd"));
   const orchestrationDoc = (await mcp("resources/read", { uri: "pipi://docs/orchestration" })).body.result.contents[0];
   assert.ok(orchestrationDoc.text.includes("<pipi-message") && orchestrationDoc.text.includes("<pipi-event"));
+  for (const field of ["attachments", "modelConfigs", "groupId", "dialogId", "requiresUserApproval"]) assert.ok(orchestrationDoc.text.includes(field));
   const help = (await mcpTool("automations", { action: "help" }, personaToken)).structuredContent;
   assert.equal(help.help, automationDoc.text, "automations help and the MCP resource share one source");
 
@@ -2312,7 +2328,7 @@ test("external-agent bridge saves sessionFile up front and drains queued steerin
     runtimeMode: "approval-required",
     customAgent: { id: "fake-acp", name: "Fake ACP", command: process.execPath, args: [FAKE_ACP_SCRIPT] },
   };
-  const env = { ...process.env, PI_CODING_AGENT_DIR: agentDir };
+  const env = { ...process.env, PIPI_HOME: path.join(tmp, "pipi"), PI_CODING_AGENT_DIR: agentDir };
   delete env.PI_CODING_AGENT_SESSION_DIR;
   delete env.FAKE_ACP_USAGE;
 
@@ -2590,6 +2606,8 @@ test("daemon retitles a session from the file it lands on, but keeps a given nam
   ctrl.client.send({ type: "in", sessionId: namedId, line: JSON.stringify({ id: "ns", type: "new_session" }) });
   await ctrl.waitUntil(() => ctrl.sessions.get(namedId)?.title === "New session");
   ctrl.client.send({ type: "file", sessionId: namedId, file: namedFile });
+  assert.equal((await ctrl.call("read", { sessionId: namedId })).session.title, "New session");
+  ctrl.client.send({ type: "in", sessionId: namedId, line: JSON.stringify({ id: "reopen", type: "switch_session", sessionPath: namedFile }) });
   await ctrl.waitUntil(() => ctrl.sessions.get(namedId)?.title === "Named on disk");
 });
 
@@ -5023,6 +5041,7 @@ test("message_edit from a black-box ACP engine updates repeatedly, restores snap
   const tmp = tempDir("pipi-message-edit-");
   const homeDir = path.join(tmp, "home");
   const env = { HOME: tmp, PI_CODING_AGENT_DIR: path.join(tmp, "agent") };
+  fs.mkdirSync(env.PI_CODING_AGENT_DIR);
   const ctrl = await openControl(homeDir, env);
   let after;
   t.after(() => {
@@ -5064,13 +5083,22 @@ test("message_edit from a black-box ACP engine updates repeatedly, restores snap
   assert.equal(messages.filter((message) => message.versions).length, 1);
   assert.equal(messages.find((message) => message.versions).versions.length, 8);
   assert.ok(!messages.some((message) => message.content?.some?.((block) => block.text === "<no-reply/>")));
-  assert.equal(fs.readFileSync(`${file}.pipi-edits.jsonl`, "utf8").trim().split("\n").length, 7);
+  const editFile = path.join(homeDir, "message-edits", `${createHash("sha256").update(file).digest("hex")}.pipi-edits.jsonl`);
+  const legacyFile = `${file}.pipi-edits.jsonl`;
+  const firstEdits = fs.readFileSync(editFile, "utf8");
+  assert.equal(firstEdits.trim().split("\n").length, 7);
+  assert.equal(fs.existsSync(legacyFile), false);
+  assert.equal(path.dirname(path.dirname(file)), path.join(homeDir, "external-sessions"));
+  fs.renameSync(editFile, legacyFile);
+  const legacyMtime = fs.statSync(legacyFile).mtimeMs;
   ctrl.events.length = 0;
   ctrl.client.send({ type: "in", sessionId: ordinary.session.id, line: JSON.stringify({ id: "callback", type: "prompt", message: `deliver-to:${sid}` }) });
   await ctrl.waitUntil(() => records().some((record) => record.type === "agent_settled"));
   const repeated = records().filter((record) => record.type === "message_edit");
   assert.equal(repeated.length, 7);
   assert.equal(repeated.at(-1).versions.length, 15);
+  assert.equal(fs.readFileSync(editFile, "utf8").trim().split("\n").length, 14);
+  assert.equal(fs.readFileSync(legacyFile, "utf8"), firstEdits);
   assert.ok(records().some((record) => record.type === "message_end" && record.message?.content?.some((block) => block.text === "Please review this decision.")));
   assert.equal((await ctrl.readMessages(sid)).lastAnswer, "Please review this decision.");
   await run("edit-summary", "new-user");
@@ -5096,6 +5124,8 @@ test("message_edit from a black-box ACP engine updates repeatedly, restores snap
   await after.waitUntil(() => after.events.some((event) => event.type === "out" && event.line?.includes('"id":"replay"')));
   const replay = JSON.parse(after.events.find((event) => event.type === "out" && event.line?.includes('"id":"replay"')).line).data.messages;
   assert.deepEqual(replay.find((message) => message.versions).versions, repeated.at(-1).versions);
+  assert.equal(fs.statSync(legacyFile).mtimeMs, legacyMtime);
+  assert.deepEqual(fs.readdirSync(env.PI_CODING_AGENT_DIR), []);
 });
 
 test("persona engine choices persist, cold-wake before the first prompt, and never override transcript model changes", async (t) => {
@@ -7412,6 +7442,16 @@ test("Super Agent capabilitiesVersion triggers one-time <pipi-capabilities-updat
   await ctrl.call("send", { sessionId: id, message: "echo:after-upgrade-2" });
   await ctrl.waitUntil(async () => (await ctrl.readMessages(id)).lastAnswer === "echo:echo:after-upgrade-2");
   assert.equal((await ctrl.readMessages(id)).lastAnswer.includes("<pipi-capabilities-update"), false, "no repeated upgrade injection");
+
+  for (const allowAgentTools of [false, true]) {
+    await ctrl.call("config", { allowAgentTools });
+    const message = `echo:tools-${allowAgentTools}`;
+    await ctrl.call("send", { sessionId: id, message });
+    await ctrl.waitUntil(async () => (await ctrl.readMessages(id)).lastAnswer?.endsWith(message));
+    const answer = (await ctrl.readMessages(id)).lastAnswer;
+    assert.match(answer, /<pipi-capabilities-update/);
+    assert.equal(answer.includes("pipi_manage"), allowAgentTools);
+  }
 });
 
 test("colliding client request ids are rewritten and responses return only to their originating stream", async (t) => {
@@ -8249,6 +8289,7 @@ const x = 1;
   await startPersona("alpha", "Alpha");
   await ctrl.call("tool", { name: "persona_update", args: { personaId: "alpha", description: "Session-level architecture lead" } });
   const beta = await startPersona("beta", "Beta");
+  await ctrl.waitUntil(() => ctrl.sessions.get(beta.id)?.file);
   // beta has description only in persona.json (not on in-memory session.description)
   const betaDir = path.join(homeDir, "personas", "beta");
   fs.writeFileSync(

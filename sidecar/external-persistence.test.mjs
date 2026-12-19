@@ -22,6 +22,7 @@ async function waitFor(pred, timeoutMs = 4000) {
 
 function startSession(t, config = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-external-persistence-"));
+  t.mock.property(process, "env", { ...process.env, PIPI_HOME: path.join(dir, "daemon") });
   const records = [];
   const watchers = [];
   const session = createExternalAgentSession(
@@ -230,6 +231,8 @@ test("full rewrites stage atomically and preserve concurrent reader/append order
   };
   const originalBody = `${JSON.stringify({ type: "pipi_external_session", version: 2, id: "loaded", driver: "test", cwd: bridge.dir })}\n${JSON.stringify({ type: "message", message: backgroundAssistant })}\n`;
   fs.writeFileSync(loadedFile, originalBody, { mode: 0o600 });
+  const legacyState = JSON.stringify({ context: { tokens: 49, window: 1000 } });
+  fs.writeFileSync(`${loadedFile}.state.json`, legacyState);
 
   const originalOpen = fs.promises.open;
   const originalWriteFile = fs.promises.writeFile;
@@ -318,4 +321,10 @@ test("full rewrites stage atomically and preserve concurrent reader/append order
   await waitFor(() => messageLines(loadedFile).length === 2);
   const lines = messageLines(loadedFile);
   assert.equal(lines.filter((line) => line.includes("shot-9.png")).length, 1, "a message appended after the rewrite body is written once, not duplicated");
+  bridge.session.close();
+  const root = path.join(bridge.dir, "daemon", "external-sessions");
+  const state = fs.readdirSync(root).filter((name) => name.endsWith(".state.json"));
+  assert.equal(state.length, 1);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(root, state[0]), "utf8")).context, JSON.parse(legacyState).context);
+  assert.equal(fs.readFileSync(`${loadedFile}.state.json`, "utf8"), legacyState);
 });

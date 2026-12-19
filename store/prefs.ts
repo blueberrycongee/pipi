@@ -1,4 +1,4 @@
-import { computed, effect, lifecycle, setColorScheme, setTheme, signal, Storage, untracked } from "nsh";
+import { computed, effect, lifecycle, platform, setColorScheme, setTheme, signal, Storage, untracked } from "nsh";
 import type { Theme } from "nsh";
 import { compactLayout, isTranscriptWidth, type TranscriptWidth } from "../lib/layout";
 import type { AgentOverride, CustomAgentConfig, RuntimeMode } from "../agents/types";
@@ -99,6 +99,7 @@ export interface AgentSessionChoice {
 /** A personal agent's own engine and per-engine session picks, independent of the coding-session defaults. */
 export interface PersonaSessionChoice extends AgentSessionChoice {
   agentId?: string;
+  personaChoiceVersion?: string;
   /** Model/thinking picks by the persona's engine, so switching engines never overwrites another engine's picks. */
   agents?: Record<string, AgentSessionChoice>;
 }
@@ -229,6 +230,19 @@ interface Prefs {
 }
 
 const KEY = "pipi.prefs.v1";
+const PALETTE_VISITS_KEY = "pipi.paletteVisits.v1";
+export const PALETTE_VISIT_LIMIT = 5;
+let paletteVisits: number | undefined;
+
+export function recordPaletteVisit() {
+  if (paletteVisits === undefined || !prefsReady()) return 0;
+  if (paletteVisits < PALETTE_VISIT_LIMIT) {
+    paletteVisits++;
+    void Storage.setItem(PALETTE_VISITS_KEY, String(paletteVisits)).catch(() => undefined);
+  }
+  return paletteVisits;
+}
+
 /**
  * The sidebar's usable minimum width in points: sized so macOS window traffic
  * lights (`titleBar().left`, ~78pt), a draggable header gap, and the
@@ -462,21 +476,17 @@ function normalizePersonaOrder(raw: unknown): string[] {
 function normalizePersonaSessionChoices(raw: unknown): Record<string, PersonaSessionChoice> {
   if (!raw || typeof raw !== "object") return {};
   const out: Record<string, PersonaSessionChoice> = {};
+  const legacy = normalizeSessionChoices(raw);
   for (const [personaId, value] of Object.entries(raw as Record<string, unknown>)) {
     if (!personaId || !value || typeof value !== "object") continue;
     const choice = value as Partial<PersonaSessionChoice>;
-    const model =
-      choice.model && typeof choice.model === "object" && typeof choice.model.provider === "string" && typeof choice.model.id === "string" && choice.model.id
-        ? { provider: choice.model.provider, id: choice.model.id }
-        : undefined;
-    const thinkingLevel = typeof choice.thinkingLevel === "string" && choice.thinkingLevel ? (choice.thinkingLevel as ThinkingLevel) : undefined;
     const agentId = typeof choice.agentId === "string" && choice.agentId ? choice.agentId : undefined;
     const agents = normalizeSessionChoices(choice.agents);
-    if (agentId || model || thinkingLevel || Object.keys(agents).length) {
+    if (agentId || legacy[personaId] || Object.keys(agents).length) {
       out[personaId] = {
         ...(agentId ? { agentId } : {}),
-        ...(model ? { model } : {}),
-        ...(thinkingLevel ? { thinkingLevel } : {}),
+        ...(typeof choice.personaChoiceVersion === "string" && choice.personaChoiceVersion ? { personaChoiceVersion: choice.personaChoiceVersion } : {}),
+        ...legacy[personaId],
         ...(Object.keys(agents).length ? { agents } : {}),
       };
     }
@@ -601,6 +611,7 @@ if (typeof (globalThis as { addEventListener?: unknown }).addEventListener === "
 
 /** Reads the stored preferences; call once, before the first screen. */
 export async function loadPrefs() {
+  paletteVisits = undefined;
   if (persistTimer !== undefined) {
     clearTimeout(persistTimer);
     persistTimer = undefined;
@@ -725,6 +736,11 @@ export async function loadPrefs() {
       // Migration, not just masking: a polluted worktree path is written out of
       // storage once, so old ghost folders never come back on the next boot.
       if (workspacePollution) await Storage.setItem(KEY, JSON.stringify(prefs())).catch(() => undefined);
+    }
+    if (platform.desktop) {
+      void Storage.getItem(PALETTE_VISITS_KEY).then((raw) => {
+        paletteVisits = raw && /^\d+$/.test(raw) ? Math.min(PALETTE_VISIT_LIMIT, Number(raw)) : 0;
+      }).catch(() => undefined);
     }
   } catch {
     // Unreadable preferences are replaced by the defaults at the next change.
@@ -1250,6 +1266,22 @@ export function rememberPersonaChoice(personaId: string, patch: Partial<PersonaS
   });
 }
 
+export function syncPersonaChoice(id: string, agentId: string, version: string, choice: AgentSessionChoice = {}) {
+  const current = storedPersonaChoice(id);
+  if (current?.personaChoiceVersion === version) return false;
+  const agents = { ...current?.agents };
+  if (current?.agentId && current.agentId !== agentId) {
+    const previous = storedPersonaAgentChoice(id, current.agentId);
+    if (previous) agents[current.agentId] = previous;
+  }
+  agents[agentId] = choice;
+  change({
+    personaSessionChoices: { ...prefs().personaSessionChoices, [id]: { agentId, personaChoiceVersion: version, agents } },
+    ...(id === "default" ? { personalAgentId: agentId, agentSessionChoices: { ...prefs().agentSessionChoices, [`persona:${agentId}`]: choice } } : {}),
+  });
+  return true;
+}
+
 /** A new persona starts from the user's current default harness and that harness's picks, then drifts independently. */
 export function seedPersonaChoice(personaId: string, agentId = personaId === "default" ? (prefs().personalAgentId ?? prefs().defaultAgentId) : prefs().defaultAgentId) {
   const id = personaId || "default";
@@ -1611,6 +1643,7 @@ export function setWallpaperMutedPref(muted: boolean) {
 
 /** Tests: resets in-memory preferences to `DEFAULTS` and cancels any pending persist timer. */
 export function _resetPrefsForTests() {
+  paletteVisits = undefined;
   if (persistTimer !== undefined) {
     clearTimeout(persistTimer);
     persistTimer = undefined;

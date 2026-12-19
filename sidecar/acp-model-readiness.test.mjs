@@ -271,6 +271,7 @@ function startBridge(t, { mockCfg, agentId = "antigravity", extraConfig = {}, ex
   };
   const env = {
     ...process.env,
+    PIPI_HOME: path.join(home, "pipi"),
     PI_CODING_AGENT_DIR: path.join(home, "agent"),
     MOCK_ACP_CFG: JSON.stringify(mockCfg),
     MOCK_TRACE: tracePath,

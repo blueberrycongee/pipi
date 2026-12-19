@@ -1081,6 +1081,8 @@ function ComposerEngineTrigger(props: {
   triggerTestID: string;
   panelTestIDPrefix: string;
 }) {
+  const gap = 8;
+  const panelRoom = signal<number | undefined>(undefined);
   let heldAgentId = untracked(props.adapter.activeAgentId);
   let heldShortModel = "";
   let heldSummary = "";
@@ -1109,8 +1111,9 @@ function ComposerEngineTrigger(props: {
       onOpenChange={(e) => props.onOpenChange(e.open)}
       placement="top"
       align="end"
-      offset={8}
-      margin={12}
+      offset={gap}
+      margin={2}
+      onPosition={(e) => panelRoom.set(e.available.height + gap - 1)}
       closeOnEscape
       closeOnPressOutside
       popupClass={`overflow-hidden ${POPUP}`}
@@ -1140,6 +1143,7 @@ function ComposerEngineTrigger(props: {
     >
       <PersonaRunPanel
         testIDPrefix={props.panelTestIDPrefix}
+        maxPanelHeight={panelRoom}
         adapter={props.adapter}
         active={props.open}
         onClose={props.onClose}
@@ -1227,8 +1231,6 @@ export function Composer(props?: {
   const column = signal<ViewRef | undefined>(undefined);
   const columnWidth = signal(0);
   const effectiveColumnWidth = () => (columnWidth() > 0 ? columnWidth() : compactLayout() ? 360 : 600);
-  const isTyping = () => s.draft().length > 0 || composing();
-  const showEngineLabel = () => effectiveColumnWidth() >= ENGINE_LABEL_MIN_WIDTH && !isTyping() && !isSmsThrowLaunching(throwSurface);
   const showContextMeter = () => effectiveColumnWidth() >= CONTEXT_METER_MIN_WIDTH;
   const engineAdapter = () => s.engineAdapter?.() ?? null;
   const ready = () => s.ready();
@@ -1239,6 +1241,7 @@ export function Composer(props?: {
   const showPlaceholder = computed(
     () => s.draft().length === 0 && !composing() && !isSmsThrowLaunching(throwSurface),
   );
+  const showEngineLabel = () => effectiveColumnWidth() >= ENGINE_LABEL_MIN_WIDTH && showPlaceholder();
   const statusLine = () => Object.values(s.extensionStatuses?.() ?? {}).join("  ·  ");
   const shownStatus = keepLast(() => statusLine() || undefined, "");
   const showStop = () => working() && (!hasText() || s.stopping?.() === true);
@@ -1617,7 +1620,7 @@ export function Composer(props?: {
       // Copying a file makes the paste's text its own path or `file:` URL:
       // drop the text when it is only that echo, keep it verbatim otherwise.
       const echo = new Set([...uris, ...paths, ...paths.map((path) => path.split("/").pop() ?? "")]);
-      const isFileEcho = !!text.trim() && text.split(/\s+/).every((word) => echo.has(word));
+      const isFileEcho = echo.size > 0 && !!text.trim() && text.split(/\s+/).every((word) => echo.has(word));
       const insertion = [...references, ...(isFileEcho || !text.trim() ? [] : [text])].join(" ");
       if (insertion) {
         const current = s.draft();
@@ -1999,11 +2002,7 @@ export function Composer(props?: {
         onPressDown={() => s.onFocusPane?.()}
         onPress={() => s.onFocusPane?.()}
         onChange={({ value }) => {
-          const before = trackedDraft.length;
-          const start = Math.max(0, Math.min(selection.start, before));
-          const end = Math.max(start, Math.min(selection.end, before));
-          const inserted = value.length - before + (end - start);
-          const caret = Math.max(0, Math.min(value.length, start + inserted));
+          const caret = Math.max(0, Math.min(selection.end, value.length));
           trackedDraft = value;
           selection = { start: caret, end: caret };
           selectionCollapsed.set(true);
@@ -2014,7 +2013,7 @@ export function Composer(props?: {
         onSelectionChange={({ start, end }) => {
           selection = { start, end };
           selectionCollapsed.set(start === end);
-          caretPos.set(end);
+          caretPos.set(Math.min(end, trackedDraft.length));
           s.onCaretChange?.(end);
         }}
         onCaretMove={({ bounds }) => caretBounds.set(bounds)}
@@ -2108,8 +2107,7 @@ export function Composer(props?: {
 
   const outerPadClass = () => {
     if (!platform.desktop) return "px-2 pt-2";
-    if (props?.edgePadding) return `${props.edgePadding} pb-3 pt-2`;
-    return `${compactLayout() ? "px-3" : chatStagePadding(false)} pb-3 pt-2`;
+    return `${props?.edgePadding ?? chatStagePadding(false)} pb-3 pt-2`;
   };
 
   return (

@@ -1452,14 +1452,8 @@ export class Transcript {
     }
     const older = new Transcript(this.#lang, { persona: this.#persona });
     older.load(olderMessages, false);
-    const addition = older.rows();
-    this.#rows = addition.concat(this.#rows);
-    this.#index.clear();
-    this.#rows.forEach((row, at) => this.#index.set(row.id, at));
     this.earlierAvailable = moreEarlier;
-    this.#markDirty(0);
-    this.version++;
-    return addition.length;
+    return this.prependRows(older.rows());
   }
 
   /**
@@ -1469,7 +1463,20 @@ export class Transcript {
    */
   prependRows(rows: readonly Row[]): number {
     if (!rows.length) return 0;
-    this.#rows = rows.slice().concat(this.#rows);
+    const reserved = new Set(rows.map((row) => row.id));
+    const claimed = new Set(this.#staged.map(({ row }) => row.id));
+    const taken = (id: string) => this.#index.has(id) || claimed.has(id);
+    const prefix = rows.map((row) => {
+      let id = row.id;
+      if (taken(id)) {
+        do {
+          id = this.#id(`${row.id}~`);
+        } while (taken(id) || reserved.has(id));
+      }
+      claimed.add(id);
+      return id === row.id ? row : { ...row, id };
+    });
+    this.#rows = prefix.concat(this.#rows);
     this.#index.clear();
     this.#rows.forEach((row, at) => this.#index.set(row.id, at));
     this.#markDirty(0);

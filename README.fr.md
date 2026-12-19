@@ -40,7 +40,9 @@ pipi repère automatiquement les agents installés sur votre machine. **20 agent
 
 ## Pip et d’autres Super Agents
 
-Pip est le Super Agent par défaut, épinglé en haut de la barre latérale. Ce n’est pas un assistant qui vous redécouvre à chaque tâche, mais un collègue qui dure : `PERSONA.md` dit qui il est (et vous pouvez le modifier), tandis que `MEMORY.md` est le carnet qu’il conserve d’une conversation à l’autre.
+Pip est le Super Agent par défaut. Modifiez `PERSONA.md` pour définir sa façon de travailler. pipi conserve ses souvenirs à long terme sur votre ordinateur.
+
+Dans la barre latérale étroite, les nouveaux assistants apparaissent en haut. Faites glisser les avatars pour les réorganiser sans modifier les éléments épinglés dans la barre élargie. Vous pouvez demander à Pip de changer le modèle d’un autre assistant au repos ou de supprimer un assistant que vous avez créé. La suppression nécessite votre confirmation sur le bureau.
 
 Vous pouvez créer d’autres Super Agents. Chacun possède son dossier, son nom, son avatar et son apparence, ainsi que son moteur, son modèle, son niveau de réflexion et sa configuration de modèle. Pip, le petit fantôme, possède **14 apparences** : sept de chat et sept de chien.
 

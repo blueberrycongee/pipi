@@ -123,7 +123,8 @@ function measureLoad(raw: string, warmBefore?: Transcript) {
   const expandTiming = { build: 0, stable: 0, prose: 0 };
   const rendered = expandForChat(fresh.rows(), false, stable, expandTiming);
   const t4 = now();
-  return { parse: t1 - t0, transcript: t2 - t1, adopt: t3 - t2, projection: t4 - t3, projectionBuild: expandTiming.build, projectionStable: expandTiming.stable, projectionProse: expandTiming.prose, total: t4 - t0, rows: fresh.rows().length, chatRows: rendered.length };
+  const timeRows = rendered.filter((row) => (row as { kind: string }).kind === "time").length;
+  return { parse: t1 - t0, transcript: t2 - t1, adopt: t3 - t2, projection: t4 - t3, projectionBuild: expandTiming.build, projectionStable: expandTiming.stable, projectionProse: expandTiming.prose, total: t4 - t0, rows: fresh.rows().length, chatRows: rendered.length, timeRows };
 }
 
 function measureTailLoad(raw: string) {
@@ -355,7 +356,9 @@ test("end-to-end performance benchmark: large history and streaming", async () =
   };
   console.log(`PERF ${JSON.stringify(result)}`);
   expect(cold[0].rows).toBe(1800);
-  expect(cold[0].chatRows).toBe(2100);
+  const days = new Set(messages.filter((m) => m.role === "user").map((m) => new Date(m.timestamp).toDateString()));
+  expect(cold[0].timeRows).toBe(days.size);
+  expect(cold[0].chatRows - cold[0].timeRows).toBe(2100);
   expect(streamRuns[0].chars).toBe(1680);
   expect(scaledStream.rows).toBeGreaterThanOrEqual(3000);
   expect(scaledStream.chars).toBe(1680);

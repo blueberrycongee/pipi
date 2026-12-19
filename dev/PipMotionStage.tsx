@@ -1,5 +1,6 @@
-import { List, mount, signal, Text, View } from "nsh";
+import { List, mount, signal, Storage, Text, View } from "nsh";
 import { markRowsSeen } from "../ui/motion";
+import { enableMotionTrace, recordMotion } from "../ui/motion-trace";
 import { pipBubbleRows } from "../views/Prose";
 import { TranscriptRow, type ChatRow } from "../views/Rows";
 
@@ -10,27 +11,33 @@ const user: ChatRow = {
 };
 const replies = pipBubbleRows({ id: "reply", text: "Here is the first thought.\n\nAnd a second thought." });
 markRowsSeen([]);
+enableMotionTrace();
+
+function show(action: string, items: ChatRow[]) {
+  rows.set(items);
+  void recordMotion(520).then((samples) => Storage.setItem(action, JSON.stringify(samples.filter((s) => s.v.eo !== undefined))));
+}
 
 mount(() => (
   <View class="flex-1 bg-background p-8">
-    <View testID="deliver" onPress={() => setTimeout(() => rows.set([user, ...replies]), 800)}>
+    <View testID="deliver" onPress={() => show("deliver", [user, ...replies])}>
       <Text>Deliver</Text>
     </View>
-    <View testID="single" onPress={() => setTimeout(() => rows.set([
+    <View testID="single" onPress={() => show("single", [
       user, ...pipBubbleRows({ id: "single", text: "One complete reply." }),
-    ]), 800)}>
+    ])}>
       <Text>Single reply</Text>
     </View>
     <View testID="remount" onPress={() => {
       rows.set([]);
-      setTimeout(() => rows.set([user, ...replies]), 800);
+      setTimeout(() => show("remount", [user, ...replies]), 800);
     }}>
       <Text>Remount</Text>
     </View>
     <View testID="history" onPress={() => {
       rows.set([]);
       markRowsSeen(["sent", "reply"]);
-      setTimeout(() => rows.set([user, ...replies]), 800);
+      setTimeout(() => show("history", [user, ...replies]), 800);
     }}>
       <Text>History</Text>
     </View>

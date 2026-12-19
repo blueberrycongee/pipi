@@ -289,7 +289,7 @@ test("1:1 Pip bubbles sit flush with the stream edge on desktop and compact view
   const desktopConversation = app.layout("label:Conversation")!;
   const desktopNormal = app.layout("id:pip-sms-bubble >> nth=0")!;
   const desktopWide = app.layout("id:pip-sms-bubble >> nth=1")!;
-  const desktopStageLeft = desktopConversation.x + 24 + Math.max(0, (desktopConversation.width - 48 - 960) / 2);
+  const desktopStageLeft = desktopConversation.x + 24 + Math.max(0, (desktopConversation.width - 48 - 864) / 2);
   expect(Math.abs(desktopNormal.x - desktopStageLeft)).toBeLessThanOrEqual(1);
   expect(Math.abs(desktopWide.x - desktopStageLeft)).toBeLessThanOrEqual(1);
 
@@ -303,8 +303,8 @@ test("1:1 Pip bubbles sit flush with the stream edge on desktop and compact view
 
   expect(Math.abs(normalBubble.x - (conversation.x + 24))).toBeLessThanOrEqual(1);
   expect(Math.abs(wideBubble.x - (conversation.x + 24))).toBeLessThanOrEqual(1);
-  expect(Math.abs(normalBubble.width - columnWidth * 0.86)).toBeLessThanOrEqual(1.5);
-  expect(Math.abs(wideBubble.width - columnWidth * 0.92)).toBeLessThanOrEqual(1.5);
+  expect(Math.abs(normalBubble.width - columnWidth * 0.84)).toBeLessThanOrEqual(1.5);
+  expect(Math.abs(wideBubble.width - (columnWidth * 0.9 - 12))).toBeLessThanOrEqual(1.5);
   expect(normalBubble.hidden).toBe(false);
   expect(normalBubble.clipped).toBe(false);
   expect(textVisible(app, normal)).toBe(true);
@@ -347,7 +347,7 @@ test("1:1 Pip media rows leave no outer avatar or indent behind on desktop or co
   expect(app.count("id:pip-message-avatar")).toBe(0);
   const desktopConversation = app.layout("label:Conversation")!;
   const desktopMedia = app.layout("id:media-gallery >> nth=0")!;
-  const desktopStageLeft = desktopConversation.x + 24 + Math.max(0, (desktopConversation.width - 48 - 960) / 2);
+  const desktopStageLeft = desktopConversation.x + 24 + Math.max(0, (desktopConversation.width - 48 - 864) / 2);
   expect(Math.abs(desktopMedia.x - desktopStageLeft)).toBeLessThanOrEqual(1);
 
   await app.setViewport(390, 844);
@@ -576,7 +576,7 @@ test("a 1:1 persona question sits flush with the stream edge without an avatar c
   expect(app.count("id:persona-question-avatar")).toBe(0);
   const desktopConversation = app.layout("label:Conversation")!;
   const desktopBubble = app.layout("id:persona-question-bubble")!;
-  const desktopStageLeft = desktopConversation.x + 24 + Math.max(0, (desktopConversation.width - 48 - 960) / 2);
+  const desktopStageLeft = desktopConversation.x + 24 + Math.max(0, (desktopConversation.width - 48 - 864) / 2);
   expect(Math.abs(desktopBubble.x - desktopStageLeft)).toBeLessThanOrEqual(1);
 
   await app.setViewport(390, 844);

@@ -51,6 +51,7 @@ import { appUpdateVisible } from "../store/update";
 import { pipLongPressTarget, pipMessageMenu, pipReplyTarget } from "../store/pip-interactions";
 import {
   cycleSidebar,
+  recordPaletteVisit,
   runInBackground,
   flushPrefsNow,
   sidebarOpen,
@@ -86,7 +87,7 @@ import {
   saveDocAs,
   selectTabAtIndex,
 } from "../store/tabs";
-import { LazyMount } from "../ui/motion";
+import { appForeground, LazyMount } from "../ui/motion";
 import { isZoomOpen, ZoomLayer } from "../ui/Zoom";
 import { CompareDialog } from "./AgentPicker";
 import { AgentSettingsTab, isAgentInspectorEditing } from "./AgentSettingsTab";
@@ -96,11 +97,12 @@ import { Onboarding } from "./Onboarding";
 import { Chat } from "./Chat";
 import { isRightInspectorOverlayOpen, RightInspector, RightInspectorOverlayHost } from "./RightInspector";
 import { mobileBetaEnabled } from "../store/mobile-beta";
+import { pendingAccessRequest } from "../store/remote-access";
 import { AccessRequestDialog } from "./Devices";
 import { DocDeck, notifyDocPointerUp } from "./DocEditor";
 import { closeFind, openFind, setFindEscapeBlocked, type FindTarget } from "./FindBar";
 import { GroupDeck } from "./GroupDeck";
-import { ExtensionDialog, hasInlinePrompt } from "./ExtensionDialog";
+import { ExtensionDialog, hasFormTakeover, hasInlinePrompt, hasStreamForm } from "./ExtensionDialog";
 import { PersonaBirthLayer } from "./PersonaBirthLayer";
 import { CreateSheet } from "./CreateSheet";
 import { createSheetOpen } from "./create-sheet";
@@ -136,6 +138,18 @@ import {
 export { sidebarGlassProbe };
 
 const toggleSettings = () => (currentView().name === "settings" ? leaveSettings() : showSettings());
+
+const coversPalette = () => appUpdateVisible() || isOnboardingOpen() || isZoomOpen() || isWallpaperAdjustOpen();
+let paletteVisit = 0;
+function togglePalette() {
+  if (isPaletteOpen()) return setPaletteOpen(false);
+  const win = activeMainWindow()?.state();
+  const visible = appForeground() && win?.visible !== false && !win?.minimized && win?.focused !== false;
+  const modal = pendingDialog() && !hasInlinePrompt() && !hasFormTakeover() && !hasStreamForm();
+  const covered = coversPalette() || modal || (mobileBetaEnabled() && pendingAccessRequest());
+  paletteVisit = visible && !covered ? recordPaletteVisit() : 0;
+  setPaletteOpen(true);
+}
 
 /** Opens or toggles Settings directly on the Keyboard Shortcuts page (also closes Palette if open). */
 function toggleShortcuts() {
@@ -183,13 +197,10 @@ const editorOwnsModB = computed(() => {
 /** True when an upper modal, overlay, or full-stage view blocks starting Find-in-Conversation. */
 const findBlockedByOverlay = computed(() =>
   Boolean(
-    appUpdateVisible() ||
-    isOnboardingOpen() ||
+    coversPalette() ||
     isPaletteOpen() ||
     isCompareOpen() ||
     createSheetOpen() ||
-    isZoomOpen() ||
-    isWallpaperAdjustOpen() ||
     pendingDialog() ||
     isStageView() ||
     splitDrag() ||
@@ -644,7 +655,7 @@ function applicationMenu() {
           shortcut: "mod+k",
           onSelect: () => {
             ensureMainWindowVisible();
-            setPaletteOpen(!isPaletteOpen());
+            togglePalette();
           },
         },
         {
@@ -867,7 +878,7 @@ export function Shell() {
       "mod+o": () => void chooseWorkspace(),
       "mod+,": toggleSettings,
       "mod+/": toggleShortcuts,
-      "mod+k": () => setPaletteOpen(!isPaletteOpen()),
+      "mod+k": togglePalette,
       "mod+shift+o": () => setCompareOpen(!isCompareOpen()),
       "mod+shift+i": toggleAgentSpaceHere,
       "mod+b": () => {
@@ -1096,7 +1107,7 @@ export function Shell() {
         <CreateSheet />
       </LazyMount>
       <LazyMount when={isPaletteOpen()}>
-        <Palette />
+        <Palette visit={() => paletteVisit} />
       </LazyMount>
       <LazyMount when={currentView().name === "settings"}>
         <Settings />

@@ -22,16 +22,17 @@
 // Session commands are control-channel calls against the session daemon
 // (`daemon-client.mjs` starts it detached when absent). `serve`/`pair` speak to
 // the standalone remote host's loopback control channel instead.
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { alternateDaemonHomes, connectDaemon, daemonHome } from "./daemon-client.mjs";
-import { purgePipiData, uninstallPipiCli } from "./cli-install.mjs";
+import { alternateDaemonHomes, connectDaemon, daemonHome, daemonStarting } from "./daemon-client.mjs";
+import { planPipiDataPurge, purgePipiData, uninstallPipiCli } from "./cli-install.mjs";
 import { defaultPipiAppDataDir } from "./env-paths.mjs";
 import { formatPairingCode } from "./remote-protocol.mjs";
-import { ensureRemoteHost, RemoteHostControl } from "./remote-host-client.mjs";
+import { ensureRemoteHost, hostControlFile, RemoteHostControl } from "./remote-host-client.mjs";
 import { loadPeers, meshDataDirForDaemonHome, pairPeer } from "./mesh-client.mjs";
 import { readMobileBeta, resolveMobileBetaDataDir, writeMobileBeta } from "./mobile-beta.mjs";
 
@@ -358,60 +359,120 @@ function processAlive(pid) {
   }
 }
 
-async function verifyDaemonControl(controlPort, token) {
-  return new Promise((resolve) => {
-    let settled = false;
-    const finish = (ok) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      socket.destroy();
-      resolve(ok);
-    };
-    const socket = net.createConnection({ host: "127.0.0.1", port: controlPort });
-    const timer = setTimeout(() => finish(false), 600);
-    timer.unref?.();
-    let buf = "";
-    socket.setEncoding("utf8");
-    socket.on("error", () => finish(false));
-    socket.on("connect", () => {
-      socket.write(`${JSON.stringify({ type: "hello", token, kind: "cli" })}\n`);
-    });
-    socket.on("data", (chunk) => {
-      buf += chunk;
-      const at = buf.indexOf("\n");
-      if (at === -1) return;
-      try {
-        const msg = JSON.parse(buf.slice(0, at));
-        finish(msg?.type === "hello");
-      } catch {
-        finish(false);
-      }
-    });
-  });
+function legacyServiceMatches(pid, dir, host) {
+  if (!process.getuid) return false;
+  try {
+    const command = execFileSync("/bin/ps", ["-ww", "-p", String(pid), "-o", "uid=,command="], { encoding: "utf8", timeout: 1_000 }).trim();
+    if (Number(command.split(/\s+/, 1)[0]) !== process.getuid()) return false;
+    if (!host) return command.endsWith(`/pipi-daemon.mjs --home ${dir}`);
+    const args = command.match(/\/remote-host\.mjs (\{.*\}) --standalone$/);
+    return args && JSON.parse(args[1]).dataDir === dir;
+  } catch {
+    return false;
+  }
 }
 
-async function stopRunningDaemon(candidateHome) {
-  let instance;
+async function verifyService({ file, host, dir }) {
+  const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+  if (!stat) return;
+  const parent = fs.lstatSync(path.dirname(file));
+  const invalid = new Error(`Cannot verify the pipi service at ${file}. Data was not removed.`);
+  if (!stat.isFile() || stat.nlink !== 1 || !parent.isDirectory() || stat.size > 16_384) throw invalid;
+  if (process.getuid && (stat.uid !== process.getuid() || parent.uid !== process.getuid() || (stat.mode & 0o077))) throw invalid;
+  const raw = fs.readFileSync(file, "utf8");
+  let control;
   try {
-    instance = JSON.parse(fs.readFileSync(path.join(candidateHome, "daemon.json"), "utf8"));
+    const record = JSON.parse(raw);
+    const { pid, token } = record;
+    const port = host ? record.port : record.controlPort;
+    const legacy = record.controlFile === undefined;
+    if (!legacy && record.controlFile !== file) throw invalid;
+    if (!Number.isInteger(pid) || pid <= 0 || pid > 0x7fffffff || pid === process.pid) throw invalid;
+    if (!Number.isInteger(port) || port <= 0 || port > 65535) throw invalid;
+    if (typeof token !== "string" || !token) throw invalid;
+    if (!processAlive(pid)) {
+      await new Promise((resolve, reject) => {
+        const socket = net.createConnection({ host: "127.0.0.1", port });
+        socket.once("error", (error) => error.code === "ECONNREFUSED" ? resolve() : reject(invalid));
+        socket.once("connect", () => socket.destroy(invalid));
+        socket.setTimeout(1_000, () => socket.destroy(invalid));
+      });
+      return { stale: stat };
+    }
+    if (legacy && !legacyServiceMatches(pid, dir, host)) throw invalid;
+    control = await RemoteHostControl.connectRecord({ port, token }, 2_000, { kind: "ui", controlOnly: true });
+    const hello = control.hello;
+    if (hello.controlFile !== record.controlFile) throw invalid;
+    if (host && (hello.standalone !== true || !record.hostId || hello.hostId !== record.hostId || hello.listenPort !== record.listenPort)) throw invalid;
+    if (host || !legacy) {
+      if (hello.pid !== pid || hello.controlPort !== port) throw invalid;
+    } else if (!Array.isArray(hello.sessions) || !hello.config || !hello.sync?.epoch) throw invalid;
+    return { control, pid, raw };
   } catch {
-    return false;
+    control?.socket.destroy();
+    throw invalid;
   }
-  const pid = Number(instance?.pid);
-  if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid || !processAlive(pid)) return false;
-  if (!instance?.controlPort || !instance?.token) return false;
-  if (!(await verifyDaemonControl(instance.controlPort, instance.token))) return false;
+}
+
+async function waitForService(file, pending, timeoutMs = 5_000) {
+  const deadline = Date.now() + timeoutMs;
+  while (await pending()) {
+    if (Date.now() >= deadline) throw new Error(`Could not confirm service state at ${file}. Data was not removed.`);
+    await new Promise((resolve) => setTimeout(resolve, 40));
+  }
+}
+
+async function stopPipiServices(options, stoppedHosts, stoppedDaemons) {
+  let plan = await planPipiDataPurge(options);
+  const planned = (file) => plan.items.some((item) => file === item.path || file.startsWith(item.path + path.sep));
+  const hasPlannedSibling = (file) => plan.items.some((item) => item.path.startsWith(path.dirname(file) + path.sep));
+  const cliHome = path.join(os.homedir(), ".pipi");
+  const roots = new Set([plan.appDataDir, cliHome, dataDir]);
+  const daemons = new Set([path.resolve(home), cliHome, path.join(plan.appDataDir, "daemon-dev")]);
+  const services = [];
+  for (const dir of roots) {
+    const hostFile = hostControlFile(dir);
+    const daemonDir = path.join(dir, "daemon");
+    const controls = [hostFile, path.join(daemonDir, "daemon.json")];
+    if (controls.some(hasPlannedSibling)) {
+      for (const file of controls) {
+        if (planned(file)) continue;
+        const parent = fs.lstatSync(path.dirname(file), { throwIfNoEntry: false });
+        if (parent?.isSymbolicLink() || fs.lstatSync(file, { throwIfNoEntry: false })) {
+          throw new Error(`Cannot verify service ownership at ${file}. Data was not removed.`);
+        }
+      }
+    }
+    services.push({ file: hostFile, dir, host: true });
+    daemons.add(daemonDir);
+  }
+  for (const dir of daemons) services.push({ file: path.join(dir, "daemon.json"), dir, host: false });
+  const checked = [];
   try {
-    process.kill(pid, "SIGTERM");
-  } catch {
-    return false;
+    for (const service of services) {
+      const { dir, file, host } = service;
+      if (!host && (planned(file) || planned(hostControlFile(path.dirname(dir)))) && await daemonStarting(dir)) {
+        await waitForService(file, () => daemonStarting(dir), 11_000);
+        plan = await planPipiDataPurge(options);
+      }
+      if (planned(file)) checked.push({ ...service, ...(await verifyService(service)) });
+    }
+    for (const { control, file, raw, pid, dir, host } of checked) {
+      if (!control) continue;
+      if (!planned(file) || fs.readFileSync(file, "utf8") !== raw) throw new Error(`Service changed during uninstall: ${file}`);
+      control.send(host ? { type: "shutdown" } : { type: "shutdown_now", id: "uninstall" });
+      await waitForService(file, () => processAlive(pid) || fs.existsSync(file));
+      (host ? stoppedHosts : stoppedDaemons).push(dir);
+    }
+    for (const { file, stale } of checked) {
+      const current = fs.lstatSync(file, { throwIfNoEntry: false });
+      if (current && (!stale || current.dev !== stale.dev || current.ino !== stale.ino || current.ctimeMs !== stale.ctimeMs)) {
+        throw new Error(`Service changed during uninstall: ${file}`);
+      }
+    }
+  } finally {
+    for (const { control } of checked) control?.socket.destroy();
   }
-  const deadline = Date.now() + 2500;
-  while (Date.now() < deadline && processAlive(pid)) {
-    await new Promise((resolve) => setTimeout(resolve, 50));
-  }
-  return true;
 }
 
 async function uninstallCommand(f, explicitHome) {
@@ -419,31 +480,20 @@ async function uninstallCommand(f, explicitHome) {
   const purgeData = f.purgeData === true;
   const appDataDir = defaultPipiAppDataDir();
   const stoppedDaemons = [];
+  const stoppedHosts = [];
+  const options = { home: explicitHome || home, appDataDir, dryRun };
 
-  if (purgeData && !dryRun) {
-    const daemonDirs = [
-      ...new Set([
-        ...(explicitHome ? [path.resolve(explicitHome)] : []),
-        ...(home ? [path.resolve(home)] : []),
-        path.join(appDataDir, "daemon"),
-        path.join(appDataDir, "daemon-dev"),
-      ]),
-    ];
-    for (const dir of daemonDirs) {
-      if (await stopRunningDaemon(dir)) stoppedDaemons.push(dir);
-    }
-  }
+  if (purgeData && !dryRun) await stopPipiServices(options, stoppedHosts, stoppedDaemons);
 
   const cliResult = await uninstallPipiCli({ dryRun });
-  const dataResult = purgeData
-    ? await purgePipiData({ home: explicitHome || home, appDataDir, dryRun })
-    : undefined;
+  const dataResult = purgeData ? await purgePipiData(options) : undefined;
 
   if (f.json) {
     print({
       dryRun,
       purgeData,
       stoppedDaemons,
+      stoppedHosts,
       cli: cliResult,
       ...(dataResult ? { data: dataResult } : {}),
     });
@@ -452,9 +502,8 @@ async function uninstallCommand(f, explicitHome) {
 
   const lines = [];
   if (dryRun) lines.push("dry-run (no files modified):");
-  if (stoppedDaemons.length) {
-    for (const dir of stoppedDaemons) lines.push(`stopped daemon: ${dir}`);
-  }
+  for (const dir of stoppedHosts) lines.push(`stopped host: ${dir}`);
+  for (const dir of stoppedDaemons) lines.push(`stopped daemon: ${dir}`);
   const cliTargets = dryRun ? cliResult.wouldRemove : cliResult.removed;
   for (const target of cliTargets) lines.push(`${dryRun ? "would remove" : "removed"} cli shim: ${target}`);
   for (const skip of cliResult.skipped) lines.push(`skipped: ${skip.path} (${skip.reason})`);
@@ -780,4 +829,4 @@ async function main() {
 }
 
 const invokedPath = process.argv[1] ? path.resolve(process.argv[1]) : "";
-if (invokedPath === path.resolve(fileURLToPath(import.meta.url))) main().catch(fail);
+if (import.meta.main ?? (invokedPath === path.resolve(fileURLToPath(import.meta.url)))) main().catch(fail);

@@ -104,6 +104,7 @@ export interface DaemonSession {
   lastVisibleReplyPreview?: string;
   /** The engine/model/thinking choices the persona was created with (persona sessions only). */
   choice?: { model?: { provider: string; id: string }; thinkingLevel?: ThinkingLevel; modelConfigs?: Record<string, string | boolean> };
+  personaChoiceVersion?: string;
   /** The session that created this persona through `persona_create`, when one did. */
   createdBy?: string;
   /** The external bot this Super Agent was imported from, when one was: the server-side dedupe key. */
@@ -273,11 +274,23 @@ export interface DaemonAttachSpec {
   lineage?: SessionLineageSegment[];
 }
 
+export type AppConfirmation = {
+  requester: { personaId: string; title: string };
+} & (
+  | { action: "group.delete"; groupId: string; name: string; memberCount: number; messageCount: number }
+  | { action: "persona.delete"; sessionId: string; personaId: string; title: string; groups: { name: string; memberPersonaIds: string[] }[]; channels: string[]; automations: { name: string }[]; subtasks: number }
+);
+
+export interface AppActions {
+  run(action: string, args: Record<string, unknown>, options: { signal?: AbortSignal; requester?: AppConfirmation["requester"] }): Promise<unknown>;
+  confirm(request: AppConfirmation): Promise<boolean>;
+}
+
 export interface DaemonCallbacks {
   onSession(session: DaemonSession): void;
   /** Bulk ingestion hook for `hello` and `hydrateCompactHello` (falls back to per-session `onSession` when omitted). */
   onSessions?(sessions: DaemonSession[], options?: { hydrate?: boolean }): void;
-  onSessionRemoved?(sessionId: string): void;
+  onSessionRemoved?(sessionId: string, deletedPersonaId?: string): void;
   onCatalog?(agentId: string, catalog: AgentCatalog): void;
   /** The automations and their recent events: on connect, then whenever either changes. */
   onTriggers?(snapshot: TriggersSnapshot): void;
@@ -418,7 +431,10 @@ export class DaemonClient {
   private sessions = new Map<string, DaemonSession>();
   private attachStarts = new Map<string, DaemonSession>();
   private frameChunks = new Map<string, { parts: string[]; received: number; total: number }>();
-  private sessionControlOps: Array<{ type: "update"; session: DaemonSession } | { type: "remove"; sessionId: string }> = [];
+  private sessionControlOps: Array<{ type: "update"; session: DaemonSession } | { type: "remove"; sessionId: string; deletedPersonaId?: string }> = [];
+  private fullControl = false;
+  private appActions?: AppActions;
+  private handlingAction?: { requestId: string; action: string; controller: AbortController };
   private sessionControlFlushQueued = false;
   private staleDaemon = false;
   private daemonLoginSessionId?: string;
@@ -480,6 +496,7 @@ export class DaemonClient {
       client.lastError = (client.lastError + chunk).slice(-4000);
     });
     transport.onExit((exit) => {
+      client.disableAppActions();
       client.flushSessionControlOps();
       client.frameChunks.clear();
       const streamExit: Exit = client.restartExpected ? { ...exit, expected: true } : exit;
@@ -517,7 +534,7 @@ export class DaemonClient {
    * a causal barrier for the updates before it: those updates publish together,
    * then the removal lands, so a stale update can never resurrect a row.
    */
-  private queueSessionControlOps(ops: Array<{ type: "update"; session: DaemonSession } | { type: "remove"; sessionId: string }>) {
+  private queueSessionControlOps(ops: DaemonClient["sessionControlOps"]) {
     if (!ops.length) return;
     this.sessionControlOps.push(...ops);
     if (this.sessionControlFlushQueued) return;
@@ -551,15 +568,81 @@ export class DaemonClient {
           updates.push(op.session);
         } else {
           publishUpdates();
-          this.callbacks.onSessionRemoved?.(op.sessionId);
+          this.callbacks.onSessionRemoved?.(op.sessionId, op.deletedPersonaId);
         }
       }
       publishUpdates();
     });
   }
 
+  enableAppActions(actions: AppActions) {
+    if (!this.fullControl) return;
+    if (this.appActions !== actions) this.handlingAction?.controller.abort();
+    this.appActions = actions;
+    this.notify("capabilities", { appActions: true });
+  }
+
+  private disableAppActions() {
+    this.fullControl = false;
+    this.appActions = undefined;
+    this.handlingAction?.controller.abort();
+  }
+
+  private async handleAppAction(msg: Record<string, unknown>) {
+    const handlers = this.appActions;
+    const { requestId, action, args, expiresAt, requester } = msg;
+    if (!this.fullControl || !handlers || typeof requestId !== "string" || !requestId || typeof action !== "string" ||
+        typeof expiresAt !== "number" || !Number.isFinite(expiresAt) || Date.now() >= expiresAt || !args || typeof args !== "object" || Array.isArray(args)) return;
+    const deadline = Math.min(expiresAt, Date.now() + 45_000);
+    const controller = new AbortController();
+    const reply = (payload: Record<string, unknown>) => {
+      if (this.appActions === handlers && !controller.signal.aborted && Date.now() < deadline) this.notify("app_action_result", { requestId, action, ...payload });
+    };
+    if (this.handlingAction?.requestId === requestId) return;
+    if (this.handlingAction) return reply({ ok: false, code: "busy" });
+    const by = requester as Partial<AppConfirmation["requester"]> | undefined;
+    if (!by || typeof by.personaId !== "string" || !by.personaId.trim() || typeof by.title !== "string" || !by.title.trim()) {
+      return reply({ ok: false, code: "unavailable" });
+    }
+    const trusted = { personaId: by.personaId, title: by.title };
+    this.handlingAction = { requestId, action, controller };
+    const timer = setTimeout(() => controller.abort(), deadline - Date.now());
+    try {
+      if (action === "persona.delete" || action === "group.delete") {
+        const request = { ...args, action, requester: trusted } as AppConfirmation;
+        const confirmed = await handlers.confirm(request);
+        const target = request.action === "group.delete" ? { groupId: request.groupId } : { sessionId: request.sessionId, personaId: request.personaId };
+        reply({ ok: true, confirmed: confirmed === true, ...target });
+      } else {
+        const result = await handlers.run(action, args as Record<string, unknown>, {
+          requester: trusted,
+          get signal() {
+            if (Date.now() >= deadline) controller.abort();
+            return controller.signal;
+          },
+        });
+        reply({ ok: true, result });
+      }
+    } catch (error) {
+      const code = (error as { code?: unknown })?.code;
+      reply({ ok: false, code: typeof code === "string" && /^(not_found|conflict|busy|unavailable|invalid_args|cancelled)$/.test(code) ? code : undefined });
+    } finally {
+      clearTimeout(timer);
+      this.handlingAction = undefined;
+    }
+  }
+
   private onRecord(msg: Record<string, unknown>) {
     switch (msg.type) {
+      case "app_action": {
+        void this.handleAppAction(msg);
+        return;
+      }
+      case "app_action_cancel": {
+        const active = this.handlingAction;
+        if (active && msg.requestId === active.requestId && (msg.action === undefined || msg.action === active.action)) active.controller.abort();
+        return;
+      }
       case "frame_chunk": {
         const id = typeof msg.id === "string" ? msg.id : "";
         const index = typeof msg.index === "number" && Number.isInteger(msg.index) ? msg.index : -1;
@@ -598,6 +681,8 @@ export class DaemonClient {
         return;
       }
       case "hello": {
+        this.fullControl = msg.clientScope === "full-control";
+        if (!this.fullControl) this.disableAppActions();
         const list = (msg.sessions as DaemonSession[]) ?? [];
         const catalogs = msg.catalogs && typeof msg.catalogs === "object" ? (msg.catalogs as Record<string, AgentCatalog>) : undefined;
         this.compactHello = msg.compact === true;
@@ -733,7 +818,7 @@ export class DaemonClient {
       case "session_removed": {
         const sessionId = String(msg.sessionId);
         this.sessions.delete(sessionId);
-        this.queueSessionControlOps([{ type: "remove", sessionId }]);
+        this.queueSessionControlOps([{ type: "remove", sessionId, deletedPersonaId: typeof msg.deletedPersonaId === "string" ? msg.deletedPersonaId : undefined }]);
         return;
       }
       case "group_update": {
@@ -909,7 +994,7 @@ export class DaemonClient {
     }
   }
 
-  private call<T>(type: string, payload: Record<string, unknown> = {}, registerStream = false, timeoutMs = 0): Promise<T> {
+  private call<T>(type: string, payload: Record<string, unknown> = {}, registerStream = false, timeoutMs = 0, onReply?: (msg: T) => void): Promise<T> {
     const id = `a${++this.seq}`;
     if (registerStream) this.pendingAttaches.add(id);
     return new Promise<T>((resolve, reject) => {
@@ -917,7 +1002,12 @@ export class DaemonClient {
       const settle = {
         resolve: (msg: unknown) => {
           if (timer) clearTimeout(timer);
-          resolve(msg as T);
+          try {
+            onReply?.(msg as T);
+            resolve(msg as T);
+          } catch (error) {
+            reject(error);
+          }
         },
         reject: (error: Error) => {
           if (timer) clearTimeout(timer);
@@ -993,19 +1083,18 @@ export class DaemonClient {
     if (!this.compactHello || this.hydratingCompactHello) return;
     this.hydratingCompactHello = true;
     try {
-      const [sessionList, catalogState] = await Promise.all([
-        this.call<{ sessions: DaemonSession[] }>("list"),
+      const [, catalogState] = await Promise.all([
+        this.call<{ sessions: DaemonSession[] }>("list", {}, false, 0, ({ sessions = [] }) => {
+          this.flushSessionControlOps();
+          for (const session of sessions) this.sessions.set(session.id, session);
+          batch(() => {
+            if (this.callbacks.onSessions) this.callbacks.onSessions(sessions, { hydrate: true });
+            else for (const session of sessions) this.callbacks.onSession(session);
+          });
+        }),
         this.call<{ catalogs: Record<string, AgentCatalog> }>("catalogs"),
       ]);
-      const incoming = sessionList.sessions ?? [];
-      for (const session of incoming) this.sessions.set(session.id, session);
-      this.flushSessionControlOps();
       batch(() => {
-        if (this.callbacks.onSessions) {
-          this.callbacks.onSessions(incoming, { hydrate: true });
-        } else {
-          for (const session of incoming) this.callbacks.onSession(session);
-        }
         for (const [agentId, catalog] of Object.entries(catalogState.catalogs ?? {})) {
           if (agentId && catalog) this.callbacks.onCatalog?.(agentId, catalog);
         }
@@ -1604,6 +1693,7 @@ export class DaemonClient {
   }
 
   close() {
+    this.disableAppActions();
     this.transport.kill();
   }
 }

@@ -78,15 +78,8 @@ test("Wave 4 boot waterfall hard assertions", async (t) => {
   const home = path.join(tmp, "daemon-home");
   const agentDir = path.join(tmp, "agent-home");
   fs.mkdirSync(agentDir, { recursive: true });
-  const savedAgentDir = process.env.PI_CODING_AGENT_DIR;
-  process.env.PI_CODING_AGENT_DIR = agentDir;
-  let client;
-  try {
-    client = await connectDaemon({ home, kind: "cli", timeoutMs: 10_000 });
-  } finally {
-    if (savedAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
-    else process.env.PI_CODING_AGENT_DIR = savedAgentDir;
-  }
+  t.mock.property(process, "env", { ...process.env, PI_CODING_AGENT_DIR: agentDir, PIPI_HOME: home });
+  const client = await connectDaemon({ home, kind: "cli", timeoutMs: 10_000 });
   const instancePath = path.join(home, "daemon.json");
   const instance = JSON.parse(fs.readFileSync(instancePath, "utf8"));
   t.after(() => {
@@ -159,7 +152,7 @@ test("Wave 4 boot waterfall hard assertions", async (t) => {
   // the next fresh process must read it in the hot-path budget.
   const envPathsUrl = pathToFileURL(path.join(repo, "sidecar", "env-paths.mjs")).href;
   const measureSource = `import { expandedPathEnv } from ${JSON.stringify(envPathsUrl)}; const t=performance.now(); expandedPathEnv(); console.log(JSON.stringify({ms:performance.now()-t}));`;
-  const env = { ...process.env, PI_CODING_AGENT_DIR: agentDir };
+  const env = { ...process.env, PIPI_HOME: path.join(tmp, "pipi") };
   const cold = spawnSync(process.execPath, ["--input-type=module", "-e", measureSource], { encoding: "utf8", env, timeout: 8000 });
   assert.equal(cold.status, 0, cold.stderr);
   const hot = spawnSync(process.execPath, ["--input-type=module", "-e", measureSource], { encoding: "utf8", env, timeout: 8000 });
@@ -175,8 +168,8 @@ test("Wave 4 boot waterfall hard assertions", async (t) => {
   // Boot must not scan usage. This source assertion is the headless equivalent
   // of counting zero usage-stats helper invocations during boot().
   const appSource = fs.readFileSync(path.join(repo, "store", "app.ts"), "utf8");
-  const bootStart = appSource.indexOf("export async function boot()");
-  const bootEnd = appSource.indexOf("export async function refreshAgents()", bootStart);
+  const bootStart = appSource.indexOf("export async function boot(");
+  const bootEnd = appSource.indexOf("export async function refreshAgents(", bootStart);
   assert.ok(bootStart >= 0 && bootEnd > bootStart);
   const bootBody = appSource.slice(bootStart, bootEnd);
   assert.equal(bootBody.includes("refreshUsageStats"), false, "boot() must not invoke refreshUsageStats");

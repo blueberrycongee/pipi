@@ -299,7 +299,9 @@ test("manual backup pruning recognizes the legacy overwrite backup and never thr
 
   const legacy = `${file}.repair-bak`;
   fs.writeFileSync(legacy, "old");
-  const stamped = [0, 1, 2].map((index) => `${file}.repair-2026-01-01T00-00-0${index}-000000Z-000001-aaaa.bak`);
+  const personal = `${file}.repair-before-upgrade.bak`;
+  fs.writeFileSync(personal, "keep");
+  const stamped = [0, 1, 2].map((index) => `${file}.repair-20260101T00000${index}000Z-000001-aaaa.bak`);
   stamped.forEach((backup, index) => {
     fs.writeFileSync(backup, `backup ${index}`);
     const when = new Date(Date.UTC(2026, 0, 1, 0, 0, index + 1));
@@ -307,9 +309,11 @@ test("manual backup pruning recognizes the legacy overwrite backup and never thr
   });
   const old = new Date(Date.UTC(2025, 11, 31));
   fs.utimesSync(legacy, old, old);
+  fs.utimesSync(personal, old, old);
 
   const result = await prunePiSessionRepairBackups(file, { keep: 3 });
   assert.equal(result.deleted, 1);
   assert.equal(fs.existsSync(legacy), false);
+  assert.equal(fs.readFileSync(personal, "utf8"), "keep");
   assert.equal(result.kept, 3);
 });

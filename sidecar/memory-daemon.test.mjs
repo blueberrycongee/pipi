@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -565,7 +566,8 @@ test("message_edit asks Pi for only the two-turn tail before falling back", asyn
   await ctrl.waitUntil(() => ctrl.sessions.get(session.id)?.status === "idle");
   await ctrl.waitUntil(() => ctrl.sessions.get(session.id)?.file);
   const file = ctrl.sessions.get(session.id).file;
-  const editFile = `${file}.pipi-edits.jsonl`;
+  const editFile = path.join(home, "message-edits", `${createHash("sha256").update(file).digest("hex")}.pipi-edits.jsonl`);
+  const nativeFiles = fs.readdirSync(path.dirname(file));
 
   await ctrl.call("send", {
     sessionId: session.id,
@@ -573,6 +575,8 @@ test("message_edit asks Pi for only the two-turn tail before falling back", asyn
   });
   await ctrl.waitUntil(() => fs.existsSync(editFile) && fs.readFileSync(editFile, "utf8").includes("edited by memory mock"), 5000);
   await ctrl.waitUntil(() => ctrl.sessions.get(session.id)?.status === "idle", 5000);
+  assert.deepEqual(fs.readdirSync(path.dirname(file)), nativeFiles);
+  assert.equal(fs.existsSync(`${file}.pipi-edits.jsonl`), false);
 
   const logPath = path.join(tmp, "get-messages-log.jsonl");
   const requests = fs.readFileSync(logPath, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line));

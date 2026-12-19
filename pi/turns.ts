@@ -12,7 +12,7 @@ import { extractCreatedPersona, isPersonaCreateTool, type CreatedPersonaCard } f
 import { automationReceiptKeys, extractAutomationReceipt, isAutomationTool, type AutomationReceipt } from "../lib/automation-receipt";
 import { stripInvisibleNoise } from "../sidecar/message-edits-core.mjs";
 import type { IconName } from "../ui/Icon";
-import { rowsMutationHint, type Row, type ToolRow } from "./transcript";
+import { rowsMutationHint, sameVisualRow, type Row, type ToolRow } from "./transcript";
 
 /**
  * How a turn is laid out.
@@ -2004,24 +2004,22 @@ export class DisplayProjector {
     if (!cache || cache.sessionRunning !== sessionRunning || cache.contextPart !== contextPart) return undefined;
     if (rows.length < cache.rowRefs.length || rows.length === 0) return undefined;
     const tail = cache.units.at(-1);
-    if (!tail || tail.kind !== "turn" || cache.tailOutputStart < 0) return undefined;
+    if (!tail) return undefined;
     // Rows appended to the trailing turn (its next call, thought, or text block)
     // re-project that turn alone, like an in-place change does.
     const grown = rows.length > cache.rowRefs.length;
 
-    if (emptyDeliveryWakeBefore(rows, tail.start)) return undefined;
     let firstDiff = rows.length;
     if (rows === cache.rowRefs && hint?.version !== undefined && cache.mutationVersion === hint.version) {
       // Versions are local to a Transcript. A disk snapshot and the agent's
       // authoritative replacement can have the same length and version.
       firstDiff = rows.length;
-    } else if (hint?.dirtyIndex !== undefined && hint.prevRows === cache.rowRefs) {
+    } else if (hint?.dirtyIndex !== undefined && hint.prevRows === cache.rowRefs && hint.dirtyIndex >= tail.start) {
       // A transcript-published dirty index is authoritative for the settled
       // prefix only when this cache last read the exact snapshot the index was
       // measured against: a frame skipped between the two rests on an older
       // base, and the index would drop the mutations that frame carried.
       // Anything else pays the O(history) reference scan instead.
-      if (hint.dirtyIndex < tail.start) return undefined;
       firstDiff = tail.start;
     } else {
       if (grown) firstDiff = cache.rowRefs.length;
@@ -2033,14 +2031,25 @@ export class DisplayProjector {
       }
       if (firstDiff < tail.start) return undefined;
     }
+    const foldTokenSame = hint?.foldsToken !== undefined && Object.is(cache.foldsToken, hint.foldsToken);
+    if (firstDiff === rows.length && foldTokenSame && processOf === this.#processTarget) {
+      cache.rowRefs = rows;
+      cache.mutationVersion = hint?.version;
+      clearDisplayRowsChange(cache.finalRows);
+      return cache.finalRows;
+    }
+    if (tail.kind !== "turn" || cache.tailOutputStart < 0 || emptyDeliveryWakeBefore(rows, tail.start)) return undefined;
     const persona = context?.persona === true;
-    /** The trailing turn's own facts as they now stand, when it grew. */
+    const prompted = !persona && rows[tail.start - 1]?.kind === "user";
+    if (!grown && tail.end !== rows.length) return undefined;
+    const reshaped = !grown && firstDiff < rows.length && tail.shapes.some((shape, i) => shape !== projectionRowShape(rows[tail.start + i]));
+    if (reshaped && !prompted) return undefined;
     let grownTail: { rows: TurnRow[]; shapes: string[]; answered: boolean; tailClosed: boolean; hasDetails: boolean } | undefined;
-    if (grown) {
-      // Still one turn from the same first row (same id, same shape, so the turn before it ends where it did).
+    if (grown || reshaped) {
       const units = projectionUnits(rows.slice(tail.start));
       const unit = units[0];
-      if (units.length !== 1 || unit.kind !== "turn" || `turn:${unit.rows[0].id}` !== tail.turnId || projectionRowShape(unit.rows[0]) !== tail.shapes[0]) return undefined;
+      if (units.length !== 1 || unit.kind !== "turn" || `turn:${unit.rows[0].id}` !== tail.turnId) return undefined;
+      if (!prompted && projectionRowShape(unit.rows[0]) !== tail.shapes[0]) return undefined;
       grownTail = {
         rows: unit.rows,
         shapes: unit.rows.map(projectionRowShape),
@@ -2048,11 +2057,6 @@ export class DisplayProjector {
         tailClosed: turnTailClosed(unit.rows),
         hasDetails: turnHasDetails(unit.rows, persona, tail.protocolWake),
       };
-    } else if (firstDiff < rows.length) {
-      if (tail.end - tail.start !== rows.length - tail.start) return undefined;
-      for (let at = tail.start; at < rows.length; at++) {
-        if (projectionRowShape(rows[at]) !== tail.shapes[at - tail.start]) return undefined;
-      }
     }
 
     interface EvaluatedTurnState {
@@ -2066,7 +2070,6 @@ export class DisplayProjector {
     }
     const states: EvaluatedTurnState[] = [];
     const statelessFolds = !folds.chosen && !folds.said && !folds.byDefault && !folds.keepMounted;
-    const foldTokenSame = hint?.foldsToken !== undefined && Object.is(cache.foldsToken, hint.foldsToken);
     /** The grown trailing turn's fold state, evaluated exactly as `project` evaluates a turn. */
     const grownState = (facts: NonNullable<typeof grownTail>, hushed: boolean): EvaluatedTurnState & { working: boolean; open: boolean } => {
       const runningInput = sessionRunning;
@@ -2443,8 +2446,7 @@ function sameRow(a: DisplayRow, b: DisplayRow): boolean {
   }
   if (a.kind === "user" && b.kind === "user") {
     return (
-      a.text === b.text &&
-      a.images === b.images &&
+      sameVisualRow(a, b) &&
       a.at === b.at &&
       a.queued === b.queued &&
       a.afterTime === b.afterTime &&
@@ -2572,29 +2574,37 @@ export function stableDisplayRows(): (next: DisplayRow[]) => DisplayRow[] {
     // all; the common streaming frame shares its settled prefix positionally,
     // so expensive structural comparison starts at the first changed row.
     const inputChange = displayRowsChangeIndex(next);
-    if (next === lastInput && inputChange === undefined) return last;
+    if (next === lastInput && inputChange === undefined) {
+      clearDisplayRowsChange(last);
+      return last;
+    }
     const reusableInput = displayRowsReusable(next);
     const rows = reusableInput ? (next as DisplayRow[]) : next.slice();
     let at = 0;
     const shared = Math.min(next.length, lastLength);
     // Length is compared against the previous frame's own length: a reused
     // array was already resized in place before it reached us.
-    let changed = next.length !== lastLength;
+    const resized = next.length !== lastLength;
     // A projector's tail hint describes its own prior frame. On a warm
     // return that is not necessarily the frame this consumer last rendered.
     if (next === lastInput && inputChange !== undefined && inputChange <= shared) at = inputChange;
     else while (at < shared && next[at] === lastInput![at]) at++;
     const firstDiff = at;
+    let changedAt = resized ? firstDiff : undefined;
     for (; at < next.length; at++) {
       const row = next[at];
       const before = byId.get(row.id);
       const unchanged = before !== undefined && sameRow(before, row);
       rows[at] = unchanged ? before : row;
-      if (!unchanged || ((next !== lastInput || !reusableInput) && rows[at] !== last[at])) changed = true;
+      if (changedAt === undefined) {
+        const previousId = rows === last ? lastTailIds[at - lastTailStart] : last[at]?.id;
+        if (previousId !== row.id || before?.kind !== row.kind) changedAt = firstDiff;
+        else if (!unchanged) changedAt = at;
+      }
     }
-    if (!changed) {
+    if (changedAt === undefined) {
       lastInput = next;
-      lastLength = rows.length;
+      clearDisplayRowsChange(last);
       return last;
     }
     // Keep the id index incremental too. The first differing display row is in
@@ -2620,7 +2630,7 @@ export function stableDisplayRows(): (next: DisplayRow[]) => DisplayRow[] {
       }
       for (let i = firstDiff; i < rows.length; i++) byId.set(rows[i].id, rows[i]);
     }
-    markDisplayRowsChange(rows, firstDiff, reusableInput);
+    markDisplayRowsChange(rows, changedAt, reusableInput);
     last = rows;
     lastInput = next;
     lastLength = rows.length;

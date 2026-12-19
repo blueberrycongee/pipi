@@ -56,10 +56,13 @@ test("invariants job runs release and runtime unit suites", () => {
   assert.match(invBlock, /scripts\/macos-arch-release\.test\.mjs/);
 });
 
-test("release and PR check workflows pin a single consistent NSH_VERSION (v0.10.0)", () => {
+test("PR and release workflows pin NSH to the version of nsh-extra in nsh.lock", () => {
+  const lock = JSON.parse(fs.readFileSync(new URL("../nsh.lock", import.meta.url), "utf8"));
+  const version = lock.packages.find((pkg) => pkg.name === "nsh-extra")?.version;
   const releasePins = [...workflow.matchAll(/NSH_VERSION:\s*(\S+)/g)].map((m) => m[1]);
   const prPins = [...prCheck.matchAll(/NSH_VERSION:\s*(\S+)/g)].map((m) => m[1]);
+  assert.equal(version, "0.10.1");
   assert.equal(releasePins.length, 5);
   assert.equal(prPins.length, 1);
-  assert.deepEqual([...new Set([...releasePins, ...prPins])], ["v0.10.0"]);
+  assert.deepEqual([...new Set([...releasePins, ...prPins])], [`v${version}`]);
 });

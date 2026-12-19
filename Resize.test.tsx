@@ -1,5 +1,5 @@
 import { expect, open, test } from "nsh/test";
-import type { App, ViewLayout } from "nsh/test";
+import type { App, OpenOptions, ViewLayout } from "nsh/test";
 import { KEEP_ALIVE_CODING_LIMIT } from "./lib/session-switch";
 
 // Window and split resizing must spend its layout work on the transcript the
@@ -10,10 +10,11 @@ import { KEEP_ALIVE_CODING_LIMIT } from "./lib/session-switch";
 //
 //   nsh test Resize.test.tsx
 
-const launch = (scenario = "welcome", extra: Record<string, string> = {}, platform: "macos" | "windows" | "linux" = "macos", width = 1180, height = 780) =>
+const launch = (scenario = "welcome", extra: Record<string, string> = {}, platform: "macos" | "windows" | "linux" = "macos", viewport: Pick<OpenOptions, "width" | "height" | "clock"> = {}) =>
   open("./Harness.tsx", {
-    width,
-    height,
+    width: 1180,
+    height: 780,
+    ...viewport,
     platform,
     locale: "en-US",
     storage: { "harness.scenario": scenario, "harness.distinct": "1", "harness.resizeDebug": "1", ...extra },
@@ -359,8 +360,7 @@ test("a long bottom-pinned transcript stays steady through critical narrow width
       "pipi.prefs.v1": JSON.stringify({ sidebarOpen: false, onboardingCompleted: true }),
     },
     "macos",
-    740,
-    780,
+    { width: 740, height: 780, clock: {} },
   );
   await app.waitUntil(() => app.texts().some((text) => text.includes("Resize probe ")), { timeout: 5000 });
   await app.setViewport(740, 780);
@@ -395,6 +395,7 @@ test("a long bottom-pinned transcript stays steady through critical narrow width
   const maskBefore = builds();
   for (let height = 776; height >= 700; height -= 4) {
     await app.setViewport(688, height);
+    await app.wait(16);
   }
   const maskDuring = builds();
   const burstStillActive = app.storage()["harness.resizeBurst"] === "1";
@@ -564,15 +565,18 @@ test("non-macOS glassDuringResize still drops glass and backdropFilter during wi
   expect(readGlass(app).sidebarBlur?.backdropFilter).toBe("blur(18px) saturate(170%)");
   expect(readGlass(app).stageCanvas?.backdropFilter).toBe("blur(36px) saturate(160%)");
 
+  const before = readBurstGlass(app).count ?? 0;
   await app.setViewport(1010, 760);
-  await app.waitUntil(() => readGlass(app).burst === true, { timeout: 1000 });
-  expect(readGlass(app).glassRegular?.glassEffect).toBe("");
-  expect(readGlass(app).glassRegular?.backdropFilter).toBe("");
-  expect(readGlass(app).composer?.glassEffect).toBe("");
-  expect(readGlass(app).composer?.backdropFilter).toBe("");
-  expect(readGlass(app).backdropOnly?.backdropFilter).toBe("");
-  expect(readGlass(app).sidebarBlur?.backdropFilter).toBe("");
-  expect(readGlass(app).stageCanvas?.backdropFilter).toBe("");
+  await app.waitUntil(() => (readBurstGlass(app).count ?? 0) > before, { timeout: 1000 });
+  const during = readBurstGlass(app);
+  expect(during.burst).toBe(true);
+  expect(during.glassRegular?.glassEffect).toBe("");
+  expect(during.glassRegular?.backdropFilter).toBe("");
+  expect(during.composer?.glassEffect).toBe("");
+  expect(during.composer?.backdropFilter).toBe("");
+  expect(during.backdropOnly?.backdropFilter).toBe("");
+  expect(during.sidebarBlur?.backdropFilter).toBe("");
+  expect(during.stageCanvas?.backdropFilter).toBe("");
 
   await app.waitUntil(() => readGlass(app).burst === false, { timeout: 1000 });
   expect(readGlass(app).glassRegular?.glassEffect).toBe("regular");

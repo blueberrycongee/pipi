@@ -8,6 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
+import { readCredentials } from "./credentials.mjs";
 
 // What a parent sidecar already read — the login PATH, the system proxy —
 // handed down so this process does not stop to read them again. Ours alone:
@@ -653,26 +654,18 @@ export function defaultPipiDaemonHome(platform = process.platform, env = process
 /**
  * Directory where pipi stores its own caches (`pipi-path-cache.json`,
  * `pipi-probe-cache.json`, `pipi-session-index.json`, `pipi-session-index.delta.jsonl`).
- *
- * Precedence:
- * 1. Explicit `PI_CODING_AGENT_DIR` (honors dev/test sandboxing).
- * 2. Explicit `PIPI_HOME` (honors daemon/CLI home overrides).
- * 3. `defaultPipiDaemonHome()` — inside `dev.pipi.app/daemon`, NEVER creating `~/.pi/agent/`.
  */
 export function pipiStateDir(env = process.env, platform = process.platform) {
-  const explicitAgent = env.PI_CODING_AGENT_DIR?.trim();
-  if (explicitAgent) return platformPathApi(platform).resolve(explicitAgent);
   const explicitHome = env.PIPI_HOME?.trim();
   if (explicitHome) return platformPathApi(platform).resolve(explicitHome);
   return defaultPipiDaemonHome(platform, env);
 }
 
 /** Reads `<agent-dir>/auth.json` safely without throwing when absent. */
-export function readAuthStore() {
+export function readAuthStore(dir = agentDirPath()) {
   try {
-    const raw = fs.readFileSync(path.join(agentDirPath(), "auth.json"), "utf8");
-    const parsed = JSON.parse(raw);
-    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+    const pi = agentDirPath();
+    return readCredentials(dir, dir === pi ? undefined : pi);
   } catch {
     return {};
   }
@@ -697,16 +690,16 @@ const PROVIDER_FALLBACKS_BY_ENV = {
 export function resolveAgentApiKey(agentId, envVar) {
   if (!envVar) return undefined;
   if (process.env[envVar]) return { key: process.env[envVar], source: "env" };
+  const keyOf = (entry) => entry?.type === "api_key" && typeof entry.key === "string" && entry.key.trim();
+  const name = `agent:${agentId}`;
+  const direct = keyOf(readAuthStore(path.join(pipiStateDir(), "credentials"))[name]);
+  if (direct) return { key: direct, source: "auth" };
   const auth = readAuthStore();
-  const direct = auth[`agent:${agentId}`];
-  if (direct?.type === "api_key" && typeof direct.key === "string" && direct.key.trim()) {
-    return { key: direct.key.trim(), source: "auth" };
-  }
+  const legacy = keyOf(auth[name]);
+  if (legacy) return { key: legacy, source: "auth" };
   for (const alias of PROVIDER_FALLBACKS_BY_ENV[envVar] || []) {
-    const entry = auth[alias];
-    if (entry?.type === "api_key" && typeof entry.key === "string" && entry.key.trim()) {
-      return { key: entry.key.trim(), source: "provider" };
-    }
+    const key = keyOf(auth[alias]);
+    if (key) return { key, source: "provider" };
   }
   return undefined;
 }
@@ -1215,10 +1208,11 @@ export function killProcessTree(child, signal = "SIGKILL", { platform = process.
  * (plain `execFile` refuses them). Resolves `{ stdout, stderr, code }`,
  * rejecting only on spawn failure.
  */
-export function execBinary(bin, args = [], options = {}) {
+export function execBinary(bin, args = [], { signal, ...options } = {}) {
   return new Promise((resolve, reject) => {
     let child;
     try {
+      signal?.throwIfAborted();
       child = spawnBinary(bin, args, {
         ...options,
         stdio: ["ignore", "pipe", "pipe"],
@@ -1233,13 +1227,12 @@ export function execBinary(bin, args = [], options = {}) {
     child.stderr.setEncoding("utf8");
     child.stdout.on("data", (d) => (stdout += d));
     child.stderr.on("data", (d) => (stderr += d));
-    const timer = options.timeout
-      ? setTimeout(() => {
-          killProcessTree(child, "SIGKILL");
-        }, options.timeout)
-      : undefined;
+    const stop = () => killProcessTree(child, "SIGKILL");
+    signal?.addEventListener("abort", stop, { once: true });
+    const timer = options.timeout ? setTimeout(stop, options.timeout) : undefined;
     child.on("error", reject);
     child.on("close", (code) => {
+      signal?.removeEventListener("abort", stop);
       if (timer) clearTimeout(timer);
       resolve({ stdout, stderr, code: code ?? 1 });
     });
@@ -1309,19 +1302,9 @@ function externalSessionSlug(cwd) {
 
 /**
  * Root directory for new external-agent session transcripts.
- *
- * Precedence:
- * 1. Explicit `PI_CODING_AGENT_SESSION_DIR` (exact existing override).
- * 2. Explicit `PI_CODING_AGENT_DIR` → `<PI_CODING_AGENT_DIR>/pipi-external-sessions` (preserves dev/test sandboxing).
- * 3. Explicit `PIPI_HOME` → `<PIPI_HOME>/external-sessions`.
- * 4. `defaultPipiDaemonHome()` → `<dev.pipi.app/daemon>/external-sessions` (zero `~/.pi/` pollution).
  */
 export function externalSessionsBase(env = process.env, platform = process.platform) {
-  const api = platformPathApi(platform);
-  if (env.PI_CODING_AGENT_SESSION_DIR?.trim()) return api.resolve(env.PI_CODING_AGENT_SESSION_DIR.trim());
-  if (env.PI_CODING_AGENT_DIR?.trim()) return api.join(api.resolve(env.PI_CODING_AGENT_DIR.trim()), "pipi-external-sessions");
-  if (env.PIPI_HOME?.trim()) return api.join(api.resolve(env.PIPI_HOME.trim()), "external-sessions");
-  return api.join(defaultPipiDaemonHome(platform, env), "external-sessions");
+  return platformPathApi(platform).join(pipiStateDir(env, platform), "external-sessions");
 }
 
 /**

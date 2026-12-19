@@ -1,5 +1,5 @@
 import { Animated, batch, cleanup, computed, createAnimatedValue, effect, Image, keymap, List, openUrl, Overlay, platform, reduceMotion, Scroll, signal, Text, untracked, View } from "nsh";
-import type { AnimatedValue, InputRef, JSX, ViewStyle } from "nsh";
+import type { AnimatedValue, InputRef, JSX, Signal, ViewRef, ViewStyle } from "nsh";
 import { AlertDialog, Button as BaseButton, Input, Popover, Tab, Tabs } from "nsh/base";
 import { BUILTIN_AGENTS } from "../agents/catalog";
 import type { AcpDistribution, AcpRegistryEntry, AcpRegistryResult, AgentHarnessStatus, RuntimeMode } from "../agents/types";
@@ -227,6 +227,14 @@ import { wallpaperPresetLabel, WallpaperPresetPreview } from "./WallpaperPresetT
  */
 const settingsNavOpen = signal(true);
 
+type SetupTarget = (() => ViewRef | undefined) | undefined;
+type EngineSetup = { id: string; mode: "configure" | "update" | "guide" };
+export const setupControls: {
+  provider?: (id?: string) => SetupTarget;
+  engine?: (id: string, mode: EngineSetup["mode"]) => SetupTarget;
+  cli?: () => SetupTarget;
+} = {};
+
 /** Whether compact Settings is currently showing its section nav list instead of a page. */
 export const isSettingsNavOpen = () => settingsNavOpen();
 
@@ -399,6 +407,15 @@ function AgentProvidersPage(props: { agent: AgentHarnessStatus }) {
   const name = () => props.agent.name;
   const live = () => activeAgentId() === props.agent.id;
   const editing = signal<string | undefined>(undefined);
+  const active = LayerActive();
+  const rows = new Map<string, ViewRef>();
+  let oauth: ViewRef | undefined;
+  setupControls.provider = (id) => {
+    if (!active() || (editing() && editing() !== id)) return;
+    editing.set(id);
+    return () => active() && editing() === id ? (id ? rows.get(id) : oauth) : undefined;
+  };
+  cleanup(() => { delete setupControls.provider; });
   // Pi does not report whether retry is on: the switch shows the user's last choice, and Pi's default before one.
   const retry = () => autoRetryChoice() ?? true;
   const queueOptions = () => QUEUE_MODE_VALUES.map((value) => ({ value, label: queueModeLabel(value) }));
@@ -438,7 +455,7 @@ function AgentProvidersPage(props: { agent: AgentHarnessStatus }) {
       <SettingGroup title={tr("Providers", "服务商")}>
         <Each of={ordered()} key={(provider) => provider.id}>
           {(provider, index) => (
-            <View>
+            <View ref={(node) => { if (node) rows.set(provider().id, node); else rows.delete(provider().id); }}>
               <If when={index() > 0}>
                 <Rule />
               </If>
@@ -455,14 +472,16 @@ function AgentProvidersPage(props: { agent: AgentHarnessStatus }) {
         </Each>
       </SettingGroup>
       <SettingGroup title={tr("Other ways to connect", "其他连接方式")}>
-        <SettingRow
-          title={tr("Subscriptions and OAuth", "订阅与 OAuth")}
-          description={tr("Sign in to Claude or ChatGPT plans in a terminal: run pi, then /login. Restart afterwards.", "在终端运行 pi 并输入 /login 登录订阅账号，完成后在此重启。")}
-        >
-          <If when={live()}>
-            <Button label={tf("Restart {name}", "重启 {name}", {"name": name()})} icon="refresh" onPress={() => void restartPi()} />
-          </If>
-        </SettingRow>
+        <View ref={(node) => { oauth = node; }}>
+          <SettingRow
+            title={tr("Subscriptions and OAuth", "订阅与 OAuth")}
+            description={tr("Sign in to Claude or ChatGPT plans in a terminal: run pi, then /login. Restart afterwards.", "在终端运行 pi 并输入 /login 登录订阅账号，完成后在此重启。")}
+          >
+            <If when={live()}>
+              <Button label={tf("Restart {name}", "重启 {name}", {"name": name()})} icon="refresh" onPress={() => void restartPi()} />
+            </If>
+          </SettingRow>
+        </View>
         <Rule />
         <SettingRow
           title={tr("Compatible endpoints", "兼容端点")}
@@ -519,7 +538,7 @@ function cliChannelDisplay(channel: string, label: string): string {
   return label;
 }
 
-function AgentHarnessRow(props: { agent: AgentHarnessStatus; editing: boolean; onEdit: (on: boolean) => void }) {
+function AgentHarnessRow(props: { agent: AgentHarnessStatus; editing: boolean; onEdit: (on: boolean) => void; setup: Signal<EngineSetup | undefined> }) {
   const override = () => storedAgentOverrides()[props.agent.id];
   const enabled = () => props.agent.enabled !== false;
   const hasOverride = () => !!(override()?.binaryPath || override()?.extraArgs?.length);
@@ -542,6 +561,20 @@ function AgentHarnessRow(props: { agent: AgentHarnessStatus; editing: boolean; o
   const upgradeFailed = () => upgradeState()?.phase === "failed";
   const upgradeSucceeded = () => upgradeState()?.phase === "succeeded";
   const showUpdatePanel = () => Boolean(upgrading() || upgradeFailed() || upgradeSucceeded() || (hasUpdate() && manualUpdateOpen()));
+  const configure = () => {
+    binPath.set(override()?.binaryPath ?? "");
+    extraFlags.set((override()?.extraArgs ?? []).join(" "));
+    apiKeyInput.set("");
+    props.onEdit(true);
+  };
+
+  effect(() => {
+    const request = props.setup();
+    if (!request || request.id !== props.agent.id) return;
+    props.setup.set(undefined);
+    if (request.mode === "configure" && !props.editing) configure();
+    if (request.mode === "guide" && hasUpdate() && !cliUpdate()?.canAutoUpgrade) manualUpdateOpen.set(true);
+  });
 
   const copyUpgradeCommand = (cmd: string) => {
     if (!cmd) return;
@@ -687,12 +720,7 @@ function AgentHarnessRow(props: { agent: AgentHarnessStatus; editing: boolean; o
             testID={`agent-configure-${props.agent.id}`}
             icon="sliders"
             label={tf("Configure {name}", "配置 {name}", {"name": props.agent.name})}
-            onPress={() => {
-              binPath.set(override()?.binaryPath ?? "");
-              extraFlags.set((override()?.extraArgs ?? []).join(" "));
-              apiKeyInput.set("");
-              props.onEdit(true);
-            }}
+            onPress={configure}
           />
           <If when={props.agent.id !== "pi" && !props.agent.isCustom}>
             <Switch
@@ -828,7 +856,7 @@ function AgentHarnessRow(props: { agent: AgentHarnessStatus; editing: boolean; o
                     placeholder={
                       storedKeySaved()
                         ? tf("Replace saved {envName} key", "替换已保存的 {envName} 密钥", {"envName": envName()})
-                        : tf("Paste {envName} (stored in auth.json)", "粘贴 {envName}（加密保存在 auth.json）", {"envName": envName()})
+                        : tf("Paste {envName} to save it in pipi", "粘贴 {envName}，保存到 pipi", {"envName": envName()})
                     }
                     label={`${props.agent.name} API key (${envName()})`}
                     masked
@@ -1226,6 +1254,23 @@ function AgentsPage(props: { focus?: string }) {
     return availableAgents().filter((a) => a.id !== "pi" && !a.available && !a.isCustom).length;
   });
 
+  const active = LayerActive();
+  const rows = new Map<string, ViewRef>();
+  const setup = signal<EngineSetup>();
+  setupControls.engine = (id, mode) => {
+    const edit = mode === "configure" ? id : undefined;
+    if (!active() || refreshing() || addingCustom() || browsingRegistry() || (editing() && editing() !== edit)) return;
+    batch(() => {
+      if (!rows.has(id)) {
+        filter.set("all");
+        query.set(id);
+      }
+      if (mode !== "update") setup.set({ id, mode });
+    });
+    return () => active() && editing() === edit && !setup() ? rows.get(id) : undefined;
+  };
+  cleanup(() => { delete setupControls.engine; });
+
   const readyCount = computed(() => availableAgents().filter((a) => a.available).length);
   const autoUpgradableCount = computed(() => allPendingCliUpdates().filter((u) => u.canAutoUpgrade).length);
   const ignoredReadyBuiltinCount = computed(() => {
@@ -1381,11 +1426,11 @@ function AgentsPage(props: { focus?: string }) {
         <Rule />
         <Each of={filteredAgents()} key={(a) => a.id}>
           {(agent, index) => (
-            <View>
+            <View ref={(node) => { if (node) rows.set(agent().id, node); else rows.delete(agent().id); }}>
               <If when={index() > 0}>
                 <Rule />
               </If>
-              <AgentHarnessRow agent={agent()} editing={editing() === agent().id} onEdit={(on) => editing.set(on ? agent().id : undefined)} />
+              <AgentHarnessRow agent={agent()} editing={editing() === agent().id} onEdit={(on) => editing.set(on ? agent().id : undefined)} setup={setup} />
             </View>
           )}
         </Each>
@@ -1528,6 +1573,14 @@ function SessionsPage() {
   const cliInstalling = signal(false);
   const mcpCopied = signal(false);
   const developerOpen = signal(false);
+  const active = LayerActive();
+  let developer: ViewRef | undefined;
+  setupControls.cli = () => {
+    if (!active() || cliInstalling() || cliInstalled()) return;
+    developerOpen.set(true);
+    return () => active() && developerOpen() && !cliInstalling() && !cliInstalled() ? developer : undefined;
+  };
+  cleanup(() => { delete setupControls.cli; });
 
   const installCli = async () => {
     cliInstalling.set(true);
@@ -1687,7 +1740,7 @@ function SessionsPage() {
           />
         </SettingRow>
         <Reveal open={developerOpen()}>
-          <View>
+          <View ref={(node) => { developer = node; }}>
             <Rule />
             <SettingRow
               title={tr("Command line tool", "命令行工具")}

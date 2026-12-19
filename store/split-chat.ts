@@ -36,7 +36,7 @@ import {
   setLineageCursor,
   type LoadedLineageTail,
 } from "../lib/lineage-history";
-import type { SessionLineageSegment } from "../pi/daemon";
+import type { DaemonSession, SessionLineageSegment } from "../pi/daemon";
 import { hardBreakLines, roughUserLines, USER_FOLD_LINES, USER_PREFOLD_LINES } from "../lib/user-lines";
 import { appForeground, enableLiveRowEntrance, markRowsSeen } from "../ui/motion";
 import { currentSmsBubbleInnerWidth, launchSmsThrow, type SmsThrowSurface } from "../ui/pip-throw";
@@ -65,6 +65,7 @@ import {
   ensurePersonalAgent,
   findKnownSessionSummary,
   onDaemonSessionReset,
+  onPersonaChoiceChange,
   onStoreTeardown,
   peekWarmTranscriptRows,
   personaCoatOf,
@@ -539,8 +540,11 @@ effect(() => {
 export function createSplitChatController(target: Extract<SplitTarget, { kind: "chat" }>, options: { throwSurface?: SmsThrowSurface } = {}): SplitChatController {
   const heldById = target.daemonId ? daemonSessionOfId(target.daemonId) : undefined;
   const heldByFile = target.file ? daemonSessionByFile(target.file) : undefined;
-  const held = heldById ?? heldByFile;
-  const summary = target.file ? findKnownSessionSummary(target.file) : undefined;
+  const personaById = (id?: string) => id ? personalAgents().find((persona) => (persona.personaId ?? "default") === id) : undefined;
+  const held = heldById ?? heldByFile ?? personaById(target.personaId);
+  let attachedPersonaId = target.personaId ?? (held?.persona ? (held.personaId ?? "default") : undefined);
+  const initialFile = held?.persona ? held.file : held?.file ?? target.file;
+  const summary = initialFile ? findKnownSessionSummary(initialFile) : undefined;
   const initialAgentId =
     held?.agentId ?? target.agentId ?? summary?.agentId ?? untracked(activeAgentId);
   const initialCwd =
@@ -552,26 +556,28 @@ export function createSplitChatController(target: Extract<SplitTarget, { kind: "
     "";
 
   const daemonIdSignal = signal<string | undefined>(held?.id ?? target.daemonId);
-  const sessionFileSignal = signal<string | undefined>(held?.file ?? target.file);
+  const sessionFileSignal = signal<string | undefined>(initialFile);
   const personaForPane = () => {
     const attached = daemonSessionOfId(daemonIdSignal());
-    if (attached?.persona) return attached;
-    if (target.personaId) return personalAgents().find((persona) => (persona.personaId ?? "default") === target.personaId);
-    return undefined;
+    return attached?.persona ? attached : personaById(attachedPersonaId);
   };
-  const personaPane = () => target.personaId !== undefined || daemonSessionOfId(daemonIdSignal())?.persona === true;
+  const panePersonaId = () => {
+    const persona = personaForPane();
+    return persona ? (persona.personaId ?? "default") : attachedPersonaId;
+  };
+  const personaPane = () => panePersonaId() !== undefined;
   const newTranscript = () => new Transcript(() => activeLanguage(), { persona: personaPane });
   const draftIdentity = (): ComposerDraftIdentity => {
-    const persona = personaForPane();
-    const personaId = persona ? (persona.personaId ?? "default") : target.personaId;
     const file = untracked(sessionFileSignal) ?? target.file;
     const daemonId = untracked(daemonIdSignal) ?? target.daemonId;
-    return { personaId, file, daemonId };
+    return { personaId: panePersonaId(), file, daemonId };
   };
   const restoredDraft = takeComposerDraftFor(draftIdentity());
 
-  const warmRows = peekWarmTranscriptRows(held?.file ?? target.file, held?.id ?? target.daemonId);
+  const warmRows = peekWarmTranscriptRows(initialFile, held?.id ?? target.daemonId);
+  const initialTranscript = newTranscript();
   if (warmRows?.length) {
+    initialTranscript.seedRows(warmRows);
     const ids = displayRowIds(warmRows);
     markRowsSeen(ids);
     markVeilsSeeded(ids);
@@ -581,9 +587,9 @@ export function createSplitChatController(target: Extract<SplitTarget, { kind: "
   const initiallyRunning = held?.status === "working" || held?.status === "blocked";
   const s: SplitChatInternal = {
     key: target.file || target.ref,
-    transcript: newTranscript(),
+    transcript: initialTranscript,
     rows: signal<Row[]>(warmRows ?? []),
-    loading: signal(Boolean(target.file || target.daemonId) && !(warmRows && warmRows.length > 0)),
+    loading: signal(Boolean(held || target.file || target.daemonId) && !(warmRows && warmRows.length > 0)),
     running: signal(initiallyRunning),
     runStartedAt: signal(initiallyRunning ? Date.now() : 0),
     activity: signal<SplitChatActivity>({ kind: "idle" }),
@@ -632,13 +638,14 @@ export function createSplitChatController(target: Extract<SplitTarget, { kind: "
   /** An engine picker's explicit model/thinking/config picks, consumed by the very next attach. */
   let pendingExplicitChoice: AgentSessionChoice | undefined;
 
-  const choiceFor = (agentId: string) =>
-    personaPane()
-      ? storedPersonaAgentChoice(personaForPane()?.personaId ?? target.personaId ?? "default", agentId)
-      : storedSessionChoice(agentId);
+  const choiceFor = (agentId: string) => {
+    const id = panePersonaId();
+    return id ? storedPersonaAgentChoice(id, agentId) : storedSessionChoice(agentId);
+  };
   const rememberChoice = (patch: AgentSessionChoice) => {
     const agentId = untracked(s.selectedAgentId);
-    if (personaPane()) rememberPersonaAgentChoice(personaForPane()?.personaId ?? target.personaId ?? "default", agentId, patch);
+    const id = panePersonaId();
+    if (id) rememberPersonaAgentChoice(id, agentId, patch);
     else rememberSessionChoice(agentId, patch);
   };
 
@@ -654,8 +661,6 @@ export function createSplitChatController(target: Extract<SplitTarget, { kind: "
     const mine = s.gen;
     const resetMine = s.resetGen;
     const work = (async (): Promise<PiClient | undefined> => {
-      const wantedAgentId = untracked(s.selectedAgentId);
-      const wantedMode = untracked(effectiveRuntimeMode);
       let file = untracked(s.sessionFile);
       let id = untracked(s.daemonId);
       if (id) {
@@ -667,6 +672,7 @@ export function createSplitChatController(target: Extract<SplitTarget, { kind: "
       }
       if (!id && !file && target.personaId) {
         id = await ensurePersonalAgent(target.personaId).catch(() => undefined);
+        if (s.disposed || s.gen !== mine) return undefined;
         if (id) {
           const started = daemonSessionOfId(id);
           s.daemonId.set(id);
@@ -682,9 +688,9 @@ export function createSplitChatController(target: Extract<SplitTarget, { kind: "
         id,
         file,
         cwd: untracked(s.cwd),
-        agentId: wantedAgentId,
+        agentId: untracked(s.selectedAgentId),
         title: untracked(s.title) || undefined,
-        runtimeMode: wantedMode,
+        runtimeMode: untracked(effectiveRuntimeMode),
         viewing: isSplitOpen() && currentView().name !== "settings",
         ...(lineageOptions?.continueFrom ? { continueFrom: lineageOptions.continueFrom } : {}),
         ...(lineageOptions?.lineage?.length ? { lineage: lineageOptions.lineage } : {}),
@@ -736,6 +742,7 @@ export function createSplitChatController(target: Extract<SplitTarget, { kind: "
         },
       });
       s.client = started;
+      if (attached.session.persona) attachedPersonaId = attached.session.personaId ?? "default";
       batch(() => {
         s.daemonId.set(attached.session.id);
         if (s.resetGen === resetMine && attached.session.file) s.sessionFile.set(attached.session.file);
@@ -748,7 +755,7 @@ export function createSplitChatController(target: Extract<SplitTarget, { kind: "
       const hasExisting = Boolean(file || id);
       const explicitPrefs = pendingExplicitChoice;
       pendingExplicitChoice = undefined;
-      const personaChoice = personaPane() ? storedPersonaAgentChoice(personaForPane()?.personaId ?? target.personaId ?? "default", attached.agentId) : undefined;
+      const personaChoice = personaPane() ? choiceFor(attached.agentId) : undefined;
       const sameAsMain = attached.agentId === activeAgentId();
       const mainModel = explicitPrefs?.model ?? personaChoice?.model ?? (sameAsMain ? (untracked(draftModel) ?? untracked(sessionState)?.model) : undefined);
       const mainThinking = explicitPrefs?.thinkingLevel ?? personaChoice?.thinkingLevel ?? (sameAsMain ? (untracked(draftThinkingLevel) ?? untracked(sessionState)?.thinkingLevel) : undefined);
@@ -792,13 +799,13 @@ export function createSplitChatController(target: Extract<SplitTarget, { kind: "
                 messages.some((message) => message.role === "assistant" && message.stopReason === "pending");
               const next = newTranscript();
               next.load(messages, working);
+              const before = s.transcript;
+              before.carryStagedTo(next);
               if (lineageRows.length) next.prependRows(lineageRows);
               if (lineageTail) {
                 setLineageCursor(next, lineageTail.cursor);
                 next.earlierAvailable = lineageTail.hasMore;
               }
-              const before = s.transcript;
-              before.carryStagedTo(next);
               s.transcript = next;
               if (working) {
                 s.running.set(true);
@@ -851,6 +858,42 @@ export function createSplitChatController(target: Extract<SplitTarget, { kind: "
     s.connectingPromise = work;
     return work;
   }
+
+  function adoptPersonaSession(session: DaemonSession, handoff?: { fromAgent: string; toAgent: string; context: string }) {
+    batch(() => {
+      s.selectedAgentId.set(session.agentId);
+      s.attachedAgentName.set(session.agentName);
+      s.daemonId.set(session.id);
+      s.sessionFile.set(session.file);
+      s.cwd.set(session.cwd);
+      s.stats.set(undefined);
+      s.commands.set([]);
+      s.models.set(undefined);
+      s.model.set(undefined);
+      s.thinkingLevels.set(undefined);
+      s.thinkingLevel.set(undefined);
+      s.modelConfigs.set(undefined);
+      s.running.set(false);
+      s.activity.set({ kind: "idle" });
+      s.dialogs.set([]);
+      s.loading.set(true);
+      s.pendingHandoff.set(handoff);
+    });
+  }
+
+  const stopChoiceSync = onPersonaChoiceChange((session) => {
+    const id = untracked(s.daemonId);
+    if (!id || attachedPersonaId !== (session.personaId ?? "default")) return;
+    if (id === session.id) {
+      if (s.client) void syncCatalogFromClient(s, s.client, session.agentId, s.gen, { applyPreferences: false });
+      else void ensureClient(true);
+      return;
+    }
+    s.gen++;
+    detachClient(s);
+    adoptPersonaSession(session);
+    void ensureClient(true);
+  });
 
   // Eagerly attach so history, models, and live stream appear immediately.
   void ensureClient(true);
@@ -1211,23 +1254,7 @@ export function createSplitChatController(target: Extract<SplitTarget, { kind: "
         if (!s.disposed) await ensureClient(false);
         return;
       }
-      batch(() => {
-        s.selectedAgentId.set(agentId);
-        s.attachedAgentName.set(targetAgent.name);
-        s.daemonId.set(replacement.session.id);
-        s.sessionFile.set(replacement.session.file);
-        s.cwd.set(replacement.session.cwd);
-        s.models.set(undefined);
-        s.model.set(undefined);
-        s.thinkingLevels.set(undefined);
-        s.thinkingLevel.set(undefined);
-        s.modelConfigs.set(undefined);
-        s.running.set(false);
-        s.activity.set({ kind: "idle" });
-        s.dialogs.set([]);
-        s.loading.set(true);
-        s.pendingHandoff.set(replacement.handoff);
-      });
+      adoptPersonaSession(replacement.session, replacement.handoff);
       if (previousRows.length) {
         const lastRow = previousRows.at(-1);
         const trailingDivider = Boolean(
@@ -1366,6 +1393,7 @@ export function createSplitChatController(target: Extract<SplitTarget, { kind: "
   function dispose() {
     if (s.disposed) return;
     s.disposed = true;
+    stopChoiceSync();
     stashComposerDraftFor(draftIdentity(), {
       draft: untracked(s.draft),
       attachments: untracked(s.attachments),
@@ -1419,7 +1447,7 @@ export function createSplitChatController(target: Extract<SplitTarget, { kind: "
     daemonId: () => s.daemonId(),
     sessionFile: () => s.sessionFile(),
     isPersona: () => personaPane(),
-    personaId: () => target.personaId ?? (personaForPane()?.personaId ?? (personaPane() ? "default" : undefined)),
+    personaId: panePersonaId,
     personaName: () => personaForPane()?.title || s.title() || "Pip",
     personaAvatar: () => personaForPane()?.avatar,
     personaCoat: () => personaCoatOf(personaForPane()),

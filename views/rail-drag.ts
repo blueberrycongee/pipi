@@ -1,13 +1,6 @@
 import { batch, createAnimatedValue, reduceMotion, signal, untracked } from "nsh";
 import type { AnimatedValue, ScrollRef, ViewRef } from "nsh";
-import { type BoardTarget } from "../lib/persona-grid";
-import {
-  listedPersonalAgentIds,
-  pinnedPersonalAgentIds,
-  placePersonalAgent,
-  reorderPersonalAgents,
-} from "../store/app";
-import { setPinnedPersonalAgentIds, storedPinnedPersonalAgentIds } from "../store/prefs";
+import { moveRailEntry } from "../store/app";
 import { registerTooltipSuppressor } from "../ui/Tip";
 import { finishDrag, registerZoneDrag, rowDrag, type DragSpec } from "./sidebar-drag";
 
@@ -16,9 +9,6 @@ import { finishDrag, registerZoneDrag, rowDrag, type DragSpec } from "./sidebar-
 // Single-column vertical drag-and-drop for Super Agent tiles in `SidebarRail`:
 // - Lifts the grabbed tile smoothly under the pointer (`LIFT_SPRING`) while
 //   siblings glide apart on springs (`FLOW_SPRING`) to preview the drop slot.
-// - Commits to the exact same store model as the expanded sidebar (`pinned` +
-//   `listed` + `personaOrder`), rebasing offsets in the same `batch()` frame
-//   so nothing flickers or snaps back.
 // - Hands off seamlessly to split-view drag when the pointer crosses out of
 //   the rail's right edge into the main workspace.
 
@@ -43,92 +33,6 @@ const RAIL_EDGE_SPEED = 220;
 const SETTLE_WATCHDOG_MS = 1200;
 
 export type RailFrame = { id: string; top: number; height: number };
-
-export type RailReorderResult = {
-  changed: boolean;
-  pinned: string[];
-  listed: string[];
-  order: string[];
-  /**
-   * Direct `placePersonalAgent` target when the placement fits in one zone op;
-   * `null` when unchanged or when dragging a listed item into a capped `pinnedMax`
-   * pinned section overflows the last pinned item into `listed[0]`.
-   */
-  target: BoardTarget | null;
-};
-
-/**
- * Pure mapping from a single-column rail drop (`id` → `toIndex`) back to the
- * expanded sidebar's two-zone model (`pinned` + `listed`), guaranteeing:
- * 1. `[...result.pinned, ...result.listed]` equals `id` moved to `toIndex` (never snaps back),
- * 2. `result.pinned.length <= pinnedMax` always holds (overflowing the last pinned item
- *    to `listed[0]` when inserting a listed item into a capped pinned section).
- */
-export function reorderRailPersonas(
-  pinned: readonly string[],
-  listed: readonly string[],
-  id: string,
-  toIndex: number,
-  pinnedMax: number = Number.POSITIVE_INFINITY,
-): RailReorderResult {
-  const k = Math.min(pinnedMax, pinned.length);
-  const currentPinned = pinned.slice(0, k);
-  const currentListed = [...pinned.slice(k), ...listed];
-  const order = [...currentPinned, ...currentListed];
-  const n = order.length;
-  const fromIndex = order.indexOf(id);
-
-  if (fromIndex < 0 || n <= 1) {
-    return { changed: false, pinned: currentPinned, listed: currentListed, order, target: null };
-  }
-
-  const clamped = Math.max(0, Math.min(n - 1, Math.trunc(toIndex)));
-  if (clamped === fromIndex) {
-    return { changed: false, pinned: currentPinned, listed: currentListed, order, target: null };
-  }
-
-  const nextOrder = order.filter((other) => other !== id);
-  nextOrder.splice(clamped, 0, id);
-
-  const wasPinned = fromIndex < k;
-  let nextPinnedCount: number;
-  let target: BoardTarget | null;
-
-  if (wasPinned) {
-    if (clamped < k) {
-      nextPinnedCount = k;
-      target = { zone: "grid", index: clamped };
-    } else {
-      nextPinnedCount = k - 1;
-      target = { zone: "list", index: clamped - (k - 1) };
-    }
-  } else {
-    if (clamped >= k) {
-      nextPinnedCount = k;
-      target = { zone: "list", index: clamped - k };
-    } else if (k < pinnedMax) {
-      nextPinnedCount = k + 1;
-      target = { zone: "grid", index: clamped };
-    } else {
-      // Pinned grid is already at capacity: `id` enters at `clamped` and the
-      // trailing pinned item flows smoothly into `listed[0]`.
-      nextPinnedCount = pinnedMax;
-      target = null;
-    }
-  }
-
-  nextPinnedCount = Math.max(0, Math.min(pinnedMax, nextPinnedCount));
-  const nextPinned = nextOrder.slice(0, nextPinnedCount);
-  const nextListed = nextOrder.slice(nextPinnedCount);
-
-  return {
-    changed: true,
-    pinned: nextPinned,
-    listed: nextListed,
-    order: nextOrder,
-    target,
-  };
-}
 
 /**
  * Pure slot hit-test for a single-column rail: uses midpoints between
@@ -185,26 +89,6 @@ export function railSlotLayout(
     dropTop: tops.get(dragId) ?? frames[fromIndex].top,
     order,
   };
-}
-
-/** Persists a rail drop into the shared store without touching `store/*`. */
-export function commitRailOrder(id: string, toIndex: number): RailReorderResult {
-  const pinned = untracked(pinnedPersonalAgentIds);
-  const listed = untracked(listedPersonalAgentIds);
-  const plan = reorderRailPersonas(pinned, listed, id, toIndex);
-  if (!plan.changed) return plan;
-  if (plan.target) {
-    placePersonalAgent(id, plan.target);
-  } else {
-    const unseen = untracked(storedPinnedPersonalAgentIds).filter(
-      (other) => other !== id && !plan.pinned.includes(other) && !plan.listed.includes(other),
-    );
-    batch(() => {
-      setPinnedPersonalAgentIds([...plan.pinned, ...unseen]);
-      reorderPersonalAgents([...plan.pinned, ...plan.listed]);
-    });
-  }
-  return plan;
 }
 
 // ── Live rail drag state & animations ───────────────────────────────────────
@@ -332,6 +216,10 @@ export function registerRailScroll(ref: ScrollRef | null) {
     railScrollY = 0;
     scrollViewport = null;
   }
+}
+
+export function scrollRailToTop() {
+  railScrollRef?.scrollTo({ y: 0, animated: false });
 }
 
 export function railScrollChanged(offsetY: number) {
@@ -764,7 +652,7 @@ function end(commit: boolean, handoff: boolean) {
       batch(() => {
         railFrames.set([]);
         railShifts.set({});
-        commitRailOrder(drag.id, drag.targetIndex);
+        moveRailEntry(drag.id, drag.targetIndex);
         railDrag.set(null);
       });
       forceIdleSettle();
@@ -792,7 +680,7 @@ function end(commit: boolean, handoff: boolean) {
       railSettleState.set(settle);
       railFrames.set([]);
       railShifts.set({});
-      commitRailOrder(drag.id, drag.targetIndex);
+      moveRailEntry(drag.id, drag.targetIndex);
       railDrag.set(null);
     });
 

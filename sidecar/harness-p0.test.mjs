@@ -16,7 +16,7 @@ const tmpdir = (prefix) => fs.mkdtempSync(path.join(os.tmpdir(), prefix));
 function startBridge(t, config, envExtra = {}) {
   const home = tmpdir("pipi-p0-bridge-");
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
-  const env = { ...process.env, HOME: home, PI_CODING_AGENT_DIR: path.join(home, "agent"), ...envExtra };
+  const env = { ...process.env, HOME: home, PIPI_HOME: path.join(home, "pipi"), PI_CODING_AGENT_DIR: path.join(home, "agent"), ...envExtra };
   delete env.PI_CODING_AGENT_SESSION_DIR;
   const child = spawn(process.execPath, [BRIDGE, JSON.stringify({ cwd: home, runtimeMode: "full-access", ...config })], { cwd: home, env, stdio: ["pipe", "pipe", "pipe"] });
   t.after(() => child.kill());

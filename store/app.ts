@@ -1,4 +1,4 @@
-import { batch, Clipboard, computed, effect, platform, signal, untracked } from "nsh";
+import { batch, Clipboard, computed, effect, platform, signal, Storage, untracked } from "nsh";
 import { Window } from "nsh/desktop";
 import * as fs from "fs/promises";
 import { defaultAgentStatuses, runtimeModeRank } from "../agents/catalog";
@@ -53,7 +53,7 @@ import {
 import type { CoatId, Mood } from "../mascot/geometry";
 import { type Exit, PiClient, PiError, type Transport } from "../pi/client";
 import type { CredentialKind } from "../pi/credentials";
-import { DaemonClient, DaemonError, daemonSessionHasLiveWork, type DaemonSession, type PersonaImportInput, type PersonaPresetAdoptInput, type PersonaPresetAdoptResult, type SessionLineageSegment } from "../pi/daemon";
+import { DaemonClient, DaemonError, daemonSessionHasLiveWork, type AppActions, type DaemonSession, type PersonaImportInput, type PersonaPresetAdoptInput, type PersonaPresetAdoptResult, type SessionLineageSegment } from "../pi/daemon";
 import type { TriggerSourceType } from "../pi/triggers";
 import type { CreateSheetView } from "../views/create-sheet";
 import { groups, groupById, setGroupList, upsertGroup, removeGroup, clearGroupUnread, appendGroupMessage, updateGroupActivity } from "./groups";
@@ -196,6 +196,7 @@ import {
   storedPersonaChoice,
   storedSessionChoice,
   storedSessionChoices,
+  syncPersonaChoice,
   wallpaper,
   wallpaperAgentReactive,
   wallpaperEffect,
@@ -825,7 +826,7 @@ function daemonVolatileNeedsAttention(session: DaemonSession): boolean {
       session.starting === true ||
       session.stopping === true ||
       session.unread === true ||
-      (!isEphemeralWorkspacePath(session.cwd) && (session.status === "failed" || session.status === "interrupted")))
+      ((session.status === "failed" || session.status === "interrupted") && !isEphemeralWorkspacePath(session.cwd)))
   );
 }
 
@@ -853,6 +854,7 @@ function setDaemonSessionList(next: DaemonSession[]) {
 }
 function daemonSessionPosition(list: readonly DaemonSession[], id: string): number {
   const indexed = daemonSessionPositions.get(id);
+  if (indexed === undefined && daemonSessionPositions.size === list.length) return -1;
   if (indexed !== undefined && list[indexed]?.id === id) return indexed;
   const found = list.findIndex((session) => session.id === id);
   if (found >= 0) daemonSessionPositions.set(id, found);
@@ -865,6 +867,7 @@ function setDaemonTopologyList(next: DaemonSession[]) {
 }
 function daemonTopologyPosition(list: readonly DaemonSession[], id: string): number {
   const indexed = daemonTopologyPositions.get(id);
+  if (indexed === undefined && daemonTopologyPositions.size === list.length) return -1;
   if (indexed !== undefined && list[indexed]?.id === id) return indexed;
   const found = list.findIndex((session) => session.id === id);
   if (found >= 0) daemonTopologyPositions.set(id, found);
@@ -904,6 +907,7 @@ function deleteDaemonCells(sessionId: string) {
 }
 /** The daemon session the open conversation is attached to. */
 const openDaemonId = signal<string | undefined>(undefined);
+let primaryPersonaId: string | undefined;
 /** Sessions the user just asked to stop, before the daemon's own `stopping` push lands. */
 const localStoppingIds = signal<string[]>([]);
 /** The daemon session whose rows are still the visible surface while a switch is in flight. */
@@ -1723,6 +1727,7 @@ function handleGroupRemoved(groupId: string) {
   forgetGroupNotification(groupId);
   removeGroup(groupId);
   const boardId = groupBoardId(groupId);
+  forgetRailEntry(boardId);
   if (personaOrder().includes(boardId)) setPersonaOrder(personaOrder().filter((id) => id !== boardId));
   if (storedPinnedPersonalAgentIds().includes(boardId)) {
     setPinnedPersonalAgentIds(storedPinnedPersonalAgentIds().filter((id) => id !== boardId));
@@ -1779,6 +1784,90 @@ export const listedPersonalAgentIds = computed(
   },
   { equals: sameArrayRefs },
 );
+
+const RAIL_ORDER_KEY = "pipi.rail-order.v1";
+type RailOrder = { ids: string[]; newest: number };
+const railOrder = signal<RailOrder | undefined>(undefined);
+let railWrite = Promise.resolve();
+let railWritable = false;
+export const railBirths = signal(0);
+
+async function loadRailOrder() {
+  if (isMobile()) return;
+  await railWrite;
+  railWritable = false;
+  const raw = await Storage.getItem(RAIL_ORDER_KEY);
+  railWritable = true;
+  const saved = JSON.parse(raw ?? "null") as RailOrder | null;
+  if (saved && Array.isArray(saved.ids) && saved.ids.every((id) => typeof id === "string") && Number.isFinite(saved.newest)) railOrder.set(saved);
+}
+
+export const railPersonaIds = computed(() => {
+  const saved = railOrder();
+  if (!saved) return [...pinnedPersonalAgentIds(), ...listedPersonalAgentIds()];
+  const remaining = new Set([
+    "default",
+    ...naturalPersonalAgents().map((s) => s.personaId ?? "default"),
+    ...groups().map((g) => groupBoardId(g.id)),
+  ]);
+  return [...saved.ids.filter((id) => remaining.delete(id)), ...remaining];
+}, { equals: sameArrayRefs });
+
+function saveRailOrder(ids: string[], newest = untracked(railOrder)?.newest ?? 0) {
+  const next = { ids, newest };
+  railOrder.set(next);
+  if (!railWritable) return;
+  railWrite = railWrite.then(() => Storage.setItem(RAIL_ORDER_KEY, JSON.stringify(next))).catch((error) => void toast("warning", message(error)));
+}
+
+function forgetRailEntry(id: string) {
+  const saved = untracked(railOrder);
+  if (saved?.ids.includes(id)) saveRailOrder(saved.ids.filter((entry) => entry !== id));
+}
+
+function initialRailOrder() {
+  return [...new Set([...untracked(storedPinnedPersonalAgentIds), ...untracked(personaOrder), ...untracked(personalAgentIds)])];
+}
+
+function railEntries(first: string[] = []) {
+  const saved = untracked(railOrder);
+  return saved ? [...new Set([...first, ...saved.ids, ...untracked(railPersonaIds)])] : initialRailOrder();
+}
+
+export function moveRailEntry(id: string, index: number) {
+  const previous = index > 0 ? untracked(railPersonaIds).filter((entry) => entry !== id)[index - 1] : undefined;
+  const order = railEntries().filter((entry) => entry !== id);
+  order.splice(previous ? order.indexOf(previous) + 1 : 0, 0, id);
+  saveRailOrder(order);
+}
+
+function addRailPersona(session: DaemonSession) {
+  const id = session.personaId;
+  if (!id || id === "default" || isMobile()) return;
+  moveRailEntry(id, 0);
+  railBirths.update((count) => count + 1);
+}
+
+function syncRailPersonas(source: "connect" | "live" | "restore") {
+  if (isMobile()) return;
+  const saved = untracked(railOrder);
+  const known = new Set(saved?.ids);
+  const added: string[] = [];
+  let newest = saved?.newest ?? 0;
+  for (const session of untracked(naturalPersonalAgents)) {
+    const id = session.personaId ?? "default";
+    newest = Math.max(newest, session.createdAt);
+    if (known.has(id)) continue;
+    known.add(id);
+    if (saved && id !== "default" && session.createdAt >= saved.newest && (source === "connect" || (source === "live" && session.createdBy))) {
+      added.push(id);
+    }
+  }
+  if (saved && newest === saved.newest && known.size === saved.ids.length) return;
+  saveRailOrder(railEntries(added.reverse()), newest);
+  if (added.length && source === "live") railBirths.update((count) => count + 1);
+  if (!saved) return untracked(railOrder);
+}
 
 /** Puts a Super Agent on the grid or in the list, at `target.index` among the others there. */
 export function placePersonalAgent(personaId: string, target: BoardTarget) {
@@ -2891,6 +2980,13 @@ export function onDaemonSessionReset(listener: (sessionId: string) => void): () 
   daemonResetListeners.add(listener);
   return () => daemonResetListeners.delete(listener);
 }
+
+const personaChoiceListeners = new Set<(session: DaemonSession) => void>();
+export function onPersonaChoiceChange(listener: (session: DaemonSession) => void) {
+  personaChoiceListeners.add(listener);
+  return () => personaChoiceListeners.delete(listener);
+}
+
 /** Reactive mirror of `revival`, so Stop appears the moment an agent restart is in flight. */
 const reviving = signal(false);
 /**
@@ -2900,6 +2996,7 @@ const reviving = signal(false);
  * daemon session it is attached to.
  */
 let daemonClient: DaemonClient | undefined;
+let desktopActions: AppActions | undefined;
 let daemonStarting: Promise<DaemonClient | undefined> | undefined;
 let daemonHydrated = false;
 const clientDaemonId = new Map<PiClient, string>();
@@ -3872,6 +3969,10 @@ function removeDaemonSessionLocal(sessionId: string) {
   visitedByDaemon.delete(sessionId);
   recoveredZombieIds.delete(sessionId);
   clearLocalStopping(sessionId);
+  if (removed?.persona && openDaemonId() === sessionId && !heading()) {
+    generation++;
+    closeActive();
+  }
 }
 
 function retireDaemonSession(sessionId: string) {
@@ -3961,6 +4062,7 @@ function sameDaemonStructure(a: DaemonSession, b: DaemonSession): boolean {
     a.upstreamInitiator === b.upstreamInitiator &&
     a.persona === b.persona &&
     a.personaId === b.personaId &&
+    a.personaChoiceVersion === b.personaChoiceVersion &&
     a.avatar === b.avatar &&
     a.coat === b.coat &&
     a.description === b.description &&
@@ -3997,6 +4099,25 @@ function scheduleDaemonSessionRefresh(cwd: string | undefined) {
   );
 }
 
+function syncDaemonPersona(session: DaemonSession) {
+  const { personaId = "default", agentId, choice, personaChoiceVersion } = session;
+  if (typeof personaChoiceVersion !== "string" || !personaChoiceVersion) {
+    if (!storedPersonaChoice(personaId)) {
+      rememberPersonaChoice(personaId, { agentId, ...choice, ...(choice ? { agents: { [agentId]: choice } } : {}) });
+    }
+    return;
+  }
+  if (!syncPersonaChoice(personaId, agentId, personaChoiceVersion, choice)) return;
+  for (const listener of personaChoiceListeners) listener(session);
+  if (primaryPersonaId !== personaId) return;
+  if (client && clientDaemonId.get(client) === session.id) {
+    void refreshState().catch(() => undefined);
+  } else if (heading()?.daemonId !== session.id) {
+    pendingHandoff.set(undefined);
+    void start(session.cwd, session.file, agentId, undefined, session.id);
+  }
+}
+
 export function upsertDaemonSessions(incoming: readonly DaemonSession[], options?: { hydrate?: boolean }) {
   const fromHydration = options?.hydrate === true;
   ingestDaemonSessionsForNotifications(incoming.filter((session) => !dismissedDaemonIds.has(session.id)), { hydrate: fromHydration });
@@ -4015,6 +4136,7 @@ export function upsertDaemonSessions(incoming: readonly DaemonSession[], options
   let dirtyList = false;
   let nextTopo: DaemonSession[] | undefined;
   let dirtyTopo = false;
+  let newPersona = false;
   let activeCountDelta = 0;
 
   const stoppingIds = untracked(localStoppingIds);
@@ -4063,15 +4185,9 @@ export function upsertDaemonSessions(incoming: readonly DaemonSession[], options
     const unchanged = structureSame && volatileSame;
     if (unchanged && prev) session = prev;
 
-    if (session.persona === true && session.agentId && !storedPersonaChoice(session.personaId ?? "default")) {
-      rememberPersonaChoice(session.personaId ?? "default", {
-        agentId: session.agentId,
-        ...(session.choice ?? {}),
-        ...(session.choice ? { agents: { [session.agentId]: session.choice } } : {}),
-      });
-    }
-    if (!prev && !fromHydration && session.persona === true && daemonHydrated && session.createdBy) {
-      reservePersonaBirth(session);
+    if (!prev && session.persona && daemonHydrated) {
+      newPersona = true;
+      if (!fromHydration && session.createdBy) reservePersonaBirth(session);
     }
     if (!unchanged) {
       const wasBusy = prev !== undefined && isDaemonSessionBusy(prev);
@@ -4132,6 +4248,7 @@ export function upsertDaemonSessions(incoming: readonly DaemonSession[], options
     retireDaemonSessionsMissing(new Set(incoming.map((session) => session.id)));
   }
   if (!accepted.length) return;
+  if (newPersona) syncRailPersonas(fromHydration ? "restore" : "live");
   const openClientId = client !== undefined ? clientDaemonId.get(client) : undefined;
   const chatDir = chatFolder();
   const activeProj = activeProjectPath();
@@ -4140,6 +4257,7 @@ export function upsertDaemonSessions(incoming: readonly DaemonSession[], options
 
   for (let i = 0; i < accepted.length; i++) {
     const { session, prev } = accepted[i];
+    if (session.persona && session.agentId) syncDaemonPersona(session);
     const wasReset = prev !== undefined && (session.resetSeq ?? 0) > (prev.resetSeq ?? 0);
     if (wasReset) {
       if (prev.file) {
@@ -4574,8 +4692,10 @@ async function ensureDaemon(): Promise<DaemonClient | undefined> {
             if (current()) upsertDaemonSessions(sessions, options);
           },
           deferCompactHydrate: true,
-          onSessionRemoved: (sessionId) => {
-            if (current()) removeDaemonSessionLocal(sessionId);
+          onSessionRemoved: (sessionId, deletedPersonaId) => {
+            if (!current()) return;
+            if (deletedPersonaId) cleanupDeletedPersona(sessionId, deletedPersonaId, daemonSessionOfId(sessionId)?.file);
+            removeDaemonSessionLocal(sessionId);
           },
           onCatalog: (agentId, catalog) => {
             if (!current()) return;
@@ -4644,7 +4764,9 @@ async function ensureDaemon(): Promise<DaemonClient | undefined> {
           return undefined;
         }
         daemonClient = started;
+        if (desktopActions) started.enableAppActions(desktopActions);
         daemonHydrated = true;
+        const initialRail = syncRailPersonas("connect");
         scheduleCompactHydration(started);
         inlineDaemonWatcherVersion.update((version) => version + 1);
         pushDaemonConfig();
@@ -4652,6 +4774,11 @@ async function ensureDaemon(): Promise<DaemonClient | undefined> {
         void refreshWorkspaceHealth();
         void started.listGroups().then((groups) => {
           setGroupList(groups);
+          if (initialRail && initialRail === untracked(railOrder) && groups.length) {
+            const ids = initialRailOrder();
+            const known = new Set(initialRail.ids);
+            if (ids.length > known.size && sameArrayRefs(initialRail.ids, ids.filter((id) => known.has(id)))) saveRailOrder(ids);
+          }
           schedulePendingDesktopNotificationFlush();
         }).catch(() => {});
         return started;
@@ -4778,6 +4905,7 @@ export async function ensurePersonalAgent(
         runtimeMode: preferredRuntimeMode(),
       });
       upsertDaemonSession(session);
+      if (options?.name && session.personaId === personaId) addRailPersona(session);
       return session.id;
     } catch (error) {
       // The daemon's registry is the truth: a persona it still holds is this one's,
@@ -4849,9 +4977,10 @@ export async function createPersonalAgent(
 export async function importPersonalAgent(input: PersonaImportInput): Promise<DaemonSession | undefined> {
   const daemon = await ensureDaemon();
   if (!daemon) throw new Error(tr("The session daemon is not available", "会话守护进程不可用"));
-  const { session } = await daemon.importPersona(input);
+  const { session, created } = await daemon.importPersona(input);
   dismissedDaemonIds.delete(session.id);
   upsertDaemonSession(session);
+  if (created) addRailPersona(session);
   return session;
 }
 
@@ -4873,6 +5002,7 @@ export async function adoptPersonalAgentPreset(input: PersonaPresetAdoptInput): 
   const result = await daemon.adoptPersonaPreset(input);
   dismissedDaemonIds.delete(result.session.id);
   upsertDaemonSession(result.session);
+  addRailPersona(result.session);
   return result;
 }
 
@@ -5146,12 +5276,17 @@ export async function deletePersonalAgent(sessionId: string): Promise<boolean> {
     return true;
   });
   if (!gone) return false;
-  for (const cleanup of personalAgentCleanups) cleanup({ sessionId, personaId, ...(persona.file ? { file: persona.file } : {}) });
-  if (personaOrder().includes(personaId)) setPersonaOrder(personaOrder().filter((id) => id !== personaId));
-  if (storedPinnedPersonalAgentIds().includes(personaId)) setPinnedPersonalAgentIds(storedPinnedPersonalAgentIds().filter((id) => id !== personaId));
+  cleanupDeletedPersona(sessionId, personaId, persona.file);
   removeDaemonSessionLocal(sessionId);
   toast("success", tf("“{persona}” deleted.", "「{persona}」已删除。", {"persona": daemonSessionTitle(persona)}));
   return true;
+}
+
+function cleanupDeletedPersona(sessionId: string, personaId: string, file?: string) {
+  for (const cleanup of personalAgentCleanups) cleanup({ sessionId, personaId, ...(file ? { file } : {}) });
+  forgetRailEntry(personaId);
+  if (personaOrder().includes(personaId)) setPersonaOrder(personaOrder().filter((id) => id !== personaId));
+  if (storedPinnedPersonalAgentIds().includes(personaId)) setPinnedPersonalAgentIds(storedPinnedPersonalAgentIds().filter((id) => id !== personaId));
 }
 
 /** Tells the daemon which project folders are open, for agents asking `workspaces_list`. */
@@ -5356,6 +5491,8 @@ function teardownStore() {
   prevWorkspaceSessions = {};
   const active = client;
   client = undefined;
+  primaryPersonaId = undefined;
+  personaChoiceListeners.clear();
   for (const listener of [...teardownListeners]) {
     try {
       listener();
@@ -5434,11 +5571,12 @@ export function shutdownStore() {
 let warmEditorsTimer: ReturnType<typeof setTimeout> | undefined;
 
 /** Starts pipi, probes installed coding agents, and launches the preferred agent harness. */
-export async function boot() {
+export async function boot(actions?: AppActions) {
   markBoot("boot:start");
   const g = globalThis as Record<string, unknown>;
   const prevTeardown = g[STORE_TEARDOWN_KEY] as (() => void) | undefined;
   prevTeardown?.();
+  desktopActions = platform.desktop ? actions : undefined;
   killAllSidecars();
   g[STORE_TEARDOWN_KEY] = teardownStore;
   configureDesktopNotifications({
@@ -5456,6 +5594,7 @@ export async function boot() {
       void syncAppIconFromPrefs();
     }),
     loadPipInteractions().then(() => markBoot("boot:pipInteractions")),
+    loadRailOrder().catch((error) => void toast("warning", message(error))),
   ]);
   batch(() => {
     currentAgentId.set(preferredAgentId());
@@ -5478,7 +5617,7 @@ export async function boot() {
   startAppUpdateChecks();
   bindAgentCliUpdateHooks({
     agents: availableAgents,
-    refreshAgents,
+    refreshAgents: async () => { await refreshAgents(); },
     adoptAgent: (updated) => {
       agents.update((list) => list.map((item) => (item.id === updated.id ? updated : item)));
       syncAgentCliUpdatesWithAgents([updated]);
@@ -5530,31 +5669,35 @@ function healUnavailableAgentAfterProbe(found: readonly AgentHarnessStatus[]) {
 
 let agentProbeGen = 0;
 
-export async function refreshAgents(options?: { force?: boolean }) {
+export async function refreshAgents(options?: { force?: boolean; forSetup?: () => boolean }) {
   const owningBackend = backend();
   const probe = owningBackend.probeAgents;
-  if (!probe) return;
+  if (!probe) return false;
+  if (options?.forSetup && inFlightAgentProbe) return;
   const gen = ++agentProbeGen;
+  const current = () => backend() === owningBackend && gen === agentProbeGen && options?.forSetup?.() !== false;
+  let refreshed = false;
   const run = (async () => {
     try {
-      if (owningBackend.connectDaemon) await ensureDaemon();
-      if (backend() !== owningBackend || gen !== agentProbeGen) return;
+      if (owningBackend.connectDaemon && !options?.forSetup) await ensureDaemon();
+      if (!current()) return;
       const found = await probe({
         overrides: storedAgentOverrides(),
         customAgents: storedCustomAgents(),
         ...(options?.force ? { force: true } : {}),
       });
-      if (backend() !== owningBackend || gen !== agentProbeGen) return;
+      if (!current()) return;
       if (found.length) {
         agentsProbed = true;
         agentsProbedSignal.set(true);
         agents.set(found);
         syncAgentCliUpdatesWithAgents(found);
         pushDaemonConfig();
-        healUnavailableAgentAfterProbe(found);
+        if (!options?.forSetup) healUnavailableAgentAfterProbe(found);
+        refreshed = true;
       }
     } catch (error) {
-      if (backend() === owningBackend && gen === agentProbeGen && phase().name !== "failed" && !isMobile()) {
+      if (current() && phase().name !== "failed" && !isMobile()) {
         toast("warning", `${tr("Could not scan coding agents", "无法扫描已安装的编码智能体")}: ${message(error)}`);
       }
     }
@@ -5562,6 +5705,7 @@ export async function refreshAgents(options?: { force?: boolean }) {
   inFlightAgentProbe = run;
   try {
     await run;
+    return refreshed;
   } finally {
     if (inFlightAgentProbe === run) inFlightAgentProbe = undefined;
   }
@@ -5631,10 +5775,12 @@ async function launch(
   flushFrame = undefined;
 
   const spec = availableAgentsById().get(targetAgentId);
-  const effectiveAgentId = spec ? spec.id : "pi";
+  const effectiveAgentId = spec?.id ?? (reopen ? targetAgentId : "pi");
 
   const keepAheadRun = Boolean(ahead && running());
   const switchingAgent = effectiveAgentId !== currentAgentId();
+  const targetSession = daemonId ? daemonSessionOfId(daemonId) : daemonSessionByFile(reopen);
+  primaryPersonaId = targetSession?.persona ? (targetSession.personaId ?? "default") : undefined;
   batch(() => {
     phase.set({ name: "starting" });
     workspace.set(cwd);
@@ -5662,7 +5808,7 @@ async function launch(
     statuses.set({});
     widgets.set({});
     if (!preserveRows) {
-      const rootCwd = projectCwdOf(cwd, daemonId ? daemonSessionOfId(daemonId) : daemonSessionByFile(reopen));
+      const rootCwd = projectCwdOf(cwd, targetSession);
       const cached = sessionsByWorkspace()[rootCwd] ?? sessionsByWorkspace()[cwd];
       const nextSessions = cached ?? [];
       const reconciled = reconcileSessionList(sessions(), nextSessions);
@@ -5851,7 +5997,9 @@ async function launch(
       });
       if ((state() ?? first).sessionFile) reportSessionFile();
       // The conversation is on screen: the session change is over, its pickers fill in behind it.
-      void finishLaunch().catch(failLaunch);
+      const catalog = refreshModels(effectiveAgentId);
+      void finishLaunch(catalog).catch(failLaunch);
+      if (!models().length) await catalog;
       return;
     }
     // Fresh launch: issue `get_state`, models, and thinking levels in parallel to eliminate the serial waterfall.
@@ -5922,10 +6070,10 @@ async function launch(
   }
 
   /** What the open session supports: models, commands, levels, the lists around it. */
-  async function finishLaunch() {
+  async function finishLaunch(catalog: Promise<void>) {
     const listCwd = projectCwdOf(cwd, currentDaemonSession());
     await Promise.all([
-      refreshModels(effectiveAgentId),
+      catalog,
       refreshCommands(),
       refreshAllWorkspaceSessions([listCwd]),
       refreshCredentials(),
@@ -6063,6 +6211,7 @@ async function connect(
   client = started;
   pendingAttach = { client: started, replay };
   clientDaemonId.set(started, settledSession.id);
+  primaryPersonaId = settledSession.persona ? (settledSession.personaId ?? "default") : undefined;
   batch(() => {
     if (settledSession !== session || !daemonSessionOfId(settledSession.id) || settledSession.lineage?.length) {
       upsertDaemonSession(settledSession);
@@ -6458,7 +6607,7 @@ export async function openWorkspace(path: string, sessionPath?: string, sessionA
     sessionAgentId ??
     held?.agentId ??
     findKnownSessionSummary(sessionPath)?.agentId ??
-    (sessionPath ? currentAgentId() : agentIdForNewSession());
+    (sessionPath?.endsWith(".pipi-agent.jsonl") ? await savedExternalAgent(sessionPath) : sessionPath ? "pi" : agentIdForNewSession());
   if (registerWorkspace) adoptProject(projectCwd, true);
   if (mustDetachOnSwitch()) return switchInto(path, sessionPath, resolvedAgentId, held?.id);
   await start(path, sessionPath, resolvedAgentId, undefined, held?.id, false, registerWorkspace);
@@ -6737,12 +6886,15 @@ async function refreshState() {
 }
 
 async function refreshModels(agentId = currentAgentId()) {
+  const source = client;
+  const mine = generation;
   try {
     const list = (await request("get_available_models")).models;
+    if (source !== client || mine !== generation) return;
     models.set(list);
     cacheAgentModels(agentId, list);
   } catch {
-    models.set([]);
+    if (source === client && mine === generation) models.set([]);
   }
 }
 
@@ -6938,19 +7090,13 @@ export function refreshSessions(cwd = activeProjectPath()): Promise<void> {
 /** Reads saved sessions across all open sidebar project folders (plus folders with archived sessions). */
 export async function refreshAllWorkspaceSessions(extraCwds: string[] = []) {
   markBoot("sessions:refreshAllStart");
-  const archivedCwds = Object.values(archivedSessions())
-    .map((m) => m.cwd)
-    .filter((c): c is string => !!c);
+  const candidates = new Set([workspace(), activeProjectPath(), ...recentWorkspaces(), chatFolder()]);
+  for (const { cwd } of Object.values(archivedSessions())) if (cwd) candidates.add(cwd);
+  for (const cwd of extraCwds) candidates.add(cwd);
   const missing = missingWorkspacesSignal();
   // A vanished or scratch folder has no list worth scanning: its dead session
   // transcript folders must never re-enter `sessionsByWorkspace`.
-  const cwds = [
-    ...new Set(
-      [workspace(), activeProjectPath(), ...recentWorkspaces(), chatFolder(), ...archivedCwds, ...extraCwds].filter(
-        (cwd): cwd is string => Boolean(cwd) && !missing.has(cwd) && !isEphemeralWorkspacePath(cwd),
-      ),
-    ),
-  ];
+  const cwds = [...candidates].filter((cwd) => cwd && !missing.has(cwd) && !isEphemeralWorkspacePath(cwd));
   if (!cwds.length) return;
   try {
     const b = backend();
@@ -8860,7 +9006,7 @@ function closeActive() {
  * under it, `routeExit`'s) — nothing is coming, and clearing it is what makes
  * the click work instead of dying on the belief that a switch is on its way.
  */
-async function waitForChange(): Promise<void> {
+export async function waitForChange(): Promise<void> {
   for (let rounds = 0; rounds < 8; rounds++) {
     const held = changeUnderWay;
     if (held) {
@@ -9076,26 +9222,18 @@ export function newSession(agentId?: string) {
   return changeSession(tr("Could not start a session", "无法新建会话"), requestNewSession, {});
 }
 
+async function savedExternalAgent(path: string) {
+  const snap = await readSwitchSnapshot(path, false, isPersonaSessionPath(path)).catch(() => undefined);
+  if (snap) rememberPrefetchedSnapshot(path, snap);
+  return snap?.agentId || "claude";
+}
+
 async function openSessionFile(path: string, ownerAgentId?: string) {
   const held = daemonSessionByFile(path);
   const targetCwd = held?.cwd ?? activeProjectPath() ?? workspace();
-  let neededAgent =
-    held?.agentId ||
-    ownerAgentId ||
-    (path.endsWith(".pipi-agent.jsonl") ? findKnownSessionSummary(path)?.agentId : "pi");
-  if (!neededAgent && path.endsWith(".pipi-agent.jsonl")) {
-    const snap = await readSwitchSnapshot(path, Boolean(held?.loaded), Boolean(held?.persona) || isPersonaSessionPath(path))
-      .catch(() => undefined);
-    if (snap) rememberPrefetchedSnapshot(path, snap);
-    neededAgent = snap?.agentId;
-  }
-  neededAgent ||= currentAgentId();
-  const targetSpec = agents().find((a) => a.id === neededAgent);
-  const switchHarness =
-    neededAgent !== currentAgentId() &&
-    Boolean(targetSpec && (targetSpec.available || targetSpec.statusText === "Checking…" || path.endsWith(".pipi-agent.jsonl")));
+  const neededAgent = held?.agentId || ownerAgentId || (path.endsWith(".pipi-agent.jsonl") ? await savedExternalAgent(path) : "pi");
   const own = held !== undefined && held.id === openDaemonId();
-  if (switchHarness || phase().name !== "ready" || isSwitching() || (held !== undefined && !own) || mustDetachOnSwitch() || targetCwd !== workspace()) {
+  if (neededAgent !== currentAgentId() || phase().name !== "ready" || isSwitching() || (held !== undefined && !own) || mustDetachOnSwitch() || targetCwd !== workspace()) {
     if (phase().name === "ready" && !isSwitching()) {
       return switchInto(targetCwd, path, neededAgent, held?.id);
     }

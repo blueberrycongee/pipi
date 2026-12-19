@@ -13,6 +13,25 @@ Format guidelines for contributors and agents are defined in `AGENTS.md` (`## Re
 
 ### Fixed
 
+## v0.3.25 (2026-12-20)
+
+### New
+
+- **Super Agent controls** let you ask Pip to switch another idle assistant’s engine, model or reasoning effort, or remove a custom assistant after you confirm on the desktop.
+- **Team tasks and desktop actions** let assistants assign work in a group, check progress, find open documents and propose edits for review.
+
+### Improved
+
+- **Desktop conversations** adapt message widths and spacing to the available room so long replies and Markdown stay readable across window sizes and split panes.
+- **The narrow sidebar** puts new assistants at the top and remembers your drag order independently of pins in the wide sidebar.
+- **Long conversations** reopen faster, and typing, pasting and streaming replies require less work as history grows.
+- **The command palette** opens a little faster each time and skips its entrance animation from your fifth visit onward.
+
+### Fixed
+
+- **Quieter handoffs** cut down on routine background updates and keep retried group replies in their original conversation.
+- **Local data protection** keeps new pipi session files separate from your coding tools and protects personal files and commands during cleanup.
+
 ## v0.3.24 (2026-12-19)
 
 ### New

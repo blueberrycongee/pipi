@@ -424,6 +424,7 @@ export const floatingLayerProbe = { mounts: 0, entrances: 0 };
  */
 export function FloatingLayer(props: {
   open: boolean;
+  openMs?: number;
   onClose: () => void;
   closeLabel: string;
   /** The full-window frame's classes, replacing `items-center justify-center
@@ -442,12 +443,13 @@ export function FloatingLayer(props: {
   const parentActive = LayerActive();
   const layerActive = () => parentActive() && props.open;
   const initiallyOpen = untracked(() => props.open);
+  const openMs = () => Math.min(FLOATING_LAYER_TIMING.openMs, props.openMs ?? FLOATING_LAYER_TIMING.openMs);
   // A layer that is already open when it mounts is a `LazyMount`'s child: it
   // exists because the reader just asked for it. It enters from the hidden
   // pose like one opening on screen — settling it on the spot (the old
   // `initiallyOpen` shortcut, which the open effect then saw as unchanged) made
   // every first open a cut and only the second one a glide.
-  const entersOnMount = initiallyOpen && !untracked(reduceMotion);
+  const entersOnMount = initiallyOpen && !untracked(reduceMotion) && untracked(openMs) > 0;
   const settledAtMount = initiallyOpen && !entersOnMount;
   const mounted = signal(initiallyOpen);
   const scrimOpacity = createAnimatedValue(settledAtMount ? 1 : 0);
@@ -481,7 +483,8 @@ export function FloatingLayer(props: {
       void panelY.stop();
       if (isOpen) {
         const alreadyMounted = mounted();
-        if (reduced) {
+        const duration = openMs();
+        if (reduced || duration <= 0) {
           batch(() => {
             scrimOpacity.set(1);
             panelOpacity.set(1);
@@ -500,10 +503,10 @@ export function FloatingLayer(props: {
             mounted.set(true);
           });
         }
-        void scrimOpacity.timing(1, { duration: FLOATING_LAYER_TIMING.openMs, easing: EASING.entrance });
-        void panelOpacity.timing(1, { duration: FLOATING_LAYER_TIMING.openMs, easing: EASING.signature });
-        void panelScale.timing(1, { duration: FLOATING_LAYER_TIMING.openMs, easing: EASING.signature });
-        void panelY.timing(0, { duration: FLOATING_LAYER_TIMING.openMs, easing: EASING.signature });
+        void scrimOpacity.timing(1, { duration, easing: EASING.entrance });
+        void panelOpacity.timing(1, { duration, easing: EASING.signature });
+        void panelScale.timing(1, { duration, easing: EASING.signature });
+        void panelY.timing(0, { duration, easing: EASING.signature });
       } else if (mounted()) {
         if (reduced) {
           batch(() => {

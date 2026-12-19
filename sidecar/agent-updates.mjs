@@ -27,8 +27,8 @@ import os from "node:os";
 import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
-import { childEnv, execBinary, pipiStateDir, resolveBinary, spawnBinary } from "./env-paths.mjs";
-import { detectPiManagedInstall, flushVersionCache, versionFor } from "./probe-agents-core.mjs";
+import { childEnv, pipiStateDir, resolveBinary, spawnBinary } from "./env-paths.mjs";
+import { detectPiManagedInstall, flushVersionCache, readVersion, versionFor } from "./probe-agents-core.mjs";
 import { proxiedFetch } from "./triggers.mjs";
 
 export const AGENT_UPDATES_STATE_FILE = "agent-updates.json";
@@ -1374,12 +1374,7 @@ export async function upgradeAgentCli({
   } else {
     freshRaw = await versionFor(binaryPath, { bypassCache: true }).catch(() => undefined);
     await flushVersionCache();
-    if (!freshRaw) {
-      try {
-        const { stdout, stderr } = await execBinary(binaryPath, ["--version"], { env: childEnv(), timeout: 3500 });
-        freshRaw = (stdout || stderr || "").trim().split("\n")[0]?.trim();
-      } catch {}
-    }
+    if (!freshRaw) freshRaw = await readVersion(binaryPath, { timeout: 3500 });
   }
   const newVersion = extractSemver(freshRaw) || previousVersion;
   const updated = Boolean(newVersion && previousVersion && compareSemver(previousVersion, newVersion) === -1);

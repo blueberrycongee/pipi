@@ -52,10 +52,10 @@ import {
   toUsage,
   ZERO_USAGE,
 } from "./agent-usage.mjs";
-import { agentAuthEnv, childEnv, detachRemainder, detachSlice, detachString, ensureDir, externalSessionsDir, killProcessTree, resolveAgentApiKey, resolveBinary, resolveMcpStdioCommand, shellForCommand, spawnBinary, pipiNodeExecutable } from "./env-paths.mjs";
+import { agentAuthEnv, childEnv, detachRemainder, detachSlice, detachString, ensureDir, externalSessionsBase, externalSessionsDir, killProcessTree, resolveAgentApiKey, resolveBinary, resolveMcpStdioCommand, shellForCommand, spawnBinary, pipiNodeExecutable } from "./env-paths.mjs";
 import { materializeMediaCache, mediaCacheDirFor } from "./media-cache.mjs";
 import { readEdits } from "./message-edits.mjs";
-import { assistantTextKeys, corruptedReconcileIndexes, healExternalSessionFile, isCanonicalTurnBoundary, tailMessagesByTurns } from "./session-heal.mjs";
+import { DEFAULT_TAIL_TURNS, assistantTextKeys, corruptedReconcileIndexes, healExternalSessionFile, isCanonicalTurnBoundary, tailMessagesByTurns } from "./session-heal.mjs";
 import { titleWords } from "./session-index.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -383,6 +383,7 @@ function initialModels() {
 }
 
 const availableModels = initialModels();
+let reportedModels = [];
 let currentModel = availableModels[0];
 let thinkingLevel = "medium";
 // False until the user (or a loaded session's header) picks a thinking depth:
@@ -808,6 +809,7 @@ const PIPI_MCP_TOOLS = new Set([
   "trigger_test",
   "automations",
   "event_emit",
+  "pipi_manage",
 ]);
 
 const ACP_TOOL_VERB_RE = /^(?:running|run|calling|call|using|use|invoking|invoke|executing|execute|tool)\s*:?\s+/i;
@@ -821,6 +823,7 @@ function canonicalPipiToolName(raw) {
   const s = String(raw || "").trim();
   if (!s) return undefined;
   const withoutVerb = s.replace(ACP_TOOL_VERB_RE, "").trim().replace(/\?+$/, "").trim();
+  if (PIPI_MCP_TOOLS.has(withoutVerb.toLowerCase())) return withoutVerb.toLowerCase();
   const extract = (value) => {
     const lower = value.toLowerCase();
     let m = /^mcp__[^_]+__(.+)$/.exec(lower);
@@ -1284,10 +1287,18 @@ function sessionHeader() {
   };
 }
 
+const sessionRoot = externalSessionsBase();
+function sessionStatePath(file, read = false) {
+  const companion = `${file}.state.json`;
+  if (path.dirname(path.dirname(file)) === sessionRoot) return companion;
+  const target = path.join(sessionRoot, `${crypto.createHash("sha256").update(file).digest("hex")}.state.json`);
+  return read && !fs.existsSync(target) ? companion : target;
+}
+
 async function writeSessionState(volatile, file = sessionFile) {
   const text = JSON.stringify(volatile);
   if (text === flushedState) return;
-  const target = `${file}.state.json`;
+  const target = sessionStatePath(file);
   const tmp = `${target}.tmp.${process.pid}`;
   try {
     await fsp.writeFile(tmp, text, { mode: 0o600 });
@@ -1296,13 +1307,50 @@ async function writeSessionState(volatile, file = sessionFile) {
   } catch {}
 }
 
-async function saveExternalSessionNow() {
-  if (closed || totalMessageCount() === 0) return;
-  const dir = externalSessionsDir(cwd);
-  if (!sessionFile) {
-    sessionFile = path.join(dir, `${sessionId}.pipi-agent.jsonl`);
+function unchangedSinceLoad() {
+  return flushed?.loadedKey && !messagesDirty && flushed.messages === totalMessageCount() &&
+    flushed.usage === sessionUsageEntries.length && flushed.loadedKey === stableHeaderKey(sessionHeader());
+}
+
+function stillOwnsSessionFile() {
+  if (!flushed.key) return false;
+  let fd;
+  try {
+    fd = fs.openSync(sessionFile, "r");
+    const buf = Buffer.allocUnsafe(flushed.headerBytes);
+    const n = fs.readSync(fd, buf, 0, buf.length, 0);
+    const header = JSON.parse(buf.toString("utf8", 0, n));
+    return ownsSessionHeader(header) && (header.id || path.basename(sessionFile, ".jsonl")) === sessionId;
+  } catch {
+    return false;
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
   }
-  const targetFile = sessionFile;
+}
+
+function sessionFileForWrite(dir) {
+  if (sessionFile && flushed && !flushed.source && !stillOwnsSessionFile()) {
+    closeAppendHandleSync();
+    if (!flushed.key) {
+      flushed.source = sessionFile;
+    } else {
+      flushed = undefined;
+      if (activeMemoryTurn) activeMemoryTurn.index -= droppedHeadCount;
+      droppedHeadCount = 0;
+      resetMessageAccounting(messages);
+    }
+    sessionId = crypto.randomUUID();
+    sessionFile = undefined;
+    flushedState = undefined;
+  }
+  if (flushed) flushed.loadedKey = undefined;
+  return sessionFile ??= path.join(dir, `${sessionId}.pipi-agent.jsonl`);
+}
+
+async function saveExternalSessionNow() {
+  if (closed || totalMessageCount() === 0 || unchangedSinceLoad()) return;
+  const dir = externalSessionsDir(cwd);
+  const targetFile = sessionFileForWrite(dir);
   const stale = () => closed || sessionFile !== targetFile;
   await ensureDir(dir);
   if (stale()) return;
@@ -1403,7 +1451,7 @@ async function saveExternalSessionNow() {
       let renamed = false;
       let written;
       try {
-        written = await writeSessionRewriteStreaming(targetFile, staging, header, rewriteMessages, rewriteUsage, flushedCount, rewriteDroppedHead);
+        written = await writeSessionRewriteStreaming(flushed?.source ?? targetFile, staging, header, rewriteMessages, rewriteUsage, flushedCount, rewriteDroppedHead);
         try {
           await fsp.chmod(staging, 0o600);
         } catch {}
@@ -1441,21 +1489,22 @@ async function saveExternalSessionNow() {
  */
 function flushExternalSessionSync() {
   cancelSaveSoon();
-  if (totalMessageCount() === 0) return;
+  if (totalMessageCount() === 0 || unchangedSinceLoad()) return;
   try {
     const dir = externalSessionsDir(cwd);
+    sessionFileForWrite(dir);
     const header = sessionHeader();
     const key = stableHeaderKey(header);
     const stateText = JSON.stringify({ usageBaseline, context: header.context, modified: header.modified });
     const writeState = () => {
       if (!sessionFile || stateText === flushedState) return;
-      const target = `${sessionFile}.state.json`;
+      const target = sessionStatePath(sessionFile);
+      if (path.dirname(target) === sessionRoot) fs.mkdirSync(sessionRoot, { recursive: true });
       const tmp = `${target}.tmp.${process.pid}`;
       fs.writeFileSync(tmp, stateText, { mode: 0o600 });
       fs.renameSync(tmp, target);
       flushedState = stateText;
     };
-    if (!sessionFile) sessionFile = path.join(dir, `${sessionId}.pipi-agent.jsonl`);
     const pending = appendInFlight && appendInFlight.file === sessionFile ? appendInFlight : undefined;
     const cachedRewrite = rewriteInFlight && rewriteInFlight.file === sessionFile ? rewriteInFlight : undefined;
     let baseMessages = flushed?.messages ?? 0;
@@ -1526,7 +1575,7 @@ function flushExternalSessionSync() {
       // Stage and rename: an in-flight append/rewrite holds the old inode, so
       // its late bytes can never land on top of this newer full body.
       const staging = `${sessionFile}.tmp.${process.pid}`;
-      const written = writeSessionRewriteStreamingSync(sessionFile, staging, header, rewriteMessages, rewriteUsage, flushedCount, rewriteDroppedHead);
+      const written = writeSessionRewriteStreamingSync(flushed?.source ?? sessionFile, staging, header, rewriteMessages, rewriteUsage, flushedCount, rewriteDroppedHead);
       try {
         fs.chmodSync(staging, 0o600);
       } catch {}
@@ -1568,50 +1617,60 @@ function createSessionJsonlLineAssembler() {
   };
 }
 
-async function readSessionJsonlStream(targetPath, onLine) {
+async function sessionFileStamp(handle) {
+  const stat = await handle.stat({ bigint: true }).catch(() => undefined);
+  if (stat) return [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(":");
+}
+
+async function readSessionJsonlStream(targetPath, onLine, { from, captureStamp = false } = {}) {
   const fh = await fsp.open(targetPath, "r");
   const chunkBuf = Buffer.allocUnsafe(SESSION_LOAD_CHUNK_BYTES);
   const assembler = createSessionJsonlLineAssembler();
-  let totalBytes = 0;
+  let totalBytes = from?.offset ?? 0;
   let headerBytes = -1;
   let bytesSinceCollect = 0;
   const emitLine = async (terminated) => {
     let { line, bytes } = assembler.take();
     if (headerBytes < 0) headerBytes = bytes + (terminated ? 1 : 0);
+    const start = totalBytes;
+    totalBytes += bytes + (terminated ? 1 : 0);
     if (line.length) {
-      const pending = onLine(line, !terminated);
+      const pending = onLine(line, !terminated, start);
       line = "";
-      await pending;
+      const keepReading = await pending;
       bytesSinceCollect += bytes;
       if (bytes >= SESSION_LOAD_GC_LINE_BYTES || bytesSinceCollect >= SESSION_LOAD_GC_INTERVAL_BYTES) {
         collectBulkLoadGarbage();
         bytesSinceCollect = 0;
       }
+      return keepReading;
     }
   };
   try {
-    let offset = 0;
-    for (;;) {
+    const stamp = captureStamp || from ? await sessionFileStamp(fh) : undefined;
+    if (from && stamp !== from.stamp) return;
+    let offset = totalBytes;
+    chunks: for (;;) {
       const { bytesRead } = await fh.read(chunkBuf, 0, chunkBuf.length, offset);
       if (bytesRead <= 0) break;
       offset += bytesRead;
-      totalBytes += bytesRead;
       const chunk = chunkBuf.subarray(0, bytesRead);
       let start = 0;
       for (;;) {
         const nl = chunk.indexOf(0x0a, start);
         if (nl === -1) break;
         assembler.push(chunk, start, nl);
-        await emitLine(true);
+        if ((await emitLine(true)) === false) break chunks;
         start = nl + 1;
       }
       assembler.push(chunk, start, bytesRead);
     }
     if (assembler.pendingBytes() > 0) await emitLine(false);
+    if (from && (await sessionFileStamp(fh)) !== stamp) return;
+    return { totalBytes, headerBytes: headerBytes < 0 ? 0 : headerBytes, stamp };
   } finally {
     await fh.close().catch(() => undefined);
   }
-  return { totalBytes, headerBytes: headerBytes < 0 ? 0 : headerBytes };
 }
 
 function serializedMessageLine(message) {
@@ -1733,19 +1792,20 @@ function writeSessionRewriteStreamingSync(targetFile, staging, header, rewriteMe
 }
 
 /** Reads the first `count` persisted message rows without hydrating usage rows or the header. */
-async function readPersistedMessageHead(file, count, { trim = false } = {}) {
+async function readPersistedMessageHead(file, count, { trim = false, from } = {}) {
   const out = [];
   if (!file || count <= 0) return out;
-  await readSessionJsonlStream(file, async (line) => {
-    if (out.length >= count || !line.startsWith('{"type":"message"')) return;
+  const read = await readSessionJsonlStream(file, async (line) => {
+    if (!line.startsWith('{"type":"message"')) return;
     try {
       const parsed = JSON.parse(line);
       if (parsed?.type !== "message" || !parsed.message) return;
       if (trim) await trimMessageForMemory(parsed.message);
       out.push(parsed.message);
+      return out.length < count;
     } catch {}
-  });
-  return out;
+  }, { from });
+  return read ? out : [];
 }
 
 /** Rare full-fidelity rehydration for clone: every persisted row comes back from disk, so memory trimming can never crop the clone. */
@@ -1762,13 +1822,24 @@ async function rehydratePersistedMessages() {
   droppedHeadCount = 0;
 }
 
+function isAssistantTurnStart(message) {
+  return message?.role === "assistant" && message.turnStart === true;
+}
+
+function ownsSessionHeader(header) {
+  return header?.type === "pipi_external_session" &&
+    (!header.agentId || header.agentId === agentId) &&
+    (!header.driver || header.driver === driver);
+}
+
 async function loadExternalSession(targetPath) {
   cancelSaveSoon();
   await closeAppendHandle();
   let loadedMessages = [];
   const loadedUsage = [];
   let header = undefined;
-  let { totalBytes, headerBytes } = await readSessionJsonlStream(targetPath, async (line, finalLine) => {
+  let recentUsers = [];
+  let { totalBytes, headerBytes, stamp } = await readSessionJsonlStream(targetPath, async (line, finalLine, offset) => {
     let parsed;
     try {
       parsed = JSON.parse(line);
@@ -1776,19 +1847,29 @@ async function loadExternalSession(targetPath) {
       if (!finalLine) throw error;
       return;
     }
+    const compactMessage = line.startsWith('{"type":"message"');
     line = "";
-    if (parsed.type === "pipi_external_session") {
+    if (!header && !loadedMessages.length && ownsSessionHeader(parsed)) {
       header = parsed;
     } else if (parsed.type === "message" && parsed.message) {
+      if (!header && (!targetPath.endsWith(".pipi-agent.jsonl") || parsed.id || "parentId" in parsed)) {
+        throw new Error("Missing external session header");
+      }
+      if (!compactMessage) recentUsers = undefined;
+      else if (recentUsers && isAssistantTurnStart(parsed.message)) recentUsers.length = 0;
+      else if (recentUsers && parsed.message.role === "user") {
+        recentUsers.push({ offset, index: loadedMessages.length });
+        if (recentUsers.length > DEFAULT_TAIL_TURNS) recentUsers.shift();
+      }
       await trimMessageForMemory(parsed.message);
       loadedMessages.push(parsed.message);
-    } else if (parsed.type === "usage" && parsed.usage) {
+    } else if (parsed.type === "usage" && parsed.usage && header) {
       loadedUsage.push(parsed);
-    } else if (parsed.type === "session" && parsed.id) {
-      // Standard Pi session file opened while an external agent is active!
-      header = { id: parsed.id, name: undefined, nativeThreadId: undefined };
+    } else if (!header || parsed.type === "session" || parsed.type === "pipi_external_session") {
+      throw new Error(`Cannot open this session with ${agentId}`);
     }
-  });
+  }, { captureStamp: true });
+  if (!header && !loadedMessages.length) throw new Error("Missing external session header");
   if (header?.agentId === "antigravity" && corruptedReconcileIndexes(loadedMessages).size) {
     const healed = await healExternalSessionFile(targetPath, { agentId: header.agentId });
     if (healed.wrote) {
@@ -1797,10 +1878,17 @@ async function loadExternalSession(targetPath) {
     }
   }
   const diskMessageCount = loadedMessages.length;
+  let savedState;
+  try {
+    savedState = JSON.parse(await fsp.readFile(sessionStatePath(targetPath, true), "utf8"));
+  } catch {}
+  if (closed) return;
+  const sameDriver = header?.driver === driver && (driver !== "acp" || header.agentId === agentId);
+  const canResume = header && (header.agentId || sameDriver || (!header.driver && agentId === "claude"));
   sessionFile = targetPath;
   sessionId = header?.id || path.basename(targetPath, ".jsonl");
   sessionName = header?.name;
-  nativeThreadId = header?.driver === driver ? header?.nativeThreadId : undefined;
+  nativeThreadId = sameDriver ? header.nativeThreadId : undefined;
   if (header?.model && typeof header.model.id === "string" && header.model.id) {
     // Claude's image reach is the transport's, not the model entry's — a file
     // saved before the stream-json prompt still reads as text-only. Codex's
@@ -1831,11 +1919,7 @@ async function loadExternalSession(targetPath) {
   sessionUsageEntries = loadedUsage;
   // The volatile header fields live in the state file once the session has
   // been saved incrementally; it wins over the (older) header copy.
-  let savedState;
-  try {
-    savedState = JSON.parse(await fsp.readFile(`${targetPath}.state.json`, "utf8"));
-  } catch {}
-  if (header?.driver === driver) {
+  if (sameDriver) {
     const baseline = savedState?.usageBaseline ?? header.usageBaseline;
     usageBaseline = baseline && typeof baseline === "object" ? baseline : undefined;
     const ctx = savedState?.context ?? header.context;
@@ -1858,24 +1942,26 @@ async function loadExternalSession(targetPath) {
   activeMemoryTurn = undefined;
   resetMessageAccounting(loadedMessages);
   if (typeof header?.firstMessage === "string") sessionFirstMessage = header.firstMessage;
-  if (header?.created !== undefined) sessionCreatedAt = header.created;
+  sessionCreatedAt = header?.created ?? sessionCreatedAt ?? Date.now();
   messages = loadedMessages;
-  // The file already holds what was loaded: appends continue from there, and
-  // the next structural header difference (a Pi header, a driver switch) falls
-  // back to a rewrite.
   flushed = {
-    key: stableHeaderKey(header || {}),
+    key: canResume ? stableHeaderKey(header) : undefined,
+    loadedKey: stableHeaderKey(sessionHeader()),
     messages: diskMessageCount,
     usage: loadedUsage.length,
     bytes: totalBytes,
     headerBytes,
+    tailStart: stamp && recentUsers?.length === DEFAULT_TAIL_TURNS ? { ...recentUsers[0], stamp } : undefined,
   };
   if (messagesDirty || loadedMessages.length !== diskMessageCount) {
     await saveExternalSession();
   } else if (loadedMessages.length) {
     const dropped = dropPersistedMemoryHead();
-    if (dropped >= 256) collectBulkLoadGarbage();
-    scheduleTrimPersistedMessages(flushed?.messages ?? loadedMessages.length);
+    if (dropped >= 256) {
+      loadedMessages = undefined;
+      collectBulkLoadGarbage();
+    }
+    scheduleTrimPersistedMessages(flushed.messages);
   }
 }
 
@@ -2886,6 +2972,7 @@ function adoptClaudeModels(init) {
       cost: zeroCost,
     });
   }
+  reportedModels = discovered.slice();
   // A selection the probe no longer reports (a stale alias, a removed custom
   // model) stays listed rather than silently snapping the session to default.
   if (currentModel && currentModel.id !== "default" && !discovered.some((m) => m.id === currentModel.id)) {
@@ -2911,9 +2998,10 @@ function adoptClaudeModels(init) {
  * catalog reads share it, a fresh result holds for the TTL, and a failure
  * backs off so a dead CLI never stalls the picker on every open.
  */
-function ensureClaudeCatalog() {
+function ensureClaudeCatalog(verify = false) {
   if (driver !== "claude") return Promise.resolve();
-  if (!claudeCatalogPromise && Date.now() >= claudeCatalogCooldownUntil) {
+  if (!claudeCatalogPromise && ((verify && !reportedModels.length) || Date.now() >= claudeCatalogCooldownUntil)) {
+    reportedModels = [];
     const bin = resolveDriverBinary();
     if (!bin) return Promise.resolve();
     claudeCatalogPromise = probeClaudeInitialization(bin)
@@ -3528,6 +3616,7 @@ function adoptCodexThreadSettings(response) {
 function adoptCodexModels(response) {
   const { models: discovered, defaultModelId } = normalizeCodexModels(response, { agentId, zeroCost });
   if (!discovered.length) return;
+  reportedModels = discovered.slice();
   if (currentModel && currentModel.id !== "default" && !discovered.some((m) => m.id === currentModel.id)) {
     discovered.push({ ...currentModel });
   }
@@ -3554,9 +3643,10 @@ function adoptCodexModels(response) {
   emitCatalogSnapshot();
 }
 
-function ensureCodexCatalog() {
+function ensureCodexCatalog(verify = false) {
   if (driver !== "codex") return Promise.resolve();
-  if (!codexCatalogPromise && Date.now() >= codexCatalogCooldownUntil) {
+  if (!codexCatalogPromise && ((verify && !reportedModels.length) || Date.now() >= codexCatalogCooldownUntil)) {
+    reportedModels = [];
     const bin = resolveDriverBinary();
     if (!bin) return Promise.resolve();
     codexCatalogPromise = ensureCodexAppServer(bin)
@@ -7911,12 +8001,12 @@ async function changeSession(apply) {
   }
 }
 
-function memoryTailMeta(result, tailLength) {
+function memoryTailMeta(result, tailLength, skipped = droppedHeadCount) {
   return {
     ...result,
-    startIndex: (result.startIndex || 0) + droppedHeadCount,
-    truncatedHead: droppedHeadCount > 0 || result.truncatedHead === true,
-    totalMessages: tailLength + droppedHeadCount,
+    startIndex: (result.startIndex || 0) + skipped,
+    truncatedHead: skipped > 0 || result.truncatedHead === true,
+    totalMessages: tailLength + skipped,
   };
 }
 
@@ -7953,6 +8043,16 @@ async function handleCommand(cmd) {
       await saveExternalSession().catch(() => undefined);
       return { file: sessionFile, bytes: flushed?.bytes ?? 0 };
     case "get_available_models":
+      if (cmd.verified && (driver === "codex" || driver === "claude")) {
+        await (driver === "codex" ? ensureCodexCatalog(true) : ensureClaudeCatalog(true));
+        return { models: reportedModels };
+      }
+      if (cmd.verified && driver === "acp") {
+        const bin = resolveDriverBinary();
+        if (!bin) throw new Error("ACP agent binary not found");
+        await ensureAcp(bin);
+        return { models: acpModelCatalogRevision ? availableModels : [] };
+      }
       await discoverCatalog();
       return { models: availableModels };
     case "get_available_thinking_levels":
@@ -8025,8 +8125,18 @@ async function handleCommand(cmd) {
         const local = tailMessagesByTurnsCovered(tail, cmd.tailTurns);
         const startsOnBoundary = local.startIndex > 0 || (tail.length > 0 && isCanonicalTurnBoundary(tail, 0));
         if (local.covered && startsOnBoundary) return memoryTailMeta(local, tail.length);
-        const all = await logicalMessagesSnapshot();
-        return tailMessagesByTurns(all, cmd.tailTurns);
+        const file = sessionFile;
+        const count = droppedHeadCount;
+        const from = flushed?.tailStart;
+        if (from?.index > 0 && from.index < count && cmd.tailTurns <= DEFAULT_TAIL_TURNS && !tail.some(isAssistantTurnStart)) {
+          const head = await readPersistedMessageHead(file, count - from.index, { trim: true, from });
+          if (head.length === count - from.index) {
+            const suffix = head.concat(tail);
+            return memoryTailMeta(tailMessagesByTurns(suffix, cmd.tailTurns), suffix.length, from.index);
+          }
+        }
+        const head = await readPersistedMessageHead(file, count, { trim: true });
+        return tailMessagesByTurns(head.concat(tail), cmd.tailTurns);
       }
       if (cmd.tailMessages === undefined) return { messages: await logicalMessagesSnapshot() };
       const local = tailMessagesAtTurnBoundary(tail, cmd.tailMessages);

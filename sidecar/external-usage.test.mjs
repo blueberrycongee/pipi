@@ -26,7 +26,7 @@ function startBridge(agentDir, cwd, reportsUsage) {
     runtimeMode: "full-access",
     customAgent: { id: reportsUsage ? "fake-acp" : "fake-silent", name: "Fake ACP", command: process.execPath, args: [FAKE_ACP] },
   };
-  const env = { ...process.env, PI_CODING_AGENT_DIR: agentDir };
+  const env = { ...process.env, PIPI_HOME: path.join(agentDir, "pipi"), PI_CODING_AGENT_DIR: path.join(agentDir, "agent") };
   delete env.PI_CODING_AGENT_SESSION_DIR;
   delete env.FAKE_ACP_USAGE;
   if (reportsUsage) env.FAKE_ACP_USAGE = "1";
@@ -73,7 +73,7 @@ function startBridge(agentDir, cwd, reportsUsage) {
 }
 
 const scan = async (agentDir) => {
-  const env = { ...process.env, PI_CODING_AGENT_DIR: agentDir };
+  const env = { ...process.env, PIPI_HOME: path.join(agentDir, "pipi"), PI_CODING_AGENT_DIR: path.join(agentDir, "agent") };
   delete env.PI_CODING_AGENT_SESSION_DIR;
   return JSON.parse((await execFileAsync(process.execPath, [STATS], { env })).stdout);
 };

@@ -333,9 +333,9 @@ const openTabDaemonIds = computed<ReadonlySet<string>>(
  * — its owner's persona folder included — stays reachable there; only a settled
  * scratch run recedes back to its parent.
  */
-function unlistedPersonaChildEarnsRecentRow(ds: DaemonSession, openIds: ReadonlySet<string>): boolean {
+function unlistedPersonaChildEarnsRecentRow(ds: DaemonSession, openIds: ReadonlySet<string>, isScratch: (cwd: string) => boolean): boolean {
   if (daemonSessionNeedsAttention(ds, openIds)) return true;
-  return !isEphemeralWorkspacePath(ds.cwd) && personaOwnerOfSession(ds) !== undefined;
+  return !isScratch(ds.cwd) && personaOwnerOfSession(ds) !== undefined;
 }
 
 export const isDraftSession = computed(() => {
@@ -666,6 +666,11 @@ export const allRecents = computed<RecentItem[]>(
     sidebarMetrics.recentsRecomputes++;
     const folders = recentFolders();
     const open = new Set(folders);
+    const scratch = new Map<string, boolean>();
+    const isScratch = (cwd: string) => {
+      if (!scratch.has(cwd)) scratch.set(cwd, isEphemeralWorkspacePath(cwd));
+      return scratch.get(cwd)!;
+    };
     const seen = new Set<string>();
     const summaries: { session: SessionSummary; cwd: string }[] = [];
     for (const cwd of folders) {
@@ -687,14 +692,15 @@ export const allRecents = computed<RecentItem[]>(
       // Archived from its tree: it is in 已归档, and leads no row here.
       if (isSessionArchived(ds.file)) continue;
       const projectCwd = projectCwdOf(ds.cwd, ds);
-      const inOpenProject = open.has(projectCwd) && !isEphemeralWorkspacePath(projectCwd);
+      const inOpenProject = open.has(projectCwd) && !isScratch(projectCwd);
       if (!inOpenProject) {
         if (personaOwnerOfSession(ds) === undefined) continue;
         // An idle unlisted parent still leads a row while anything beneath it —
         // at any depth — is live, waiting, unread, or open: skipping on the
         // top's own state alone would vanish a working depth-2+ grandchild.
         const openIds = openTabDaemonIds();
-        if (!unlistedPersonaChildEarnsRecentRow(ds, openIds) && !indexedChildSessionsOfDaemon(ds.id).some((d) => unlistedPersonaChildEarnsRecentRow(d, openIds))) continue;
+        const visible = (item: DaemonSession) => unlistedPersonaChildEarnsRecentRow(item, openIds, isScratch);
+        if (!visible(ds) && !indexedChildSessionsOfDaemon(ds.id).some(visible)) continue;
       }
       const earns =
         daemonRootEarnsRow(ds) ||

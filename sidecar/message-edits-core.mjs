@@ -23,6 +23,10 @@ const insideFence = (text, offset) => {
   return fence !== undefined;
 };
 
+export const stripPersonaContext = (text) => text
+  .replace(/^<pipi-persona(?: name="[^"]*" dir="[^"]*">\nYou are |>\nThis turn only, )[\s\S]*?\n<\/pipi-persona>(?:\n\n|$)/, "")
+  .replace(/^<pipi-capabilities-update from="[^"]+" to="cap_[0-9a-f]{12}">\n[\s\S]*?\n<\/pipi-capabilities-update>(?:\n\n|$)/, "");
+
 export const stripRunawayProtocolShell = (text) => {
   if (typeof text !== "string") return text;
   const token = "\u0000pipi-runaway-shell\u0000";
@@ -103,6 +107,7 @@ const stripSilentMarkerLines = (text) => {
 /** Removes protocol-only endings without cutting inline prose that merely discusses them. */
 export const stripSilentProtocol = (text) => {
   if (typeof text !== "string") return text;
+  if (text.startsWith("<pipi-")) text = stripPersonaContext(text);
   const detection = stripInvisibleNoise(text);
   if (!detection.trim()) return "";
   if (runawaySilentProtocolStart(detection) || silentProtocolOpening(detection)) return "";

@@ -348,10 +348,14 @@ test("the compaction prune drops deleted paths with bounded concurrency and keep
   await closeScanWorkerPool();
   const home = tempDir("pipi-scan-parallel-prune-");
   const previous = process.env.PI_CODING_AGENT_DIR;
+  const previousHome = process.env.PIPI_HOME;
   process.env.PI_CODING_AGENT_DIR = home;
+  process.env.PIPI_HOME = path.join(home, "pipi");
   t.after(() => {
     if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
     else process.env.PI_CODING_AGENT_DIR = previous;
+    if (previousHome === undefined) delete process.env.PIPI_HOME;
+    else process.env.PIPI_HOME = previousHome;
     fs.rmSync(home, { recursive: true, force: true });
   });
   const files = [];
@@ -376,10 +380,14 @@ test("a multi-cwd listing is one batch with a deterministic tie order", async (t
   await closeScanWorkerPool();
   const root = tempDir("pipi-scan-parallel-multi-");
   const previous = process.env.PI_CODING_AGENT_SESSION_DIR;
+  const previousHome = process.env.PIPI_HOME;
   process.env.PI_CODING_AGENT_SESSION_DIR = path.join(root, "sessions");
+  process.env.PIPI_HOME = path.join(root, "pipi");
   t.after(() => {
     if (previous === undefined) delete process.env.PI_CODING_AGENT_SESSION_DIR;
     else process.env.PI_CODING_AGENT_SESSION_DIR = previous;
+    if (previousHome === undefined) delete process.env.PIPI_HOME;
+    else process.env.PIPI_HOME = previousHome;
     fs.rmSync(root, { recursive: true, force: true });
   });
   const first = "/tmp/w3b-cwd-first";

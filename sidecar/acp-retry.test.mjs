@@ -24,7 +24,7 @@ function startBridge(t) {
     runtimeMode: "full-access",
     customAgent: { id: "antigravity", name: "Fake agy", command: process.execPath, args: [FAKE_ACP] },
   };
-  const env = { ...process.env, PI_CODING_AGENT_DIR: path.join(home, "agent"), FAKE_ACP_AGY: "1", FAKE_ACP_LOG: path.join(home, "fake.jsonl") };
+  const env = { ...process.env, PIPI_HOME: path.join(home, "pipi"), PI_CODING_AGENT_DIR: path.join(home, "agent"), FAKE_ACP_AGY: "1", FAKE_ACP_LOG: path.join(home, "fake.jsonl") };
   delete env.PI_CODING_AGENT_SESSION_DIR;
   const child = spawn(process.execPath, [BRIDGE, JSON.stringify(config)], { cwd: home, env, stdio: ["pipe", "pipe", "ignore"] });
   t.after(async () => {

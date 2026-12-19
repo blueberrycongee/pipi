@@ -129,6 +129,7 @@ interface DocState {
   diskSize: number | undefined;
   /** The editor's Markdown as of then: what the person typed since is its difference from this. */
   base: string;
+  beforeEdit?: { base: string; disk: string; depth: number };
   /** Front matter, kept as written outside the editor (it has no block for it). */
   front: string;
   /** Explicitly escaped wikilinks present in the disk baseline (`\[\[Page\]\]`) so serialization never activates them. */
@@ -438,6 +439,7 @@ const setTitle = (path: string, state: DocState, session: RichEditorSession, tex
  * save. A file that is gone is only forgotten: the next save makes it again.
  */
 function reconcile(path: string, state: DocState, session: RichEditorSession, disk: { text: string; mtime: number; size?: number } | undefined) {
+  if (disk?.text !== state.disk) state.beforeEdit = undefined;
   if (!disk) {
     state.disk = undefined;
     state.onDisk = false;
@@ -522,6 +524,11 @@ function sayChanged(path: string, state: DocState) {
   }
 }
 
+function undoSource(state: DocState, session: RichEditorSession, text: string) {
+  const before = state.beforeEdit;
+  return before && session.undoDepth === before.depth && text === before.base ? before.disk : undefined;
+}
+
 async function writeDoc(path: string, state: DocState, session: RichEditorSession) {
   if (state.readOnlyFlag()) return;
   const beforeStat = await fs.stat(path).catch(() => undefined);
@@ -546,7 +553,11 @@ async function writeDoc(path: string, state: DocState, session: RichEditorSessio
   }
   // A generated note nobody wrote in is not a note: nothing is made for it, and one emptied again is taken off the shelf.
   // User-named Markdown files (e.g. in a custom documents folder) and files holding YAML front matter are never deleted when emptied.
+  const text = serializeDoc(session, state.escapedWikilinks);
+  const before = state.beforeEdit;
+  const original = undoSource(state, session, text);
   const canDeleteEmptyGenerated =
+    original === undefined &&
     isNote(path) &&
     isGeneratedNoteName(path) &&
     !state.front &&
@@ -558,26 +569,26 @@ async function writeDoc(path: string, state: DocState, session: RichEditorSessio
     state.disk = undefined;
     state.mtime = 0;
     state.diskSize = undefined;
-    state.base = serializeDoc(session, state.escapedWikilinks);
+    state.base = text;
     state.dirtyFlag.set(false);
     state.titleText.set(displayTitle(path, ""));
     void refreshNotes();
     return;
   }
-  const text = serializeDoc(session, state.escapedWikilinks);
   if (state.onDisk && text === state.base) {
     state.dirtyFlag.set(false);
     return;
   }
   state.savingFlag.set(true);
   try {
-    const out = state.front ? `${state.front}${state.front.endsWith("\n") ? "" : "\n"}\n${text}` : text;
+    const out = original ?? (state.front ? `${state.front}${state.front.endsWith("\n") ? "" : "\n"}\n${text}` : text);
     const parent = parentPathOf(path);
     if (parent) await fs.mkdir(parent, { recursive: true });
     await fs.writeFile(path, out);
     state.onDisk = true;
     state.disk = out;
     state.base = text;
+    if (before && session.undoDepth <= before.depth && state.beforeEdit === before) state.beforeEdit = undefined;
     const writtenStat = await fs.stat(path).catch(() => undefined);
     state.mtime = writtenStat?.mtimeMs ?? 0;
     state.diskSize = writtenStat?.size;
@@ -810,7 +821,7 @@ export async function docFileContent(path: string): Promise<string | undefined> 
     if (state.readOnlyFlag() && state.disk !== undefined) return state.disk;
     const text = serializeDoc(session, state.escapedWikilinks);
     if (state.onDisk && state.disk !== undefined && !state.dirtyFlag() && text === state.base) return state.disk;
-    return state.front ? `${state.front}${state.front.endsWith("\n") ? "" : "\n"}\n${text}` : text;
+    return undoSource(state, session, text) ?? (state.front ? `${state.front}${state.front.endsWith("\n") ? "" : "\n"}\n${text}` : text);
   }
   return fs.readFile(path, "utf8").catch(() => undefined);
 }
@@ -833,6 +844,9 @@ export function applyDocEdit(
   const session = state?.session();
   const body = markdownText.trim();
   if (!state || !session || state.readOnlyFlag() || !body) return false;
+  state.beforeEdit = state.disk !== undefined && state.disk !== state.base && !state.dirtyFlag() && !state.savingFlag()
+    ? { disk: state.disk, base: state.base, depth: session.undoDepth }
+    : undefined;
   const insertedEscaped = extractEscapedWikilinks(body);
   if (insertedEscaped) {
     state.escapedWikilinks = mergeEscapedWikilinkPlans(state.escapedWikilinks, insertedEscaped);

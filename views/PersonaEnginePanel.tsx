@@ -361,6 +361,7 @@ export function PersonaEnginePanel(props: {
   panelWidth?: Read<number | undefined>;
   /** Host-controlled exact height for standalone popups; omitted uses a constant window-clamped height so switching engines never jumps or flips placement. */
   panelHeight?: Read<number | undefined>;
+  maxPanelHeight?: Read<number | undefined>;
   testIDPrefix?: string;
 }) {
   const tid = props.testIDPrefix ?? "persona";
@@ -511,7 +512,7 @@ export function PersonaEnginePanel(props: {
     if (explicit !== undefined) return explicit;
     const target = hasEngineRail() ? DEFAULT_RAIL_POPUP_HEIGHT : DEFAULT_SINGLE_POPUP_HEIGHT;
     const floor = hasEngineRail() ? 260 : 240;
-    return Math.min(target, Math.max(floor, windowSize().height - 140));
+    return Math.min(target, readOptional(props.maxPanelHeight) ?? target, Math.max(floor, windowSize().height - 140));
   };
   const hasEffortRail = () =>
     popup &&
@@ -1346,6 +1347,7 @@ export function PersonaRunPanel(props: {
   footerSlot?: JSX.Element;
   panelWidth?: Read<number | undefined>;
   panelHeight?: Read<number | undefined>;
+  maxPanelHeight?: Read<number | undefined>;
   testIDPrefix?: string;
 }) {
   const tid = props.testIDPrefix ?? "persona-run";
@@ -1398,6 +1400,7 @@ export function PersonaRunPanel(props: {
       }
       panelWidth={props.panelWidth}
       panelHeight={props.panelHeight}
+      maxPanelHeight={props.maxPanelHeight}
       testIDPrefix={tid}
     />
   );

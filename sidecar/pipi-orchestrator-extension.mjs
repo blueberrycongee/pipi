@@ -68,6 +68,7 @@ export default async function pipiSessionExtension(pi) {
     if (READ_ONLY_TOOLS.has(event.toolName)) return;
     if (event.toolName === "automations" && READ_ONLY_AUTOMATION_ACTIONS.has(event.input?.action)) return;
     if (event.toolName === "memory" && READ_ONLY_MEMORY_ACTIONS.has(event.input?.action)) return;
+    if (event.toolName === "pipi_manage" && (event.input?.action === "list" || event.input?.action === "help")) return;
     if (currentRuntimeMode === "auto-accept-edits" && FILE_CHANGE_TOOLS.has(event.toolName)) return;
     const approved = await ctx.ui.confirm(`Allow ${event.toolName}?`, toolInputSummary(event.input), { signal: ctx.signal });
     if (!approved) {
@@ -78,21 +79,12 @@ export default async function pipiSessionExtension(pi) {
   if (!endpoint || !bearerToken) return;
 
   // Mirror the daemon's own tool list so this extension never drifts from it.
-  let tools = [];
-  try {
-    const listed = await callDaemon("tools/list", {});
-    tools = listed?.tools ?? [];
-  } catch {
-    return; // no daemon tools this launch — the permission gate above still applies
-  }
-
-  const toolNames = new Set(tools.map((tool) => tool?.name).filter(Boolean));
-  const orchestrationInstructions = buildPiOrchestrationInstructions({
-    persona: envPersona || toolNames.has("automations") || toolNames.has("memory") || toolNames.has("persona_create"),
-    mobileBeta: toolNames.has("devices_list"),
-  });
-
-  for (const tool of tools) {
+  const registered = new Map();
+  const suspended = new Set();
+  let toolNames = new Set();
+  function register(tool) {
+    const signature = JSON.stringify(tool);
+    if (registered.get(tool.name) === signature) return;
     pi.registerTool({
       name: tool.name,
       label: tool.name,
@@ -107,9 +99,40 @@ export default async function pipiSessionExtension(pi) {
         };
       },
     });
+    registered.set(tool.name, signature);
   }
 
-  pi.on("before_agent_start", (event) => {
+  async function refreshTools() {
+    const listed = await callDaemon("tools/list", {}, AbortSignal.timeout(3000)).catch(() => undefined);
+    const tools = Array.isArray(listed?.tools) ? listed.tools : [];
+    toolNames = new Set(tools.map((tool) => tool.name));
+    for (const tool of tools) register(tool);
+    if (toolNames.size === registered.size && !suspended.size) return;
+    const active = new Set(pi.getActiveTools());
+    let changed = false;
+    for (const name of registered.keys()) {
+      if (!toolNames.has(name) && active.delete(name)) suspended.add(name);
+      else if (toolNames.has(name) && suspended.delete(name)) active.add(name);
+      else continue;
+      changed = true;
+    }
+    if (changed) pi.setActiveTools([...active]);
+  }
+
+  await refreshTools();
+  pi.on("turn_end", (event) => {
+    if (event.toolResults?.length) return refreshTools();
+  });
+  pi.on("before_agent_start", async (event) => {
+    await refreshTools();
+    if (!toolNames.size) return;
+    const persona = envPersona || toolNames.has("message_edit") || toolNames.has("pipi_manage");
+    const orchestrationInstructions = buildPiOrchestrationInstructions({
+      persona,
+      external: !persona && toolNames.has("persona_create"),
+      manage: toolNames.has("pipi_manage"),
+      mobileBeta: toolNames.has("devices_list"),
+    });
     const sections = event.systemPromptOptions?.sections;
     if (sections && typeof sections === "object" && event.systemPromptOptions?.forceSystemPrompt === undefined) {
       sections.pipi_sessions = orchestrationInstructions;

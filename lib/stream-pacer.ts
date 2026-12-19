@@ -45,11 +45,11 @@ function noteSeededId(id: string): void {
   }
 }
 
-function commonSafePrefix(a: string, b: string): number {
+function commonSafePrefix(a: string, b: string, shown: number): number {
   let p = 0;
-  const n = Math.min(a.length, b.length);
+  const n = Math.min(shown, b.length);
   while (p < n && a.charCodeAt(p) === b.charCodeAt(p)) p++;
-  if (p > 0 && p < b.length) {
+  if (p > 0 && p < n) {
     const c = b.charCodeAt(p - 1);
     if (c >= 0xd800 && c <= 0xdbff) p--;
   }
@@ -294,22 +294,8 @@ export function pacedStreamText(id: string, text: string, streaming: boolean, re
   }
 
   if (text !== entry.raw) {
-    if (entry.shownLen > 0) {
-      // Whether what is already shown still heads the new text. Compared in
-      // place against `raw` — no `slice` copy — and a shorter text or a changed
-      // edge char rejects in O(1); only a plausible append walks the prefix.
-      const raw = entry.raw;
-      const shown = entry.shownLen;
-      let heads = text.length >= shown && text.charCodeAt(shown - 1) === raw.charCodeAt(shown - 1);
-      for (let i = 0; heads && i < shown - 1; i++) {
-        if (text.charCodeAt(i) !== raw.charCodeAt(i)) heads = false;
-      }
-      if (!heads) {
-        // A replacement, not an append: rewind to what survived. The first
-        // difference lies inside the shown window, so scanning `raw` finds the
-        // same prefix the shown slice would.
-        entry.shownLen = commonSafePrefix(raw, text);
-      }
+    if (entry.shownLen > 0 && !text.startsWith(entry.raw)) {
+      entry.shownLen = commonSafePrefix(entry.raw, text, entry.shownLen);
     }
     entry.raw = text;
   }

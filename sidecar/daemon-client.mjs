@@ -16,7 +16,7 @@ import net from "node:net";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { expandedPathEnv, pipiNodeExecutable } from "./env-paths.mjs";
+import { defaultPipiDaemonHome, expandedPathEnv, pipiNodeExecutable } from "./env-paths.mjs";
 import { currentMacosLoginSessionId, isMacosLoginSessionMismatch } from "./macos-session.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -26,6 +26,11 @@ const FINGERPRINT_FILES = [
   "pipi-daemon.mjs",
   "pi-session-repair.mjs",
   "pipi-capabilities.mjs",
+  "pipi-manage.mjs",
+  "manage-app.mjs",
+  "manage-doc.mjs",
+  "manage-runtime.mjs",
+  "manage-team.mjs",
   "preview-text.mjs",
   "memory-db.mjs",
   "mobile-beta.mjs",
@@ -57,6 +62,7 @@ const FINGERPRINT_FILES = [
   "agent-usage.mjs",
   "pricing.mjs",
   "env-paths.mjs",
+  "credentials.mjs",
   "discover-bots.mjs",
   "editors.mjs",
   "probe-agents-core.mjs",
@@ -108,13 +114,7 @@ const defaultHome = (env = process.env, platform = process.platform) => pathApi(
  * place lets the CLI find the already-running app daemon instead of booting a
  * second, contextless daemon under `~/.pipi`.
  */
-export function desktopAppDaemonHome(platform = process.platform, env = process.env) {
-  const api = pathApi(platform);
-  const homeDir = envHomeDir(env);
-  if (platform === "darwin") return api.join(homeDir, "Library", "Application Support", "dev.pipi.app", "daemon");
-  if (platform === "win32") return api.join(env.APPDATA || api.join(homeDir, "AppData", "Roaming"), "dev.pipi.app", "daemon");
-  return api.join(env.XDG_DATA_HOME || api.join(homeDir, ".local", "share"), "dev.pipi.app", "daemon");
-}
+export const desktopAppDaemonHome = defaultPipiDaemonHome;
 
 const instanceFile = (home) => path.join(home || defaultHome(), "daemon.json");
 const spawnLockDir = (home) => path.join(home || defaultHome(), "daemon.spawn.lock");
@@ -152,6 +152,11 @@ function spawnLockStale(state) {
   const pid = Number(state.owner?.pid);
   if (Number.isInteger(pid) && pid > 0 && !spawnLockProcessAlive(pid)) return true;
   return Date.now() - state.stat.mtimeMs >= SPAWN_LOCK_STALE_MS;
+}
+
+export async function daemonStarting(home) {
+  const state = await inspectSpawnLock(spawnLockDir(home));
+  return !!state && !spawnLockStale(state);
 }
 
 async function clearStaleSpawnLock(lock) {

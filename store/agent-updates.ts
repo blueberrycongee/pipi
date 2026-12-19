@@ -95,7 +95,7 @@ export function cliUpgradeStateFor(agentId: string): AgentCliUpgradeState | unde
   return upgradeStates()[agentId];
 }
 
-function extractSemverSimple(raw: string | undefined): string | undefined {
+export function extractSemverSimple(raw: string | undefined): string | undefined {
   if (typeof raw !== "string" || !raw.trim()) return undefined;
   const match = /\bv?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z.-]+)?\b/.exec(raw);
   if (!match) return undefined;
@@ -300,7 +300,7 @@ export function receiveAgentUpdateProgress(event: AgentCliUpgradeProgress) {
   });
 }
 
-let activeCheckPromise: Promise<void> | undefined;
+let activeCheckPromise: Promise<{ cached: boolean; partial: boolean } | void> | undefined;
 
 /**
  * Checks installed & enabled external agent CLIs for updates.
@@ -308,7 +308,7 @@ let activeCheckPromise: Promise<void> | undefined;
  *   the sidecar's 18h cache TTL, and never surface error toasts offline.
  * - Manual calls (`manual: true`) bypass the TTL and report a calm summary toast.
  */
-export function checkAgentCliUpdates(options: { manual?: boolean } = {}): Promise<void> {
+export function checkAgentCliUpdates(options: { manual?: boolean; current?: () => boolean } = {}) {
   const manual = options.manual === true;
   if (!manual && !agentAutoUpdateCheck()) return Promise.resolve();
   const check = backend().checkAgentCliUpdates;
@@ -339,7 +339,7 @@ export function checkAgentCliUpdates(options: { manual?: boolean } = {}): Promis
     checking.set(true);
     try {
       await ignoreSyncTail;
-      if (backend() !== owningBackend) return;
+      if (backend() !== owningBackend || options.current?.() === false) return;
       const currentIgnored = ignoredAgentUpdateIds();
       const currentIgnoredSet = new Set(currentIgnored);
       const agentsToCheck = eligibleAgents.filter((a) => !currentIgnoredSet.has(a.id));
@@ -352,8 +352,9 @@ export function checkAgentCliUpdates(options: { manual?: boolean } = {}): Promis
 
       const ignoredGenAtCall = ignoredSyncGen;
       const result = await check({ force: manual, agents: agentsToCheck, ignoredAgents: currentIgnored });
-      if (backend() !== owningBackend) return;
+      if (backend() !== owningBackend || options.current?.() === false) return;
       if (!result || !result.ok) return;
+      if (options.current && result.cached && !result.updates.length && !result.ignoredAgents?.length) return;
 
       const prevAvailableKeys = new Set(
         Object.values(updatesById())
@@ -381,6 +382,7 @@ export function checkAgentCliUpdates(options: { manual?: boolean } = {}): Promis
       const reconciledMap =
         agentSyncGen !== syncGenAtStart ? reconcileAgentUpdatesWithProbedAgents(nextMap, agentsProvider()) : nextMap;
       const committedUpdates = Object.values(reconciledMap);
+      const partial = agentsToCheck.some((a) => !finalIgnoredSet.has(a.id) && reconciledMap[a.id]?.checkedAt !== result.checkedAt);
 
       // If a brand-new update appeared (or user checked manually), allow the reminder card again.
       const hasNewerOffer = committedUpdates.some(
@@ -426,6 +428,7 @@ export function checkAgentCliUpdates(options: { manual?: boolean } = {}): Promis
           });
         }
         const checkedRemaining = agentsToCheck.filter((a) => !finalIgnoredSet.has(a.id));
+        if (options.current && (result.cached || partial)) return { cached: result.cached, partial };
         const skippedSupportedCount = installedBuiltins.filter((a) => finalIgnoredSet.has(a.id)).length;
         const pendingCount = committedUpdates.filter((u) => u.updateAvailable && !finalIgnoredSet.has(u.agentId)).length;
         if (checkedRemaining.length === 0) {
@@ -448,8 +451,9 @@ export function checkAgentCliUpdates(options: { manual?: boolean } = {}): Promis
           );
         }
       }
+      return { cached: result.cached, partial };
     } catch {
-      if (manual && backend() === owningBackend) {
+      if (manual && backend() === owningBackend && options.current?.() !== false) {
         toastProvider("warning", tr("Could not check for agent CLI updates", "无法检查引擎 CLI 更新"));
       }
     } finally {
@@ -592,7 +596,7 @@ export async function upgradeAllAgentClis(): Promise<void> {
 }
 
 /** Persists whether update checks are skipped for one engine (`ignored: true`) or resumed (`ignored: false`). */
-export function setAgentCliUpdateIgnored(agentId: string, ignored: boolean) {
+export function setAgentCliUpdateIgnored(agentId: string, ignored: boolean, current?: () => boolean) {
   const id = agentId.trim();
   if (!id || !supportsAgentCliUpdates(id)) return;
   if (!confirmedIgnoredById.has(id)) {
@@ -641,8 +645,8 @@ export function setAgentCliUpdateIgnored(agentId: string, ignored: boolean) {
     .then(async () => {
       let ok = false;
       try {
-        const res = await sync(id, ignored);
-        ok = Boolean(res && res.ok === true);
+        const res = current?.() === false ? undefined : await sync(id, ignored);
+        ok = res?.ok === true && (!current || res.ignoredAgents.includes(id) === ignored);
       } catch {
         ok = false;
       }
@@ -674,6 +678,7 @@ export function setAgentCliUpdateIgnored(agentId: string, ignored: boolean) {
         }
       });
       const name = agentsProvider().find((a) => a.id === id)?.name ?? savedUpdate?.agentName ?? id;
+      if (current?.() === false) return;
       toastProvider(
         "warning",
         ignored
@@ -681,6 +686,7 @@ export function setAgentCliUpdateIgnored(agentId: string, ignored: boolean) {
           : tf("Could not resume update checks for {name}", "无法恢复 {name} 的更新检查", { name }),
       );
     });
+  return ignoreSyncTail;
 }
 
 /** Persists a skip for `(agentId, latestVersion)` so this version won't prompt again. */

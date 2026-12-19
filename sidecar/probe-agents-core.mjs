@@ -5,7 +5,7 @@ import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { agentDirPath, childEnv, execBinary, pipiStateDir, readAuthStore, resolveAgentApiKey, resolveBinary } from "./env-paths.mjs";
+import { agentDirPath, execBinary, expandedPathEnv, pipiStateDir, readAuthStore, resolveAgentApiKey, resolveBinary } from "./env-paths.mjs";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 const zeroCost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
@@ -26,14 +26,40 @@ function defaultModelEntry(provider, name) {
   ];
 }
 
-async function readVersion(bin, args = ["--version"]) {
+const activeProbes = new Map();
+const versionEnv = /^(?:SystemRoot|SystemDrive|ComSpec|windir|PATHEXT|ProgramFiles(?:\(x86\))?|LANG|LC_ALL|SHELL|NODE_PATH|JAVA_HOME|VOLTA_HOME|PYENV_ROOT|ASDF_DATA_DIR|MISE_DATA_DIR|PI_MANAGED_INSTALL_ROOT)$/i;
+let stopping = false;
+
+export function stopVersionProbes() {
+  stopping = true;
+  const probes = [...activeProbes.values()];
+  for (const { controller } of probes) controller.abort();
+  return Promise.allSettled(probes.map(({ result }) => result));
+}
+
+export function readVersion(bin, { timeout = 2500, key = Symbol() } = {}) {
+  if (stopping) return;
+  const controller = new AbortController();
+  const result = runVersion(bin, timeout, controller.signal).finally(() => activeProbes.delete(key));
+  activeProbes.set(key, { controller, result });
+  return result;
+}
+
+async function runVersion(bin, timeout, signal) {
+  let home;
   try {
-    const res = await execBinary(bin, args, { env: childEnv(), timeout: 2500 });
+    home = await fsp.mkdtemp(path.join(os.tmpdir(), "pipi-probe-"));
+    const env = { PATH: expandedPathEnv(), HOME: home, USERPROFILE: home, APPDATA: home, LOCALAPPDATA: home, TMPDIR: home, TMP: home, TEMP: home };
+    for (const key of ["XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_RUNTIME_DIR"]) env[key] = home;
+    for (const [key, value] of Object.entries(process.env)) if (versionEnv.test(key)) env[key] = value;
+    const res = await execBinary(path.resolve(bin), ["--version"], { env, cwd: home, timeout, signal, detached: process.platform !== "win32" });
     if (!res || res.code !== 0) return undefined;
     const line = (res.stdout || res.stderr || "").trim().split("\n")[0]?.trim() || "";
     return line ? line.slice(0, 80) : undefined;
   } catch {
     return undefined;
+  } finally {
+    if (home) await fsp.rm(home, { recursive: true, force: true, maxRetries: 3 }).catch(() => undefined);
   }
 }
 
@@ -129,6 +155,17 @@ function findNearestPackageJson(filePath, maxDepth = 6) {
     dir = parent;
   }
   return undefined;
+}
+
+function packageVersion({ packageJson, realPath }) {
+  if (!packageJson) return undefined;
+  try {
+    const pkg = JSON.parse(readBoundedUtf8(packageJson, MAX_MARKER_BYTES));
+    const command = pkg.name === "@github/copilot" ? "copilot" : pkg.name === "@openai/codex" ? "codex" : undefined;
+    if (!command || typeof pkg.version !== "string" || pkg.version.length > 80 || !MANAGED_RELEASE_VERSION_RE.test(pkg.version)) return undefined;
+    const entry = typeof pkg.bin === "string" ? pkg.bin : pkg.bin?.[command];
+    if (entry && fs.realpathSync(path.resolve(path.dirname(packageJson), entry)) === realPath) return pkg.version;
+  } catch {}
 }
 
 /**
@@ -625,7 +662,7 @@ export function buildVersionFingerprint(bin, { platform = process.platform, env 
       } catch {}
       parts.push(`pkg:${realPkg}:${statStamp(realPkg)}`);
     }
-    return { stat, realPath, fingerprint: parts.join("|"), cacheable };
+    return { stat, realPath, fingerprint: parts.join("|"), cacheable, packageJson: pkgPath };
   }
 
   // 6. Small text wrapper scripts (pnpm global shims, Windows npm `.cmd`, uv tool / pipx venvs, `exec` wrappers).
@@ -743,7 +780,9 @@ export async function versionFor(bin, { bypassCache = false } = {}) {
       return hit.version;
     }
   }
-  const version = await readVersion(bin);
+  const key = !bypassCache && fp.cacheable ? JSON.stringify([loadedProbeCachePath, bin, fp.fingerprint]) : undefined;
+  if (key && activeProbes.has(key)) return activeProbes.get(key).result;
+  const version = packageVersion(fp) ?? await readVersion(bin, { key });
   if (fp.cacheable) {
     // Only persist valid, non-empty probe results — never cache failures, timeouts, or empty output.
     if (typeof version === "string" && version.length > 0) {

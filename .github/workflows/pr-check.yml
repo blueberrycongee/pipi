@@ -27,7 +27,7 @@ jobs:
       # pipi's scripts and sidecar are zero-dependency Node modules, so no npm install step is needed.
       - name: Install nsh
         env:
-          NSH_VERSION: v0.10.0
+          NSH_VERSION: v0.10.1
         run: |
           curl -fsSL https://nsh.dev/install.sh | sh
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
