@@ -10,7 +10,7 @@ import { removeTempDirs, tempDir } from "./tests/temp-tree";
 type Os = "windows" | "linux";
 type Area = { left: number; right: number; height: number };
 
-const WINDOWS_RIGHT: Area = { left: 0, right: 138, height: 44 };
+const WINDOWS_RIGHT: Area = { left: 0, right: 138, height: 48 };
 const LINUX_RIGHT: Area = { left: 0, right: 110, height: 58 };
 const LINUX_LEFT: Area = { left: 90, right: 0, height: 58 };
 const LINUX_SSD: Area = { left: 0, right: 0, height: 0 };
@@ -175,7 +175,7 @@ test("single-pane coding pills stay inside the safe span for Windows, Linux CSD 
     const strip = box(app, "id:top-chrome-strip");
     const pill = box(app, "id:session-pill");
     expect(pill.width).toBeLessThanOrEqual(360);
-    expect(Math.abs(pill.y + pill.height / 2 - 29)).toBeLessThanOrEqual(1);
+    expect(Math.abs(pill.y + pill.height / 2 - 24)).toBeLessThanOrEqual(1);
     if (item.centered) {
       expect(Math.abs(strip.x + strip.width / 2 - (pill.x + pill.width / 2))).toBeLessThanOrEqual(1);
     }

@@ -44,7 +44,7 @@ const AVATAR_SIZE = 52;
 const MASCOT_SIZE = 40;
 const NAME_HEIGHT = 26;
 const AVATAR_OVERLAP = -6;
-const HEADER_TOP = 4;
+const HEADER_TOP = platform.desktop ? 6 : 4;
 
 const identityHeight = () => AVATAR_SIZE + AVATAR_OVERLAP + uiRowHeight(NAME_HEIGHT);
 

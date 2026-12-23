@@ -144,7 +144,7 @@ async function expectFloatingPillOverTranscript(app: App) {
   expect(name.width).toBeGreaterThan(36);
   expect(Math.abs(centerX(avatar) - centerX(name))).toBeLessThanOrEqual(1);
   expect(name.y).toBe(avatar.y + avatar.height - 6);
-  expect(capsule.y).toBe(11);
+  expect(capsule.y).toBe(6);
   expect(app.count("id:persona-header-scrim")).toBe(0);
 
   const beforeAvatar = { ...avatar };

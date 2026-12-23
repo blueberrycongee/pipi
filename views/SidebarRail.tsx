@@ -32,7 +32,7 @@ import { cancelSidebarDrag, endMouseDrag, finishDrag, pointerResting, rowDrag, s
 
 /**
  * 92pt iMessage-style vertical Super Agent rail:
- * - Top 51pt pure window-drag strip for centered macOS traffic lights (no buttons).
+ * - Top 48pt pure window-drag strip for centered macOS traffic lights (no buttons).
  * - Quiet centered `+` (New Super Agent) and `gear` (Settings) footer.
  */
 export function SidebarRail() {
@@ -120,7 +120,7 @@ export function SidebarRail() {
       }}
       onMouseUp={endMouseDrag}
     >
-      {/* Top 51pt (58pt on Linux CSD): pure window-drag strip aligned with TopChrome. */}
+      {/* Top 48pt (or taller Linux CSD): pure window-drag strip aligned with TopChrome. */}
       <View
         testID="sidebar-rail-titlebar"
         desktop={{ windowDrag: true }}

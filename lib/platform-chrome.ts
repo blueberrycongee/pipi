@@ -3,8 +3,8 @@ import type { TitleBarArea } from "nsh/desktop";
 import { SHEET_INSET, TITLE_BAR_HEIGHT, titleBarArea, titleBarTopPadding } from "./layout";
 
 /**
- * Top clearance needed to sit below native window chrome (51pt on macOS,
- * Windows, and Linux SSD; 58pt on Linux CSD when the runtime reports a taller bar).
+ * Top clearance needed to sit below native window chrome (48pt on macOS,
+ * Windows, and Linux SSD/CSD; taller if a Linux CSD WM reports a taller bar).
  */
 export function effectiveTitleBarBottom(
   os: string = platform.os,
@@ -17,7 +17,7 @@ export function effectiveTitleBarBottom(
 /**
  * Non-macOS native title bar height (0 on macOS because macOS inflates
  * `titleBarArea().height` after recentring traffic lights; 0 on Linux SSD;
- * 44 on Windows; 58 on Linux CSD).
+ * 48 on Windows and Linux CSD).
  */
 export function nonMacTitleBarHeight(
   os: string = platform.os,

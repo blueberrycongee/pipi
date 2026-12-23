@@ -65,7 +65,7 @@ export const transcriptMaskMetrics = { builds: 0 };
  * One top-to-bottom mask (`maskImage` takes a single gradient) fading rows out
  * at both ends of what can be read:
  * - Above (desktop): rows fade smoothly from alpha 0 at the pane top (`0px`) to
- *   alpha 1 at `top` (`topVeilHeight(persona)`: 56pt coding / 84pt Super Agent
+ *   alpha 1 at `top` (`topVeilHeight(persona)`: 58pt coding / 94pt Super Agent
  *   plus `paneTopInset()`), so floating Liquid Glass top controls read cleanly
  *   over both the default full-bleed canvas and wallpapers.
  * - Below (desktop): rows fade to alpha 1 at `edge + 6`, alpha 0.4 at `edge - 14`

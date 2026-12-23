@@ -769,7 +769,7 @@ function Editor(props: {
           else if (file) session.insertContent(`[${file.name ?? "file"}](attachment:${file.name ?? "file"})`, "markdown");
         }}
       />
-      {/* Top scroll veil: softens scrolling prose smoothly over 0..56pt (+ paneTopInset) beneath floating top chrome. */}
+      {/* Top scroll veil: softens scrolling prose smoothly over 0..58pt (+ paneTopInset) beneath floating top chrome. */}
       <View
         class="pointer-events-none absolute inset-x-0 top-0"
         style={

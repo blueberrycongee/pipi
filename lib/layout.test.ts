@@ -64,7 +64,7 @@ test("top padding keeps a layer below the title bar without growing past zero-he
 
 test("Linux asks for a bar twice the strip's line so its centered controls sit on it", () => {
   expect(nativeTitleBarHeight("linux", SHEET_INSET) / 2).toBe(stripLine(SHEET_INSET));
-  expect(nativeTitleBarHeight("linux", SHEET_INSET)).toBe(58);
+  expect(nativeTitleBarHeight("linux", SHEET_INSET)).toBe(48);
   expect(nativeTitleBarHeight("linux", 0)).toBe(TITLE_BAR_HEIGHT);
   for (const os of ["macos", "windows"]) {
     expect(nativeTitleBarHeight(os, SHEET_INSET)).toBe(TITLE_BAR_HEIGHT);
@@ -72,11 +72,11 @@ test("Linux asks for a bar twice the strip's line so its centered controls sit o
   }
 });
 
-test("default strip line, traffic lights, and top bar height keep a constant 29pt center with or without wallpaper", () => {
-  expect(stripLine()).toBe(29);
-  expect(trafficLightsOffset()).toEqual({ x: 16, y: 22.5 });
+test("default strip line, traffic lights, and top bar height keep a constant 24pt center with or without wallpaper", () => {
+  expect(stripLine()).toBe(24);
+  expect(trafficLightsOffset()).toEqual({ x: 16, y: 17.5 });
   expect(nativeTitleBarHeight("macos")).toBe(TITLE_BAR_HEIGHT);
-  expect(nativeTitleBarHeight("linux")).toBe(58);
+  expect(nativeTitleBarHeight("linux")).toBe(48);
 
   setWallpaperPref(null);
   expect(paneTopInset()).toBe(SHEET_INSET);

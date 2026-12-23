@@ -7,32 +7,32 @@ import {
 } from "./lib/platform-chrome";
 import { GLASS_CLEAR, GLASS_REGULAR, PLATFORM_GLASS_CLEAR, PLATFORM_GLASS_REGULAR } from "./ui/styles";
 
-const WIN_BAR = { left: 0, right: 138, height: 44 };
+const WIN_BAR = { left: 0, right: 138, height: 48 };
 const LINUX_CSD_RIGHT = { left: 0, right: 110, height: 58 };
 const LINUX_CSD_LEFT = { left: 90, right: 0, height: 58 };
 const LINUX_SSD = { left: 0, right: 0, height: 0 };
 
 test("platform-chrome helpers compute exact clearances for macOS, Windows, Linux CSD, and Linux SSD", () => {
-  expect(effectiveTitleBarBottom("macos", 72)).toBe(51);
-  expect(effectiveTitleBarBottom("windows", WIN_BAR.height)).toBe(51);
-  expect(effectiveTitleBarBottom("linux", LINUX_SSD.height)).toBe(51);
+  expect(effectiveTitleBarBottom("macos", 72)).toBe(48);
+  expect(effectiveTitleBarBottom("windows", WIN_BAR.height)).toBe(48);
+  expect(effectiveTitleBarBottom("linux", LINUX_SSD.height)).toBe(48);
   expect(effectiveTitleBarBottom("linux", LINUX_CSD_RIGHT.height)).toBe(58);
 
   expect(nonMacTitleBarHeight("macos", 72)).toBe(0);
-  expect(nonMacTitleBarHeight("windows", WIN_BAR.height)).toBe(44);
+  expect(nonMacTitleBarHeight("windows", WIN_BAR.height)).toBe(48);
   expect(nonMacTitleBarHeight("linux", LINUX_CSD_RIGHT.height)).toBe(58);
   expect(nonMacTitleBarHeight("linux", LINUX_SSD.height)).toBe(0);
 
   expect(nonMacTitleBarTopPadding(24, "macos", 72)).toBe(24);
-  expect(nonMacTitleBarTopPadding(24, "windows", WIN_BAR.height)).toBe(44);
-  expect(nonMacTitleBarTopPadding(12, "windows", WIN_BAR.height)).toBe(44);
+  expect(nonMacTitleBarTopPadding(24, "windows", WIN_BAR.height)).toBe(48);
+  expect(nonMacTitleBarTopPadding(12, "windows", WIN_BAR.height)).toBe(48);
   expect(nonMacTitleBarTopPadding(24, "linux", LINUX_CSD_RIGHT.height)).toBe(58);
   expect(nonMacTitleBarTopPadding(12, "linux", LINUX_CSD_RIGHT.height)).toBe(58);
   expect(nonMacTitleBarTopPadding(24, "linux", LINUX_SSD.height)).toBe(24);
   expect(nonMacTitleBarTopPadding(12, "linux", LINUX_SSD.height)).toBe(12);
 
   expect(compactDrawerTopPadding(false, "macos", WIN_BAR)).toBe(0);
-  expect(compactDrawerTopPadding(true, "macos", WIN_BAR)).toBe(44);
+  expect(compactDrawerTopPadding(true, "macos", WIN_BAR)).toBe(48);
   expect(compactDrawerTopPadding(true, "windows", WIN_BAR)).toBe(0);
   expect(compactDrawerTopPadding(true, "linux", LINUX_SSD)).toBe(0);
   expect(compactDrawerTopPadding(true, "linux", LINUX_CSD_RIGHT)).toBe(0);
@@ -50,7 +50,7 @@ test("PLATFORM_GLASS_* matches the current platform contract", () => {
   }
 });
 
-test("FloatingLayer, ZoomLayer, Toasts, and SidebarRail respect Windows 44pt/138pt caption geometry", async () => {
+test("FloatingLayer, ZoomLayer, Toasts, and SidebarRail respect Windows 48pt/138pt caption geometry", async () => {
   const app = await open("./dev/CrossPlatformOverlayFixture.tsx", {
     width: 1280,
     height: 653,
@@ -61,20 +61,20 @@ test("FloatingLayer, ZoomLayer, Toasts, and SidebarRail respect Windows 44pt/138
   });
   await app.waitFor("id:open-floating");
 
-  // FloatingLayer clears Windows title bar (44pt) even on a 150%-DPI 653pt-tall screen.
+  // FloatingLayer clears Windows title bar (48pt) even on a 150%-DPI 653pt-tall screen.
   await app.press("id:open-floating");
   await app.waitFor("id:fixture-floating-panel");
   const modal = app.layout("id:fixture-floating-panel")!;
-  expect(modal.y).toBeGreaterThanOrEqual(44);
+  expect(modal.y).toBeGreaterThanOrEqual(48);
   await app.keyboard.press("escape");
   await app.waitUntil(() => app.count("id:fixture-floating-panel") === 0);
 
-  // ZoomLayer stage fills the full window, clears 44pt top for its floating HUD, and places its close button near the right edge.
+  // ZoomLayer stage fills the full window, clears 48pt top for its floating HUD, and places its close button near the right edge.
   await app.press("id:open-zoom-stage");
   await app.waitFor("id:zoom-stage-body");
   const stagePanel = app.layout("id:zoom-stage-body")!;
   const closeStage = app.layout("label:Close preview >> nth=1")!;
-  expect(closeStage.y).toBeGreaterThanOrEqual(44);
+  expect(closeStage.y).toBeGreaterThanOrEqual(48);
   expect(1280 - 12 - (closeStage.x + closeStage.width)).toBeLessThanOrEqual(24);
   expect(stagePanel.y).toBe(0);
   expect(stagePanel.height).toBe(653);
@@ -86,20 +86,20 @@ test("FloatingLayer, ZoomLayer, Toasts, and SidebarRail respect Windows 44pt/138
   await app.waitFor("id:zoom-sheet-body");
   const sheetBody = app.layout("id:zoom-sheet-body")!;
   const closeSheet = app.layout("label:Close preview >> nth=1")!;
-  expect(closeSheet.y).toBeGreaterThanOrEqual(44);
+  expect(closeSheet.y).toBeGreaterThanOrEqual(48);
   expect(sheetBody.x + sheetBody.width - (closeSheet.x + closeSheet.width)).toBeLessThanOrEqual(24);
   await app.press("label:Close preview >> nth=1");
   await app.waitUntil(() => app.count("id:zoom-sheet-body") === 0);
 
-  // Wide Toasts sit at 59pt (51 + 8).
+  // Wide Toasts sit at 56pt (48 + 8).
   await app.press("id:show-toast");
   await app.waitFor("id:toasts-container");
-  expect(app.layout("id:toasts-container")!.y).toBe(59);
+  expect(app.layout("id:toasts-container")!.y).toBe(56);
 
-  // SidebarRail top drag strip stays 51pt (not collapsed to 12pt).
+  // SidebarRail top drag strip stays 48pt (not collapsed to 12pt).
   await app.press("id:show-rail");
   await app.waitFor("id:sidebar-rail-titlebar");
-  expect(app.layout("id:sidebar-rail-titlebar")!.height).toBe(51);
+  expect(app.layout("id:sidebar-rail-titlebar")!.height).toBe(48);
 });
 
 test("Linux CSD right-controls (58pt) clears FloatingLayer, ZoomLayer, and Toasts", async () => {
@@ -172,10 +172,10 @@ test("Linux SSD (0,0,0) reclaims dead top space in FloatingLayer and ZoomLayer",
   await app.press("id:open-zoom-stage");
   await app.waitFor("id:zoom-stage-body");
   const closeStage = app.layout("label:Close preview >> nth=1")!;
-  expect(closeStage.y).toBe(15);
+  expect(closeStage.y).toBe(10);
 });
 
-test("Harness Windows: SidebarRail top strip is 51pt, SwipeDrawer skips 44pt top waste, and non-macOS copy says this computer", async () => {
+test("Harness Windows: SidebarRail top strip is 48pt, SwipeDrawer skips 48pt top waste, and non-macOS copy says this computer", async () => {
   const app = await open("./Harness.tsx", {
     width: 1180,
     height: 780,
@@ -191,8 +191,8 @@ test("Harness Windows: SidebarRail top strip is 51pt, SwipeDrawer skips 44pt top
 
   const railBar = app.layout("id:sidebar-rail-titlebar")!;
   const pipTile = app.layout("id:sidebar-rail-pip")!;
-  expect(railBar.height).toBe(51);
-  expect(pipTile.y).toBeGreaterThanOrEqual(51);
+  expect(railBar.height).toBe(48);
+  expect(pipTile.y).toBeGreaterThanOrEqual(48);
 
   // Non-macOS copy uses "this computer" instead of "this Mac" in Palette & the create menu/sheet.
   await app.keyboard.press("mod+k");

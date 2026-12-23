@@ -4251,7 +4251,10 @@ let acpSessionModelsSynced = false; // true once current session's model binding
 let acpModelWaitAttempted = false; // true once bounded readiness gate ran without abort on this session
 let acpSessionExpectsModels = false; // true when this session is expected to advertise a model catalog
 let acpSessionPromptCount = 0; // prompts dispatched since cold session negotiation (0 = cold first turn)
+let acpExecutionEvidenceCount = 0;
 let acpLateSyncInFlight = false; // re-entrancy guard for idle late `config_option_update` sync
+let acpConfigCommandRevision = 0;
+let acpConfigCommandCompleted = 0;
 let configQueue = Promise.resolve(); // per-session serialized queue for set_model / set_thinking_level / set_model_config
 let configChangeInFlight = 0; // active serialized config mutations (pauses background late sync)
 let suppressAcpConfigEmits = 0; // defers intermediate models_changed/catalog broadcasts during atomic model+effort switches
@@ -6168,6 +6171,32 @@ function resolveValidAcpModelTarget() {
   return undefined;
 }
 
+function resolveAcpOriginalModelTarget(originalModel) {
+  if (!originalModel || originalModel.id === "default") return resolveValidAcpModelTarget();
+  const matched =
+    availableModels.find((m) => m.id === originalModel.id && m.provider === originalModel.provider) ||
+    resolveModelReference(availableModels, originalModel, { devin: isDevinAcp() })?.model;
+  if (!matched) return undefined;
+  if (acpModelConfigId && acpModelValues && acpModelValues.size > 0) {
+    const value = acpModelValues.get(`${matched.provider}/${matched.id}`) ?? acpModelValues.get(`${agentId}/${matched.id}`);
+    return value ? { kind: "config", model: matched, value } : undefined;
+  }
+  if (acpSpecModels && acpSpecModelValues && acpSpecModelValues.size > 0 && acpSpecModelValues.has(matched.id)) {
+    return { kind: "spec", model: matched, value: matched.id };
+  }
+  return undefined;
+}
+
+function acpTargetBindingConfirmed(target) {
+  return target?.kind === "config" ? acpModelConfigCurrent === target.value : target?.kind === "spec" ? acpSpecModelCurrent === target.value : false;
+}
+
+function acpOriginalEffortConfirmed(wanted) {
+  if (!wanted || !acpEffortConfig) return true;
+  const value = acpEffortValueFor(wanted);
+  return value !== undefined && acpEffortConfig.currentValue === value;
+}
+
 /** Returns the catalog model matching the ACP server's currently confirmed selection, when valid. */
 function currentAcpServerModel() {
   if (acpModelConfigId && acpModelValues && acpModelValues.size > 0 && acpModelConfigCurrent) {
@@ -6237,6 +6266,16 @@ function enqueueConfigChange(fn) {
   return run;
 }
 
+function enqueueUserConfigChange(fn) {
+  acpConfigCommandRevision++;
+  const run = enqueueConfigChange(fn);
+  const done = () => {
+    acpConfigCommandCompleted++;
+  };
+  run.then(done, done);
+  return run;
+}
+
 /** Reconciles a restored/cached model choice against the live ACP model catalog once it arrives. */
 function reconcileRestoredAcpModel(restoredModel, hadInitialModel) {
   if (!acpModelsReady() || hadInitialModel || !restoredModel || restoredModel.id === "default") return;
@@ -6251,11 +6290,11 @@ function reconcileRestoredAcpModel(restoredModel, hadInitialModel) {
 }
 
 /** Pushes the selected valid model through whichever channel the agent advertised. Returns true if an RPC ran. */
-async function pushAcpModel({ force = false, skipEffort = false } = {}) {
+async function pushAcpModel({ force = false, skipEffort = false, target: explicitTarget = undefined, effortLevel = undefined } = {}) {
   // `acpReset` marks the session id as stale (new/switch/clone): the pick is
   // re-applied after the next negotiation, never on the session being left.
   if (!acpSessionId || acpReset || !acpModelsReady()) return false;
-  const target = resolveValidAcpModelTarget();
+  const target = explicitTarget ?? resolveValidAcpModelTarget();
   if (!target) return false;
   if (currentModel?.id !== target.model.id || currentModel?.provider !== target.model.provider) {
     currentModel = target.model;
@@ -6274,7 +6313,7 @@ async function pushAcpModel({ force = false, skipEffort = false } = {}) {
       else acpModelConfigCurrent = target.value;
       // Devin resets thought_level to the newly selected model's default. Put the
       // user's abstract pick back (clamped to what this model advertises).
-      if (!skipEffort) await pushAcpEffort();
+      if (!skipEffort) await pushAcpEffort(effortLevel, { force: true });
       if (reqStale()) return false;
       acpSessionModelsSynced = true;
       return true;
@@ -6287,7 +6326,7 @@ async function pushAcpModel({ force = false, skipEffort = false } = {}) {
       await acpRequest("session/set_model", { sessionId: reqSessionId, modelId: target.value }, 10_000);
       if (reqStale()) return false;
       acpSpecModelCurrent = target.value;
-      if (!skipEffort) await pushAcpEffort();
+      if (!skipEffort) await pushAcpEffort(effortLevel, { force: true });
       if (reqStale()) return false;
       acpSessionModelsSynced = true;
       return true;
@@ -6452,19 +6491,20 @@ function maybeScheduleLateAcpConfigSync() {
   })();
 }
 
-async function pushAcpEffort() {
+async function pushAcpEffort(preferredLevel = undefined, { force = false } = {}) {
   const cfg = acpEffortConfig;
   if (!acpSessionId || acpReset || !cfg) return;
-  const wanted = acpThinkingWanted ?? (thinkingLevelSet ? thinkingLevel : undefined);
+  const wanted = preferredLevel ?? acpThinkingWanted ?? (thinkingLevelSet ? thinkingLevel : undefined);
   if (!wanted) return;
   const value = acpEffortValueFor(wanted);
   if (value === undefined) return;
   const reqEpoch = sessionEpoch;
   const reqSessionId = acpSessionId;
-  if (value !== cfg.currentValue) {
+  if (force || value !== cfg.currentValue) {
     const res = await acpRequest("session/set_config_option", { sessionId: reqSessionId, configId: cfg.id, value }, 10_000);
     if (closed || sessionEpoch !== reqEpoch || acpReset || acpSessionId !== reqSessionId) return;
     if (res?.configOptions) adoptConfigOptions(res.configOptions);
+    else cfg.currentValue = value;
   }
   syncAcpThinkingFromEngine();
 }
@@ -6542,6 +6582,7 @@ function handleAcpElicitation(msg) {
     acpWrite({ jsonrpc: "2.0", id: msg.id, result: { action: "cancel" } });
     return;
   }
+  acpExecutionEvidenceCount++;
   ensureAcpWakeTurn();
   showAcpDialog(msg.id, {
     method: "form",
@@ -6570,6 +6611,7 @@ function handleAcpPermission(msg) {
     acpWrite({ jsonrpc: "2.0", id: msg.id, result: acpPermissionResult() });
     return;
   }
+  acpExecutionEvidenceCount++;
   if (!acpAttaching && !acpStream && isAntigravityAcp()) ensureAcpWakeTurn();
   // Agents may send a partial `toolCall` — DeepSeek Harness only carries `toolCallId`,
   // so enrich from the `tool_call` update that preceded the request.
@@ -6657,6 +6699,60 @@ function parseAcpRetryNotice(text) {
   const errorMessage = match[3].replace(/\s+/g, " ").trim();
   if (!errorMessage) return undefined;
   return { attempt, maxAttempts: Number.isFinite(maxAttempts) && maxAttempts > 0 ? maxAttempts : 0, errorMessage };
+}
+
+const ACP_MODEL_EXECUTOR_ERROR = /(?:failed to construct executor|failed to resolve cascade config|unknown model key\b|is not recognized as a known model)/i;
+const ACP_MODEL_EXECUTOR_FAILURE_MESSAGE = "当前模型未能正常执行，本次回复未成功生成。请检查网络连接，刷新模型列表后重试。";
+
+function isAcpModelExecutorErrorText(text) {
+  return ACP_MODEL_EXECUTOR_ERROR.test(String(text || ""));
+}
+
+const ACP_MODEL_EXECUTOR_BARE_START = /^(?:failed to construct executor|failed to resolve cascade config|unknown model key\b)/i;
+const ACP_MODEL_EXECUTOR_PREFIX_STEMS = ["failed to construct executor", "failed to resolve cascade config", "unknown model key"];
+
+function parseAcpExecutorNotice(text, { allowBare = true } = {}) {
+  if (typeof text !== "string") return undefined;
+  const trimmed = text.trim();
+  const newline = trimmed.search(/\r?\n/);
+  const controlLine = newline >= 0 ? trimmed.slice(0, newline) : trimmed;
+  if (!controlLine || !isAcpModelExecutorErrorText(controlLine)) return undefined;
+  if (trimmed.startsWith("⚠")) return trimmed;
+  return allowBare && ACP_MODEL_EXECUTOR_BARE_START.test(trimmed) ? trimmed : undefined;
+}
+
+function isAcpExecutorPrefixText(text) {
+  let compact = String(text || "").trimStart().toLowerCase();
+  if (!compact) return false;
+  const warning = /^⚠\uFE0F?\s*/u.exec(compact);
+  if (warning) compact = compact.slice(warning[0].length);
+  if (!compact) return Boolean(warning);
+  return ACP_MODEL_EXECUTOR_PREFIX_STEMS.some((stem) => stem.startsWith(compact));
+}
+
+function acpExecutorNoticeTail(text) {
+  const source = String(text || "").trimStart();
+  const newline = /\r?\n/.exec(source);
+  return newline ? source.slice(newline.index) : "";
+}
+
+function visibleAcpExecutorTail(text) {
+  let rest = String(text || "");
+  if (!rest) return "";
+  if (!/^\r?\n/.test(rest)) {
+    const newline = /\r?\n/.exec(rest);
+    if (!newline) return "";
+    rest = rest.slice(newline.index);
+  }
+  for (;;) {
+    const next = rest.replace(/^\s*Error ID\s*:[^\n]*(?:\r?\n|$)/i, "");
+    if (next === rest) return rest;
+    rest = next;
+  }
+}
+
+function acpModelExecutorFailureError() {
+  return new Error(ACP_MODEL_EXECUTOR_FAILURE_MESSAGE);
 }
 
 function handleAcpUpdate(u, params = undefined) {
@@ -7025,7 +7121,7 @@ function spawnAcp(bin) {
 let acpCatalogCooldownUntil = 0;
 const ACP_DISCOVERY_WAIT_MS = agentId === "antigravity" ? 8000 : 3500;
 
-function dropAcpPeer(reason = "ACP agent reset") {
+function dropAcpPeer(reason = "ACP agent reset", { markTurnDead = true } = {}) {
   const child = acpChild;
   acpChild = undefined;
   acpAgentInfo = undefined;
@@ -7049,7 +7145,7 @@ function dropAcpPeer(reason = "ACP agent reset") {
   acpErrBuf = "";
   const detail = stderr ? `${reason}:\n${stderr}` : reason;
   acpLastDropMessage = detail;
-  if (acpDeferred) {
+  if (markTurnDead && acpDeferred) {
     acpDeferred.peerDead = true;
     acpDeferred.peerDeadMessage = detail;
     bumpAcpDeferred();
@@ -7074,8 +7170,9 @@ function dropAcpPeer(reason = "ACP agent reset") {
  */
 function ensureAcp(bin, options = {}) {
   const skipInitialModelPush = options?.skipInitialModelPush === true;
+  const requireExistingThread = typeof options?.requireExistingThread === "string" && options.requireExistingThread ? options.requireExistingThread : undefined;
   if (!acpEnsurePromise) {
-    acpEnsurePromise = ensureAcpSession(bin, { skipInitialModelPush })
+    acpEnsurePromise = ensureAcpSession(bin, { skipInitialModelPush, requireExistingThread })
       .then((id) => {
         acpCatalogCooldownUntil = 0;
         return id;
@@ -7200,6 +7297,7 @@ async function acpRequestWithAuthRetry(method, params, timeoutMs) {
 /** One handshake for the session open at `epoch`; `undefined` when a session change made it stale. */
 async function negotiateAcpRound(bin, epoch, options = {}) {
   const skipInitialModelPush = options?.skipInitialModelPush === true;
+  const requireExistingThread = typeof options?.requireExistingThread === "string" && options.requireExistingThread ? options.requireExistingThread : undefined;
   if (!acpChild) {
     await ensureAcpInitialized(bin);
   } else if (acpInitPromise) {
@@ -7236,6 +7334,10 @@ async function negotiateAcpRound(bin, epoch, options = {}) {
     const stale = () => sessionEpoch !== epoch;
     try {
       let sess;
+      if (requireExistingThread) {
+        if (nativeThreadId !== requireExistingThread) throw new Error("ACP native thread is unavailable for same-thread recovery");
+        if (!Boolean(acpSessionCaps?.resume) && !acpLoadSession) throw new Error("ACP agent cannot resume the original thread");
+      }
       if (nativeThreadId) {
         // ACP v1 `session/resume` (sessionCapabilities.resume) for DeepSeek Harness and
         // newer agents; the older `loadSession`/`session/load` draft for Devin & co.
@@ -7256,6 +7358,7 @@ async function negotiateAcpRound(bin, epoch, options = {}) {
           acpLoadingSessionId = undefined;
         }
       }
+      if (!sess && requireExistingThread && !stale()) throw new Error("ACP agent could not resume the original thread");
       let begun = false;
       if (!sess && !stale()) {
         const newParams = { cwd, mcpServers };
@@ -7267,6 +7370,7 @@ async function negotiateAcpRound(bin, epoch, options = {}) {
         sess = await acpRequestWithAuthRetry("session/new", newParams, 30_000);
         begun = true;
       }
+      if (requireExistingThread && sess?.sessionId && sess.sessionId !== requireExistingThread) throw new Error("ACP agent attached a different thread");
       if (stale()) {
         // Opened for the session the user left: keep its id only so the next round closes it.
         if (sess?.sessionId) acpSessionId = sess.sessionId;
@@ -7436,6 +7540,8 @@ function acpUsageHasTokens(usage) {
   if (!usage || typeof usage !== "object") return false;
   const total = Number(usage.totalTokens ?? 0);
   if (Number.isFinite(total) && total > 0) return true;
+  const cost = Number(usage.cost);
+  if (Number.isFinite(cost) && cost > 0) return true;
   for (const v of [
     usage.inputTokens,
     usage.outputTokens,
@@ -7454,65 +7560,162 @@ function acpUsageHasTokens(usage) {
 }
 
 /**
- * Provisionally buffers at most a single-line `⚠` warning on the very first
- * prompt after cold ACP negotiation. Any real content (thought, tool, media,
- * normal prose, or multi-line text) flushes immediately with zero delay.
+ * Provisionally buffers at most a single-line `⚠` warning while an ACP prompt
+ * starts, tracks whether the attempt produced execution evidence, and suppresses
+ * control-plane executor failure banners.
  */
-function makeColdFirstTurnGuard(stream) {
+function makeAcpTurnGuard(stream) {
+  const evidenceAtStart = acpExecutionEvidenceCount;
   let holding = true;
   let heldText = "";
+  let executorFailure = "";
   let sawThought = false;
   let sawTool = false;
   let sawMedia = false;
   let sawRetry = false;
   let sawTokens = false;
   let streamedNonHeldText = "";
+  let postExecutorText = "";
+  let pendingControlText = "";
 
+  const emitText = (text) => {
+    if (!text) return;
+    streamedNonHeldText += text;
+    stream.textDelta(text);
+  };
+  const flushPendingControl = () => {
+    if (!pendingControlText) return;
+    const text = pendingControlText;
+    pendingControlText = "";
+    emitText(text);
+  };
+  const flushExecutorTail = () => {
+    const visible = visibleAcpExecutorTail(postExecutorText);
+    if (!visible.trim()) return;
+    postExecutorText = "";
+    streamedNonHeldText += visible;
+    stream.textDelta(visible);
+  };
   const flushHold = () => {
-    if (!holding) return;
-    holding = false;
-    if (heldText) {
-      const text = heldText;
-      heldText = "";
-      stream.textDelta(text);
+    if (holding) {
+      holding = false;
+      if (heldText) {
+        const text = heldText;
+        heldText = "";
+        stream.textDelta(text);
+      }
     }
+    flushPendingControl();
+    flushExecutorTail();
+  };
+  const recordExecutorError = (text, tail = "") => {
+    if (!executorFailure) executorFailure = String(text || "");
+    holding = false;
+    heldText = "";
+    pendingControlText = "";
+    postExecutorText = tail;
+  };
+  const executionEvidence = () => sawTool || sawThought || sawMedia || sawRetry || sawTokens;
+  const zeroWork = (promptUsage, allowHeldWarning = false) => {
+    if (sawTool || sawThought || sawMedia || sawRetry || sawTokens) return false;
+    if (acpUsageHasTokens(promptUsage)) return false;
+    if (heldText.trim().length > 0 && !(allowHeldWarning && isSingleLineWarningOrBlank(heldText))) return false;
+    if (visibleAcpExecutorTail(postExecutorText).trim().length > 0) return false;
+    if (streamedNonHeldText.trim().length > 0 || stream.hasBlocks) return false;
+    return acpExecutionEvidenceCount === evidenceAtStart;
   };
 
   return {
     flushHold,
-    discardAndDisable() {
-      holding = false;
+    resetAttempt() {
+      holding = true;
       heldText = "";
+      executorFailure = "";
       sawThought = false;
       sawTool = false;
       sawMedia = false;
       sawRetry = false;
       sawTokens = false;
       streamedNonHeldText = "";
+      postExecutorText = "";
+      pendingControlText = "";
+    },
+    executorFailureText() {
+      return executorFailure;
+    },
+    hasZeroWork(promptUsage) {
+      return zeroWork(promptUsage);
     },
     isZeroWorkColdFailure(promptUsage, elapsedMs) {
       if (elapsedMs > ACP_COLD_FAIL_MAX_MS) return false;
-      if (sawTool || sawThought || sawMedia || sawRetry || sawTokens) return false;
-      if (acpUsageHasTokens(promptUsage)) return false;
-      if (streamedNonHeldText.trim().length > 0 || stream.hasBlocks) return false;
+      if (!zeroWork(promptUsage, true)) return false;
       return isSingleLineWarningOrBlank(heldText);
     },
     textDelta(delta) {
       if (!delta) return;
+      if (executorFailure) {
+        postExecutorText += delta;
+        return;
+      }
+      if (holding && executionEvidence()) {
+        pendingControlText = heldText;
+        heldText = "";
+        holding = false;
+      }
       if (holding) {
         const next = heldText + delta;
-        if (isSingleLineWarningOrBlank(next)) {
+        const nextWarning = next.indexOf("⚠", 1);
+        if (nextWarning > 0 && next.slice(0, nextWarning).trim()) {
+          const notice = parseAcpExecutorNotice(next.slice(nextWarning), { allowBare: false });
+          if (notice) {
+            const prior = next.slice(0, nextWarning);
+            if (prior) emitText(prior);
+            heldText = "";
+            recordExecutorError(notice, acpExecutorNoticeTail(next.slice(nextWarning)));
+            return;
+          }
+        }
+        const direct = parseAcpExecutorNotice(next);
+        if (direct) {
+          heldText = "";
+          recordExecutorError(direct, acpExecutorNoticeTail(next));
+          return;
+        }
+        if (isSingleLineWarningOrBlank(next) || isAcpExecutorPrefixText(next)) {
           heldText = next;
           return;
         }
         holding = false;
         heldText = "";
-        streamedNonHeldText += next;
-        stream.textDelta(next);
+        emitText(next);
         return;
       }
-      streamedNonHeldText += delta;
-      stream.textDelta(delta);
+      if (pendingControlText || /^\s*⚠/u.test(delta)) {
+        const next = pendingControlText + delta;
+        const nextWarning = next.indexOf("⚠", 1);
+        if (nextWarning > 0 && next.slice(0, nextWarning).trim()) {
+          const notice = parseAcpExecutorNotice(next.slice(nextWarning), { allowBare: false });
+          if (notice) {
+            const prior = next.slice(0, nextWarning);
+            if (prior) emitText(prior);
+            recordExecutorError(notice, acpExecutorNoticeTail(next.slice(nextWarning)));
+            return;
+          }
+        }
+        const notice = parseAcpExecutorNotice(next, { allowBare: false });
+        if (notice) {
+          recordExecutorError(notice, acpExecutorNoticeTail(next));
+          return;
+        }
+        if (isSingleLineWarningOrBlank(next) || isAcpExecutorPrefixText(next)) {
+          pendingControlText = next;
+          return;
+        }
+        pendingControlText = "";
+        emitText(next);
+        return;
+      }
+      emitText(delta);
     },
     thinkDelta(delta) {
       if (!delta) return;
@@ -7526,12 +7729,15 @@ function makeColdFirstTurnGuard(stream) {
       stream.toolStart(id, rawName, args, meta);
     },
     toolMeta(id, patch) {
+      sawTool = true;
       stream.toolMeta(id, patch);
     },
     toolUpdate(id, outputText) {
+      sawTool = true;
       stream.toolUpdate(id, outputText);
     },
     toolEnd(id, output, isError, known) {
+      sawTool = true;
       stream.toolEnd(id, output, isError, known);
     },
     mediaBlock(block) {
@@ -7557,7 +7763,7 @@ function makeColdFirstTurnGuard(stream) {
       stream.usageSummary(part);
     },
     split() {
-      if (heldText) flushHold();
+      flushHold();
       stream.split();
     },
     hasTrailingText() {
@@ -7581,37 +7787,90 @@ function makeColdFirstTurnGuard(stream) {
 }
 
 /**
- * Layer 3 recovery probe: runs only after a zero-work cold first turn.
- * Waits briefly for a late `config_option_update` and re-runs Layer 2 model
- * binding; returns true only if concrete protocol state changed (a newly
- * arrived model catalog or a completed model-binding RPC).
+ * Bounded zero-work recovery probe: waits only when a late catalog can matter,
+ * rebinds the exact original model/effort through the advertised protocol, and
+ * never falls back to a different concrete model.
  */
-async function tryColdFirstTurnRecovery({ turnEpoch, revBeforePrompt, readyBeforePrompt, syncedBeforePrompt, restoredModel, hadInitialModel }) {
-  if (abortRequested || sessionEpoch !== turnEpoch || !acpChild || !acpSessionId || acpReset) return false;
+async function tryAcpPreExecutionRecovery({
+  turnEpoch,
+  revBeforePrompt,
+  readyBeforePrompt,
+  syncedBeforePrompt,
+  restoredModel,
+  hadInitialModel,
+  thinkingWanted,
+  configRevision,
+  configCompleted,
+  forceRebind,
+  waitForLateCatalog,
+  bin,
+  zeroWorkStill,
+}) {
+  const sameTurn = () =>
+    !abortRequested &&
+    sessionEpoch === turnEpoch &&
+    acpConfigCommandRevision === configRevision &&
+    acpConfigCommandCompleted === configCompleted;
+  const live = () => sameTurn() && Boolean(acpChild) && Boolean(acpSessionId) && !acpReset;
+  if (!live()) return false;
   if (!acpModelsReady() && !acpSessionExpectsModels && !expectsAcpModelCatalog(undefined, currentModel)) return false;
+  const targetReady = () => acpModelsReady() && Boolean(resolveAcpOriginalModelTarget(restoredModel));
   let sawNewCatalog = acpModelCatalogRevision > revBeforePrompt || (!readyBeforePrompt && acpModelsReady());
-  if (!sawNewCatalog && ACP_COLD_RETRY_WAIT_MS > 0) {
+  if (ACP_COLD_RETRY_WAIT_MS > 0 && (!targetReady() || (!sawNewCatalog && waitForLateCatalog))) {
     sawNewCatalog = await waitForAcpModelsReady({
       timeoutMs: ACP_COLD_RETRY_WAIT_MS,
       epoch: turnEpoch,
-      minRevision: revBeforePrompt,
+      minRevision: targetReady() ? revBeforePrompt : acpModelCatalogRevision,
     });
   }
-  if (abortRequested || sessionEpoch !== turnEpoch || !acpChild || !acpSessionId || acpReset) return false;
-  if (!acpModelsReady()) return false;
+  if (!live()) return false;
+  if (!acpModelsReady() && !forceRebind) return false;
   if (sawNewCatalog) reconcileRestoredAcpModel(restoredModel, hadInitialModel);
-  const needsBinding = !syncedBeforePrompt || !isAcpServerModelValid() || acpModelNeedsPush();
-  if (!sawNewCatalog && !needsBinding) return false;
-  const pushed = await pushAcpModel({ force: true }).catch(() => false);
-  if (abortRequested || sessionEpoch !== turnEpoch || !acpChild) return false;
-  if (pushed) await pushAcpEffort().catch(() => undefined);
-  return Boolean(pushed || (sawNewCatalog && isAcpServerModelValid()));
+  if (!forceRebind) {
+    const needsBinding = !syncedBeforePrompt || !isAcpServerModelValid() || acpModelNeedsPush();
+    if (!sawNewCatalog && !needsBinding) return false;
+  }
+  const bindOriginal = async () => {
+    const target = resolveAcpOriginalModelTarget(restoredModel);
+    if (!target) return false;
+    const pushed = await enqueueConfigChange(async () => {
+      if (!live()) return false;
+      return pushAcpModel({ force: true, target, effortLevel: thinkingWanted });
+    }).catch(() => false);
+    if (!live()) return false;
+    return Boolean(pushed && acpTargetBindingConfirmed(target) && acpOriginalEffortConfirmed(thinkingWanted));
+  };
+  const zeroWorkClean = () => typeof zeroWorkStill !== "function" || zeroWorkStill();
+  if (acpModelsReady() && (await bindOriginal()) && zeroWorkClean()) return true;
+  if (!forceRebind || typeof bin !== "string" || typeof zeroWorkStill !== "function" || !zeroWorkStill()) return false;
+  const threadId = typeof nativeThreadId === "string" && nativeThreadId ? nativeThreadId : undefined;
+  const reattachQuiescent = () => acpBackgroundTools.size === 0 && !acpSwarmActive && pendingUiRequests.size === 0;
+  const canAttach =
+    threadId &&
+    acpSessionId === threadId &&
+    (Boolean(acpSessionCaps?.resume) || acpLoadSession) &&
+    reattachQuiescent() &&
+    acpPending.size === 0 &&
+    !acpEnsurePromise;
+  if (!canAttach || !live()) return false;
+  const promptCountBeforeReconnect = acpSessionPromptCount;
+  dropAcpPeer("ACP executor recovery reconnect", { markTurnDead: false });
+  let reattached;
+  try {
+    reattached = await ensureAcp(bin, { requireExistingThread: threadId, skipInitialModelPush: true });
+  } catch {
+    return false;
+  }
+  if (reattached !== threadId || acpSessionId !== threadId) return false;
+  acpSessionPromptCount = Math.max(acpSessionPromptCount, promptCountBeforeReconnect);
+  if (!sameTurn() || !zeroWorkStill() || !reattachQuiescent()) return false;
+  return Boolean((await bindOriginal()) && zeroWorkClean());
 }
 
 // ACP (Agent Client Protocol) JSON-RPC 2.0 over stdio — one prompt per call on
 // the persistent session; peer lifetime managed by ensureAcp/spawnAcp above.
 async function runAcpTurn(bin, promptText, images = [], turnEpoch = sessionEpoch) {
-  const acpId = await ensureAcp(bin);
+  let acpId = await ensureAcp(bin);
   let effectiveImages = outboundImageBlocks(images);
   // `session/cancel` only applies to a prompt already in flight — one sent
   // after the cancel starts fresh, so a turn aborted during negotiation must
@@ -7629,14 +7888,17 @@ async function runAcpTurn(bin, promptText, images = [], turnEpoch = sessionEpoch
   const stream = makeTurnStreamHelper(turnEpoch);
   const isColdFirstTurn = acpSessionPromptCount === 0;
   acpSessionPromptCount++;
-  let coldRetryDone = false;
-  const coldRestoredModel = currentModel;
-  const coldHadInitialModel = Boolean(pendingInitialModel);
+  let preflightRetryDone = false;
+  const restoredModelBeforePrompt = currentModel ? { ...currentModel } : currentModel;
+  const thinkingWantedBeforePrompt = acpThinkingWanted ?? (thinkingLevelSet ? thinkingLevel : acpEffortConfig?.currentValue ? acpCanonicalEffort(acpEffortConfig.currentValue) : undefined);
+  const configRevisionBeforePrompt = acpConfigCommandRevision;
+  const configCompletedBeforePrompt = acpConfigCommandCompleted;
+  const hadInitialModelBeforePrompt = Boolean(pendingInitialModel);
   const revBeforePrompt = acpModelCatalogRevision;
   const readyBeforePrompt = acpModelsReady();
   const syncedBeforePrompt = acpSessionModelsSynced && isAcpServerModelValid() && !acpModelNeedsPush();
-  const coldGuard = isColdFirstTurn ? makeColdFirstTurnGuard(stream) : undefined;
-  const activeStream = coldGuard || stream;
+  const turnGuard = makeAcpTurnGuard(stream);
+  const activeStream = turnGuard;
   primeQoderAcpTranscript(acpId);
   const deferred = {
     epoch: turnEpoch,
@@ -7684,6 +7946,46 @@ async function runAcpTurn(bin, promptText, images = [], turnEpoch = sessionEpoch
     if (agySteersWithPrompt()) {
       deferred.onSteer = notifySteer;
     }
+    const retrySamePrompt = () => {
+      if (preflightRetryDone || abortRequested || sessionEpoch !== turnEpoch || !acpChild || acpReset || queuedSteering.length > 0) return false;
+      preflightRetryDone = true;
+      turnGuard.resetAttempt();
+      acpStream = activeStream;
+      deferred.replyOpen = false;
+      activeSeq = ++deferred.promptSeq;
+      promptStartedAt = Date.now();
+      currentPrompt = acpPromptWatched(
+        acpId,
+        { sessionId: acpId, prompt: [{ type: "text", text: currentPromptText }, ...currentPromptImages] },
+        () => deferred.promptSeq !== activeSeq,
+      );
+      return true;
+    };
+    const tryRecovery = async ({ promptUsage, elapsedMs = 0, coldStructural = false, forceRebind = false }) => {
+      if (preflightRetryDone || abortRequested || sessionEpoch !== turnEpoch || !acpChild) return false;
+      const zeroWorkNow = () => (coldStructural ? turnGuard.isZeroWorkColdFailure(promptUsage, elapsedMs) : turnGuard.hasZeroWork(promptUsage));
+      if (!zeroWorkNow()) return false;
+      const recovered = await tryAcpPreExecutionRecovery({
+        turnEpoch,
+        revBeforePrompt,
+        readyBeforePrompt,
+        syncedBeforePrompt,
+        restoredModel: restoredModelBeforePrompt,
+        hadInitialModel: hadInitialModelBeforePrompt,
+        thinkingWanted: thinkingWantedBeforePrompt,
+        configRevision: configRevisionBeforePrompt,
+        configCompleted: configCompletedBeforePrompt,
+        forceRebind,
+        waitForLateCatalog: coldStructural,
+        bin,
+        zeroWorkStill: zeroWorkNow,
+      });
+      if (recovered && acpSessionId) {
+        acpId = acpSessionId;
+        deferred.acpId = acpSessionId;
+      }
+      return recovered;
+    };
     for (;;) {
       const step = await Promise.race([
         currentPrompt.then(
@@ -7696,9 +7998,8 @@ async function runAcpTurn(bin, promptText, images = [], turnEpoch = sessionEpoch
         if (abortRequested || sessionEpoch !== turnEpoch || !acpChild || pendingUiRequests.size > 0) continue;
         const nextSteer = dequeueNextTurn();
         if (!nextSteer) continue;
-        coldGuard?.flushHold();
-        acpStream = stream;
-        coldRetryDone = true;
+        turnGuard.flushHold();
+        preflightRetryDone = true;
         emitTurn({
           type: "queue_update",
           steering: queuedSteering.map((q) => q.text),
@@ -7734,9 +8035,8 @@ async function runAcpTurn(bin, promptText, images = [], turnEpoch = sessionEpoch
         // Retry the same user turn without image blocks; the daemon's message
         // text already carries the authoritative local paths, so no context dies.
         if (currentPromptImageCount > 0 && isImageUnsupportedError(step.err)) {
-          coldGuard?.flushHold();
-          acpStream = stream;
-          coldRetryDone = true;
+          turnGuard.flushHold();
+          preflightRetryDone = true;
           currentPromptImages = [];
           currentPromptImageCount = 0;
           activeSeq = ++deferred.promptSeq;
@@ -7748,76 +8048,37 @@ async function runAcpTurn(bin, promptText, images = [], turnEpoch = sessionEpoch
           );
           continue;
         }
-        if (
-          isColdFirstTurn &&
-          !coldRetryDone &&
-          !abortRequested &&
-          sessionEpoch === turnEpoch &&
-          acpChild &&
-          coldGuard?.isZeroWorkColdFailure(undefined, Date.now() - promptStartedAt)
-        ) {
-          const recovered = await tryColdFirstTurnRecovery({
-            turnEpoch,
-            revBeforePrompt,
-            readyBeforePrompt,
-            syncedBeforePrompt,
-            restoredModel: coldRestoredModel,
-            hadInitialModel: coldHadInitialModel,
-          });
-          if (recovered) {
-            coldRetryDone = true;
-            coldGuard.discardAndDisable();
-            acpStream = stream;
-            deferred.replyOpen = false;
-            activeSeq = ++deferred.promptSeq;
-            promptStartedAt = Date.now();
-            currentPrompt = acpPromptWatched(
-              acpId,
-              { sessionId: acpId, prompt: [{ type: "text", text: currentPromptText }, ...currentPromptImages] },
-              () => deferred.promptSeq !== activeSeq,
-            );
-            continue;
-          }
+        const errorText = step.err instanceof Error ? step.err.message : String(step.err || "");
+        if (!abortRequested && isAcpModelExecutorErrorText(errorText)) {
+          const recovered = await tryRecovery({ forceRebind: true });
+          if (recovered && retrySamePrompt()) continue;
+          throw acpModelExecutorFailureError();
         }
-        coldGuard?.flushHold();
-        acpStream = stream;
+        if (!abortRequested && isColdFirstTurn && turnGuard.isZeroWorkColdFailure(undefined, Date.now() - promptStartedAt)) {
+          const recovered = await tryRecovery({
+            elapsedMs: Date.now() - promptStartedAt,
+            coldStructural: true,
+          });
+          if (recovered && retrySamePrompt()) continue;
+        }
+        turnGuard.flushHold();
         throw step.err;
       }
       const attemptStop = abortRequested ? "aborted" : ACP_STOP_REASONS[step.result?.stopReason] || "stop";
-      if (
-        isColdFirstTurn &&
-        !coldRetryDone &&
-        !abortRequested &&
-        attemptStop === "stop" &&
-        sessionEpoch === turnEpoch &&
-        acpChild &&
-        coldGuard?.isZeroWorkColdFailure(step.result?.usage, Date.now() - promptStartedAt)
-      ) {
-        const recovered = await tryColdFirstTurnRecovery({
-          turnEpoch,
-          revBeforePrompt,
-          readyBeforePrompt,
-          syncedBeforePrompt,
-          restoredModel: coldRestoredModel,
-          hadInitialModel: coldHadInitialModel,
-        });
-        if (recovered) {
-          coldRetryDone = true;
-          coldGuard.discardAndDisable();
-          acpStream = stream;
-          deferred.replyOpen = false;
-          activeSeq = ++deferred.promptSeq;
-          promptStartedAt = Date.now();
-          currentPrompt = acpPromptWatched(
-            acpId,
-            { sessionId: acpId, prompt: [{ type: "text", text: currentPromptText }, ...currentPromptImages] },
-            () => deferred.promptSeq !== activeSeq,
-          );
-          continue;
-        }
+      if (!abortRequested && turnGuard.executorFailureText()) {
+        const recovered = await tryRecovery({ promptUsage: step.result?.usage, forceRebind: true });
+        if (recovered && retrySamePrompt()) continue;
+        throw acpModelExecutorFailureError();
       }
-      coldGuard?.flushHold();
-      acpStream = stream;
+      if (!abortRequested && attemptStop === "stop" && isColdFirstTurn && turnGuard.isZeroWorkColdFailure(step.result?.usage, Date.now() - promptStartedAt)) {
+        const recovered = await tryRecovery({
+          promptUsage: step.result?.usage,
+          elapsedMs: Date.now() - promptStartedAt,
+          coldStructural: true,
+        });
+        if (recovered && retrySamePrompt()) continue;
+      }
+      turnGuard.flushHold();
       res = step.result;
       break;
     }
@@ -7864,7 +8125,7 @@ async function runAcpTurn(bin, promptText, images = [], turnEpoch = sessionEpoch
     if (aborted) clearAcpBackground();
     syncBackgroundWatch();
   } catch (err) {
-    coldGuard?.flushHold();
+    turnGuard.flushHold();
     const aborted = abortRequested && !steerInterrupt;
     if (pendingUiRequests.size > 0 && !abortRequested) acpNotify("session/cancel", { sessionId: acpId });
     clearAcpBackground();
@@ -8283,7 +8544,7 @@ async function handleCommand(cmd) {
       });
       return { cancelled: false };
     case "set_model": {
-      return enqueueConfigChange(async (opEpoch) => {
+      return enqueueUserConfigChange(async (opEpoch) => {
         if (sessionChange) await sessionChange.catch(() => undefined);
         if (closed || sessionEpoch !== opEpoch) throw new Error("Session changed while updating model");
         pendingInitialModel = undefined;
@@ -8380,7 +8641,7 @@ async function handleCommand(cmd) {
       });
     }
     case "set_thinking_level": {
-      return enqueueConfigChange(async (opEpoch) => {
+      return enqueueUserConfigChange(async (opEpoch) => {
         if (sessionChange) await sessionChange.catch(() => undefined);
         if (closed || sessionEpoch !== opEpoch) throw new Error("Session changed while updating thinking level");
         if (driver === "acp") {
@@ -8419,7 +8680,7 @@ async function handleCommand(cmd) {
       });
     }
     case "set_model_config":
-      return enqueueConfigChange(async (opEpoch) => {
+      return enqueueUserConfigChange(async (opEpoch) => {
         if (sessionChange) await sessionChange.catch(() => undefined);
         if (closed || sessionEpoch !== opEpoch) throw new Error("Session changed while updating model config");
         if (driver === "codex") {

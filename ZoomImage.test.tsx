@@ -354,7 +354,7 @@ test("the stage lightbox centers single and gallery photos strictly at window ce
 
   const topbar = single.layout("id:zoom-stage-topbar")!;
   const bottomPill = single.layout("id:zoom-controls")!;
-  expect(topbar.height).toBe(51);
+  expect(topbar.height).toBe(48);
   expect(singleFrame.y).toBeGreaterThanOrEqual(topbar.y + topbar.height);
   expect(singleFrame.y + singleFrame.height).toBeLessThanOrEqual(bottomPill.y);
 

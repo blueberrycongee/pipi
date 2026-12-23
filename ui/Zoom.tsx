@@ -78,10 +78,10 @@ export function isZoomOpen() {
 
 /**
  * Top inset of the floating stage header bar:
- * - macOS: `SHEET_INSET` (`7pt`) so the `44pt` content strip (`51pt` total) aligns every HUD control
- *   to `stripLine(7) = 29pt`, matching the native traffic lights.
+ * - macOS: `SHEET_INSET` (`0pt`) so the `48pt` content strip aligns every HUD control
+ *   to `stripLine(0) = 24pt`, matching the native traffic lights.
  * - Windows / Linux CSD: `titleBarArea().height` so controls sit cleanly below native caption buttons.
- * - Linux SSD (`height === 0`): `SHEET_INSET` (`7pt`), reclaiming all dead top space.
+ * - Linux SSD (`height === 0`): `SHEET_INSET` (`0pt`), reclaiming all dead top space.
  */
 export function zoomStageTopPadding(): number {
   if (platform.os === "macos") return SHEET_INSET;

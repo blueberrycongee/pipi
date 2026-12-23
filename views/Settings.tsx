@@ -4414,7 +4414,7 @@ function SettingsNav(props: {
   const isSearching = () => props.searchQuery().trim().length > 0;
   const navTopInset = () => {
     if (!platform.desktop) return Math.max(44, paneTopInset() + 36);
-    if (platform.os === "macos") return 44;
+    if (platform.os === "macos") return 40;
     if (titleBarArea().left > 0) return effectiveTitleBarBottom();
     if (compactLayout()) return nonMacTitleBarTopPadding(12);
     return 12;
@@ -4855,7 +4855,7 @@ export function Settings() {
               testID="settings-content-titlebar"
               desktop={{ windowDrag: true }}
               class="shrink-0"
-              style={{ height: Math.max(40, nonMacTitleBarHeight()) }}
+              style={{ height: Math.max(36, nonMacTitleBarHeight()) }}
             />
             <ViewDeck active={activePane()} panes={panes} />
           </View>

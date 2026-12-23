@@ -105,7 +105,7 @@ test("stepSidebarDrag snaps full <-> 92pt rail <-> hidden with exact 18pt hyster
   expect(stepSidebarDrag("full", -36, floor)).toEqual({ mode: "hidden", width: 0 });
 });
 
-test("92pt rail renders ONLY Super Agents with 76x78pt tiles, 44pt avatars, clean 51pt traffic-light header, and quiet footer", async () => {
+test("92pt rail renders ONLY Super Agents with 76x78pt tiles, 44pt avatars, clean 48pt traffic-light header, and quiet footer", async () => {
   const now = Date.now();
   const app = await launchRail(
     "multi",
@@ -124,9 +124,9 @@ test("92pt rail renders ONLY Super Agents with 76x78pt tiles, 44pt avatars, clea
   const railBox = app.layout("id:sidebar-container")!;
   expect(railBox.width).toBe(SIDEBAR_RAIL_WIDTH);
 
-  // Top 51pt (44 + 7) drag strip carries zero collapse/expand button.
+  // Top 48pt drag strip carries zero collapse/expand button.
   const titlebar = app.layout("id:sidebar-rail-titlebar")!;
-  expect(titlebar.height).toBe(51);
+  expect(titlebar.height).toBe(48);
   expect(app.count("label:Hide sidebar")).toBe(0);
 
   // Super Agent tiles measure 76x78pt with 44pt circular avatars, unread badge, and working wash.

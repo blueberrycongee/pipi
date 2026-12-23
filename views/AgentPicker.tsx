@@ -477,7 +477,7 @@ export function CompareDialog() {
           desktop={{ windowDrag: true }}
           class="shrink-0 flex-row items-center gap-2 border-b-[0.5px] border-hairline"
           style={{
-            height: Math.max(52, effectiveTitleBarBottom()),
+            height: effectiveTitleBarBottom(),
             paddingTop: paneTopInset(),
             paddingBottom: Math.max(0, effectiveTitleBarBottom() - TITLE_BAR_HEIGHT - paneTopInset()),
             paddingLeft: stageLeftInset(),

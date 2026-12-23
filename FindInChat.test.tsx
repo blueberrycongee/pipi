@@ -169,10 +169,10 @@ test("Super Agent: FindBar sits strictly below PersonaHeader and matches pip-bub
   await app.keyboard.press("mod+f");
   await app.waitFor("id:find-bar");
 
-  // FindBar top must sit at or below topVeilHeight(true) (99pt) so PersonaHeader is never obscured.
+  // FindBar top must sit at or below topVeilHeight(true) (94pt) so PersonaHeader is never obscured.
   const barBox = app.layout("id:find-bar")!;
   expect(barBox).toBeTruthy();
-  expect(barBox.y).toBeGreaterThanOrEqual(99);
+  expect(barBox.y).toBeGreaterThanOrEqual(94);
 
   // Query appearing in only one bubble of the multi-bubble reply matches 1 / 1 (never duplicated via fullText).
   await app.type("id:find-in-chat-input", "const answer = 42;");
@@ -228,7 +228,7 @@ test("GroupChat: mod+f finds messages, positions below header, and Escape closes
   await app.keyboard.press("mod+f");
   await app.waitFor("id:find-bar");
   const barBox = app.layout("id:find-bar")!;
-  expect(barBox.y).toBeGreaterThanOrEqual(99);
+  expect(barBox.y).toBeGreaterThanOrEqual(94);
 
   await app.type("id:find-in-chat-input", "deploy-beacon-01");
   await app.waitUntil(() => findCountText(app) === "1 / 2", { timeout: 3000 });

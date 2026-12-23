@@ -13,6 +13,16 @@ Format guidelines for contributors and agents are defined in `AGENTS.md` (`## Re
 
 ### Fixed
 
+## v0.3.26 (2026-12-23)
+
+### Improved
+
+- **Elevated desktop top bar**: Lifted the macOS traffic lights, floating toolbar controls, sidebar headers, and secondary page headers onto a cleaner, unified 48pt top bar so controls sit closer to the window corner and stay aligned across every desktop view.
+
+### Fixed
+
+- **Reliable model recovery in active ACP sessions**: Prevented Antigravity and other ACP sessions from surfacing pre-execution model lookup errors as normal replies after network disruptions—pipi now cleanly rebinds or reconnects the original session and model once without silently switching models, or reports a clear failure message if recovery is unavailable.
+
 ## v0.3.25 (2026-12-20)
 
 ### New

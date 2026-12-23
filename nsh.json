@@ -1,8 +1,8 @@
 {
   "name": "pipi",
   "id": "dev.pipi.app",
-  "version": "0.3.25",
-  "build": 119,
+  "version": "0.3.26",
+  "build": 120,
   "icon": "icon.png",
   "theme": "theme.json",
   "schemes": ["pipi"],
@@ -14,7 +14,7 @@
   "window": {
     "title": "pipi",
     "defaultSize": { "width": 1180, "height": 780 },
-    "titleBar": { "style": "hidden", "height": 44, "controlsOffset": { "x": 16, "y": 22.5 } }
+    "titleBar": { "style": "hidden", "height": 48, "controlsOffset": { "x": 16, "y": 17.5 } }
   },
   "tailwind": {
     "fontSize": {

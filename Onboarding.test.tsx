@@ -202,7 +202,7 @@ test("the onboarding title strip is a window drag region with controls still cli
   await app.waitFor("id:onboarding-root");
   const bar = app.layout("id:onboarding-titlebar");
   expect(bar?.y).toBe(0);
-  expect(bar?.height).toBe(51);
+  expect(bar?.height).toBe(48);
   expect(app.count("id:onboarding-skip")).toBe(1);
   await app.press("id:onboarding-skip");
   await app.waitUntil(() => app.count("id:onboarding-root") === 0);
@@ -224,14 +224,14 @@ test("switching between clean and wallpaper skins during onboarding keeps top ba
 
   const clean = snap();
   expect(clean.bar.y).toBe(0);
-  expect(clean.bar.height).toBe(51);
+  expect(clean.bar.height).toBe(48);
 
   await app.press("id:onboarding-backdrop-jelly");
   await app.waitUntil(() => JSON.parse(app.storage()["pipi.prefs.v1"]).wallpaper?.preset === "jelly");
 
   const jelly = snap();
   expect(jelly.bar.y).toBe(0);
-  expect(jelly.bar.height).toBe(51);
+  expect(jelly.bar.height).toBe(48);
   expect(Math.abs(jelly.welcome.y - clean.welcome.y)).toBeLessThan(0.5);
   expect(Math.abs(jelly.steps.y - clean.steps.y)).toBeLessThan(0.5);
   expect(Math.abs(jelly.skip.y - clean.skip.y)).toBeLessThan(0.5);

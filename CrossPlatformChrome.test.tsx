@@ -10,8 +10,8 @@ import { expect, open, test, type App, type ViewLayout } from "nsh/test";
 type Os = "macos" | "windows" | "linux";
 type Area = { left: number; right: number; height: number };
 
-const MACOS_AREA: Area = { left: 78, right: 0, height: 44 };
-const WIN11_AREA: Area = { left: 0, right: 138, height: 44 };
+const MACOS_AREA: Area = { left: 78, right: 0, height: 48 };
+const WIN11_AREA: Area = { left: 0, right: 138, height: 48 };
 const LINUX_CSD_RIGHT: Area = { left: 0, right: 108, height: 58 };
 const LINUX_CSD_LEFT: Area = { left: 108, right: 0, height: 58 };
 const LINUX_SSD: Area = { left: 0, right: 0, height: 0 };
@@ -105,17 +105,17 @@ async function openGroupInspector(app: App) {
   await app.wait(100);
 }
 
-test("macOS baseline preserves symmetric inspector headers, 44pt SettingsNav, and 51pt SidebarRail", async () => {
+test("macOS baseline preserves symmetric inspector headers, 40pt SettingsNav, and 48pt SidebarRail", async () => {
   const app = await launch({ os: "macos", area: MACOS_AREA });
 
-  // Super Agent inspector: symmetric × on left, Edit on right, centered at stripLine (29pt).
+  // Super Agent inspector: symmetric × on left, Edit on right, centered at stripLine (24pt).
   await openPipInspector(app);
   await app.waitFor("id:persona-inspector-docked");
   const docked = box(app, "id:persona-inspector-docked");
   const close = box(app, "id:persona-inspector-close");
   const edit = box(app, "id:agent-settings-edit-toggle");
-  near(close.y + close.height / 2, 29);
-  near(edit.y + edit.height / 2, 29);
+  near(close.y + close.height / 2, 24);
+  near(edit.y + edit.height / 2, 24);
   near(close.x - docked.x, 12);
   near(docked.x + docked.width - (edit.x + edit.width), 12);
   expect(edit.x - (close.x + close.width)).toBeGreaterThan(140);
@@ -126,26 +126,26 @@ test("macOS baseline preserves symmetric inspector headers, 44pt SettingsNav, an
   const groupDocked = box(app, "id:group-info-drawer-docked");
   const groupClose = box(app, "id:group-drawer-close");
   const groupTitle = box(app, "id:group-drawer-title");
-  near(groupClose.y + groupClose.height / 2, 29);
+  near(groupClose.y + groupClose.height / 2, 24);
   near(groupTitle.x + groupTitle.width / 2, groupDocked.x + groupDocked.width / 2, 3);
 
-  // SettingsNav stays 44pt in both wide and compact windows; content top bar stays 40pt.
+  // SettingsNav stays 40pt in both wide and compact windows; content top bar stays 36pt.
   await app.keyboard.press("mod+,");
   await app.waitFor("id:settings-nav-titlebar");
-  near(box(app, "id:settings-nav-titlebar").height, 44);
-  near(box(app, "id:settings-content-titlebar").height, 40);
+  near(box(app, "id:settings-nav-titlebar").height, 40);
+  near(box(app, "id:settings-content-titlebar").height, 36);
   await app.setViewport(680, 700);
   await app.wait(140);
-  near(box(app, "id:settings-nav-titlebar").height, 44);
+  near(box(app, "id:settings-nav-titlebar").height, 40);
   await app.keyboard.press("escape");
   await app.waitUntil(() => app.count("id:settings-modal-panel") === 0);
 
-  // SidebarRail stays 51pt.
+  // SidebarRail stays 48pt.
   await app.setViewport(1180, 780);
   await app.wait(100);
   await app.keyboard.press("mod+b");
   await app.waitFor("id:sidebar-rail-titlebar");
-  near(box(app, "id:sidebar-rail-titlebar").height, 51);
+  near(box(app, "id:sidebar-rail-titlebar").height, 48);
 }, 60000);
 
 test("Windows 11 inspector uses left-clustered single row and clears ghost right padding across Docked ↔ Overlay transitions", async () => {
@@ -157,8 +157,8 @@ test("Windows 11 inspector uses left-clustered single row and clears ghost right
   const docked = box(app, "id:persona-inspector-docked");
   const close = box(app, "id:persona-inspector-close");
   const edit = box(app, "id:agent-settings-edit-toggle");
-  near(close.y + close.height / 2, 29);
-  near(edit.y + edit.height / 2, 29);
+  near(close.y + close.height / 2, 24);
+  near(edit.y + edit.height / 2, 24);
   near(close.x - docked.x, 12);
   near(edit.x - (close.x + close.width), 8);
   expect(edit.x + edit.width).toBeLessThanOrEqual(1180 - WIN11_AREA.right - 8 + 1);
@@ -190,7 +190,7 @@ test("Windows 11 inspector uses left-clustered single row and clears ghost right
   const groupDocked = box(app, "id:group-info-drawer-docked");
   const groupClose = box(app, "id:group-drawer-close");
   const groupTitle = box(app, "id:group-drawer-title");
-  near(groupClose.y + groupClose.height / 2, 29);
+  near(groupClose.y + groupClose.height / 2, 24);
   near(groupClose.x - groupDocked.x, 12);
   near(groupTitle.x - (groupClose.x + groupClose.width), 10);
   expect(groupTitle.x + groupTitle.width).toBeLessThanOrEqual(1180 - WIN11_AREA.right - 8 + 1);
@@ -284,14 +284,14 @@ test("Windows 11 split GroupChat enforces forceOverlay and clamps GroupHeaderIde
 test("Windows 11 AgentSpace StageHeader (680px), CompareDialog, and SettingsNav stay collision-free", async () => {
   const app = await launch({ os: "windows", area: WIN11_AREA, width: 1180, height: 780 });
 
-  // SettingsNav wide = 12pt, content titlebar = 44pt; compact = 44pt.
+  // SettingsNav wide = 12pt, content titlebar = 48pt; compact = 48pt.
   await app.keyboard.press("mod+,");
   await app.waitFor("id:settings-nav-titlebar");
   near(box(app, "id:settings-nav-titlebar").height, 12);
-  near(box(app, "id:settings-content-titlebar").height, 44);
+  near(box(app, "id:settings-content-titlebar").height, 48);
   await app.setViewport(680, 700);
   await app.wait(140);
-  near(box(app, "id:settings-nav-titlebar").height, 44);
+  near(box(app, "id:settings-nav-titlebar").height, 48);
   await app.keyboard.press("escape");
   await app.waitUntil(() => app.count("id:settings-modal-panel") === 0);
 
@@ -302,7 +302,7 @@ test("Windows 11 AgentSpace StageHeader (680px), CompareDialog, and SettingsNav 
   await app.waitFor("id:compare-stage-header");
   const compareHeader = box(app, "id:compare-stage-header");
   const compareTitle = box(app, "id:compare-stage-header >> text:Compare Agents");
-  near(compareHeader.height, 52);
+  near(compareHeader.height, 48);
   expect(compareTitle.x + compareTitle.width).toBeLessThanOrEqual(760 - WIN11_AREA.right - 12 + 1);
   await app.keyboard.press("escape");
   await app.waitUntil(() => app.count("id:compare-stage-header") === 0);
@@ -328,35 +328,35 @@ test("Windows 11 AgentSpace StageHeader (680px), CompareDialog, and SettingsNav 
   expect(revealBtn.x + revealBtn.width).toBeLessThanOrEqual(680 - WIN11_AREA.right - 16 + 1);
 }, 60000);
 
-test("Linux CSD right-controls (58pt/108pt) locks inspector vertical center to 29pt and sets SettingsNav 12pt/58pt", async () => {
+test("Linux CSD right-controls (58pt/108pt) locks inspector vertical center to 24pt and sets SettingsNav 12pt/58pt", async () => {
   const app = await launch({ os: "linux", area: LINUX_CSD_RIGHT, width: 1180, height: 780 });
 
-  // Super Agent inspector: 58pt header, paddingBottom=7 locks button midpoints to 29.0pt (zero 3.5pt drop).
+  // Super Agent inspector: 58pt header, paddingBottom=10 locks button midpoints to 24.0pt.
   await openPipInspector(app);
   await app.waitFor("id:persona-inspector-docked");
   near(box(app, "id:persona-inspector-header").height, 58);
   const close = box(app, "id:persona-inspector-close");
   const edit = box(app, "id:agent-settings-edit-toggle");
-  near(close.y + close.height / 2, 29);
-  near(edit.y + edit.height / 2, 29);
+  near(close.y + close.height / 2, 24);
+  near(edit.y + edit.height / 2, 24);
   near(edit.x - (close.x + close.width), 8);
   expect(edit.x + edit.width).toBeLessThanOrEqual(1180 - LINUX_CSD_RIGHT.right - 8 + 1);
 
-  // GroupChat inspector: 58pt header, close midpoint 29.0pt, left-clustered clearing 108pt captions.
+  // GroupChat inspector: 58pt header, close midpoint 24.0pt, left-clustered clearing 108pt captions.
   await openGroupInspector(app);
   await app.waitFor("id:group-info-drawer-docked");
   near(box(app, "id:group-drawer-header").height, 58);
   const groupClose = box(app, "id:group-drawer-close");
   const groupTitle = box(app, "id:group-drawer-title");
-  near(groupClose.y + groupClose.height / 2, 29);
+  near(groupClose.y + groupClose.height / 2, 24);
   expect(groupTitle.x + groupTitle.width).toBeLessThanOrEqual(1180 - LINUX_CSD_RIGHT.right - 8 + 1);
 
-  // CompareDialog: 58pt header, back button vertically centered on 29.0pt.
+  // CompareDialog: 58pt header, back button vertically centered on 24.0pt.
   await app.keyboard.press("mod+shift+o");
   await app.waitFor("id:compare-stage-header");
   near(box(app, "id:compare-stage-header").height, 58);
   const compareBack = box(app, "id:compare-back");
-  near(compareBack.y + compareBack.height / 2, 29);
+  near(compareBack.y + compareBack.height / 2, 24);
   await app.keyboard.press("escape");
   await app.waitUntil(() => app.count("id:compare-stage-header") === 0);
 
@@ -370,7 +370,7 @@ test("Linux CSD right-controls (58pt/108pt) locks inspector vertical center to 2
   near(box(app, "id:settings-nav-titlebar").height, 58);
 }, 60000);
 
-test("Linux CSD left-controls (58pt/108pt) keeps symmetric inspector on 29pt axis and 58pt SettingsNav", async () => {
+test("Linux CSD left-controls (58pt/108pt) keeps symmetric inspector on 24pt axis and 58pt SettingsNav", async () => {
   const app = await launch({ os: "linux", area: LINUX_CSD_LEFT, width: 1180, height: 780 });
 
   await openPipInspector(app);
@@ -379,8 +379,8 @@ test("Linux CSD left-controls (58pt/108pt) keeps symmetric inspector on 29pt axi
   const close = box(app, "id:persona-inspector-close");
   const edit = box(app, "id:agent-settings-edit-toggle");
   near(box(app, "id:persona-inspector-header").height, 58);
-  near(close.y + close.height / 2, 29);
-  near(edit.y + edit.height / 2, 29);
+  near(close.y + close.height / 2, 24);
+  near(edit.y + edit.height / 2, 24);
   near(docked.x + docked.width - (edit.x + edit.width), 12);
 
   await app.keyboard.press("mod+,");
@@ -400,9 +400,9 @@ test("Linux SSD (0/0/0) eliminates ghost padding, keeps symmetric inspector, and
   const docked = box(app, "id:persona-inspector-docked");
   const close = box(app, "id:persona-inspector-close");
   const edit = box(app, "id:agent-settings-edit-toggle");
-  near(box(app, "id:persona-inspector-header").height, 51);
-  near(close.y + close.height / 2, 29);
-  near(edit.y + edit.height / 2, 29);
+  near(box(app, "id:persona-inspector-header").height, 48);
+  near(close.y + close.height / 2, 24);
+  near(edit.y + edit.height / 2, 24);
   near(docked.x + docked.width - (edit.x + edit.width), 12);
 
   // Close inspector and verify TopChrome has zero ghost right padding.
@@ -411,11 +411,11 @@ test("Linux SSD (0/0/0) eliminates ghost padding, keeps symmetric inspector, and
   const panelBtn = box(app, "id:top-chrome-persona-panel");
   near(1180 - (panelBtn.x + panelBtn.width), 12, 2);
 
-  // SettingsNav stays 12pt in both wide and narrow windows; content titlebar is 40pt.
+  // SettingsNav stays 12pt in both wide and narrow windows; content titlebar is 36pt.
   await app.keyboard.press("mod+,");
   await app.waitFor("id:settings-nav-titlebar");
   near(box(app, "id:settings-nav-titlebar").height, 12);
-  near(box(app, "id:settings-content-titlebar").height, 40);
+  near(box(app, "id:settings-content-titlebar").height, 36);
   await app.setViewport(680, 700);
   await app.wait(140);
   near(box(app, "id:settings-nav-titlebar").height, 12);

@@ -439,7 +439,7 @@ export function AgentSettingsTab(props: {
       <If when={isActive() && editing()}>
         <Overlay onCancel={cancelEditing} class="pointer-events-none" />
       </If>
-      {/* Top chrome row: symmetric × / Edit on macOS & SSD, left-clustered × + Edit clearing native − □ × on Win11 & Linux CSD right, aligned to stripLine (29pt). */}
+      {/* Top chrome row: symmetric × / Edit on macOS & SSD, left-clustered × + Edit clearing native − □ × on Win11 & Linux CSD right, aligned to stripLine (24pt). */}
       <View
         testID="persona-inspector-header"
         desktop={{ windowDrag: true }}

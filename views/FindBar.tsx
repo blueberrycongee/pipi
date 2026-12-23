@@ -111,7 +111,7 @@ export function resetFindTargets() {
 
 /**
  * Exact top offset for `FindBar` so it clears top chrome, traffic lights / CSD bars,
- * `SessionPill`, `PersonaHeader` (83pt), `GroupHeaderIdentity` (95pt), and the 99pt wallpaper band.
+ * `SessionPill`, `PersonaHeader` (78pt), `GroupHeaderIdentity` (90pt), and the 94pt wallpaper band.
  */
 export function findBarTop(personaOrGroup: boolean): number {
   if (!platform.desktop) return topBarHeight() + 8;

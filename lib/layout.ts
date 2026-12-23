@@ -95,11 +95,11 @@ export const cappedFontScale = (max: number) => Math.min(Math.max(fontScale(), 1
 /**
  * Uniform top vertical baseline inset in points shared by the full-bleed main
  * canvas, title strip, onboarding header, sidebar header, and native window
- * controls. Keeping this constant 7pt baseline across both default and
- * wallpaper surfaces pins every top control to the same `stripLine` (`29pt`
+ * controls. Keeping this constant 0pt baseline across both default and
+ * wallpaper surfaces pins every top control to the same `stripLine` (`24pt`
  * from the window top) so switching skins never shifts any top chrome.
  */
-export const SHEET_INSET = 7;
+export const SHEET_INSET = 0;
 
 /**
  * The app title bar's height in points — nsh.json's `window.titleBar.height`.
@@ -110,7 +110,7 @@ export const SHEET_INSET = 7;
  * center) — a number nothing in the layout may follow, or the strip grows
  * under the pills and undoes the alignment.
  */
-export const TITLE_BAR_HEIGHT = 44;
+export const TITLE_BAR_HEIGHT = 48;
 
 /** Mobile top bar clearance under the system safe area for floating Liquid Glass chrome. */
 export const MOBILE_TOP_BAR_HEIGHT = 56;
@@ -120,7 +120,7 @@ const TRAFFIC_LIGHT_RADIUS = 6.5;
 
 /**
  * The horizontal line the title strip's contents sit on, measured from the
- * window's top edge: `SHEET_INSET` plus half the strip (`29pt`).
+ * window's top edge: `SHEET_INSET` plus half the strip (`24pt`).
  * Everything at the window's top — tab pills, the sidebar's hide button, the
  * onboarding header, the traffic lights — centers on this one constant line
  * regardless of wallpaper. Pure on purpose: the strip's height is the app's
@@ -131,7 +131,7 @@ export const stripLine = (sheetInset = SHEET_INSET) => sheetInset + TITLE_BAR_HE
 
 /**
  * The `controlsOffset` that centers macOS's traffic lights on the strip's
- * constant line (`{ x: 16, y: 22.5 }` for `SHEET_INSET`). `x` is nsh.json's 16
+ * constant line (`{ x: 16, y: 17.5 }` for `SHEET_INSET`). `x` is nsh.json's 16
  * — the runtime takes the pair whole, so it is repeated here.
  */
 export const trafficLightsOffset = (sheetInset = SHEET_INSET) => ({
@@ -151,15 +151,15 @@ export const nativeTitleBarHeight = (os: string, sheetInset = SHEET_INSET) =>
 /**
  * Top offset of the title strip inside the main pane container. Because the
  * main pane always runs full-bleed from `y = 0` regardless of wallpaper, the
- * strip always carries `SHEET_INSET` (`7pt`) so its controls stay on the exact
- * same `stripLine` (`29pt`).
+ * strip always carries `SHEET_INSET` (`0pt`) so its controls stay on the exact
+ * same `stripLine` (`24pt`).
  */
 export const paneTopInset = () => SHEET_INSET;
 
 /**
  * The pane's top bar height measured from the top of the main pane container:
- * `TITLE_BAR_HEIGHT` plus `paneTopInset()` (`51pt`) on desktop so content
- * clears the constant `stripLine` (`29pt`), or the system safe-area top inset
+ * `TITLE_BAR_HEIGHT` plus `paneTopInset()` (`48pt`) on desktop so content
+ * clears the constant `stripLine` (`24pt`), or the system safe-area top inset
  * plus thumb-sized floating chrome clearance on mobile.
  */
 export const topBarHeight = () => {
@@ -195,8 +195,8 @@ export function centeredBoxLeftInSafeSpan(paneWidth: number, contentWidth: numbe
 }
 
 /** Top scroll-veil height above coding and persona transcripts (before pane inset / safe area). */
-export const VEIL_HEIGHT_CODING = 56;
-export const VEIL_HEIGHT_PERSONA = platform.desktop ? 92 : 84;
+export const VEIL_HEIGHT_CODING = 58;
+export const VEIL_HEIGHT_PERSONA = platform.desktop ? 94 : 84;
 
 /** Total height of the top scroll veil in points, including desktop pane inset or mobile safe area. */
 export const topVeilHeight = (persona: boolean) =>

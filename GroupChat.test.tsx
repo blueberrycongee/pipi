@@ -643,7 +643,7 @@ test("group top chrome shares the primary 12px grid, reveals its hover bar, and 
 
   await app.hover("id:group-top-chrome-strip");
   await app.waitFor("id:group-top-chrome-hover-bar-active");
-  expect(app.layout("id:group-top-chrome-hover-bar-active")!.height).toBe(51);
+  expect(app.layout("id:group-top-chrome-hover-bar-active")!.height).toBe(48);
 
   await app.press("id:group-split-toggle");
   await app.waitFor("id:split-pane");

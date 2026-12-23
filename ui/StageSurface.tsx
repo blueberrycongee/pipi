@@ -1,7 +1,8 @@
 import { computed, platform, signal, Text, untracked, View } from "nsh";
 import type { JSX, ViewStyle } from "nsh";
 import { Button as BaseButton } from "nsh/base";
-import { centeredBoxLeftInSafeSpan, compactLayout, paneTopInset, titleBarArea, titleBarRightPadding } from "../lib/layout";
+import { centeredBoxLeftInSafeSpan, compactLayout, paneTopInset, TITLE_BAR_HEIGHT, titleBarArea, titleBarRightPadding } from "../lib/layout";
+import { effectiveTitleBarBottom } from "../lib/platform-chrome";
 import { glassDuringResize } from "../lib/resize";
 import { tr } from "../lib/i18n";
 import { sidebarOpen, wallpaper } from "../store/prefs";
@@ -73,7 +74,7 @@ export function StageBackButton(props: { label?: string; shortcutHint?: string; 
 }
 
 /**
- * Shared stage header: a 52pt content row below the standard pane inset, window-drag
+ * Shared stage header: aligned on the desktop `stripLine` (`48pt`), window-drag
  * everywhere except inside its interactive slots, with platform caption buttons avoided.
  */
 const STAGE_CENTER_SAFE_GAP = 8;
@@ -91,6 +92,10 @@ export function StageHeader(props: {
   const leftInset = () =>
     props.avoidTrafficLights !== false && (!sidebarOpen() || compactLayout()) && titleBarArea().left > 0 ? titleBarArea().left + 12 : 16;
   const rightInset = () => titleBarRightPadding(titleBarArea().right, 16);
+  const headerHeight = () => (platform.desktop ? effectiveTitleBarBottom() : 52 + paneTopInset());
+  const headerPaddingTop = () => paneTopInset();
+  const headerPaddingBottom = () =>
+    platform.desktop ? Math.max(0, effectiveTitleBarBottom() - TITLE_BAR_HEIGHT - paneTopInset()) : 0;
 
   const headerWidth = signal(0);
   const leftWidth = signal(0);
@@ -135,7 +140,7 @@ export function StageHeader(props: {
       testID={props.testID}
       desktop={{ windowDrag: true }}
       class="relative shrink-0 border-b-[0.5px] border-hairline"
-      style={{ height: 52 + paneTopInset() }}
+      style={{ height: headerHeight() }}
       onLayout={(e) => {
         const next = Math.round(e.bounds.size.width);
         if (next !== untracked(headerWidth)) headerWidth.set(next);
@@ -144,7 +149,7 @@ export function StageHeader(props: {
       <View
         desktop={{ windowDrag: false }}
         class="absolute bottom-0 left-0 top-0 z-10 flex-row items-center gap-2"
-        style={{ paddingTop: paneTopInset(), paddingLeft: leftInset() }}
+        style={{ paddingTop: headerPaddingTop(), paddingBottom: headerPaddingBottom(), paddingLeft: leftInset() }}
         onLayout={(e) => {
           const next = Math.round(e.bounds.size.width);
           if (next !== untracked(leftWidth)) leftWidth.set(next);
@@ -165,7 +170,8 @@ export function StageHeader(props: {
               : "pointer-events-none absolute bottom-0 inset-x-0 top-0 items-center justify-center"
           }
           style={{
-            paddingTop: paneTopInset(),
+            paddingTop: headerPaddingTop(),
+            paddingBottom: headerPaddingBottom(),
             ...(centerClamped() ? { left: centerLeft() } : undefined),
           }}
         >
@@ -186,7 +192,7 @@ export function StageHeader(props: {
       <View
         desktop={{ windowDrag: false }}
         class="absolute bottom-0 right-0 top-0 z-10 flex-row items-center gap-2"
-        style={{ paddingTop: paneTopInset(), paddingRight: rightInset() }}
+        style={{ paddingTop: headerPaddingTop(), paddingBottom: headerPaddingBottom(), paddingRight: rightInset() }}
         onLayout={(e) => {
           const next = Math.round(e.bounds.size.width);
           if (next !== untracked(rightWidth)) rightWidth.set(next);

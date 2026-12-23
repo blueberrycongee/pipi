@@ -3,8 +3,8 @@
 //            before model/effort binding and `session/prompt` (zero wait for model-less peers).
 // - Layer 2: advertised-whitelist validation & self-healing for empty/retired server model keys
 //            on both `configOptions` and ACP spec `models` channels.
-// - Layer 3: state-driven 1-shot cold-first-turn safety net (zero error-text regex, zero
-//            dirty bubbles in live events or persisted `.jsonl`, strict negative guards).
+// - Layer 3: state-driven 1-shot cold-first-turn safety net plus bounded hot-session
+//            pre-execution executor recovery, with strict negative guards.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
@@ -31,6 +31,9 @@ import readline from "node:readline";
 
 const cfg = JSON.parse(process.env.MOCK_ACP_CFG || "{}");
 const tracePath = process.env.MOCK_TRACE;
+const sharedStatePath = process.env.MOCK_STATE;
+const sharedStateEnabled = cfg.sharedState === true && sharedStatePath;
+const sharedState = sharedStateEnabled && fs.existsSync(sharedStatePath) ? JSON.parse(fs.readFileSync(sharedStatePath, "utf8")) : undefined;
 const log = (entry) => {
   if (!tracePath) return;
   fs.appendFileSync(tracePath, JSON.stringify({ t: Date.now(), ...entry }) + "\\n");
@@ -38,17 +41,46 @@ const log = (entry) => {
 const send = (msg) => process.stdout.write(JSON.stringify(msg) + "\\n");
 const reply = (id, result) => send({ jsonrpc: "2.0", id, result });
 const replyErr = (id, code, message) => send({ jsonrpc: "2.0", id, error: { code, message } });
+const sendText = (sessionId, text) => send({
+  jsonrpc: "2.0",
+  method: "session/update",
+  params: { sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } } },
+});
 
 const state = {
-  sessionId: cfg.sessionId || "mock-sess-1",
-  model: cfg.initialModel ?? "",
-  effort: cfg.initialEffort ?? "medium",
-  promptCount: 0,
-  modelsPushed: false,
-  advertisedModels: Array.isArray(cfg.models) ? [...cfg.models] : [],
+  sessionId: sharedState?.sessionId || cfg.sessionId || "mock-sess-1",
+  model: sharedState?.model ?? cfg.initialModel ?? "",
+  effort: sharedState?.effort ?? cfg.initialEffort ?? "medium",
+  promptCount: Number(sharedState?.promptCount || 0),
+  modelsPushed: sharedState?.modelsPushed === true,
+  advertisedModels: Array.isArray(sharedState?.advertisedModels) ? [...sharedState.advertisedModels] : Array.isArray(cfg.models) ? [...cfg.models] : [],
+  executorTextFailed: sharedState?.executorTextFailed === true,
+  generation: Number(sharedState?.generation ?? -1) + 1,
 };
+if (state.generation > 0 && Array.isArray(cfg.reconnectModels)) {
+  state.advertisedModels = [...cfg.reconnectModels];
+  state.modelsPushed = true;
+}
+const saveSharedState = () => {
+  if (!sharedStateEnabled) return;
+  fs.writeFileSync(sharedStatePath, JSON.stringify({
+    sessionId: state.sessionId,
+    model: state.model,
+    effort: state.effort,
+    promptCount: state.promptCount,
+    modelsPushed: state.modelsPushed,
+    advertisedModels: state.advertisedModels,
+    executorTextFailed: state.executorTextFailed,
+    generation: state.generation,
+  }));
+};
+saveSharedState();
 
-function makeConfigOptions(modelList = cfg.delayedModels || cfg.models || [], currentValue = state.model) {
+function configuredModels() {
+  return state.advertisedModels.length > 0 ? state.advertisedModels : cfg.delayedModels || cfg.models || [];
+}
+
+function makeConfigOptions(modelList = configuredModels(), currentValue = state.model) {
   const opts = [];
   if (modelList.length > 0 || cfg.includeEmptyModelOption) {
     opts.push({
@@ -109,14 +141,27 @@ rl.on("line", (line) => {
   }
 
   if (msg.method === "session/new" || msg.method === "session/load" || msg.method === "session/resume") {
+    const attach = msg.method !== "session/new";
+    if (attach && cfg.failReconnect) {
+      replyErr(msg.id, -32603, cfg.failReconnectMessage || "session is not resumable");
+      return;
+    }
+    if (attach && cfg.requireSameThread && msg.params?.sessionId !== state.sessionId) {
+      replyErr(msg.id, -32602, "unknown session thread");
+      return;
+    }
     const sid = msg.params?.sessionId || state.sessionId;
     state.sessionId = sid;
+    saveSharedState();
     const result = { sessionId: sid };
+    if (attach && cfg.omitAttachSessionId) delete result.sessionId;
+    const initialModels = configuredModels();
     if (cfg.initialConfigOptions !== undefined) {
       result.configOptions = cfg.initialConfigOptions;
-    } else if (Array.isArray(cfg.models) && cfg.models.length > 0 && !cfg.delayedModels) {
-      result.configOptions = makeConfigOptions(cfg.models, state.model);
+    } else if (initialModels.length > 0 && !cfg.delayedModels) {
+      result.configOptions = makeConfigOptions(initialModels, state.model);
       state.modelsPushed = true;
+      saveSharedState();
     }
     if (cfg.specModels) {
       result.models = cfg.specModels;
@@ -139,7 +184,7 @@ rl.on("line", (line) => {
 
   if (msg.method === "session/set_config_option") {
     const { configId, value } = msg.params || {};
-    const activeList = state.advertisedModels.length > 0 ? state.advertisedModels : cfg.delayedModels || cfg.models || [];
+    const activeList = configuredModels();
     const validModels = activeList.map((m) => (typeof m === "string" ? m : m.value));
     if (configId === "model") {
       if (!validModels.includes(value)) {
@@ -147,14 +192,17 @@ rl.on("line", (line) => {
         return;
       }
       state.model = value;
+      if (cfg.resetEffortOnModelSet) state.effort = cfg.resetEffortTo ?? cfg.initialEffort ?? "medium";
     } else if (configId === "reasoning_effort") {
       state.effort = value;
     }
-    if (cfg.omitConfigOptionsOnSet) {
-      reply(msg.id, {});
-    } else {
-      reply(msg.id, { configOptions: makeConfigOptions(activeList, state.model) });
-    }
+    saveSharedState();
+    const respond = () => {
+      if (cfg.omitConfigOptionsOnSet) reply(msg.id, {});
+      else reply(msg.id, { configOptions: makeConfigOptions(activeList, state.model) });
+    };
+    if (Number(cfg.delaySetConfigMs) > 0) setTimeout(respond, Number(cfg.delaySetConfigMs));
+    else respond();
     return;
   }
 
@@ -166,28 +214,20 @@ rl.on("line", (line) => {
 
   if (msg.method === "session/prompt") {
     state.promptCount++;
+    saveSharedState();
     const sid = msg.params?.sessionId || state.sessionId;
     const turn = state.promptCount;
+    const promptText = (Array.isArray(msg.params?.prompt) ? msg.params.prompt : []).map((b) => b?.type === "text" ? b.text || "" : "").join("\\n");
     const hasImages = Array.isArray(msg.params?.prompt) && msg.params.prompt.some((b) => b?.type === "image");
     log({ event: "prompt_exec", turn, model: state.model, effort: state.effort, hasImages });
 
-    const activeList = state.advertisedModels.length > 0 ? state.advertisedModels : cfg.delayedModels || cfg.models || (cfg.specModels?.availableModels || []).map((m) => m.modelId);
+    const activeList = configuredModels().length > 0 ? configuredModels() : (cfg.specModels?.availableModels || []).map((m) => m.modelId);
     const validModels = activeList.map((m) =>
       typeof m === "string" ? m : m.value,
     );
 
     if (cfg.requireValidModel && (!state.model || !validModels.includes(state.model))) {
-      send({
-        jsonrpc: "2.0",
-        method: "session/update",
-        params: {
-          sessionId: sid,
-          update: {
-            sessionUpdate: "agent_message_chunk",
-            content: { type: "text", text: "⚠ failed to construct executor: invalid or missing model (" + state.model + ")" },
-          },
-        },
-      });
+      sendText(sid, "⚠ failed to construct executor: invalid or missing model (" + state.model + ")");
       reply(msg.id, { stopReason: "end_turn" });
       if (cfg.pushModelsAfterFirstFailMs >= 0 && !state.modelsPushed && Array.isArray(cfg.postFailModels)) {
         scheduleDelayedConfigUpdate(sid, cfg.pushModelsAfterFirstFailMs, cfg.postFailModels, "");
@@ -196,17 +236,7 @@ rl.on("line", (line) => {
     }
 
     if (cfg.alwaysFailWarning) {
-      send({
-        jsonrpc: "2.0",
-        method: "session/update",
-        params: {
-          sessionId: sid,
-          update: {
-            sessionUpdate: "agent_message_chunk",
-            content: { type: "text", text: cfg.alwaysFailWarning },
-          },
-        },
-      });
+      sendText(sid, cfg.alwaysFailWarning);
       reply(msg.id, cfg.failUsage ? { stopReason: "end_turn", usage: cfg.failUsage } : { stopReason: "end_turn" });
       if (cfg.pushModelsAfterFirstFailMs >= 0 && Array.isArray(cfg.postFailModels) && turn === 1) {
         scheduleDelayedConfigUpdate(sid, cfg.pushModelsAfterFirstFailMs, cfg.postFailModels, state.model);
@@ -215,17 +245,7 @@ rl.on("line", (line) => {
     }
 
     if (cfg.failTurnNumber === turn) {
-      send({
-        jsonrpc: "2.0",
-        method: "session/update",
-        params: {
-          sessionId: sid,
-          update: {
-            sessionUpdate: "agent_message_chunk",
-            content: { type: "text", text: cfg.failTurnWarning || "⚠ transient failure on turn " + turn },
-          },
-        },
-      });
+      sendText(sid, cfg.failTurnWarning || "⚠ transient failure on turn " + turn);
       reply(msg.id, cfg.failTurnUsage ? { stopReason: "end_turn", usage: cfg.failTurnUsage } : { stopReason: "end_turn" });
       if (cfg.pushModelsAfterFailTurnMs >= 0 && Array.isArray(cfg.postFailModels)) {
         scheduleDelayedConfigUpdate(sid, cfg.pushModelsAfterFailTurnMs, cfg.postFailModels, state.model);
@@ -233,15 +253,66 @@ rl.on("line", (line) => {
       return;
     }
 
+    if (typeof cfg.replyWhenIncludes === "string" && promptText.includes(cfg.replyWhenIncludes)) {
+      const chunks = Array.isArray(cfg.replyChunks) ? cfg.replyChunks : [cfg.replyText || "OK"];
+      for (const text of chunks) sendText(sid, text);
+      reply(msg.id, { stopReason: "end_turn", usage: { inputTokens: 80, outputTokens: 20, totalTokens: 100 } });
+      return;
+    }
+
+    const executorTurnHit = (Array.isArray(cfg.executorFailTurns) && cfg.executorFailTurns.includes(turn)) || (Number(cfg.executorFailFromTurn) > 0 && turn >= Number(cfg.executorFailFromTurn));
+    const executorTextHit = typeof cfg.executorFailWhenIncludes === "string" && promptText.includes(cfg.executorFailWhenIncludes);
+    const executorAlwaysTextHit = typeof cfg.executorFailAlwaysWhenIncludes === "string" && promptText.includes(cfg.executorFailAlwaysWhenIncludes);
+    const executorHit = executorTurnHit || executorAlwaysTextHit || (executorTextHit && (!cfg.executorFailOnce || !state.executorTextFailed));
+    if (executorHit) {
+      if (executorTextHit) {
+        state.executorTextFailed = true;
+        saveSharedState();
+      }
+      if (Array.isArray(cfg.degradedModelsOnExecutorFailure)) {
+        state.advertisedModels = [...cfg.degradedModelsOnExecutorFailure];
+        saveSharedState();
+        send({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: { sessionId: sid, update: { sessionUpdate: "config_option_update", configOptions: makeConfigOptions(state.advertisedModels, state.advertisedModels[0] || "") } },
+        });
+        if (Number(cfg.restoreModelsAfterExecutorFailureMs) >= 0 && Array.isArray(cfg.restoreModelsOnExecutorFailure)) {
+          scheduleDelayedConfigUpdate(sid, Number(cfg.restoreModelsAfterExecutorFailureMs), cfg.restoreModelsOnExecutorFailure, state.model);
+        }
+      }
+      if (cfg.executorFailProtocol) {
+        replyErr(msg.id, -32603, cfg.executorFailProtocolMessage || "failed to construct executor: unknown model key MODEL_PLACEHOLDER_M532: model not found");
+        return;
+      }
+      if (cfg.executorFailLeadingText) sendText(sid, cfg.executorFailLeadingText);
+      if (cfg.executorFailAfterTool) {
+        send({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId: sid,
+            update: {
+              sessionUpdate: "tool_call",
+              toolCallId: "executor-side-effect",
+              title: "Run command",
+              kind: "execute",
+              status: "completed",
+              content: [{ type: "text", text: "side effect completed" }],
+            },
+          },
+        });
+      }
+      const warningChunks = Array.isArray(cfg.executorFailWarningChunks)
+        ? cfg.executorFailWarningChunks
+        : [cfg.executorFailWarning || "⚠ failed to construct executor: unknown model key MODEL_PLACEHOLDER_M532: model not found"];
+      for (const text of warningChunks) sendText(sid, text);
+      reply(msg.id, cfg.executorFailUsage ? { stopReason: "end_turn", usage: cfg.executorFailUsage } : { stopReason: "end_turn" });
+      return;
+    }
+
     const answer = "OK model=" + state.model + " effort=" + state.effort + " images=" + (hasImages ? "1" : "0");
-    send({
-      jsonrpc: "2.0",
-      method: "session/update",
-      params: {
-        sessionId: sid,
-        update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: answer } },
-      },
-    });
+    sendText(sid, answer);
     reply(msg.id, { stopReason: "end_turn", usage: { inputTokens: 120, outputTokens: 25, totalTokens: 145 } });
     return;
   }
@@ -275,6 +346,7 @@ function startBridge(t, { mockCfg, agentId = "antigravity", extraConfig = {}, ex
     PI_CODING_AGENT_DIR: path.join(home, "agent"),
     MOCK_ACP_CFG: JSON.stringify(mockCfg),
     MOCK_TRACE: tracePath,
+    MOCK_STATE: path.join(home, "mock-state.json"),
     ...extraEnv,
   };
   delete env.PI_CODING_AGENT_SESSION_DIR;
@@ -686,6 +758,463 @@ test("Scenario D2: safety net never retries genuine errors, token-consuming turn
   );
 });
 
+const EXECUTOR_FAILURE_MESSAGE = "当前模型未能正常执行，本次回复未成功生成。请检查网络连接，刷新模型列表后重试。";
+
+function assistantEnds(bridge) {
+  return bridge.records.filter((r) => r.type === "message_end" && r.message?.role === "assistant").map((r) => r.message);
+}
+
+test("Scenario F1: hot-session pre-execution executor failure rebinds the original model and effort, then retries once", async (t) => {
+  const bridge = startBridge(t, {
+    mockCfg: {
+      models: ["MODEL_ALPHA", "MODEL_BETA"],
+      initialModel: "MODEL_ALPHA",
+      efforts: ["low", "medium", "high"],
+      initialEffort: "medium",
+      resetEffortOnModelSet: true,
+      omitConfigOptionsOnSet: true,
+      executorFailTurns: [2],
+      executorFailWarningChunks: [
+        "\n⚠ ",
+        "failed to construct executor: ",
+        "unknown model key MODEL_PLACEHOLDER_M532: model not found",
+        "\nError ID: mock-error-id",
+      ],
+    },
+    extraConfig: {
+      initialChoice: {
+        model: { provider: "antigravity", id: "MODEL_ALPHA" },
+        thinkingLevel: "high",
+      },
+    },
+  });
+
+  assert.equal((await bridge.prompt("warm the session")).success, true);
+  await bridge.settles(1);
+  assert.equal((await bridge.prompt("hot executor recovery")).success, true);
+  await bridge.settles(2);
+
+  const trace = bridge.readTrace();
+  const promptExecs = trace.filter((e) => e.event === "prompt_exec");
+  assert.equal(promptExecs.length, 3, `expected warm success + failed hot attempt + one retry: ${JSON.stringify(trace)}`);
+  assert.deepEqual(promptExecs.map((e) => e.model), ["MODEL_ALPHA", "MODEL_ALPHA", "MODEL_ALPHA"]);
+  assert.deepEqual(promptExecs.map((e) => e.effort), ["high", "high", "high"]);
+  const modelSets = trace.filter((e) => e.method === "session/set_config_option" && e.params?.configId === "model");
+  assert.equal(modelSets.length, 1, "only the forced original-model rebind should run");
+  assert.equal(modelSets[0].params.value, "MODEL_ALPHA");
+  assert.equal(modelSets.some((e) => e.params.value === "MODEL_BETA"), false, "recovery must never fall back to another model");
+  const effortSets = trace.filter((e) => e.method === "session/set_config_option" && e.params?.configId === "reasoning_effort");
+  assert.equal(effortSets.at(-1)?.params.value, "high", "original thinking level must be restored after the forced rebind");
+
+  const streamed = bridge.records
+    .filter((r) => r.type === "message_update" && r.assistantMessageEvent?.type === "text_delta")
+    .map((r) => r.assistantMessageEvent.delta)
+    .join("");
+  assert.equal(streamed.includes("⚠"), false, "not even the warning sigil may leak from a sharded control-plane banner");
+  assert.equal(streamed.includes("failed to construct executor"), false);
+  assert.equal(streamed.includes("unknown model key"), false);
+  assert.equal(streamed.includes("mock-error-id"), false);
+  const { messages } = await bridge.ok({ type: "get_messages" });
+  const assistants = messages.filter((m) => m.role === "assistant");
+  assert.equal(assistants.length, 2);
+  assert.equal(assistants.at(-1)?.stopReason, "stop");
+  assert.equal(assistants.at(-1)?.content?.[0]?.text, "OK model=MODEL_ALPHA effort=high images=0");
+});
+
+test("Scenario F1b: a sharded bare pre-execution executor error is suppressed and recovered once", async (t) => {
+  const bridge = startBridge(t, {
+    mockCfg: {
+      models: ["MODEL_ALPHA"],
+      initialModel: "MODEL_ALPHA",
+      executorFailTurns: [2],
+      executorFailWarningChunks: [
+        "failed to constru",
+        "ct executor: unknown model key MODEL_PLACEHOLDER_M532: model not found",
+        "\nError ID: bare-mock-error-id",
+      ],
+    },
+  });
+
+  assert.equal((await bridge.prompt("warm the bare-error session")).success, true);
+  await bridge.settles(1);
+  assert.equal((await bridge.prompt("hot bare executor recovery")).success, true);
+  await bridge.settles(2);
+
+  assert.equal(bridge.readTrace().filter((e) => e.method === "session/prompt").length, 3, "bare zero-work executor failures may retry exactly once");
+  const streamed = bridge.records
+    .filter((r) => r.type === "message_update" && r.assistantMessageEvent?.type === "text_delta")
+    .map((r) => r.assistantMessageEvent.delta)
+    .join("");
+  assert.equal(streamed.includes("failed to construct executor"), false);
+  assert.equal(streamed.includes("unknown model key"), false);
+  assert.equal(streamed.includes("bare-mock-error-id"), false);
+  const assistants = (await bridge.ok({ type: "get_messages" })).messages.filter((m) => m.role === "assistant");
+  assert.equal(assistants.at(-1)?.stopReason, "stop");
+  assert.equal(assistants.at(-1)?.content?.[0]?.text, "OK model=MODEL_ALPHA effort=medium images=0");
+});
+
+test("Scenario F2: hot-session executor retry failure is capped once and surfaces an honest Chinese failure", async (t) => {
+  const bridge = startBridge(t, {
+    mockCfg: {
+      models: ["MODEL_ALPHA", "MODEL_BETA"],
+      initialModel: "MODEL_ALPHA",
+      efforts: ["low", "medium", "high"],
+      executorFailFromTurn: 2,
+    },
+    extraConfig: {
+      initialChoice: {
+        model: { provider: "antigravity", id: "MODEL_ALPHA" },
+        thinkingLevel: "high",
+      },
+    },
+  });
+
+  assert.equal((await bridge.prompt("warm the session")).success, true);
+  await bridge.settles(1);
+  assert.equal((await bridge.prompt("hot permanent executor failure")).success, true);
+  await bridge.settles(2);
+
+  const trace = bridge.readTrace();
+  assert.equal(trace.filter((e) => e.method === "session/prompt").length, 3, "the hot turn may retry exactly once");
+  const ends = assistantEnds(bridge);
+  const failure = ends.at(-1);
+  assert.equal(failure?.stopReason, "error");
+  assert.equal(failure?.errorMessage, EXECUTOR_FAILURE_MESSAGE);
+  const failureText = (failure?.content || []).map((b) => b.text || "").join("");
+  assert.equal(failureText.includes("failed to construct executor"), false);
+  assert.equal(failureText.includes("unknown model key"), false);
+  const streamed = bridge.records
+    .filter((r) => r.type === "message_update" && r.assistantMessageEvent?.type === "text_delta")
+    .map((r) => r.assistantMessageEvent.delta)
+    .join("");
+  assert.equal(streamed.includes("failed to construct executor"), false);
+  assert.equal(streamed.includes("unknown model key"), false);
+});
+
+test("Scenario F3: executor failure after valid output or a tool side effect is honest but never retried", async (t) => {
+  const bridge = startBridge(t, {
+    mockCfg: {
+      models: ["MODEL_ALPHA", "MODEL_BETA"],
+      initialModel: "MODEL_ALPHA",
+      executorFailTurns: [2],
+      executorFailLeadingText: "partial answer before failure",
+      executorFailAfterTool: true,
+    },
+  });
+
+  assert.equal((await bridge.prompt("warm the session")).success, true);
+  await bridge.settles(1);
+  assert.equal((await bridge.prompt("hot failure after work")).success, true);
+  await bridge.settles(2);
+
+  assert.equal(bridge.readTrace().filter((e) => e.method === "session/prompt").length, 2, "a turn with execution side effects must not be retried");
+  const failure = assistantEnds(bridge).at(-1);
+  assert.equal(failure?.stopReason, "error");
+  assert.equal(failure?.errorMessage, EXECUTOR_FAILURE_MESSAGE);
+  assert.equal((failure?.content || []).some((b) => b.type === "toolCall"), true, "the completed side effect stays visible in the failed turn");
+  const failureText = (failure?.content || []).map((b) => b.text || "").join("");
+  assert.equal(failureText.includes("partial answer before failure"), true, "valid output already produced remains visible");
+  assert.equal(failureText.includes("unknown model key"), false);
+
+  const textOnly = startBridge(t, {
+    mockCfg: {
+      models: ["MODEL_ALPHA"],
+      initialModel: "MODEL_ALPHA",
+      executorFailTurns: [2],
+      executorFailLeadingText: "⚠ partial warning before failure",
+      executorFailWarningChunks: [
+        "⚠ ",
+        "error while constructing: failed ",
+        "to construct executor: unknown model key MODEL_PLACEHOLDER_M532: model not found",
+        "\nError ID: sharded-after-output",
+      ],
+    },
+  });
+  assert.equal((await textOnly.prompt("warm the text session")).success, true);
+  await textOnly.settles(1);
+  assert.equal((await textOnly.prompt("hot failure after valid text")).success, true);
+  await textOnly.settles(2);
+  assert.equal(textOnly.readTrace().filter((e) => e.method === "session/prompt").length, 2, "valid assistant output must not be retried");
+  const textFailure = assistantEnds(textOnly).at(-1);
+  assert.equal(textFailure?.stopReason, "error");
+  const textFailureContent = (textFailure?.content || []).map((b) => b.text || "").join("");
+  assert.equal(textFailureContent.includes("⚠ partial warning before failure"), true);
+  assert.equal(textFailureContent.includes("failed to construct executor"), false);
+  assert.equal(textFailureContent.includes("sharded-after-output"), false);
+});
+
+test("Scenario F4: protocol-level hot-session executor failure also recovers through the same bounded rebind", async (t) => {
+  const bridge = startBridge(t, {
+    mockCfg: {
+      models: ["MODEL_ALPHA", "MODEL_BETA"],
+      initialModel: "MODEL_ALPHA",
+      initialEffort: "high",
+      efforts: ["low", "medium", "high"],
+      resetEffortOnModelSet: true,
+      resetEffortTo: "medium",
+      executorFailTurns: [2],
+      executorFailProtocol: true,
+    },
+    extraConfig: {
+      initialChoice: { model: { provider: "antigravity", id: "MODEL_ALPHA" } },
+    },
+  });
+
+  assert.equal((await bridge.prompt("warm the session")).success, true);
+  await bridge.settles(1);
+  assert.equal((await bridge.prompt("hot protocol executor failure")).success, true);
+  await bridge.settles(2);
+
+  const trace = bridge.readTrace();
+  assert.equal(trace.filter((e) => e.method === "session/prompt").length, 3);
+  assert.equal(trace.filter((e) => e.method === "session/set_config_option" && e.params?.configId === "model").at(-1)?.params.value, "MODEL_ALPHA");
+  const assistants = (await bridge.ok({ type: "get_messages" })).messages.filter((m) => m.role === "assistant");
+  assert.equal(assistants.at(-1)?.stopReason, "stop");
+  assert.equal(assistants.at(-1)?.content?.[0]?.text, "OK model=MODEL_ALPHA effort=high images=0");
+});
+
+test("Scenario F5: a degraded hot-session catalog never falls back to another model for recovery", async (t) => {
+  const bridge = startBridge(t, {
+    mockCfg: {
+      sharedState: true,
+      requireSameThread: true,
+      models: ["MODEL_ALPHA", "MODEL_BETA"],
+      initialModel: "MODEL_ALPHA",
+      executorFailTurns: [2],
+      degradedModelsOnExecutorFailure: ["MODEL_BETA"],
+    },
+    extraConfig: {
+      initialChoice: { model: { provider: "antigravity", id: "MODEL_ALPHA" }, thinkingLevel: "medium" },
+    },
+    extraEnv: { PIPI_ACP_COLD_RETRY_WAIT_MS: "80" },
+  });
+
+  assert.equal((await bridge.prompt("warm the session")).success, true);
+  await bridge.settles(1);
+  assert.equal((await bridge.prompt("hot degraded catalog")).success, true);
+  await bridge.settles(2);
+
+  const trace = bridge.readTrace();
+  assert.equal(trace.filter((e) => e.method === "session/prompt").length, 2, "missing original model must make the failure honest instead of retrying");
+  assert.equal(trace.some((e) => e.method === "session/set_config_option" && e.params?.configId === "model" && e.params?.value === "MODEL_BETA"), false);
+  const failure = assistantEnds(bridge).at(-1);
+  assert.equal(failure?.stopReason, "error");
+  assert.equal(failure?.errorMessage, EXECUTOR_FAILURE_MESSAGE);
+});
+
+test("Scenario F6: a late restored hot-session catalog permits exact-model recovery without fallback", async (t) => {
+  const bridge = startBridge(t, {
+    mockCfg: {
+      models: ["MODEL_ALPHA", "MODEL_BETA"],
+      initialModel: "MODEL_ALPHA",
+      executorFailTurns: [2],
+      degradedModelsOnExecutorFailure: ["MODEL_BETA"],
+      restoreModelsOnExecutorFailure: ["MODEL_ALPHA", "MODEL_BETA"],
+      restoreModelsAfterExecutorFailureMs: 80,
+    },
+    extraEnv: { PIPI_ACP_COLD_RETRY_WAIT_MS: "600" },
+  });
+
+  assert.equal((await bridge.prompt("warm the session")).success, true);
+  await bridge.settles(1);
+  assert.equal((await bridge.prompt("hot late catalog recovery")).success, true);
+  await bridge.settles(2);
+
+  const trace = bridge.readTrace();
+  assert.equal(trace.filter((e) => e.method === "session/prompt").length, 3, "late exact-model catalog should allow one retry");
+  assert.equal(trace.some((e) => e.method === "session/set_config_option" && e.params?.configId === "model" && e.params?.value === "MODEL_BETA"), false);
+  assert.equal(trace.filter((e) => e.method === "session/set_config_option" && e.params?.configId === "model").at(-1)?.params.value, "MODEL_ALPHA");
+  const assistants = (await bridge.ok({ type: "get_messages" })).messages.filter((m) => m.role === "assistant");
+  assert.equal(assistants.at(-1)?.stopReason, "stop");
+  assert.equal(assistants.at(-1)?.content?.[0]?.text, "OK model=MODEL_ALPHA effort=medium images=0");
+});
+
+test("Scenario F7: abort during the confirmed rebind cancels recovery without another prompt", async (t) => {
+  const bridge = startBridge(t, {
+    mockCfg: {
+      models: ["MODEL_ALPHA", "MODEL_BETA"],
+      initialModel: "MODEL_ALPHA",
+      executorFailTurns: [2],
+      delaySetConfigMs: 250,
+    },
+  });
+
+  assert.equal((await bridge.prompt("warm the session")).success, true);
+  await bridge.settles(1);
+  assert.equal((await bridge.prompt("abort hot executor recovery")).success, true);
+  {
+    const deadline = Date.now() + 3000;
+    while (!bridge.readTrace().some((e) => e.method === "session/set_config_option" && e.params?.configId === "model")) {
+      if (Date.now() > deadline) throw new Error("timed out waiting for recovery rebind RPC");
+      await new Promise((r) => setTimeout(r, 10));
+    }
+  }
+  assert.equal((await bridge.send({ type: "abort" })).success, true);
+  await bridge.settles(2);
+
+  assert.equal(bridge.readTrace().filter((e) => e.method === "session/prompt").length, 2, "abort during recovery must never dispatch the retry prompt");
+  const settled = bridge.records.filter((r) => r.type === "agent_settled").at(-1);
+  assert.equal(settled?.aborted, true);
+});
+
+test("Scenario F8: a user model change during recovery wins and suppresses the retry", async (t) => {
+  const bridge = startBridge(t, {
+    mockCfg: {
+      models: ["MODEL_ALPHA", "MODEL_BETA"],
+      initialModel: "MODEL_ALPHA",
+      executorFailTurns: [2],
+      delaySetConfigMs: 180,
+    },
+  });
+
+  assert.equal((await bridge.prompt("warm the session")).success, true);
+  await bridge.settles(1);
+  assert.equal((await bridge.prompt("hot recovery interrupted by user model change")).success, true);
+  {
+    const deadline = Date.now() + 3000;
+    while (!bridge.readTrace().some((e) => e.method === "session/set_config_option" && e.params?.configId === "model")) {
+      if (Date.now() > deadline) throw new Error("timed out waiting for recovery rebind RPC");
+      await new Promise((r) => setTimeout(r, 10));
+    }
+  }
+  const changed = bridge.ok({ type: "set_model", provider: "antigravity", modelId: "MODEL_BETA" });
+  await bridge.settles(2);
+  await changed;
+
+  assert.equal(bridge.readTrace().filter((e) => e.method === "session/prompt").length, 2, "a user model change must suppress the recovery retry");
+  const state = await bridge.ok({ type: "get_state" });
+  assert.equal(state.model.id, "MODEL_BETA");
+  const failure = assistantEnds(bridge).at(-1);
+  assert.equal(failure?.stopReason, "error");
+  assert.equal(failure?.errorMessage, EXECUTOR_FAILURE_MESSAGE);
+});
+
+test("Scenario F9: normal reply prose quoting executor errors is never swallowed or marked failed", async (t) => {
+  const bridge = startBridge(t, {
+    mockCfg: {
+      models: ["MODEL_ALPHA"],
+      initialModel: "MODEL_ALPHA",
+      replyWhenIncludes: "discuss executor prose",
+      replyChunks: [
+        "Here is the diagnosis. ",
+        "unknown model key MODEL_PLACEHOLDER_M532 appears only as quoted log prose. ",
+        "failed to construct executor is also quoted, not a control-plane banner.",
+      ],
+    },
+  });
+
+  assert.equal((await bridge.prompt("warm the prose session")).success, true);
+  await bridge.settles(1);
+  assert.equal((await bridge.prompt("discuss executor prose")).success, true);
+  await bridge.settles(2);
+
+  const ends = assistantEnds(bridge);
+  const reply = ends.at(-1);
+  assert.equal(reply?.stopReason, "stop");
+  assert.equal(reply?.errorMessage, undefined);
+  const text = (reply?.content || []).map((b) => b.text || "").join("");
+  assert.equal(text.includes("unknown model key MODEL_PLACEHOLDER_M532"), true);
+  assert.equal(text.includes("failed to construct executor"), true);
+  assert.equal(bridge.readTrace().filter((e) => e.method === "session/prompt").length, 2, "ordinary prose must never trigger a recovery retry");
+});
+
+test("Scenario F10: a reasoning-only model without an off rung recovers when effort was never manually chosen", async (t) => {
+  const bridge = startBridge(t, {
+    mockCfg: {
+      models: ["MODEL_ALPHA", "MODEL_BETA"],
+      initialModel: "MODEL_ALPHA",
+      efforts: ["low", "medium", "high", "xhigh"],
+      initialEffort: "",
+      executorFailTurns: [2],
+    },
+    extraConfig: {
+      initialChoice: { model: { provider: "antigravity", id: "MODEL_ALPHA" } },
+    },
+  });
+
+  assert.equal((await bridge.prompt("warm the reasoning-only session")).success, true);
+  await bridge.settles(1);
+  assert.equal((await bridge.prompt("hot reasoning-only executor recovery")).success, true);
+  await bridge.settles(2);
+
+  const trace = bridge.readTrace();
+  assert.equal(trace.filter((e) => e.method === "session/prompt").length, 3, "missing off must not block the single exact-model recovery");
+  const assistants = (await bridge.ok({ type: "get_messages" })).messages.filter((m) => m.role === "assistant");
+  assert.equal(assistants.at(-1)?.stopReason, "stop");
+  assert.equal((assistants.at(-1)?.content?.[0]?.text || "").includes("model=MODEL_ALPHA"), true);
+});
+
+test("Scenario F11: a poisoned process catalog recovers through a strict same-thread load without session/new", async (t) => {
+  const bridge = startBridge(t, {
+    mockCfg: {
+      sharedState: true,
+      requireSameThread: true,
+      omitAttachSessionId: true,
+      models: ["MODEL_ALPHA", "MODEL_BETA"],
+      reconnectModels: ["MODEL_ALPHA", "MODEL_BETA"],
+      initialModel: "MODEL_ALPHA",
+      efforts: ["low", "medium", "high"],
+      initialEffort: "low",
+      resetEffortOnModelSet: true,
+      omitConfigOptionsOnSet: true,
+      executorFailTurns: [2],
+      degradedModelsOnExecutorFailure: ["MODEL_BETA"],
+    },
+    extraConfig: {
+      initialChoice: { model: { provider: "antigravity", id: "MODEL_ALPHA" }, thinkingLevel: "high" },
+    },
+    extraEnv: { PIPI_ACP_COLD_RETRY_WAIT_MS: "80" },
+  });
+
+  assert.equal((await bridge.prompt("warm the reconnectable session")).success, true);
+  await bridge.settles(1);
+  assert.equal((await bridge.prompt("hot strict reconnect recovery")).success, true);
+  await bridge.settles(2);
+
+  const trace = bridge.readTrace();
+  assert.equal(trace.filter((e) => e.method === "session/prompt").length, 3, "same-thread remount should permit exactly one retry");
+  assert.equal(trace.filter((e) => e.method === "session/new").length, 1, "recovery must never open a replacement blank session");
+  const loads = trace.filter((e) => e.method === "session/load" || e.method === "session/resume");
+  assert.equal(loads.length, 1, "the poisoned process should be replaced by one same-thread attach");
+  assert.equal(loads[0].params?.sessionId, "mock-sess-1");
+  assert.equal(trace.some((e) => e.method === "session/set_config_option" && e.params?.configId === "model" && e.params?.value === "MODEL_BETA"), false);
+  const assistants = (await bridge.ok({ type: "get_messages" })).messages.filter((m) => m.role === "assistant");
+  assert.equal(assistants.at(-1)?.stopReason, "stop");
+  assert.equal(assistants.at(-1)?.content?.[0]?.text, "OK model=MODEL_ALPHA effort=high images=0");
+});
+
+test("Scenario F12: a failed same-thread resume never falls back to session/new or retries into a blank session", async (t) => {
+  const bridge = startBridge(t, {
+    mockCfg: {
+      sharedState: true,
+      requireSameThread: true,
+      failReconnect: true,
+      agentCapabilities: { loadSession: false, promptCapabilities: { image: true }, sessionCapabilities: { resume: {}, list: {} } },
+      models: ["MODEL_ALPHA", "MODEL_BETA"],
+      reconnectModels: ["MODEL_ALPHA", "MODEL_BETA"],
+      initialModel: "MODEL_ALPHA",
+      executorFailTurns: [2],
+      degradedModelsOnExecutorFailure: ["MODEL_BETA"],
+    },
+    extraEnv: { PIPI_ACP_COLD_RETRY_WAIT_MS: "80" },
+  });
+
+  assert.equal((await bridge.prompt("warm the unresumable session")).success, true);
+  await bridge.settles(1);
+  assert.equal((await bridge.prompt("hot failed strict reconnect")).success, true);
+  await bridge.settles(2);
+
+  const trace = bridge.readTrace();
+  assert.equal(trace.filter((e) => e.method === "session/new").length, 1, "failed resume/load must never silently open a blank replacement session");
+  const resumes = trace.filter((e) => e.method === "session/resume");
+  assert.equal(resumes.length, 1, "a resume-capable agent should use the strict same-thread resume path");
+  assert.equal(resumes[0].params?.sessionId, "mock-sess-1");
+  assert.equal(trace.filter((e) => e.method === "session/prompt").length, 2, "failed same-thread remount must not dispatch the retry");
+  const failure = assistantEnds(bridge).at(-1);
+  assert.equal(failure?.stopReason, "error");
+  assert.equal(failure?.errorMessage, EXECUTOR_FAILURE_MESSAGE);
+});
+
 test("Scenario E1: abort during Layer 1 model-readiness wait releases immediately without sending prompt, and next turn still waits cleanly", async (t) => {
   const bridge = startBridge(t, {
     mockCfg: {
@@ -764,4 +1293,167 @@ test("Late idle config_option_update syncs invalid server model while non-stream
   await bridge.settles(1);
   const { messages } = await bridge.ok({ type: "get_messages" });
   assert.equal(messages.find((m) => m.role === "assistant")?.content?.[0]?.text, "OK model=MODEL_SYNCED effort=medium images=0");
+});
+
+test("Scenario G1: daemon + mock WeChat deliver bounded hot-session recovery and failure honestly", async (t) => {
+  const { createServer } = await import("node:http");
+  const { connectDaemon } = await import("./daemon-client.mjs");
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pipi-acp-wechat-"));
+  const home = path.join(tmp, "home");
+  const work = path.join(tmp, "work");
+  fs.mkdirSync(work, { recursive: true });
+  fs.mkdirSync(path.join(home, "channels"), { recursive: true, mode: 0o700 });
+  fs.writeFileSync(path.join(home, "channels", "weixin.json"), JSON.stringify({
+    version: 1,
+    accountId: "bot-1",
+    userId: "owner-1",
+    token: "bot-token",
+    baseUrl: null,
+    boundPersonaId: "wechat-companion",
+    pairedPeers: ["peer-acp"],
+    pairing: { code: "654321", createdAt: 1, expiresAt: Date.now() + 60_000, failedAttempts: 0, lockedUntil: 0, rotation: 1 },
+    contextTokens: { "bot-1:peer-acp": "ctx-acp" },
+    getUpdatesBuf: "cursor-0",
+    status: "connected",
+    updatedAt: 1,
+  }), { mode: 0o600 });
+
+  const inbound = [];
+  const outbound = [];
+  const ilink = createServer((req, res) => {
+    let raw = "";
+    req.on("data", (chunk) => (raw += chunk));
+    req.on("end", () => {
+      const body = raw ? JSON.parse(raw) : {};
+      const answer = (payload) => {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify(payload));
+      };
+      if (req.url === "/ilink/bot/getupdates") {
+        if (inbound.length) {
+          answer({ ret: 0, get_updates_buf: "cursor-acp", msgs: inbound.splice(0) });
+        } else setTimeout(() => answer({ ret: 0, get_updates_buf: body.get_updates_buf || "", msgs: [] }), 20);
+      } else if (req.url === "/ilink/bot/getconfig") answer({ ret: 0, typing_ticket: "ticket-acp" });
+      else if (req.url === "/ilink/bot/sendtyping") answer({ ret: 0 });
+      else if (req.url === "/ilink/bot/sendmessage") {
+        outbound.push(body);
+        answer({ ret: 0, message_id: `out-${outbound.length}` });
+      } else answer({ ret: 0 });
+    });
+  });
+  await new Promise((resolve) => ilink.listen(0, "127.0.0.1", resolve));
+  const ilinkUrl = `http://127.0.0.1:${ilink.address().port}`;
+
+  const peerPath = writeMockAcpPeer(tmp);
+  const tracePath = path.join(tmp, "trace.jsonl");
+  const recoverMarker = "wechat-hot-executor-recovers";
+  const marker = "wechat-hot-executor-failure";
+  const envKeys = ["PIPI_WEIXIN_BASE_URL", "PIPI_DAEMON_IDLE_EXIT_MS", "PIPI_DAEMON_HOME_WATCHDOG_MS", "MOCK_ACP_CFG", "MOCK_TRACE"];
+  const oldEnv = Object.fromEntries(envKeys.map((key) => [key, process.env[key]]));
+  process.env.PIPI_WEIXIN_BASE_URL = ilinkUrl;
+  process.env.PIPI_DAEMON_IDLE_EXIT_MS = "5000";
+  process.env.PIPI_DAEMON_HOME_WATCHDOG_MS = "1000";
+  process.env.MOCK_ACP_CFG = JSON.stringify({
+    models: ["MODEL_ALPHA", "MODEL_BETA"],
+    initialModel: "MODEL_ALPHA",
+    efforts: ["low", "medium", "high"],
+    executorFailWhenIncludes: recoverMarker,
+    executorFailOnce: true,
+    executorFailAlwaysWhenIncludes: marker,
+  });
+  process.env.MOCK_TRACE = tracePath;
+
+  let client;
+  try {
+    client = await connectDaemon({ home });
+  } finally {
+    for (const key of envKeys) {
+      if (oldEnv[key] === undefined) delete process.env[key];
+      else process.env[key] = oldEnv[key];
+    }
+  }
+
+  const events = [];
+  const pending = new Map();
+  let seq = 0;
+  client.onLine((msg) => {
+    events.push(msg);
+    if (msg.id && pending.has(msg.id)) {
+      const { resolve, reject } = pending.get(msg.id);
+      pending.delete(msg.id);
+      msg.type === "error" ? reject(new Error(msg.error)) : resolve(msg);
+    }
+  });
+  const call = (type, args = {}) => new Promise((resolve, reject) => {
+    const id = `aw_${++seq}`;
+    pending.set(id, { resolve, reject });
+    client.send({ id, type, ...args });
+  });
+  const until = async (predicate, label) => {
+    const deadline = Date.now() + 15000;
+    while (Date.now() < deadline) {
+      const value = await predicate();
+      if (value) return value;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    throw new Error(`timed out waiting for ${label}`);
+  };
+
+  try {
+    await call("config", {
+      agents: [{
+        id: "antigravity",
+        name: "Antigravity",
+        driver: "acp",
+        available: true,
+        enabled: true,
+        customAgent: { id: "antigravity", name: "Mock Agy", command: process.execPath, args: [peerPath] },
+        supportedRuntimeModes: ["full-access"],
+      }],
+      allowAgentTools: false,
+      sendScope: "all",
+      maxDepth: 1,
+      maxRunning: 2,
+      worktreeDefault: false,
+      linger: false,
+    });
+    const adopted = await call("persona_adopt_preset", { input: { presetId: "wechat-companion", name: "ACP WeChat Test", agentId: "antigravity", runtimeMode: "full-access" } });
+    assert.equal(adopted.session.personaId, "wechat-companion");
+    await until(() => events.some((event) => event.type === "session" && event.session?.id === adopted.session.id && event.session.status === "idle"), "initial ACP persona settle");
+
+    inbound.push({ message_id: "in-acp-recover", from_user_id: "peer-acp", message_type: 1, context_token: "ctx-acp", item_list: [{ type: 1, text_item: { text: recoverMarker } }] });
+    const recovered = await until(() => outbound.find((body) => body.msg?.to_user_id === "peer-acp"), "WeChat recovered reply delivery");
+    const recoveredText = recovered.msg.item_list?.[0]?.text_item?.text || "";
+    assert.equal(recoveredText.includes("OK model=MODEL_ALPHA"), true);
+    assert.equal(recoveredText.includes("The pipi task failed:"), false);
+    assert.equal(outbound.length, 1, "the silently recovered turn must be delivered exactly once");
+
+    const outboundBefore = outbound.length;
+    inbound.push({ message_id: "in-acp-hot", from_user_id: "peer-acp", message_type: 1, context_token: "ctx-acp", item_list: [{ type: 1, text_item: { text: marker } }] });
+    const sent = await until(() => outbound.slice(outboundBefore).find((body) => body.msg?.to_user_id === "peer-acp"), "WeChat failure delivery");
+    const text = sent.msg.item_list?.[0]?.text_item?.text || "";
+    assert.equal(text, `The pipi task failed: ${EXECUTOR_FAILURE_MESSAGE}`);
+    assert.equal(text.includes("failed to construct executor"), false);
+    assert.equal(text.includes("unknown model key"), false);
+    assert.equal(outbound.slice(outboundBefore).length, 1, "the failed turn must be delivered exactly once");
+
+    const trace = fs.existsSync(tracePath) ? fs.readFileSync(tracePath, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line)) : [];
+    const recoveredPrompts = trace.filter((entry) => entry.method === "session/prompt" && JSON.stringify(entry.params || {}).includes(recoverMarker));
+    assert.equal(recoveredPrompts.length, 2, "the recoverable WeChat turn retries exactly once before its single successful delivery");
+    const markerPrompts = trace.filter((entry) => entry.method === "session/prompt" && JSON.stringify(entry.params || {}).includes(marker));
+    assert.equal(markerPrompts.length, 2, "the failing WeChat turn may retry exactly once after the confirmed original-model rebind");
+    assert.equal(trace.some((entry) => entry.method === "session/set_config_option" && entry.params?.configId === "model" && entry.params?.value === "MODEL_ALPHA"), true);
+    assert.equal(trace.some((entry) => entry.method === "session/set_config_option" && entry.params?.configId === "model" && entry.params?.value === "MODEL_BETA"), false);
+  } finally {
+    client.close();
+    try {
+      const instance = JSON.parse(fs.readFileSync(path.join(home, "daemon.json"), "utf8"));
+      process.kill(instance.pid, "SIGTERM");
+    } catch {}
+    await new Promise((resolve) => {
+      ilink.close(() => resolve());
+      ilink.closeAllConnections?.();
+    });
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
 });

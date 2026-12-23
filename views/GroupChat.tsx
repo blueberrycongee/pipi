@@ -254,7 +254,7 @@ function GroupHeaderIdentity(props: {
   });
 
   return (
-    <View class="pointer-events-none absolute inset-x-0 z-40" style={{ top: paneTopInset() + 4, height: GROUP_IDENTITY_HEIGHT }}>
+    <View class="pointer-events-none absolute inset-x-0 z-40" style={{ top: paneTopInset() + 6, height: GROUP_IDENTITY_HEIGHT }}>
       <View
         class={clamped() ? "pointer-events-none absolute top-0" : "pointer-events-none absolute inset-x-0 top-0 items-center"}
         style={clamped() ? { left: headerLeft() } : undefined}

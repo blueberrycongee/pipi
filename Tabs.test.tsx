@@ -240,15 +240,15 @@ test("the Windows top chrome keeps explicit full-bleed drag regions and centers 
   const strip = app.layout("id:top-chrome-strip");
   const pill = app.layout("id:session-pill");
   expect(strip?.y).toBe(0);
-  expect(strip?.height).toBe(51);
+  expect(strip?.height).toBe(48);
   expect(pill).toBeTruthy();
   expect(pill!.height).toBe(36);
   // Session pill is mathematically centered on the pane, independent of right-side controls,
-  // and vertically centered on stripLine (29pt).
+  // and vertically centered on stripLine (24pt).
   const stripMidX = strip!.x + strip!.width / 2;
   const pillMidX = pill!.x + pill!.width / 2;
   expect(Math.abs(stripMidX - pillMidX)).toBeLessThanOrEqual(1);
-  expect(Math.abs(pill!.y + pill!.height / 2 - 29)).toBeLessThanOrEqual(1);
+  expect(Math.abs(pill!.y + pill!.height / 2 - 24)).toBeLessThanOrEqual(1);
 });
 
 test("switching between default and wallpaper skins keeps top chrome pills and sidebar controls on the exact same vertical line", async () => {
@@ -283,9 +283,9 @@ test("switching between default and wallpaper skins keeps top chrome pills and s
   const cleanBar = clean.layout("id:top-chrome-strip")!;
   const jellyBar = jelly.layout("id:top-chrome-strip")!;
   expect(cleanBar.y).toBe(0);
-  expect(cleanBar.height).toBe(51);
+  expect(cleanBar.height).toBe(48);
   expect(jellyBar.y).toBe(0);
-  expect(jellyBar.height).toBe(51);
+  expect(jellyBar.height).toBe(48);
 
   for (const selector of ["id:session-pill", "id:top-chrome-split", "id:top-chrome-more", "label:Hide sidebar", "id:sidebar-new-session"]) {
     const a = clean.layout(selector)!;
@@ -547,15 +547,15 @@ test("hover top bar stays hidden at rest, reveals on top-strip hover without shi
   const stripBefore = app.layout("id:top-chrome-strip")!;
   const pillBefore = app.layout("id:session-pill")!;
   expect(stripBefore.y).toBe(0);
-  expect(stripBefore.height).toBe(51);
+  expect(stripBefore.height).toBe(48);
   expect(Math.abs(pillBefore.x + pillBefore.width / 2 - (stripBefore.x + stripBefore.width / 2))).toBeLessThanOrEqual(2);
 
-  // Hovering the top strip reveals the translucent hover bar at 51pt without moving the pill.
+  // Hovering the top strip reveals the translucent hover bar at 48pt without moving the pill.
   await app.hover("id:top-chrome-strip");
   await app.waitFor("id:top-chrome-hover-bar-active");
   const hoverBarCoding = app.layout("id:top-chrome-hover-bar-active")!;
   const pillDuring = app.layout("id:session-pill")!;
-  expect(hoverBarCoding.height).toBe(51);
+  expect(hoverBarCoding.height).toBe(48);
   expect(Math.abs(pillDuring.x - pillBefore.x)).toBeLessThanOrEqual(1);
   expect(Math.abs(pillDuring.y - pillBefore.y)).toBeLessThanOrEqual(1);
 
@@ -563,8 +563,8 @@ test("hover top bar stays hidden at rest, reveals on top-strip hover without shi
   await app.hover("id:sidebar-new-session");
   await app.waitUntil(() => app.count("id:top-chrome-hover-bar-active") === 0, { timeout: 2000 });
 
-  // Open Pip and send a message so PersonaHeader enters reading mode: hover bar extends to 63pt
-  // while the PersonaHeader name plate straddles cleanly below the 63pt bottom hairline.
+  // Open Pip and send a message so PersonaHeader enters reading mode: hover bar extends to 58pt
+  // while the PersonaHeader name plate straddles cleanly below the 58pt bottom hairline.
   await app.press("id:sidebar-pip");
   await app.waitFor("text:Hey, I'm Pip.");
   await app.type("label:Message", "hello hover bar");
@@ -575,7 +575,7 @@ test("hover top bar stays hidden at rest, reveals on top-strip hover without shi
   await app.waitFor("id:top-chrome-hover-bar-active");
   const hoverBarPersona = app.layout("id:top-chrome-hover-bar-active")!;
   const capsule = app.layout("id:persona-header-capsule")!;
-  expect(hoverBarPersona.height).toBe(63);
+  expect(hoverBarPersona.height).toBe(58);
   expect(capsule.y).toBeLessThan(hoverBarPersona.y + hoverBarPersona.height);
   expect(capsule.y + capsule.height).toBeGreaterThan(hoverBarPersona.y + hoverBarPersona.height);
 });

@@ -340,7 +340,7 @@ export function CompactMobileChrome() {
     <View
       class="pointer-events-none absolute inset-x-0 top-0 z-20 flex-row items-center justify-between gap-2 px-3"
       style={{
-        height: TITLE_BAR_HEIGHT + safeArea().top + 8,
+        height: 44 + safeArea().top + 8,
         paddingTop: safeArea().top + 8,
       }}
     >
@@ -365,7 +365,7 @@ export function CompactMobileChrome() {
  *
  * - Transparent window-drag strip (`TITLE_BAR_HEIGHT + paneTopInset()`) that
  *   also accepts `.md` file drops.
- * - Controls sit centered on the constant `stripLine` (`29pt` from window top),
+ * - Controls sit centered on the constant `stripLine` (`24pt` from window top),
  *   with 36pt `GLASS_ISLAND` circles, 8pt gaps, and 12pt edge insets.
  * - Center slot is mathematically centered on the pane, never shifted by
  *   asymmetric left/right controls.
@@ -376,7 +376,7 @@ export function CompactMobileChrome() {
 export function TopChrome(props: {
   pane: "primary" | "split";
   mode: () => TopChromeMode;
-  /** True when Super Agent `PersonaHeader` is currently mounted (extends the hover bar hairline to 56pt so the name plate straddles it). */
+  /** True when Super Agent `PersonaHeader` is currently mounted (extends the hover bar hairline to 58pt so the name plate straddles it). */
   personaReading?: () => boolean;
   /** Active document path when `mode() === "doc"`. */
   docPath?: () => string | undefined;
@@ -536,7 +536,7 @@ export function TopChrome(props: {
         />
       </If>
 
-      {/* Window-drag & .md drop strip centered on stripLine (44 + paneTopInset()). */}
+      {/* Window-drag & .md drop strip centered on stripLine (TITLE_BAR_HEIGHT + paneTopInset()). */}
       <View
         testID={isSplit ? "split-top-chrome-strip" : "top-chrome-strip"}
         desktop={{ windowDrag: true }}
