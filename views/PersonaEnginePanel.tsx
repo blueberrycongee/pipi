@@ -788,6 +788,7 @@ export function PersonaEnginePanel(props: {
                 value={modelQuery()}
                 placeholder={searchPlaceholder()}
                 accessibilityLabel={searchPlaceholder()}
+                autoCorrect={false}
                 onChange={({ value }) => modelQuery.set(value)}
                 onFocus={() => props.onInputFocusChange?.(true)}
                 onBlur={() => props.onInputFocusChange?.(false)}

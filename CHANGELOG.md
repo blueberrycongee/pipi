@@ -13,10 +13,11 @@ Format guidelines for contributors and agents are defined in `AGENTS.md` (`## Re
 
 ### Fixed
 
-## v0.3.26 (2026-12-23)
+## v0.3.27 (2026-12-23)
 
 ### Improved
 
+- **NSH v0.11.0 desktop runtime**: Upgraded the desktop runtime to NSH v0.11.0 for lower macOS CPU and memory usage, faster scrolling, typing, and tab switching, fixed top-bar overlay placement and traffic-light hover indicators, better Windows IME handling, and smaller zstd-compressed in-app update packages (upgrading from v0.3.25 requires a one-time full app update).
 - **Elevated desktop top bar**: Lifted the macOS traffic lights, floating toolbar controls, sidebar headers, and secondary page headers onto a cleaner, unified 48pt top bar so controls sit closer to the window corner and stay aligned across every desktop view.
 
 ### Fixed

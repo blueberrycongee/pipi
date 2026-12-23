@@ -248,6 +248,7 @@ export function PersonaPanelContent(props: {
         placeholder={tr("Name", "名字")}
         accessibilityLabel={tr("Super Agent name", "Super Agent 名称")}
         testID="persona-name-input"
+        autoCorrect={false}
         onChange={({ value }) => name.set(value)}
         onSubmit={commitName}
         onBlur={commitName}

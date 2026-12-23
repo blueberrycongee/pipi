@@ -595,6 +595,7 @@ export function ExtensionDialog() {
               multiline
               autoFocus={!touch}
               scrollbar={false}
+              autoCorrect={false}
               value={text()}
               onChange={({ value }) => text.set(value)}
               accessibilityLabel={dialog().title}

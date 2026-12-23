@@ -599,6 +599,7 @@ function SplitDialogPrompt(props: { dialog: ExtensionUiDialog; onAnswer: (id: st
             value={inputVal()}
             onChange={({ value }) => inputVal.set(value)}
             onSubmit={() => props.onAnswer(d.id, { value: inputVal() })}
+            autoCorrect={false}
             placeholder={(d as Extract<ExtensionUiDialog, { method: "input" }>).placeholder ?? ""}
             class={`flex-1 rounded-lg corner-squircle border border-input bg-background px-2.5 py-1.5 ${uiType("sm")} text-foreground`}
           />

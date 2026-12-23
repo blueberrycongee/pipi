@@ -465,6 +465,7 @@ function RenameField(props: { persona: ReturnType<typeof usePersona> }) {
           if (ref) persona.inputRef.set(ref);
         }}
         autoFocus
+        autoCorrect={false}
         value={persona.name()}
         onChange={({ value }) => persona.name.set(value)}
         onSubmit={persona.commitEdit}

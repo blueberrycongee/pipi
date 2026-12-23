@@ -77,6 +77,7 @@ import {
   GLASS_ISLAND_STYLE,
   GLASS_ISLAND_SURFACE,
   GLASS_REGULAR,
+  isMacos26OrNewer,
   POPUP,
   PRESS,
   PRESS_SCALE,
@@ -674,7 +675,7 @@ export function TopChrome(props: {
             <View
               testID="split-chrome-controls"
               desktop={{ windowDrag: false }}
-              class={`pointer-events-auto h-9 shrink-0 flex-row items-center gap-0.5 rounded-full px-1.5 ${GLASS_ISLAND_SURFACE}`}
+              class={`pointer-events-auto h-9 shrink-0 flex-row items-center gap-0.5 rounded-full ${isMacos26OrNewer() ? "px-1.5" : "px-[5.5px]"} ${GLASS_ISLAND_SURFACE}`}
               style={probeTopChromeStyle(glassDuringResize(GLASS_ISLAND_STYLE))}
             >
               <IconButton

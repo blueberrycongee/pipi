@@ -61,7 +61,7 @@ test("PR and release workflows pin NSH to the version of nsh-extra in nsh.lock",
   const version = lock.packages.find((pkg) => pkg.name === "nsh-extra")?.version;
   const releasePins = [...workflow.matchAll(/NSH_VERSION:\s*(\S+)/g)].map((m) => m[1]);
   const prPins = [...prCheck.matchAll(/NSH_VERSION:\s*(\S+)/g)].map((m) => m[1]);
-  assert.equal(version, "0.10.1");
+  assert.equal(version, "0.11.0");
   assert.equal(releasePins.length, 5);
   assert.equal(prPins.length, 1);
   assert.deepEqual([...new Set([...releasePins, ...prPins])], [`v${version}`]);

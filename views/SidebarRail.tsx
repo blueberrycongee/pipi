@@ -134,7 +134,7 @@ export function SidebarRail() {
         testID="sidebar-rail-scroll"
         scrollbar={false}
         class="min-h-0 flex-1"
-        contentClass="items-center gap-1.5 px-2 pb-2 pt-1"
+        contentClass="items-center gap-1.5 px-[7.5px] pb-2 pt-1"
         accessibilityLabel={tr("Super Agents", "Super Agent")}
         onScroll={(e) => railScrollChanged(e.offset.y)}
       >

@@ -802,6 +802,7 @@ function GroupDrawerContent(props: { groupId: string; close: () => void; renameF
             value={draft()}
             placeholder={tr("Group name", "群聊名称")}
             class={`${uiHeight(32)} rounded-lg corner-squircle border-[0.5px] border-hairline bg-background/80 px-2.5 text-[13px] text-foreground dark:bg-sunken/65`}
+            autoCorrect={false}
             onChange={(e) => draft.set(e.value)}
             onSubmit={() => void commitRename()}
             onBlur={() => void commitRename()}

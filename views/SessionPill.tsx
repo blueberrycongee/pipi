@@ -403,6 +403,7 @@ function InlinePillRenameField() {
         onSubmit={commit}
         onBlur={commit}
         autoFocus
+        autoCorrect={false}
         scrollbar={false}
         accessibilityLabel={tr("Session name", "会话名称")}
         placeholder={tr("Name this session", "为会话命名")}
@@ -804,6 +805,7 @@ export function SessionPill(props: {
                 open.set(false);
               }}
               onBlur={commitPopoverRename}
+              autoCorrect={false}
               accessibilityLabel={tr("Session name", "会话名称")}
               placeholder={tr("Name this session", "为会话命名")}
               class={`${uiHeight(30)} w-full rounded-lg corner-squircle px-2.5 ${uiType("sm")} font-medium text-foreground caret-brand placeholder:text-subtle ${FIELD_SURFACE}`}

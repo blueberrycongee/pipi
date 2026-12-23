@@ -496,6 +496,7 @@ export function PersonaForm(props: {
 
         <Input
           autoFocus={props.autoFocus ?? true}
+          autoCorrect={false}
           value={name()}
           placeholder={tr("Name", "名字")}
           accessibilityLabel={tr("Super Agent name", "Super Agent 名称")}

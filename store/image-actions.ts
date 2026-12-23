@@ -1,6 +1,6 @@
 import * as fs from "fs/promises";
 import { Clipboard } from "nsh";
-import { pickSavePath } from "nsh/desktop";
+import { FileDialog } from "nsh/desktop";
 import { basename } from "../lib/format";
 import { tr } from "../lib/i18n";
 import { fileExtension, fileUriToPath, mimeTypeForPath, RASTER_IMAGE_EXTS, type MediaItem } from "../lib/media";
@@ -86,7 +86,7 @@ function saveOptions({ name, mime }: ReturnType<typeof imageSource>) {
   };
 }
 
-export async function saveImageAs(item: ImageSource, pick = pickSavePath, saveLarge = saveLargeImage) {
+export async function saveImageAs(item: ImageSource, pick = FileDialog.saveFile, saveLarge = saveLargeImage) {
   try {
     const source = imageSource(item);
     const target = await pick(saveOptions(source));

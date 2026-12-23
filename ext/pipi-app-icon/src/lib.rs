@@ -17,10 +17,6 @@ mod windows;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use nsh_core::platform::Os;
 use nsh_core::{platform::Idiom, prelude::*};
-// Keep Cargo feature unification for `nsh-engine/updater` (longbridge/nsh#6677)
-// linked without triggering `cargo::unused_dependencies`.
-#[cfg(not(target_arch = "wasm32"))]
-use nsh_engine as _;
 
 const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 const MAX_ICON_BYTES: usize = 8 * 1024 * 1024;
