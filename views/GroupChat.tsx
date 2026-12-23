@@ -670,11 +670,11 @@ function GroupSubtaskStrip(props: { subtasks: () => readonly DaemonSession[] }) 
               onPress={() => openSubtask(session())}
               class={`max-w-full flex-row items-center gap-1.5 rounded-full border-[0.5px] border-hairline bg-card/85 px-2.5 py-1 dark:bg-card/75 ${PRESS} ${PRESS_SCALE} ${FOCUS_RING} hover:bg-accent/70`}
             >
-              <AgentLogo id={session().agentId} size={12} tone="muted-foreground" />
-              <Text class={`max-w-64 truncate ${uiType("xs")} text-foreground`}>{label()}</Text>
+              <AgentLogo id={session().agentId} size={12} tone="muted-foreground" class="shrink-0" />
+              <Text class={`min-w-0 max-w-64 shrink truncate ${uiType("xs")} text-foreground`}>{label()}</Text>
               <Text class={`shrink-0 ${uiType("xs")} ${blocked() ? "text-warning" : "text-muted-foreground"}`}>{statusText()}</Text>
               <If when={!blocked()}>
-                <DotMatrixSpinner size={10} />
+                <DotMatrixSpinner size={10} class="shrink-0" />
               </If>
             </View>
           );

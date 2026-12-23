@@ -560,7 +560,8 @@ test("Pip status card keeps a long command concise, truncated, and click-only", 
 
   const card = app.layout("id:pip-status-card")!;
   const detail = app.layout("id:pip-status-detail")!;
-  expect(card.width).toBeLessThanOrEqual(240);
+  expect(card.width).toBeLessThanOrEqual(272);
+  expect(detail.x + detail.width).toBeLessThanOrEqual(card.x + card.width);
   expect(detail.height).toBeLessThanOrEqual(18);
 });
 

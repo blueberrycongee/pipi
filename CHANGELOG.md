@@ -13,6 +13,12 @@ Format guidelines for contributors and agents are defined in `AGENTS.md` (`## Re
 
 ### Fixed
 
+## v0.3.28 (2026-12-24)
+
+### Fixed
+
+- **Live status popover layout for long assistant names**: Rebalanced the desktop status card with a cleaner two-row hierarchy and overflow protection so long Super Agent names, active status labels, and live elapsed timers no longer clip or bleed past the card border, and tightened horizontal truncation on floating header and group subtask pills.
+
 ## v0.3.27 (2026-12-23)
 
 ### Improved

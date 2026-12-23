@@ -419,10 +419,10 @@ const STATUS_CARD_GLASS: ViewStyle | undefined =
 
 const STATUS_CARD_POPUP =
   platform.os === "linux"
-    ? "rounded-xl corner-squircle border-[0.5px] border-hairline bg-popover shadow-popover"
+    ? "overflow-hidden rounded-xl corner-squircle border-[0.5px] border-hairline bg-popover shadow-popover"
     : platform.os === "macos"
-      ? "rounded-xl corner-squircle border-[0.5px] border-hairline bg-popover/48 shadow-popover dark:bg-popover/46"
-      : "rounded-xl corner-squircle border-[0.5px] border-hairline bg-popover/74 shadow-popover dark:bg-popover/70";
+      ? "overflow-hidden rounded-xl corner-squircle border-[0.5px] border-hairline bg-popover/48 shadow-popover dark:bg-popover/46"
+      : "overflow-hidden rounded-xl corner-squircle border-[0.5px] border-hairline bg-popover/74 shadow-popover dark:bg-popover/70";
 
 function statusCardPopupStyle(isOpen: boolean): ViewStyle {
   const { glassEffect: _g, backdropFilter: _b, ...motion } = popupStyle("top", "start");
@@ -520,22 +520,14 @@ function PipStatusCard(props: {
   const detailLine = () => status().detail?.replace(/\s+/g, " ").trim();
 
   return (
-    <View testID="pip-status-card" class="w-60 select-none gap-1.5 p-2.5">
-      {/* Header: avatar + Pip, with phase and elapsed seconds only while work is live. */}
-      <View class="flex-row items-center gap-2">
+    <View testID="pip-status-card" class="w-68 overflow-hidden select-none gap-1.5 px-3 py-2.5">
+      <View class="min-w-0 flex-row items-center gap-2">
         <View class="size-5 shrink-0 overflow-hidden rounded-full border-[0.5px] border-hairline bg-card">
           <PersonaAvatar avatar={scopedAvatar(props.presence)} coat={scopedCoat(props.presence)} size={20} still testID="pip-status-avatar" />
         </View>
-        <If when={status().active}>
-          <View class={`size-2 shrink-0 rounded-full ${phaseDotClass(status().phase)}`} />
-        </If>
-        <Text class={`shrink-0 ${uiType("sm")} font-medium text-foreground`}>{status().name}</Text>
-        <If when={status().active}>
-          <>
-            <Text class={`shrink-0 ${uiType("xs")} text-subtle`}>·</Text>
-            <Text class={`min-w-0 flex-1 truncate ${uiType("xs")} text-muted-foreground`}>{status().headline}</Text>
-          </>
-        </If>
+        <Text testID="pip-status-name" class={`min-w-0 flex-1 truncate ${uiType("sm")} font-medium text-foreground`}>
+          {status().name}
+        </Text>
         <If when={elapsed()}>
           <Text testID="pip-status-elapsed" class={`shrink-0 ${uiType("xs")} tabular-nums text-subtle`}>
             {elapsed()}
@@ -543,29 +535,41 @@ function PipStatusCard(props: {
         </If>
         <If when={messageTime()}>
           {(time) => (
-            <Text testID="pip-status-time" class={`ml-auto min-w-0 shrink truncate ${uiType("2xs")} tabular-nums text-subtle`}>
+            <Text testID="pip-status-time" class={`shrink-0 ${uiType("2xs")} tabular-nums text-subtle`}>
               {time()}
             </Text>
           )}
         </If>
       </View>
 
-      {/* The current action, never more than one ellipsized line. */}
+      <If when={status().active}>
+        <View class="min-w-0 flex-row items-center gap-2">
+          <View class="w-5 shrink-0 items-center justify-center">
+            <View testID="pip-status-dot" class={`size-2 rounded-full ${phaseDotClass(status().phase)}`} />
+          </View>
+          <Text testID="pip-status-headline" class={`min-w-0 flex-1 truncate ${uiType("xs")} text-muted-foreground`}>
+            {status().headline}
+          </Text>
+        </View>
+      </If>
+
       <If when={status().active ? detailLine() : ""}>
         {(detail) => (
-          <View class="flex-row items-center gap-1.5">
-            <If
-              when={status().phase === "tool"}
-              else={
-                <Icon
-                  name={status().phase === "error" ? "alert" : status().phase === "waiting_user" ? "clock" : "info"}
-                  size={12}
-                  tone={status().phase === "error" ? "destructive" : status().phase === "waiting_user" ? "warning" : "muted-foreground"}
-                />
-              }
-            >
-              <View class={`size-2.5 shrink-0 rounded-full border-[1.5px] border-input border-t-brand ${appForeground() ? "motion-safe:animate-spin" : ""}`} />
-            </If>
+          <View class="min-w-0 flex-row items-center gap-2">
+            <View class="w-5 shrink-0 items-center justify-center">
+              <If
+                when={status().phase === "tool"}
+                else={
+                  <Icon
+                    name={status().phase === "error" ? "alert" : status().phase === "waiting_user" ? "clock" : "info"}
+                    size={12}
+                    tone={status().phase === "error" ? "destructive" : status().phase === "waiting_user" ? "warning" : "muted-foreground"}
+                  />
+                }
+              >
+                <View class={`size-2.5 shrink-0 rounded-full border-[1.5px] border-input border-t-brand ${appForeground() ? "motion-safe:animate-spin" : ""}`} />
+              </If>
+            </View>
             <Text testID="pip-status-detail" class={`min-w-0 flex-1 truncate ${uiType("xs")} text-foreground`}>
               {detail()}
             </Text>
@@ -573,9 +577,8 @@ function PipStatusCard(props: {
         )}
       </If>
 
-      {/* Idle turn metadata: how long it took and what it did. */}
       <If when={idleTurnLine()}>
-        <Text testID="pip-status-turn-summary" class={`truncate ${uiType("xs")} text-muted-foreground`}>
+        <Text testID="pip-status-turn-summary" class={`min-w-0 truncate ${uiType("xs")} text-muted-foreground`}>
           {idleTurnLine()}
         </Text>
       </If>
@@ -585,24 +588,25 @@ function PipStatusCard(props: {
           testID="pip-process-toggle"
           onPress={() => props.onToggleProcess?.()}
           accessibilityLabel={(props.processOpen?.() ?? false) ? tr("Hide process", "收起过程") : tr("Show process", "查看过程")}
-          class={`-ml-1.5 self-start flex-row items-center gap-1 rounded-md corner-squircle px-1.5 py-0.5 ${PRESS} ${FOCUS_RING} hover:bg-accent active:bg-accent`}
+          class={`-ml-1.5 max-w-full self-start flex-row items-center gap-1 rounded-md corner-squircle px-1.5 py-0.5 ${PRESS} ${FOCUS_RING} hover:bg-accent active:bg-accent`}
         >
           <View
-            class={`transition-transform duration-200 ease-out-quint motion-reduce:transition-none ${
+            class={`shrink-0 transition-transform duration-200 ease-out-quint motion-reduce:transition-none ${
               (props.processOpen?.() ?? false) ? "rotate-90" : ""
             }`}
           >
             <Icon name="chevronRight" size={11} tone="subtle" />
           </View>
-          <Text class={`${uiType("xs")} text-muted-foreground`}>
+          <Text class={`min-w-0 truncate ${uiType("xs")} text-muted-foreground`}>
             {(props.processOpen?.() ?? false) ? tr("Hide process", "收起过程") : tr("Show process", "查看过程")}
           </Text>
         </BaseButton>
       </If>
 
-      {/* Quiet engine/model caption when idle. */}
       <If when={!status().active && status().engineLabel}>
-        <Text class={`truncate ${uiType("2xs")} text-subtle`}>{status().engineLabel}</Text>
+        <Text testID="pip-status-engine" class={`min-w-0 truncate ${uiType("2xs")} text-subtle`}>
+          {status().engineLabel}
+        </Text>
       </If>
     </View>
   );

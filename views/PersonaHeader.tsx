@@ -625,13 +625,13 @@ export function PersonaHeader(props: {
         </View>
         <View
           testID="persona-header-name"
-          class={`${uiHeight(NAME_HEIGHT)} max-w-60 flex-row items-center rounded-full pl-3 pr-2 transition-colors duration-200 ease-out-quint motion-reduce:transition-none ${GLASS_ISLAND_SURFACE} ${GLASS_ISLAND_INTERACTIVE}`}
+          class={`${uiHeight(NAME_HEIGHT)} min-w-0 max-w-60 flex-row items-center rounded-full pl-3 pr-2 transition-colors duration-200 ease-out-quint motion-reduce:transition-none ${GLASS_ISLAND_SURFACE} ${GLASS_ISLAND_INTERACTIVE}`}
           style={probePersonaCapsuleStyle({ ...(islandStyle() ?? {}), marginTop: AVATAR_OVERLAP, transform: [{ translateY: capsuleLift }] })}
         >
           <If when={props.focused?.()}>
             <View testID="persona-header-focus-dot" class="mr-1.5 size-1.5 shrink-0 rounded-full bg-brand" />
           </If>
-          <Text class={`max-w-48 truncate text-center ${uiType("sm")} font-medium text-foreground`}>{title()}</Text>
+          <Text class={`min-w-0 max-w-48 shrink truncate text-center ${uiType("sm")} font-medium text-foreground`}>{title()}</Text>
           <If
             when={!props.drawer}
             else={<Icon name="chevronRight" size={10} tone="subtle" class="ml-0.5 shrink-0" />}
