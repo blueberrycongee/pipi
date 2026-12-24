@@ -123,6 +123,7 @@ test("buildMcpInstructions returns compact role-scoped instructions, teaches pla
   }
 
   assert.ok(persona.includes("persona_create") && persona.includes("persona_update") && persona.includes("message_edit") && persona.includes("automations"));
+  assert.match(persona, /built-in schedule\/timer tool/i, "persona instructions warn against built-in schedule/timer tools");
   assert.ok(persona.includes("SQL-first memory") && persona.includes("`list`") && persona.includes("remember") && persona.includes("forget"), "persona instructions teach SQL-first memory");
   assert.ok(persona.includes("never auto-injected into child sessions"), "persona instructions clarify memory stays inside Super Agents");
   assert.ok(persona.includes("Sidebar → Automations") && persona.includes("Settings → Memory"), "persona instructions name real v0.3.0 UI entries");
@@ -188,6 +189,7 @@ test("buildCapabilitiesUpdateBlock produces a compact, current upgrade refresh w
   assert.ok(block.includes("Super Agent page → Identity → Persona & Rules"));
   assert.ok(block.includes("Ready coding engines right now: Pi."));
   assert.ok(block.includes("pipi_manage") && block.includes("args.action"));
+  assert.match(block, /built-in `schedule`\/timer tool/i, "upgrade block warns against built-in schedule/timer tools");
   assert.match(block, /never expose internal tool names/i);
   assertNoObsoleteCopy(block, "buildCapabilitiesUpdateBlock");
   assert.ok(Buffer.byteLength(block, "utf8") < 2500, `incremental update block stays lightweight, got ${Buffer.byteLength(block, "utf8")}`);

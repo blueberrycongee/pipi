@@ -245,6 +245,68 @@ test("a scheduled wake (Run schedule) holds the run open until it fires", async 
   assert.deepEqual(toolEnds(run), [["Run schedule", "timer fired", false]]);
 });
 
+test("a long one-shot schedule settles on end_turn without holding the run open", async (t) => {
+  const bridge = startBridge(t, { FAKE_ACP_WAKE_MS: "60000" });
+  await bridge.prompt("start a background schedule-long");
+  await bridge.settles(1, 3000);
+  const [run] = runs(bridge.records);
+  assert.deepEqual(assistantTexts(run), ["Scheduled the overnight report."]);
+  assert.equal(run.at(-1)?.aborted, false);
+  assert.equal(run.some((r) => r.type === "message_end" && r.message?.stopReason === "error"), false);
+  assert.equal(bridge.methods().includes("session/cancel"), false);
+});
+
+test("a recurring cron schedule held open by agy releases cleanly, avoids stall kill, and keeps follow-ups unblocked", async (t) => {
+  const bridge = startBridge(t, {
+    FAKE_ACP_WAKE_MS: "60000",
+    PIPI_SESSION_ID: "s_cron_release",
+    PIPI_ACP_TURN_SILENCE_MS: "120",
+    PIPI_ACP_TURN_STALL_MS: "350",
+    PIPI_ACP_DEFERRED_FINALIZE_MS: "150",
+    PIPI_ACP_TRAILING_TEXT_FLUSH_MS: "80",
+  });
+  await bridge.prompt("start a background open-prompt-cron");
+  await bridge.settles(1, 3000);
+  const [firstRun] = runs(bridge.records);
+  assert.deepEqual(assistantTexts(firstRun), ["Cron scheduled and running."]);
+  assert.equal(firstRun.at(-1)?.aborted, false);
+  assert.equal(firstRun.some((r) => r.type === "message_end" && r.message?.stopReason === "error"), false);
+  assert.equal(bridge.methods().includes("session/cancel"), false, "releasing a cron prompt must not cancel the job");
+  const lastWatch = bridge.records.filter((r) => r.type === "pipi_background_watch").at(-1);
+  assert.equal(lastWatch?.active, true, "daemon backgroundWatch stays active while the cron tool remains open");
+
+  // Wait past the shortened stall deadline to verify the detached prompt watcher exited without dropping the peer.
+  await new Promise((resolve) => setTimeout(resolve, 600));
+  const { data: state } = await bridge.send({ type: "get_state" });
+  assert.equal(state.isStreaming, false);
+
+  // Follow-up prompts held open behind the inherited cron also release cleanly instead of stalling.
+  await bridge.prompt("start a background open-prompt-followup");
+  await bridge.settles(2, 3000);
+  const [, secondRun] = runs(bridge.records);
+  assert.deepEqual(assistantTexts(secondRun), ["Follow-up reply while cron is open."]);
+  assert.equal(secondRun.at(-1)?.aborted, false);
+  assert.equal(secondRun.some((r) => r.type === "message_end" && r.message?.stopReason === "error"), false);
+});
+
+test("an open cron schedule does not release while a non-daemon background job is still running", async (t) => {
+  const bridge = startBridge(t, {
+    FAKE_ACP_WAKE_MS: "500",
+    PIPI_ACP_DEFERRED_FINALIZE_MS: "120",
+  });
+  await bridge.prompt("start a background open-prompt-cron-job");
+  await bridge.waitFor(() => bridge.records.some((r) => r.type === "message_end" && r.message.role === "assistant"));
+  await new Promise((resolve) => setTimeout(resolve, 250));
+  assert.equal(bridge.records.filter((r) => r.type === "agent_settled").length, 0, "must wait for blocking job 1 before releasing");
+
+  await bridge.settles(1, 5000);
+  const [run] = runs(bridge.records);
+  assert.deepEqual(assistantTexts(run), ["Cron armed; waiting on job 1.", "Job 1 complete; cron still running."]);
+  assert.deepEqual(toolEnds(run), [["job 1", "job 1 done", false]]);
+  assert.equal(run.at(-1)?.aborted, false);
+  assert.equal(run.some((r) => r.type === "message_end" && r.message?.stopReason === "error"), false);
+});
+
 test("a detached invoke_subagent holds the run open until the child reports to the parent inbox", async (t) => {
   const bridge = startBridge(t, { FAKE_ACP_WAKE_MS: "450" });
   await bridge.prompt("start a background subagent");

@@ -4385,6 +4385,7 @@ const ACP_CONTENT_UPDATES = new Set(["user_message_chunk", "agent_message_chunk"
 const isFinalToolStatus = (status) => status === "completed" || status === "failed";
 
 const ANTIGRAVITY_SCHEDULE_TITLES = new Set(["Run schedule", "Running schedule"]);
+const ACP_SCHEDULE_HOLD_MAX_SECONDS = 300;
 const ANTIGRAVITY_SWARM_WAIT_TITLES = new Set(["Run swarm_wait", "Running swarm_wait", "Run swarm_wait?"]);
 const ANTIGRAVITY_SWARM_TITLES = new Set(["Run swarm", "Running swarm", "Run swarm?"]);
 const ANTIGRAVITY_ASK_QUESTION_TITLES = new Set(["Run ask_question", "Running ask_question", "Run ask_question?"]);
@@ -4736,16 +4737,41 @@ function isAskQuestionOnlyToolCalls(calls) {
 }
 
 /**
+ * A recurring cron or long timer is a persistent background schedule, not a
+ * short wait that should hold the current turn open or trip `ACP_TURN_STALL_MS`.
+ */
+function isLongOrRecurringAgySchedule(info) {
+  if (!info?.title || !ANTIGRAVITY_SCHEDULE_TITLES.has(info.title)) return false;
+  const raw = info.rawInput;
+  if (!raw || typeof raw !== "object") return false;
+  if (typeof raw.CronExpression === "string" && raw.CronExpression.trim()) return true;
+  const duration = Number(raw.DurationSeconds);
+  return Number.isFinite(duration) && duration > ACP_SCHEDULE_HOLD_MAX_SECONDS;
+}
+
+function hasLongOrRecurringAgySchedule(state) {
+  if (!state || !isAntigravityAcp()) return false;
+  for (const [, info] of state.stream.seen().open) {
+    if (isLongOrRecurringAgySchedule(info)) return true;
+  }
+  for (const info of acpBackgroundTools.values()) {
+    if (isLongOrRecurringAgySchedule(info)) return true;
+  }
+  return false;
+}
+
+/**
  * Antigravity keeps non-daemon shell commands and scheduled wakes running after
  * `session/prompt` returns `end_turn`, replying by itself when they finish.
- * A daemon (`IsDaemon: true`) may run indefinitely, so it does not hold the turn.
- * `ask_question` waits on the user, never on a background job — even if it fell
- * back to asking in chat during a post-settle wake.
+ * A daemon (`IsDaemon: true`) or a recurring/long `schedule` may run for hours,
+ * so it does not hold the turn. `ask_question` waits on the user, never on a
+ * background job — even if it fell back to asking in chat during a post-settle wake.
  */
 function antigravityToolOutlivesPrompt(info) {
   if (!info) return false;
   if (isDaemonToolInput(info.rawInput)) return false;
   if (isAntigravityAskQuestion(info)) return false;
+  if (isLongOrRecurringAgySchedule(info)) return false;
   if (info.startedAfterPromptSettled) return true;
   if (info.title && ANTIGRAVITY_SCHEDULE_TITLES.has(info.title)) return true;
   return info.kind === "execute";
@@ -5411,9 +5437,37 @@ function scheduleAcpTrailingFlush(state) {
   state.trailingFlushTimer.unref?.();
 }
 
+function clearAcpScheduleRelease(state = acpDeferred) {
+  if (!state?.releaseTimer) return;
+  clearTimeout(state.releaseTimer);
+  state.releaseTimer = undefined;
+}
+
+function scheduleAcpLongScheduleRelease(state) {
+  clearAcpScheduleRelease(state);
+  if (!state || !isAntigravityAcp() || state.promptSettled || state.replyOpen || !state.sawUsageUpdate || !state.onRelease) return;
+  if (abortRequested || steerInterrupt || !acpChild || queuedSteering.length > 0) return;
+  if (hasAcpDeferredWork(state) || !hasLongOrRecurringAgySchedule(state)) return;
+  const gen = state.generation;
+  state.releaseTimer = setTimeout(() => {
+    state.releaseTimer = undefined;
+    if (acpDeferred !== state || state.generation !== gen || sessionEpoch !== state.epoch) return;
+    if (abortRequested || steerInterrupt || !acpChild || state.promptSettled || state.replyOpen || !state.sawUsageUpdate) return;
+    if (queuedSteering.length > 0 || hasAcpDeferredWork(state) || !hasLongOrRecurringAgySchedule(state)) return;
+    if (agyHasPendingReply(state.acpId)) {
+      state.replyOpen = true;
+      if (state.stream.hasTrailingText()) state.stream.checkpoint({ keepOpenTools: true });
+      return;
+    }
+    state.onRelease?.();
+  }, ACP_DEFERRED_FINALIZE_DEBOUNCE_MS);
+  state.releaseTimer.unref?.();
+}
+
 function bumpAcpDeferred() {
   if (!acpDeferred) return;
   acpDeferred.generation += 1;
+  clearAcpScheduleRelease(acpDeferred);
   acpDeferred.bump?.();
 }
 
@@ -6955,10 +7009,11 @@ function handleAcpUpdate(u, params = undefined) {
       else if (known && !isBlank(cost.part)) recordUsageEntry(toUsage([cost.part]), "late");
     }
     if (acpDeferred && isAntigravityAcp()) {
+      acpDeferred.sawUsageUpdate = true;
       acpDeferred.replyOpen = false;
       clearAcpTrailingFlush(acpDeferred);
-      // Bump generation FIRST so a scheduled trailing-text flush timer captures
-      // the post-usage_update generation instead of being invalidated immediately.
+      // Bump generation FIRST so scheduled flush/release timers capture the
+      // post-usage_update generation instead of being invalidated immediately.
       bumpAcpDeferred();
       // When a reply finishes while background work is still running — even if
       // `agy` keeps `session/prompt` open (`!promptSettled`) — checkpoint the
@@ -6970,6 +7025,9 @@ function handleAcpUpdate(u, params = undefined) {
         } else if (!acpDeferred.promptSettled) {
           scheduleAcpTrailingFlush(acpDeferred);
         }
+      }
+      if (!acpDeferred.promptSettled) {
+        scheduleAcpLongScheduleRelease(acpDeferred);
       }
     }
   } else if (kind === "notice") {
@@ -7906,6 +7964,7 @@ async function runAcpTurn(bin, promptText, images = [], turnEpoch = sessionEpoch
     stream,
     promptSettled: false,
     replyOpen: false,
+    sawUsageUpdate: false,
     swarmWaiting: false,
     swarmWaitToolId: undefined,
     swarmWaitDone: false,
@@ -7916,22 +7975,24 @@ async function runAcpTurn(bin, promptText, images = [], turnEpoch = sessionEpoch
     peerDeadMessage: undefined,
     bump: undefined,
     onSteer: undefined,
+    onRelease: undefined,
     trailingFlushTimer: undefined,
+    releaseTimer: undefined,
   };
   acpDeferred = deferred;
   acpStream = activeStream;
   try {
     let res;
-    let activeSeq = ++deferred.promptSeq;
+    let releasedSchedule = false;
+    const watchPrompt = (params) => {
+      const seq = ++deferred.promptSeq;
+      return acpPromptWatched(acpId, params, () => deferred.promptSeq !== seq);
+    };
     let currentPromptText = promptText;
     let currentPromptImages = effectiveImages;
     let currentPromptImageCount = effectiveImages.length;
     let promptStartedAt = Date.now();
-    let currentPrompt = acpPromptWatched(
-      acpId,
-      { sessionId: acpId, prompt: [{ type: "text", text: promptText }, ...effectiveImages] },
-      () => deferred.promptSeq !== activeSeq,
-    );
+    let currentPrompt = watchPrompt({ sessionId: acpId, prompt: [{ type: "text", text: promptText }, ...effectiveImages] });
     let steerWake;
     let steerPromise = new Promise((resolve) => {
       steerWake = resolve;
@@ -7940,6 +8001,17 @@ async function runAcpTurn(bin, promptText, images = [], turnEpoch = sessionEpoch
       const wake = steerWake;
       steerPromise = new Promise((resolve) => {
         steerWake = resolve;
+      });
+      wake?.();
+    };
+    let releaseWake;
+    let releasePromise = new Promise((resolve) => {
+      releaseWake = resolve;
+    });
+    deferred.onRelease = () => {
+      const wake = releaseWake;
+      releasePromise = new Promise((resolve) => {
+        releaseWake = resolve;
       });
       wake?.();
     };
@@ -7952,13 +8024,10 @@ async function runAcpTurn(bin, promptText, images = [], turnEpoch = sessionEpoch
       turnGuard.resetAttempt();
       acpStream = activeStream;
       deferred.replyOpen = false;
-      activeSeq = ++deferred.promptSeq;
+      deferred.sawUsageUpdate = false;
+      clearAcpScheduleRelease(deferred);
       promptStartedAt = Date.now();
-      currentPrompt = acpPromptWatched(
-        acpId,
-        { sessionId: acpId, prompt: [{ type: "text", text: currentPromptText }, ...currentPromptImages] },
-        () => deferred.promptSeq !== activeSeq,
-      );
+      currentPrompt = watchPrompt({ sessionId: acpId, prompt: [{ type: "text", text: currentPromptText }, ...currentPromptImages] });
       return true;
     };
     const tryRecovery = async ({ promptUsage, elapsedMs = 0, coldStructural = false, forceRebind = false }) => {
@@ -7993,7 +8062,36 @@ async function runAcpTurn(bin, promptText, images = [], turnEpoch = sessionEpoch
           (err) => ({ kind: "err", err }),
         ),
         steerPromise.then(() => ({ kind: "steer" })),
+        releasePromise.then(() => ({ kind: "released" })),
       ]);
+      if (step.kind === "released") {
+        if (
+          abortRequested ||
+          steerInterrupt ||
+          sessionEpoch !== turnEpoch ||
+          !acpChild ||
+          deferred.replyOpen ||
+          !deferred.sawUsageUpdate ||
+          queuedSteering.length > 0 ||
+          hasAcpDeferredWork(deferred) ||
+          !hasLongOrRecurringAgySchedule(deferred) ||
+          turnGuard.executorFailureText()
+        ) {
+          continue;
+        }
+        // Antigravity >= 1.5.26 holds `session/prompt` open while non-daemon
+        // `schedule` jobs wait. Once the reply ends with `usage_update` and no
+        // blocking work remains, detach the prompt watcher without cancelling
+        // the job so replies settle immediately instead of hitting ACP_TURN_STALL_MS.
+        turnGuard.flushHold();
+        const detachedPrompt = currentPrompt;
+        deferred.promptSeq += 1;
+        acpWakeSleepWake?.();
+        void detachedPrompt.then(() => undefined, () => undefined);
+        res = { stopReason: "end_turn" };
+        releasedSchedule = true;
+        break;
+      }
       if (step.kind === "steer") {
         if (abortRequested || sessionEpoch !== turnEpoch || !acpChild || pendingUiRequests.size > 0) continue;
         const nextSteer = dequeueNextTurn();
@@ -8013,21 +8111,18 @@ async function runAcpTurn(bin, promptText, images = [], turnEpoch = sessionEpoch
           () => undefined,
         );
         if (sessionEpoch === turnEpoch) insertTurnUser([{ type: "text", text: nextSteer.text }, ...nextSteer.images]);
-        activeSeq = ++deferred.promptSeq;
         deferred.swarmWaiting = false;
         deferred.swarmWaitToolId = undefined;
         deferred.swarmWaitDone = false;
         deferred.replyOpen = true;
+        deferred.sawUsageUpdate = false;
+        clearAcpScheduleRelease(deferred);
         const steerImages = outboundImageBlocks(nextSteer.images);
         currentPromptText = nextSteer.text;
         currentPromptImages = steerImages;
         currentPromptImageCount = steerImages.length;
         promptStartedAt = Date.now();
-        currentPrompt = acpPromptWatched(
-          acpId,
-          { sessionId: acpId, prompt: [{ type: "text", text: nextSteer.text }, ...steerImages] },
-          () => deferred.promptSeq !== activeSeq,
-        );
+        currentPrompt = watchPrompt({ sessionId: acpId, prompt: [{ type: "text", text: nextSteer.text }, ...steerImages] });
         continue;
       }
       if (step.kind === "err") {
@@ -8039,13 +8134,8 @@ async function runAcpTurn(bin, promptText, images = [], turnEpoch = sessionEpoch
           preflightRetryDone = true;
           currentPromptImages = [];
           currentPromptImageCount = 0;
-          activeSeq = ++deferred.promptSeq;
           promptStartedAt = Date.now();
-          currentPrompt = acpPromptWatched(
-            acpId,
-            { sessionId: acpId, prompt: [{ type: "text", text: currentPromptText }] },
-            () => deferred.promptSeq !== activeSeq,
-          );
+          currentPrompt = watchPrompt({ sessionId: acpId, prompt: [{ type: "text", text: currentPromptText }] });
           continue;
         }
         const errorText = step.err instanceof Error ? step.err.message : String(step.err || "");
@@ -8083,15 +8173,17 @@ async function runAcpTurn(bin, promptText, images = [], turnEpoch = sessionEpoch
       break;
     }
     clearAcpTrailingFlush(deferred);
+    clearAcpScheduleRelease(deferred);
     deferred.onSteer = undefined;
+    deferred.onRelease = undefined;
     const stopReason = abortRequested ? "aborted" : ACP_STOP_REASONS[res?.stopReason] || "stop";
-    stream.usageSummary(acpPromptPart(res?.usage));
+    if (!releasedSchedule) stream.usageSummary(acpPromptPart(res?.usage));
 
     // Antigravity and Qoder can return `end_turn` while background commands,
     // detached subagents, or unread wakes are still pending. Hold the turn open
     // until they finish and their follow-up replies settle.
     const agy = isAntigravityAcp();
-    if (!abortRequested && stopReason === "stop" && (agy || pendingUiRequests.size > 0 || qoderWireContainment())) {
+    if (!releasedSchedule && !abortRequested && stopReason === "stop" && (agy || pendingUiRequests.size > 0 || qoderWireContainment())) {
       deferred.promptSettled = true;
       const deferredWork = hasAcpDeferredWork(deferred);
       const pendingReply = agy && !deferredWork && agyHasPendingReply(acpId);
@@ -8132,6 +8224,7 @@ async function runAcpTurn(bin, promptText, images = [], turnEpoch = sessionEpoch
     stream.finish(aborted ? "aborted" : "error", !aborted ? (err instanceof Error ? err.message : String(err)) || acpStderrTail() : undefined);
   } finally {
     clearAcpTrailingFlush(deferred);
+    clearAcpScheduleRelease(deferred);
     cancelAcpDialogs();
     if (acpDeferred === deferred) acpDeferred = undefined;
     if (acpStream === activeStream || acpStream === stream) acpStream = undefined;

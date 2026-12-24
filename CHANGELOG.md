@@ -13,6 +13,13 @@ Format guidelines for contributors and agents are defined in `AGENTS.md` (`## Re
 
 ### Fixed
 
+## v0.3.29 (2026-12-25)
+
+### Fixed
+
+- **WeChat and ACP replies blocked by long schedules**: Released Antigravity turns cleanly once a reply finishes when a recurring cron or long timer is active, preventing replies from stalling or dropping until the 20-minute watchdog timeout and keeping follow-up messages responsive.
+- **Persistent automations guidance**: Updated Super Agent capability guidance so assistants use pipi's durable `automations` tool for reminders and recurring checks instead of an engine's built-in `schedule` or timer tool.
+
 ## v0.3.28 (2026-12-24)
 
 ### Fixed

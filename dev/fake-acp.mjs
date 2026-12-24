@@ -139,6 +139,35 @@ function idle(sessionId, u) {
 }
 
 function backgroundTurn(sessionId, text) {
+  if (/open-prompt-cron-job/i.test(text)) {
+    const sched = `sched_${seq++}`;
+    const job1 = `bg_${seq++}`;
+    update(sessionId, { sessionUpdate: "tool_call", toolCallId: sched, title: "Run schedule", kind: "other", status: "in_progress", rawInput: { CronExpression: "15 */1 * * *", IsDaemon: false, Prompt: "Watch." } });
+    update(sessionId, { sessionUpdate: "tool_call", toolCallId: job1, title: "job 1", kind: "execute", status: "in_progress", rawInput: { CommandLine: "job 1", WaitMsBeforeAsync: 5000 } });
+    update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Cron armed; waiting on job 1." } });
+    update(sessionId, { sessionUpdate: "usage_update", used: 9000, size: 1048576 });
+    return new Promise((resolve) => {
+      setTimeout(() => {
+        update(sessionId, { sessionUpdate: "tool_call_update", toolCallId: job1, status: "completed", content: [{ type: "content", content: { type: "text", text: "job 1 done" } }] });
+        update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Job 1 complete; cron still running." } });
+        update(sessionId, { sessionUpdate: "usage_update", used: 9600, size: 1048576 });
+        void resolve;
+      }, WAKE_MS);
+    });
+  }
+  if (/open-prompt-cron/i.test(text)) {
+    const sched = `sched_${seq++}`;
+    update(sessionId, { sessionUpdate: "tool_call", toolCallId: sched, title: "Run schedule", kind: "other", status: "in_progress", rawInput: { CronExpression: "15 */1 * * *", IsDaemon: false, Prompt: "Hourly check." } });
+    update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Cron scheduled and running." } });
+    update(sessionId, { sessionUpdate: "usage_update", used: 9000, size: 1048576 });
+    // Intentionally keep session/prompt open to model agy >= 1.5.26 holding prompts open for non-daemon schedules.
+    return new Promise(() => {});
+  }
+  if (/open-prompt-followup/i.test(text)) {
+    update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Follow-up reply while cron is open." } });
+    update(sessionId, { sessionUpdate: "usage_update", used: 9200, size: 1048576 });
+    return new Promise(() => {});
+  }
   if (/open-prompt-quiet/i.test(text)) {
     // Models agy holding `session/prompt` open WITHOUT any bridge-tracked background
     // tool (e.g. inherited background task or slow prompt return) after emitting
@@ -191,6 +220,13 @@ function backgroundTurn(sessionId, text) {
     update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Waiting for the job." } });
     update(sessionId, { sessionUpdate: "usage_update", used: 9000, size: 1048576 });
     setTimeout(() => process.exit(1), WAKE_MS);
+    return "end_turn";
+  }
+  if (/schedule-long/i.test(text)) {
+    const sched = `sched_${seq++}`;
+    update(sessionId, { sessionUpdate: "tool_call", toolCallId: sched, title: "Run schedule", kind: "other", status: "in_progress", rawInput: { DurationSeconds: 39320, Prompt: "Final report." } });
+    update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Scheduled the overnight report." } });
+    update(sessionId, { sessionUpdate: "usage_update", used: 9000, size: 1048576 });
     return "end_turn";
   }
   if (/schedule/i.test(text)) {
