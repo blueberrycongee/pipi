@@ -7,7 +7,7 @@ import * as fs from "fs/promises";
 import { afterAll, expect, open, test } from "nsh/test";
 import type { Trigger, TriggersSnapshot } from "./pi/triggers";
 
-const root = decodeURIComponent(import.meta.url.replace(/^asset:/, "").replace(/\/[^/]+$/, ""));
+const root = decodeURIComponent(import.meta.url.replace(/^(?:file:\/\/|file:|asset:)/, "").replace(/\/[^/]+$/, ""));
 const stagePath = `${root}/.nsh/AgentAutomationsTabStage.tsx`;
 
 const stage = `import { mount, signal, Storage, Text, View } from "nsh";

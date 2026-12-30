@@ -407,13 +407,15 @@ test("IME composition in the member search never drops a chip, shows no placehol
   await app.waitUntil(() => !app.texts().includes("Add another…"), { timeout: 3000 });
   await app.keyboard.press("backspace");
   expect(app.count("id:create-chip-remove-researcher")).toBe(1);
+  // First Enter during composition commits the IME text without submitting the group.
   await app.keyboard.press("enter");
   await app.wait(200);
   expect(app.count("id:group-chat")).toBe(0);
   expect(app.count("id:create-group-view")).toBe(1);
+  expect(await app.value("id:create-group-search")).toBe("xie");
 
-  // Composition over: placeholder returns and backspace deletes the last chip again.
-  await app.compose("id:create-group-search", "");
+  // Clearing the committed text restores the placeholder and Backspace deletes the last chip again.
+  await app.clear("id:create-group-search");
   await app.waitUntil(() => app.texts().includes("Add another…"), { timeout: 3000 });
   await app.keyboard.press("backspace");
   await app.waitUntil(() => app.count("id:create-chip-remove-researcher") === 0, { timeout: 3000 });

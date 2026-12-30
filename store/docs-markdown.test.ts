@@ -158,3 +158,24 @@ test("editing a document with mixed explicit escaped and real wikilinks preserve
     await fs.unlink(file).catch(() => {});
   }
 });
+
+test("editing a document with inline and linked images preserves paragraphs and links", async () => {
+  const dir = `/tmp/pipi-doc-inline-images-${Date.now()}-${Math.floor(Math.random() * 1_000_000)}`;
+  const file = `${dir}/readme.md`;
+  const original = "Status: [![CI](https://example.com/ci.svg)](https://example.com/runs) and ![icon](https://example.com/icon.png) inline.\n";
+  await fs.mkdir(dir, { recursive: true });
+  await fs.writeFile(file, original);
+  try {
+    useBackend(fakeBackend({ dataDir: dir }));
+    await waitLoaded(file);
+    expect(applyDocEdit(file, "append", "Next paragraph.")).toBe(true);
+    await flushDoc(file);
+    const saved = await fs.readFile(file, "utf8");
+    expect(saved).toContain("[![CI](https://example.com/ci.svg)](https://example.com/runs)");
+    expect(saved).toContain("Status: [![CI](https://example.com/ci.svg)](https://example.com/runs) and ![icon](https://example.com/icon.png) inline.");
+    expect(saved).toContain("Next paragraph.");
+    await closeDoc(file);
+  } finally {
+    await fs.unlink(file).catch(() => {});
+  }
+});

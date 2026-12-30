@@ -9,7 +9,7 @@
 import * as fs from "fs/promises";
 import { afterAll, expect, open, test } from "nsh/test";
 
-const root = decodeURIComponent(import.meta.url.replace(/^asset:/, "").replace(/\/[^/]+$/, ""));
+const root = decodeURIComponent(import.meta.url.replace(/^(?:file:\/\/|file:|asset:)/, "").replace(/\/[^/]+$/, ""));
 const fallbackStagePath = `${root}/.nsh/RightInspectorFallbackStage.tsx`;
 
 const fallbackStage = `import { mount, signal, Text, View } from "nsh";

@@ -228,7 +228,7 @@ function appKeys() {
 
 function makeSession(text: string): RichEditorSession {
   return createRichEditor({
-    extensions: [appKeys(), StarterKit, TableKit],
+    extensions: [appKeys(), StarterKit.configure({ image: { inline: true } }), TableKit],
     plugins: [markdown()],
     content: text,
     format: "markdown",
@@ -274,7 +274,12 @@ const serializeDoc = (session: RichEditorSession, preserveEscaped?: EscapedWikil
 
 /** Markdown as the editor writes it: what a file's text is compared and merged as. */
 function normalized(body: string, preserveEscaped?: EscapedWikilinkPlan): string {
-  const scratch = createRichEditor({ extensions: [StarterKit, TableKit], plugins: [markdown()], content: body, format: "markdown" });
+  const scratch = createRichEditor({
+    extensions: [StarterKit.configure({ image: { inline: true } }), TableKit],
+    plugins: [markdown()],
+    content: body,
+    format: "markdown",
+  });
   try {
     return serializeDoc(scratch, preserveEscaped);
   } finally {

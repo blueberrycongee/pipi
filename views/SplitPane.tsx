@@ -641,7 +641,6 @@ function SplitPermissionPicker(props: { chat: SplitChatController; onOpen?: () =
       trigger={
         <BaseButton
           testID="composer-permission"
-          onPress={() => open.update((v) => !v)}
           accessibilityLabel={`${runtimeModeText(current()).label} — ${runtimeModeText(current()).hint}`}
           tooltip={open() ? undefined : tip(`${runtimeModeText(current()).label} — ${runtimeModeText(current()).hint}`, undefined, "top")}
           class={`size-6 shrink-0 items-center justify-center rounded-full ${PRESS} ${FOCUS_RING} hover:bg-accent active:bg-accent ${open() ? "bg-accent" : ""}`}

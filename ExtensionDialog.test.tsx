@@ -49,7 +49,7 @@ async function openBlockedSession(app: App) {
 }
 
 async function extensionDialogSource() {
-  const root = decodeURIComponent(import.meta.url.replace(/^asset:/, "").replace(/\/[^/]+$/, ""));
+  const root = decodeURIComponent(import.meta.url.replace(/^(?:file:\/\/|file:|asset:)/, "").replace(/\/[^/]+$/, ""));
   return readFile(`${root}/views/ExtensionDialog.tsx`, "utf8");
 }
 

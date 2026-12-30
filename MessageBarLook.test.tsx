@@ -116,7 +116,7 @@ async function shot(app: App, path: string): Promise<Uint8Array | undefined> {
 }
 
 async function saveLeftCrop(app: App, png: Uint8Array, name: string) {
-  const root = decodeURIComponent(import.meta.url.replace(/^asset:/, "").replace(/\/[^/]+$/, ""));
+  const root = decodeURIComponent(import.meta.url.replace(/^(?:file:\/\/|file:|asset:)/, "").replace(/\/[^/]+$/, ""));
   const { capsule } = barBoxes(app);
   const view = new DataView(png.buffer, png.byteOffset, png.byteLength);
   const scale = view.getUint32(16) / 1180;

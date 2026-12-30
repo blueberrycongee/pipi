@@ -13,6 +13,18 @@ Format guidelines for contributors and agents are defined in `AGENTS.md` (`## Re
 
 ### Fixed
 
+## v0.3.31 (2026-12-30)
+
+### Improved
+
+- **Native Shell 0.12.0 runtime**: Upgraded the app runtime for smoother interruptible animations, faster scrolling and Markdown table rendering, lower macOS CPU and memory usage, and crisper line spacing (upgrading from v0.3.30 requires a one-time full app update).
+- **Reliable long streaming replies**: Quiet streamed responses no longer time out prematurely on macOS and mobile, and Windows installer builds now take smaller delta updates.
+
+### Fixed
+
+- **Split-pane permission picker**: Clicking the permission mode control in a split pane now opens its menu reliably instead of closing immediately.
+- **Inline images in Markdown documents**: Opening and saving Markdown files with inline or linked images now preserves paragraphs and links intact.
+
 ## v0.3.30 (2026-12-30)
 
 ### Improved
