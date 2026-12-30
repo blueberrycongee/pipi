@@ -110,7 +110,7 @@ function isSpeedConfig(cfg: Pick<SessionModelConfig, "id">): boolean {
 function canPrewarmCatalog(agent: AgentHarnessStatus | undefined): boolean {
   if (!agent) return false;
   if (CLOUD_NO_PREWARM_AGENTS.has(agent.id)) return false;
-  return agent.driver === "pi" || agent.driver === "claude" || agent.driver === "acp";
+  return agent.driver === "pi" || agent.driver === "claude" || agent.driver === "codex" || agent.driver === "acp";
 }
 
 export function configChoices(config: SessionModelConfig): { value: string | boolean; name: string; description?: string }[] {
@@ -443,13 +443,19 @@ export function PersonaEnginePanel(props: {
     const timedOut = Boolean(timedOutAgents()[agentId]);
     clearTimeout(probeTimer);
     probeTimer = undefined;
-    if (!isActive || !cold) return;
+    if (!isActive) {
+      prewarmedAgents.delete("codex");
+      return;
+    }
+    // Keep a live Codex fallback selectable while checking for a newer CLI.
+    if (!cold && !(agentId === "codex" && isPlaceholderCatalog(engineModels()))) return;
     const agent = untracked(currentEngine);
-    if (!canPrewarmCatalog(agent) || timedOut) return;
+    if (!canPrewarmCatalog(agent) || (timedOut && agentId !== "codex")) return;
     if (!prewarmedAgents.has(agentId)) {
       prewarmedAgents.add(agentId);
       void prewarmAgentCatalog(agentId);
     }
+    if (!cold || timedOut) return;
     probeTimer = setTimeout(() => {
       probeTimer = undefined;
       timedOutAgents.update((prev) => ({ ...prev, [agentId]: true }));

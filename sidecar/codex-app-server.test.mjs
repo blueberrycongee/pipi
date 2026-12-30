@@ -134,7 +134,7 @@ function startBridge(t, binaryPath, extraConfig = {}, extraEnv = {}) {
   return { home, child, records, request, ok, sendRaw, waitUntil, stop };
 }
 
-function writeMockCodexAppServer(dir) {
+function writeMockCodexAppServer(dir, { legacyModelList = false } = {}) {
   const logFile = path.join(dir, "codex-app-server.log.jsonl");
   fs.writeFileSync(logFile, "");
   const bin = path.join(dir, "mock-codex.mjs");
@@ -209,6 +209,10 @@ process.stdin.on("data", (chunk) => {
     } else if (msg.method === "config/read") {
       send({ jsonrpc: "2.0", id: msg.id, result: { config: { service_tier: configuredServiceTier } } });
     } else if (msg.method === "model/list") {
+      if (${legacyModelList}) {
+        send({ jsonrpc: "2.0", id: msg.id, error: { code: -32601, message: "Method not found" } });
+        continue;
+      }
       send({
         jsonrpc: "2.0",
         id: msg.id,
@@ -740,6 +744,83 @@ test("createCodexAppServerClient handshakes and preserves U+2028/U+2029 intact (
 });
 
 // ── 3. End-to-End Native `codex app-server` Bridge Integration Tests ────────
+
+test("Codex ignores a fresh Default-only disk catalog and shares one live probe", async (t) => {
+  const fixture = tempDir("pipi-codex-cache-");
+  const mock = writeMockCodexAppServer(fixture);
+  const catalogCacheFile = path.join(fixture, "catalog-cache.json");
+  const codex = { models: [{ id: "default", provider: "codex", reasoning: false }], thinkingLevels: ["off"], updatedAt: Date.now() };
+  fs.writeFileSync(catalogCacheFile, JSON.stringify({ version: 1, agents: { codex } }));
+  const bridge = startBridge(t, mock.bin, { catalogCacheFile });
+  const [{ models }, { levels }] = await Promise.all([bridge.ok("get_available_models"), bridge.ok("get_available_thinking_levels")]);
+  assert.equal(models[0].id, "gpt-5.4");
+  assert.ok(levels.includes("high"));
+  assert.equal(mock.readLog().filter((e) => e.msg?.method === "model/list").length, 1);
+  assert.ok(bridge.records.some((e) => e.type === "pipi_catalog" && e.models[0].id === "gpt-5.4"));
+  await bridge.stop();
+});
+
+for (const missing of ["app-server", "model/list"]) {
+  test(`Codex rediscovers models in the same session after replacing a CLI without ${missing}`, async (t) => {
+    const fixture = tempDir("pipi-codex-replace-");
+    const old = missing === "app-server" ? writeMockLegacyCodexExec(fixture) : writeMockCodexAppServer(fixture, { legacyModelList: true });
+    const bridge = startBridge(t, old.bin);
+    const { sessionId } = await bridge.ok("get_state");
+    assert.deepEqual((await bridge.ok("get_available_models")).models.map((m) => m.id), ["default"]);
+    await bridge.ok("get_available_thinking_levels");
+    assert.equal(old.readLog().filter((e) => e.mode === "app-server" || e.event === "spawn").length, 1);
+
+    const upgraded = writeMockCodexAppServer(tempDir("pipi-codex-new-"));
+    fs.renameSync(upgraded.bin, old.bin);
+    const { models } = await bridge.ok("get_available_models");
+    assert.equal(models[0].id, "gpt-5.4");
+    assert.equal((await bridge.ok("get_state")).sessionId, sessionId);
+    assert.ok(bridge.records.some((e) => e.type === "models_changed"));
+    assert.equal(upgraded.readLog().filter((e) => e.event === "spawn").length, 1);
+    await bridge.stop();
+  });
+}
+
+test("a verified Codex rescan during a failing probe retries an unchanged launcher", async (t) => {
+  const dir = tempDir("pipi-codex-shim-");
+  const mock = writeMockCodexAppServer(dir);
+  const launcher = path.join(dir, "launcher.mjs");
+  fs.writeFileSync(launcher, `#!/usr/bin/env node
+import fs from "node:fs";
+if (!fs.existsSync("first-launch")) {
+  fs.writeFileSync("first-launch", "");
+  process.exit(1);
+}
+await import("./mock-codex.mjs");
+`, { mode: 0o755 });
+  const bridge = startBridge(t, launcher);
+  const first = bridge.ok("get_available_models");
+  const rescan = bridge.ok("get_available_models", { verified: true });
+  assert.equal((await first).models[0].id, "default");
+  assert.equal((await rescan).models[0].id, "gpt-5.4");
+  assert.equal(mock.readLog().filter((e) => e.event === "spawn").length, 1);
+  await bridge.stop();
+});
+
+test("Codex defers replacing an old server until the active turn finishes, then resumes its thread", async (t) => {
+  const old = writeMockCodexAppServer(tempDir("pipi-codex-old-"), { legacyModelList: true });
+  const bridge = startBridge(t, old.bin);
+  await bridge.ok("get_available_models");
+  await bridge.ok("prompt", { message: "[hold-for-steer]" });
+  await bridge.waitUntil(() => bridge.records.some((r) => r.assistantMessageEvent?.delta === "working..."));
+  const upgraded = writeMockCodexAppServer(tempDir("pipi-codex-upgrade-"));
+  fs.renameSync(upgraded.bin, old.bin);
+  assert.equal((await bridge.ok("get_available_models")).models[0].id, "default");
+  assert.equal(upgraded.readLog().length, 0);
+  await bridge.ok("steer", { message: "finish" });
+  await bridge.waitUntil(() => bridge.records.some((r) => r.type === "models_changed"));
+  assert.ok(bridge.records.some((r) => r.type === "agent_settled" && !r.aborted));
+  assert.ok(bridge.records.some((r) => r.assistantMessageEvent?.delta === " steered:finish"));
+  await bridge.ok("prompt", { message: "continue" });
+  await bridge.waitUntil(() => bridge.records.filter((r) => r.type === "agent_settled").length === 2);
+  assert.equal(upgraded.readLog().find((e) => e.msg?.method === "thread/resume")?.msg.params.threadId, "thr_1");
+  await bridge.stop();
+});
 
 test("Codex app-server: model/list, streaming deltas, localImage, MCP, persistent thread, xhigh/persistent effort, and token usage", async (t) => {
   const fixture = tempDir("pipi-codex-e2e-");

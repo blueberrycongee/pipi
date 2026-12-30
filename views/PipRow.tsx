@@ -1167,7 +1167,7 @@ export function PersonaRailTile(props: {
  * (`persona-board.ts`). The `+` opens a small floating creation surface and
  * the new persona opens straight into conversation.
  */
-export function PipRow() {
+export function PipRow(props: { onHeight: (height: number) => void }) {
   const pinned = computed(() => personaEntries(pinnedPersonalAgentIds()), { equals: samePersonaEntries });
   const listed = computed(() => personaEntries(listedPersonalAgentIds()), { equals: samePersonaEntries });
   const heldSlot = keepLast(() => receivingSlot() ?? undefined);
@@ -1194,7 +1194,12 @@ export function PipRow() {
   });
 
   return (
-    <View testID="sidebar-personas" class="shrink-0 px-2 pb-1" style={{ zIndex: boardPreview() === null ? undefined : 30 }}>
+    <View
+      testID="sidebar-personas"
+      class="shrink-0 pb-1"
+      onLayout={(e) => props.onHeight(e.bounds.size.height)}
+      style={{ zIndex: boardPreview() === null ? undefined : 30 }}
+    >
       <View class={`${uiHeight(24)} flex-row items-center justify-between gap-1 pl-2.5 pr-1`}>
         <Text class={`min-w-0 flex-1 truncate ${uiType("sm")} text-subtle`}>{tr("Super Agents", "Super Agent")}</Text>
         <CreateMenuPopover

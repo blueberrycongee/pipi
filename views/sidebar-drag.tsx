@@ -31,9 +31,7 @@ export const hoverGroup = () => (pointerResting() ? "relative" : "group relative
 //
 // The sidebar's row lists accept a drag: 工作区's project rows (`"workspaces"`),
 // each folder's sessions (`"ws:<cwd>"`), 最近's roots (`"recents"`), 文档's notes
-// (`"docs"`), and the pinned personal agents (`"personas"`). The first four live
-// in the scroll view; personal agents are a fixed list above it, measured in
-// page coordinates instead of scroll-content coordinates.
+// (`"docs"`), and the personal agents (`"personas"`). They share one scroll view.
 //
 // A drag lifts the row under the pointer: it grows a little, throws a shadow and
 // rises above the list while the rows it passes flow to the slots it would
@@ -136,6 +134,7 @@ let settleGeneration = 0;
 export type ZoneDrag = {
   begin: (spec: DragSpec, x: number, y: number) => void;
   move: (x: number, y: number) => void;
+  scrollBy?: (deltaY: number) => void;
   /** `handoff`: the drag went on as a split drag, so nothing is left to land. */
   end: (commit: boolean, handoff: boolean) => void;
   /** Optional guard before handing off a zone drag to workspace split preview. */
@@ -216,13 +215,17 @@ let dragListFixed = false;
 const activeDragScrollY = () => (dragListFixed ? 0 : dragScrollY);
 
 export function registerSidebarDragScroll(ref: ScrollRef | null) {
+  if (!ref) dragScrollY = 0;
   sidebarScroll = ref;
 }
 
 /** The scroll view moved under the drag: a scrolling list's follow and target move with it; a fixed list's do not. */
 export function sidebarDragScrolled(offsetY: number) {
+  const deltaY = offsetY - dragScrollY;
   dragScrollY = offsetY;
-  if (rowDrag() && !dragListFixed) {
+  if (activeZone) {
+    if (deltaY) activeZone.scrollBy?.(deltaY);
+  } else if (rowDrag() && !dragListFixed) {
     syncDragPosition();
     updateDragTarget(lastPointerY);
   }

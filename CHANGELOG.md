@@ -13,6 +13,18 @@ Format guidelines for contributors and agents are defined in `AGENTS.md` (`## Re
 
 ### Fixed
 
+## v0.3.30 (2026-12-30)
+
+### Improved
+
+- **Super Agents** now scroll with workspaces and recent sessions, keeping New session and Automations within reach even with a full grid of pinned agents.
+- **Desktop stability** improves with Native Shell 0.11.1, which fixes crashes when displaying complex SVGs and deeply nested Markdown.
+
+### Fixed
+
+- **Codex model selection** now refreshes after a CLI upgrade so a previous detection failure no longer leaves only Default in the picker.
+- **WeChat and ACP replies** no longer stall when an Antigravity session has a recurring task or a long timer running.
+
 ## v0.3.29 (2026-12-25)
 
 ### Fixed

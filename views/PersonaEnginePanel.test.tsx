@@ -203,6 +203,22 @@ test("a cold engine shows clickable effort immediately, then reconciles it when 
   expect(app.count("id:persona-model-controls")).toBe(0);
 }, 30000);
 
+test("browsing Codex replaces its default placeholder with discovered models before switching engines", async () => {
+  const app = await launch({
+    "harness.agents": JSON.stringify(["pi", "codex"]),
+    "harness.prewarmCatalogs": JSON.stringify({
+      codex: { catalog: { models: makeModels("codex", 2), thinkingLevels: ["low", "high"] } },
+    }),
+  });
+  await app.waitFor("text:What are we building?");
+  await openWelcomeRunPanel(app);
+  await app.press("id:composer-run-engine-codex");
+  await app.waitFor("id:composer-run-model-codex-model-1");
+  expect(app.count("id:composer-run-model-codex-model-2")).toBe(1);
+  expect(app.count("id:composer-run-model-default")).toBe(0);
+  expect(app.count("id:composer-run-apply >> text:Switch to Codex")).toBe(1);
+});
+
 test("the cold-catalog timeout offers Reload and restarting the probe restores the skeleton", async () => {
   const app = await launch({
     "harness.agents": JSON.stringify(["pi", "antigravity"]),

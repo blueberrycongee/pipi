@@ -165,6 +165,16 @@ function anchoredLayout(ids: readonly string[], height = 28): SidebarAnchoredPla
   });
 }
 
+test("resizing Super Agents anchors only a viewport that has scrolled past them", () => {
+  const rows = anchoredLayout(Array.from({ length: 40 }, (_, i) => `r${i}`));
+  const below = (height: number) => rows.map((row) => ({ ...row, outerTop: height + row.outerTop }));
+  const before = below(320);
+  const after = below(368);
+  expect(sidebarVisibleRange(before, 20, 300)).toEqual({ first: 0, last: -1 });
+  expect(anchoredSidebarOffset(before, after, 150, 300)).toBe(150);
+  expect(anchoredSidebarOffset(before, after, 420, 300)).toBe(468);
+});
+
 test("anchoredSidebarOffset follows insertions and removals above the viewport without disturbing top rest or reorders", () => {
   const base = anchoredLayout(Array.from({ length: 40 }, (_, i) => `r${i}`));
 

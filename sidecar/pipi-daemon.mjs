@@ -59,7 +59,7 @@ import {
 import { extendSessionLineage, isSessionTranscriptPath, sanitizeSessionLineage } from "./session-lineage-core.mjs";
 import { listSessionsForCwds } from "./list-sessions-core.mjs";
 import { runRuntime } from "./manage-runtime.mjs";
-import { invalidateVersionCache, probeAgents, stopVersionProbes, versionFor } from "./probe-agents-core.mjs";
+import { invalidateVersionCache, isDefaultModelOnly, probeAgents, stopVersionProbes, versionFor } from "./probe-agents-core.mjs";
 import { loadAcpRegistry } from "./acp-registry.mjs";
 import {
   AGENT_UPDATES_STATE_FILE,
@@ -848,6 +848,7 @@ function loadCatalogCache() {
     for (const [agentId, entry] of Object.entries(parsed.agents)) {
       if (!agentId || !entry || typeof entry !== "object") continue;
       const models = Array.isArray(entry.models) ? entry.models.filter((m) => m && typeof m.id === "string" && m.id) : [];
+      if (agentId === "codex" && isDefaultModelOnly(models)) continue;
       const thinkingLevels = Array.isArray(entry.thinkingLevels) ? entry.thinkingLevels.filter((l) => typeof l === "string" && l) : [];
       if (!models.length && !thinkingLevels.length) continue;
       catalogCache.set(agentId, {
@@ -908,14 +909,7 @@ function updateCatalog(agentId, patch) {
   const nextCommands = Array.isArray(patch.commands) ? patch.commands : prev?.commands;
   if (!nextModels.length && nextLevels.length <= 1 && !nextCommands?.length) return;
   // Never replace a real cached model list with the single pre-connect placeholder.
-  if (
-    prev?.models?.length > 1 &&
-    nextModels.length === 1 &&
-    nextModels[0]?.id === "default" &&
-    !nextModels[0]?.reasoning
-  ) {
-    return;
-  }
+  if ((agentId === "codex" || prev?.models?.length > 1) && isDefaultModelOnly(nextModels)) return;
   const next = {
     models: nextModels,
     thinkingLevels: nextLevels.length ? nextLevels : ["off"],
@@ -937,6 +931,19 @@ function updateCatalog(agentId, patch) {
 }
 
 loadCatalogCache();
+
+// A version probe alone cannot refresh the picker on an already attached bridge.
+function retryMissingCodexModels({ conn, spec, verified = false } = {}) {
+  let requested = false;
+  for (const session of sessions.values()) {
+    if (session.driver !== "codex" || !session.proc || !session.attached.size) continue;
+    if (session.codexDefaultOnly === false || (!verified && !session.codexDefaultOnly)) continue;
+    if (conn && !session.attached.has(conn)) continue;
+    void daemonCommand(session, "get_available_models", { verified }, 30_000);
+    if (!spec || poolKeyOf({ ...session, ...session.launch }) === poolKeyOf(spec)) requested = true;
+  }
+  return requested;
+}
 
 const RUNTIME_RANK = { "approval-required": 0, "auto-accept-edits": 1, "full-access": 2 };
 const isRuntimeMode = (mode) => typeof mode === "string" && Object.prototype.hasOwnProperty.call(RUNTIME_RANK, mode);
@@ -5078,8 +5085,8 @@ function takePooled(spec) {
  * Deeply warms a standby process after `startProcess` succeeds:
  * - Pi: fetches models/levels into the shared catalog cache and pre-applies the
  *   user's remembered model, thinking level, and auto-retry setting.
- * - Claude: ensures the catalog is loaded (instant when disk cache is fresh)
- *   and pre-applies the remembered choice.
+ * - Claude and Codex: ensure the catalog is loaded (instant when disk cache is fresh)
+ *   and pre-apply the remembered choice.
  * - ACP: runs `initialize` for cloud-hosted agents (`CLOUD_ACP_AGENTS`), or full
  *   `initialize` + `session/new` + model/mode/effort push for local/closable agents.
  * Stops immediately if a client adopts the standby mid-flight so we never race it.
@@ -5119,7 +5126,7 @@ async function prewarmStandby(session) {
     }
     return;
   }
-  if (session.driver === "claude" || session.driver === "acp") {
+  if (session.driver === "claude" || session.driver === "codex" || session.driver === "acp") {
     const mode = session.driver === "acp" && CLOUD_ACP_AGENTS.has(session.agentId) ? "init" : "full";
     await daemonCommand(
       session,
@@ -5135,7 +5142,13 @@ function warmPool(spec) {
   if (shuttingDown || process.env.PIPI_DAEMON_POOL === "0") return;
   if (!spec.cwd || spec.parentId || spec.worktree) return;
   const key = poolKeyOf(spec);
-  if (pool.has(key)) return;
+  const existing = pool.get(key);
+  if (existing) {
+    if (existing.session.driver === "codex" && !catalogCache.get(existing.session.agentId)?.models.length) {
+      void prewarmStandby(existing.session);
+    }
+    return;
+  }
   // Evict the oldest standby (LRU) when at capacity so switching projects or
   // agents still warms the active target while keeping memory strictly bounded.
   while (pool.size >= POOL_LIMIT) {
@@ -5999,11 +6012,18 @@ function handleChildRecord(session, line) {
     return;
   }
   if (record?.type === "pipi_catalog") {
+    if (session.driver === "codex") session.codexDefaultOnly = false;
     updateCatalog(record.agentId || session.agentId, record);
     return;
   }
   if (record?.type === "response" && record.success !== false && record.data && typeof record.data === "object") {
-    if (record.command === "get_available_models" && Array.isArray(record.data.models) && record.data.models.length) {
+    // Codex publishes live snapshots above. Picker reads can be the fallback or
+    // a replay of the disk cache and must not extend the catalog's lifetime.
+    if (session.driver === "codex") {
+      if (record.command === "get_available_models" && Array.isArray(record.data.models)) {
+        session.codexDefaultOnly = isDefaultModelOnly(record.data.models);
+      }
+    } else if (record.command === "get_available_models" && Array.isArray(record.data.models) && record.data.models.length) {
       updateCatalog(session.agentId, { models: record.data.models });
     } else if (record.command === "get_available_thinking_levels" && Array.isArray(record.data.levels) && record.data.levels.length) {
       updateCatalog(session.agentId, { thinkingLevels: record.data.levels });
@@ -12902,6 +12922,7 @@ async function controlOp(conn, msg) {
       // Read-only / remote device callers never supply arbitrary exec paths or force-spawn fresh probes.
       const safeInput = untrusted ? configuredProbe() : rawInput;
       const agents = await probeAgentsRpc(safeInput);
+      if (safeInput.force === true) retryMissingCodexModels({ verified: true });
       respond(conn, id, "agent_probe", { agents });
       return;
     }
@@ -13006,6 +13027,7 @@ async function controlOp(conn, msg) {
       });
       if (result.ok) {
         invalidateVersionCache(binaryPath);
+        if (agentId === "codex") retryMissingCodexModels({ verified: true });
         agentProbeRpcGen += 1;
         agentProbeRpcCache.clear();
         agentProbeRpcInflight.clear();
@@ -13478,7 +13500,8 @@ async function controlOp(conn, msg) {
         clearTimeout(poolWarmTimer);
         poolWarmTimer = undefined;
         pendingPoolSpec = undefined;
-        warmPool(spec);
+        // A live picker reads its own bridge. Warming a sibling alone cannot update it.
+        if (spec.driver !== "codex" || !retryMissingCodexModels({ conn, spec })) warmPool(spec);
       }
       if (id) respond(conn, id, "ok", {});
       return;

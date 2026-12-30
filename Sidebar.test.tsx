@@ -1799,9 +1799,12 @@ test("remounting the sidebar after a deep scroll starts at its real top", async 
   expect(remounted.windowStart).toBe(0);
   expect(remounted.topSpacer).toBe(0);
   const listBox = app.layout(list)!;
+  const personas = app.layout("id:sidebar-personas")!;
+  expect(personas.y).toBe(listBox.y);
   const workspaces = app.layout("id:sidebar-workspaces-heading-label");
   expect(workspaces).not.toBeNull();
-  expect(workspaces!.y).toBeLessThan(listBox.y + 30);
+  expect(workspaces!.y).toBeGreaterThanOrEqual(personas.y + personas.height);
+  expect(workspaces!.y).toBeLessThan(personas.y + personas.height + 30);
   expect(app.count("id:sidebar-workspaces >> text:Look around and tell me what this project is")).toBe(1);
 });
 
@@ -1991,7 +1994,7 @@ test("short-viewport sidebar with 17 pinned Super Agents stays filled through do
   const { dir, files } = noteFiles(8);
   const app = await open("./Harness.tsx", {
     width: 1000,
-    height: 740,
+    height: 460,
     platform: "macos",
     locale: "en-US",
     reducedMotion: true,
@@ -2018,6 +2021,11 @@ test("short-viewport sidebar with 17 pinned Super Agents stays filled through do
 
   const listBox = app.layout(list)!;
   expect(listBox.height).toBeLessThan(350);
+  const personas = app.layout("id:sidebar-personas")!;
+  expect(personas.y).toBe(listBox.y);
+  expect(personas.height).toBeGreaterThan(listBox.height);
+  await app.scroll(list, personas.height);
+  expect(app.layout("id:sidebar-workspaces-heading-label")!.y).toBeLessThan(listBox.y + 30);
   expect(windowMetrics(app).mountedCells).toBeLessThanOrEqual(windowMetrics(app).windowRows + 2);
 
   const visibleRecentCoverage = () => {
@@ -2067,15 +2075,18 @@ test("short-viewport sidebar with 17 pinned Super Agents stays filled through do
   expect(lastDoc!.y).toBeLessThan(listBox.y + listBox.height);
   expect(lastDoc!.y + lastDoc!.height).toBeGreaterThan(listBox.y + listBox.height - 24);
 
-  // Fast fling straight back to the top: Workspaces heading returns to the real top.
+  // Fast fling straight back to the top: Super Agents lead, then Workspaces.
   await app.scroll(list, -100_000);
   await app.waitUntil(() => windowMetrics(app).windowStart === 0);
   expect(windowMetrics(app).topSpacer).toBe(0);
+  expect(app.layout("id:sidebar-personas")!.y).toBe(listBox.y);
   const topHeading = app.layout("id:sidebar-workspaces-heading-label");
   expect(topHeading).not.toBeNull();
-  expect(topHeading!.y).toBeLessThan(listBox.y + 30);
+  expect(topHeading!.y).toBeGreaterThanOrEqual(listBox.y + personas.height);
+  expect(topHeading!.y).toBeLessThan(listBox.y + personas.height + 30);
 
   // Scroll down again after returning to top and confirm window advancement still covers the viewport.
+  await app.scroll(list, personas.height);
   prevStart = 0;
   let shiftsAgain = 0;
   for (let step = 1; step <= 14; step++) {

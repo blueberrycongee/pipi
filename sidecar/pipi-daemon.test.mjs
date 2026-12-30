@@ -10,6 +10,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { connectDaemon } from "./daemon-client.mjs";
 import { CAPABILITIES_VERSION } from "./pipi-capabilities.mjs";
+import { SPECS } from "./probe-agents-core.mjs";
 import {
   applySnapshotByteBudget,
   ControlWebSocketConnection,
@@ -4860,6 +4861,70 @@ rl.on("line", async (line) => {
   assert.ok(persisted.includes('"type":"automation_receipt"'), "persisted JSONL retains the receipt across reloads");
   assert.ok(!persisted.includes(realSecret), "the persisted conversation carries no signing key");
 });
+
+async function checkCodexUpgrade(t, trigger) {
+  const tmp = tempDir("pipi-codex-prewarm-");
+  const homeDir = path.join(tmp, "home");
+  fs.mkdirSync(homeDir);
+  const codex = { models: [{ id: "default", provider: "codex", reasoning: false }], thinkingLevels: ["off"], updatedAt: Date.now() };
+  fs.writeFileSync(path.join(homeDir, "catalog-cache.json"), JSON.stringify({ version: 1, agents: { codex } }));
+  const binaryPath = path.join(tmp, "mock-codex.mjs");
+  fs.writeFileSync(binaryPath, `#!/usr/bin/env node
+import fs from "node:fs";
+fs.writeFileSync("legacy-mode", process.argv[2]);
+process.exit(1);
+`, { mode: 0o755 });
+  const ctrl = await openControl(homeDir, { HOME: tmp, PIPI_DAEMON_POOL: "1", PIPI_DAEMON_POOL_DELAY_MS: "60000" });
+  t.after(async () => {
+    ctrl.client.close();
+    await removeTmp(tmp);
+  });
+  assert.equal((await ctrl.call("catalogs")).catalogs.codex, undefined);
+
+  // A version manager can keep the launcher unchanged while replacing its target.
+  const launcher = trigger === "rescan" ? path.join(tmp, "shim.mjs") : binaryPath;
+  if (launcher !== binaryPath) fs.writeFileSync(launcher, '#!/usr/bin/env node\nimport "./mock-codex.mjs";\n', { mode: 0o755 });
+  const session = { cwd: tmp, agentId: "codex", driver: "codex", binaryPath: launcher };
+  const sessionId = (await ctrl.call("attach", { session })).session.id;
+  ctrl.client.send({ type: "in", sessionId, line: JSON.stringify({ id: "legacy", type: "get_available_models" }) });
+  const out = await ctrl.waitUntil(() => ctrl.events.find((e) => e.type === "out" && e.sessionId === sessionId && e.line?.includes('"id":"legacy"')));
+  assert.deepEqual(JSON.parse(out.line).data.models.map((m) => m.id), ["default"]);
+  assert.equal(fs.readFileSync(path.join(tmp, "legacy-mode"), "utf8"), "app-server");
+  assert.equal((await ctrl.call("catalogs")).catalogs.codex, undefined);
+  assert.equal(ctrl.events.some((e) => e.type === "catalog" && e.agentId === "codex"), false);
+  if (trigger === "standby") await ctrl.call("detach", { sessionId });
+
+  fs.writeFileSync(binaryPath, `#!/usr/bin/env node
+if (process.argv[2] === "--version") { console.log("codex-cli 1.0.0"); process.exit(0); }
+if (process.argv[2] !== "app-server") process.exit(1);
+let buf = "";
+for await (const chunk of process.stdin.setEncoding("utf8")) {
+  const lines = (buf + chunk).split("\\n");
+  buf = lines.pop();
+  for (const line of lines) {
+    const { id, method } = JSON.parse(line);
+    if (id === undefined) continue;
+    const result = method === "model/list" ? { data: [{ id: "new-model", isDefault: true }] } : {};
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id, result }) + "\\n");
+  }
+}
+`);
+  if (trigger === "rescan") {
+    const overrides = Object.fromEntries(SPECS.map(({ id }) => [id, { binaryPath: id === "codex" ? launcher : path.join(tmp, "missing") }]));
+    await ctrl.call("probe_agents", { input: { force: true, overrides } });
+  } else {
+    await ctrl.call("prewarm", { session });
+  }
+  const event = await ctrl.waitUntil(() => ctrl.events.find((e) => e.type === "catalog" && e.agentId === "codex"));
+  assert.deepEqual(event.catalog.models.map((m) => m.id), ["new-model"]);
+  if (trigger !== "standby") {
+    assert.ok(ctrl.events.some((e) => e.type === "out" && e.sessionId === sessionId && e.line.includes('"models_changed"')));
+  }
+}
+
+for (const trigger of ["standby", "picker", "rescan"]) {
+  test(`Codex ${trigger} discovers an in-place upgrade without caching the Default fallback`, (t) => checkCodexUpgrade(t, trigger));
+}
 
 test("deep prewarm negotiates ACP standby with preferred model/effort, caches catalog on disk, and guards cloud ACPs", async (t) => {
   const tmp = tempDir("pipi-daemon-deep-prewarm-");

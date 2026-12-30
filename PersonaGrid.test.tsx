@@ -93,6 +93,33 @@ async function holdOrDrag(app: App, selector: string, by: { x: number; y: number
 /** The drop's flight home and the tile or row taking over from the preview. */
 const settle = (app: App) => app.wait(700);
 
+test("Super Agents scroll with workspace and recent sessions while the top actions stay fixed", async () => {
+  const app = await launch({
+    ids: ALL,
+    prefs: { pinnedPersonalAgentIds: ["default", "researcher", "writer", "coder"] },
+    reducedMotion: true,
+  });
+  await app.setViewport(1180, 680);
+  const moving = [
+    "id:sidebar-personas >> text:Super Agents",
+    `${GRID} >> id:sidebar-pip`,
+    `${GRID} >> id:sidebar-persona-coder`,
+    `${LIST} >> id:sidebar-persona-muse`,
+    "id:sidebar-workspaces >> text:Refactor the transcript reducer",
+    "id:sidebar-recents >> text:Look around and tell me what this project is",
+  ];
+  const fixed = ["id:sidebar-new-session", "id:sidebar-automations"];
+  await app.waitUntil(() => moving.every((selector) => app.count(selector) === 1));
+  expect(rowsOf(app)).toEqual([2, 2]);
+  const y = (selector: string) => app.layout(selector)!.y;
+  const before = moving.map(y);
+  const actions = fixed.map(y);
+
+  await app.scroll("label:Workspaces and sessions", 16);
+  expect(moving.map(y)).toEqual(before.map((top) => top - 16));
+  expect(fixed.map(y)).toEqual(actions);
+});
+
 test("nothing is pinned by default: Pip and the rest are plain rows over no empty grid", async () => {
   const app = await launch();
   await app.waitFor("id:sidebar-persona-researcher");
@@ -264,6 +291,20 @@ test("a tile dragged along the grid takes the slot under the pointer", async () 
   await app.press("id:sidebar-persona-writer");
   await app.waitFor("text:Hey, I'm Writer.");
   expect(tileIds(app)).toEqual(["researcher", "writer", "default"]);
+});
+
+test("scrolling under a held tile moves its drop target to the row under the pointer", async () => {
+  const ids = ["default", "researcher", "writer", "coder"];
+  const app = await launch({ ids, prefs: { pinnedPersonalAgentIds: ids }, reducedMotion: true });
+  await app.setViewport(1180, 560);
+  await app.waitFor("id:sidebar-persona-coder");
+  const first = app.layout("id:sidebar-pip")!;
+  const next = app.layout("id:sidebar-persona-researcher")!;
+  const below = app.layout("id:sidebar-persona-coder")!;
+  await app.dragAndHold("id:sidebar-pip", { x: next.x - first.x, y: 0 });
+  await app.scroll("label:Workspaces and sessions", below.y - next.y);
+  await app.drop();
+  expect(tileIds(app)).toEqual(["researcher", "writer", "coder", "default"]);
 });
 
 test("a tile dragged under the grid becomes a row where the rows made room, and the grid closes up", async () => {

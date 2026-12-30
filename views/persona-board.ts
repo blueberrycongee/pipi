@@ -498,4 +498,12 @@ function end(commit: boolean, handoff: boolean) {
   });
 }
 
-registerZoneDrag("personas", { begin, move, end });
+registerZoneDrag("personas", {
+  begin,
+  move,
+  scrollBy(deltaY) {
+    origin = { x: origin.x, y: origin.y - deltaY };
+    move(pointer.x, pointer.y);
+  },
+  end,
+});

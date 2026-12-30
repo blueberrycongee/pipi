@@ -47,6 +47,7 @@ export function sidebarVisibleRange(
   if (viewportHeight <= 0) return { first, last: first };
 
   const viewportEnd = offsetY + viewportHeight;
+  if (viewportEnd <= layout[0].outerTop) return { first: 0, last: -1 };
   lo = 0;
   hi = layout.length;
   while (lo < hi) {
@@ -96,6 +97,8 @@ export function anchoredSidebarOffset(
   viewportHeight: number,
 ): number {
   if (offsetY <= 0 || prevLayout.length === 0 || nextLayout.length === 0) return Math.max(0, offsetY);
+  // Keep the Super Agents section still while it occupies the top of the viewport.
+  if (offsetY < prevLayout[0].outerTop) return offsetY;
   const prevLast = prevLayout[prevLayout.length - 1];
   const nextLast = nextLayout[nextLayout.length - 1];
   const prevTotal = prevLast.outerTop + prevLast.outerHeight;

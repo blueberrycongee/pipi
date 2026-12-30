@@ -1118,10 +1118,13 @@ function sameFlatRows(a: readonly SidebarFlatRow[], b: readonly SidebarFlatRow[]
   return true;
 }
 
+/** Super Agents stay mounted before the virtual rows and share their scroll coordinates. */
+const sidebarPersonasHeight = signal(0);
+
 /** Content-coordinate layout of the flat stream. These are the same coordinates a mounted native row would measure to after subtracting the viewport and adding scroll. */
 const sidebarFlatLayout = computed<SidebarFlatPlacement[]>(
   () => {
-    let y = 0;
+    let y = foldersOnly() ? 0 : sidebarPersonasHeight();
     return sidebarFlatRows().map((row) => {
       const height = sidebarRowHeight(row.kind);
       const outerTop = y;
@@ -1197,7 +1200,7 @@ const sidebarListRows = computed<SidebarFlatRow[]>(
       }
     }
     const out: SidebarFlatRow[] = [];
-    const topHeight = layout[start]?.outerTop ?? 0;
+    const topHeight = layout[start].outerTop - layout[0].outerTop;
     // Keep `spacer:top` mounted at index 0 even when `topHeight === 0` so window
     // crossings mutate its height in place instead of inserting/removing index 0.
     if (!cachedTopSpacer || cachedTopSpacer.spacerHeight !== topHeight) {
@@ -1258,6 +1261,7 @@ function updateSidebarViewableRows(layout: readonly SidebarFlatPlacement[], offs
 /** A newly mounted scroll view starts at y = 0; no virtual window state may survive from the tree it replaced. */
 function resetSidebarWindowState() {
   sidebarScrollOffset = 0;
+  sidebarPersonasHeight.set(0);
   cachedTopSpacer = undefined;
   cachedBottomSpacer = undefined;
   sidebarMetrics.viewableRows = 0;
@@ -2972,7 +2976,7 @@ function NoteRow(props: { note: NoteSummary }) {
   );
 }
 
-/** The scrollable tree: 工作区's project folders, 最近's sessions, 文档's Markdown notes, and 已归档's tucked-away sessions. */
+/** The scrollable tree starts with Super Agents, followed by workspaces and sessions. */
 function SidebarTree() {
   resetSidebarWindowState();
   cleanup(() => resetSidebarWindowState());
@@ -3038,7 +3042,7 @@ function SidebarTree() {
   // Content moves the window too, with no scroll of the reader's: a collapse
   // that leaves fewer rows than the window, an expand above the viewport while
   // scrolled down (keep the visible rows anchored under the pointer), or a
-  // viewport height change (e.g. pinning Super Agents or resizing the window).
+  // change in the height of the Super Agents section or the viewport.
   let scrollRef: ScrollRef | null = null;
   cleanup(() => {
     scrollRef = null;
@@ -3086,43 +3090,41 @@ function SidebarTree() {
       }}
       onMouseUp={endMouseDrag}
     >
-      <If when={!foldersOnly()}>
-        <PipRow />
-      </If>
-      <View class="relative min-h-0 flex-1">
-        <Scroll
-          ref={(ref) => {
-            scrollRef = ref ?? null;
-            registerSidebarDragScroll(scrollRef);
-          }}
-          class="min-h-0 flex-1"
-          contentStyle={{ paddingHorizontal: 8, paddingBottom: footInset() || 8 }}
-          accessibilityLabel={tr("Workspaces and sessions", "工作区与会话")}
-          onLayout={(e) => {
-            // The window is sized by what the scroll view can show, not by a constant
-            // (a tall window's list covers its own screen): one measurement a
-            // layout, read by `sidebarWindowRows`.
-            const height = Math.round(e.bounds.size.height);
-            if (height !== untracked(sidebarViewportHeight)) sidebarViewportHeight.set(height);
-          }}
-          onScroll={(e) => {
-            updateSidebarWindow(e.offset.y);
-            // The list moved under the drag's logical row slots: the pointer's
-            // place in the content changed with it, so the follow and target do too.
-            sidebarDragScrolled(e.offset.y);
-          }}
-        >
-          <Each of={sidebarListRows()} key={(row) => row.id}>
-            {(row) => <SidebarFlatRowView row={row()} />}
-          </Each>
-        </Scroll>
-        <Presence show={singleEmpty()} class="pointer-events-none absolute inset-0 items-center justify-center gap-3 px-6">
+      <Scroll
+        ref={(ref) => {
+          scrollRef = ref ?? null;
+          registerSidebarDragScroll(scrollRef);
+        }}
+        class="min-h-0 flex-1"
+        contentStyle={{ flexGrow: 1, paddingHorizontal: 8, paddingBottom: footInset() || 8 }}
+        accessibilityLabel={tr("Workspaces and sessions", "工作区与会话")}
+        onLayout={(e) => {
+          // The window is sized by what the scroll view can show, not by a constant
+          // (a tall window's list covers its own screen): one measurement a
+          // layout, read by `sidebarWindowRows`.
+          const height = Math.round(e.bounds.size.height);
+          if (height !== untracked(sidebarViewportHeight)) sidebarViewportHeight.set(height);
+        }}
+        onScroll={(e) => {
+          updateSidebarWindow(e.offset.y);
+          // The list moved under the drag's logical row slots: the pointer's
+          // place in the content changed with it, so the follow and target do too.
+          sidebarDragScrolled(e.offset.y);
+        }}
+      >
+        <If when={!foldersOnly()}>
+          <PipRow onHeight={sidebarPersonasHeight.set} />
+        </If>
+        <Each of={sidebarListRows()} key={(row) => row.id}>
+          {(row) => <SidebarFlatRowView row={row()} />}
+        </Each>
+        <Presence show={singleEmpty()} class="pointer-events-none grow items-center justify-center gap-3 px-6 py-6">
           <Pip size={40} mood="sleep" still />
           <Text class={`text-center ${uiType("sm")} text-subtle`}>
             {tr("No sessions here yet.", "此文件夹暂无会话。")}
           </Text>
         </Presence>
-      </View>
+      </Scroll>
     </View>
   );
 }

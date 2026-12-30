@@ -12,6 +12,10 @@ const zeroCost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
 
 // Agents report a single honest pre-connect entry: the engine's own default.
 // Real catalogs are adopted at runtime (ACP `models`/`configOptions`), never fabricated.
+export function isDefaultModelOnly(models) {
+  return models.length === 1 && models[0]?.id === "default" && !models[0].reasoning;
+}
+
 function defaultModelEntry(provider, name) {
   return [
     {

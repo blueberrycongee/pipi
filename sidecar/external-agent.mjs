@@ -54,6 +54,7 @@ import {
 } from "./agent-usage.mjs";
 import { agentAuthEnv, childEnv, detachRemainder, detachSlice, detachString, ensureDir, externalSessionsBase, externalSessionsDir, killProcessTree, resolveAgentApiKey, resolveBinary, resolveMcpStdioCommand, shellForCommand, spawnBinary, pipiNodeExecutable } from "./env-paths.mjs";
 import { materializeMediaCache, mediaCacheDirFor } from "./media-cache.mjs";
+import { buildVersionFingerprint, isDefaultModelOnly } from "./probe-agents-core.mjs";
 import { readEdits } from "./message-edits.mjs";
 import { DEFAULT_TAIL_TURNS, assistantTextKeys, corruptedReconcileIndexes, healExternalSessionFile, isCanonicalTurnBoundary, tailMessagesByTurns } from "./session-heal.mjs";
 import { titleWords } from "./session-index.mjs";
@@ -527,7 +528,7 @@ function emitCatalogSnapshot() {
   if (!catalogCacheFile) return;
   if (!availableModels.length) return;
   // Never overwrite a real cached catalog with the single pre-connect placeholder.
-  if (availableModels.length === 1 && availableModels[0]?.id === "default" && !availableModels[0]?.reasoning && !agentCommands.length) return;
+  if (isDefaultModelOnly(availableModels) && !agentCommands.length) return;
   emit({
     type: "pipi_catalog",
     agentId,
@@ -3144,6 +3145,7 @@ const CODEX_CATALOG_RETRY_MS = 15_000;
 const CODEX_APP_SERVER_RETRY_MS = 30_000;
 let codexClient = undefined;
 let codexClientPromise = undefined;
+let codexServerFingerprint;
 let codexAppServerFailedUntil = 0;
 let codexCatalogPromise = undefined;
 let codexCatalogCooldownUntil = 0;
@@ -3552,6 +3554,7 @@ async function ensureCodexAppServer(bin) {
 
   const starting = (async () => {
     if (closed) return undefined;
+    codexServerFingerprint = buildVersionFingerprint(bin)?.fingerprint;
     const mcp = codexMcpConfig();
     const extraArgs = Array.isArray(config.extraArgs) ? config.extraArgs : [];
     const client = createCodexAppServerClient({
@@ -3582,7 +3585,7 @@ async function ensureCodexAppServer(bin) {
   })();
 
   codexClientPromise = starting.finally(() => {
-    if (codexClientPromise === starting) codexClientPromise = undefined;
+    codexClientPromise = undefined;
   });
   return codexClientPromise;
 }
@@ -3644,10 +3647,30 @@ function adoptCodexModels(response) {
 }
 
 function ensureCodexCatalog(verify = false) {
-  if (driver !== "codex") return Promise.resolve();
+  if (closed || driver !== "codex") return Promise.resolve();
+  // An upgrade can add app-server or model/list at the same path. Explicit
+  // verification also covers shims whose file metadata never changes.
+  let bin;
+  if (codexServerFingerprint && isDefaultModelOnly(availableModels)) {
+    bin = resolveDriverBinary();
+    const fingerprint = bin && buildVersionFingerprint(bin)?.fingerprint;
+    const changed = fingerprint && fingerprint !== codexServerFingerprint;
+    if (codexCatalogPromise && (changed || verify)) {
+      return codexCatalogPromise.then(() => codexCatalogPromise ?? ensureCodexCatalog(verify));
+    }
+    if (changed || (verify && codexCatalogCooldownUntil > 0)) {
+      if (isStreaming) {
+        void turnPromise?.then(() => ensureCodexCatalog(verify)).catch(() => undefined);
+        return Promise.resolve();
+      }
+      if (codexClient) dropCodexAppServer("Retrying Codex model discovery");
+      codexAppServerFailedUntil = 0;
+      codexCatalogCooldownUntil = 0;
+    }
+  }
   if (!codexCatalogPromise && ((verify && !reportedModels.length) || Date.now() >= codexCatalogCooldownUntil)) {
     reportedModels = [];
-    const bin = resolveDriverBinary();
+    bin ??= resolveDriverBinary();
     if (!bin) return Promise.resolve();
     codexCatalogPromise = ensureCodexAppServer(bin)
       .then(async (client) => {
@@ -8989,6 +9012,7 @@ function hydrateCatalogFromDisk() {
     const entry = parsed?.version === 1 ? parsed?.agents?.[agentId] : undefined;
     if (!entry || typeof entry !== "object") return;
     const cachedModels = Array.isArray(entry.models) ? entry.models.filter((m) => m && typeof m.id === "string" && m.id) : [];
+    if (driver === "codex" && isDefaultModelOnly(cachedModels)) return;
     if (cachedModels.length) {
       availableModels.splice(0, availableModels.length, ...cachedModels);
       const wanted = takeInitialModel(availableModels);
